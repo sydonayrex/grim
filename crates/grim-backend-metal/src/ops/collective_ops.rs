@@ -241,6 +241,10 @@ impl CollectiveOps for MetalDevice {
                                 col_offset += *n_src;
                             }
                             encoder.endEncoding();
+                            // No compute handle is returned to the caller, so
+                            // complete the work before handing back the storage.
+                            cmd.commit();
+                            cmd.waitUntilCompleted();
 
                             return Ok(out_storage);
                         }

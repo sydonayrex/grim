@@ -228,7 +228,6 @@ struct MetalPipelines {
     rmsnorm_backward: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     rope_backward: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     softmax_backward: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    embedding_backward: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     embedding_scatter_add: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     quantized_matmul: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     residualpacked_matmul: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -468,7 +467,6 @@ impl MetalContext {
                 rmsnorm_backward: get_pipeline("grim_rmsnorm_backward")?,
                 rope_backward: get_pipeline("grim_rope_backward")?,
                 softmax_backward: get_pipeline("grim_softmax_backward")?,
-                embedding_backward: get_pipeline("grim_embedding_backward")?,
                 embedding_scatter_add: get_pipeline("grim_embedding_scatter_add")?,
                 fused_linear_ce: get_pipeline("grim_fused_linear_ce")?,
                 fused_linear_ce_backward: get_pipeline("grim_fused_linear_ce_backward")?,
@@ -515,6 +513,12 @@ impl ComputeHandle for MetalHandle {
     fn synchronize(&self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
+            use objc2_metal::MTLCommandBufferStatus;
+            // Handles are returned as soon as their work is encoded; the
+            // command buffer is only enqueued when the caller waits on it.
+            if self.command_buffer.status() == MTLCommandBufferStatus::NotEnqueued {
+                self.command_buffer.commit();
+            }
             self.command_buffer.waitUntilCompleted();
         }
         Ok(())
@@ -582,10 +586,33 @@ impl BackendStorage for MetalStorage {
         #[cfg(target_vendor = "apple")]
         {
             if let Some(ref buffer) = self.buffer {
-                let contents = buffer.contents().as_ptr() as *const f32;
-                if contents.is_null() {
+                let raw = buffer.contents().as_ptr() as *const u8;
+                if raw.is_null() {
                     return Err(Error::Backend("Metal buffer contents is null".into()));
                 }
+                // Packed storages hold raw quantized bytes in a [byte_len]
+                // shape; hand them to the dequantizing to_cpu_vec_f32 rather
+                // than reinterpreting them as f32.
+                let packed_len = self.shape.elem_count();
+                let packed_bytes = || unsafe { std::slice::from_raw_parts(raw, packed_len) };
+                match self.dtype.storage {
+                    DTypeStorage::KQuant(KQuantScheme::Q80) => {
+                        let n_blocks = packed_len / 34;
+                        let dev = MetalDevice::new(0)?;
+                        return dev.dequantize_q8_0_host(packed_bytes(), n_blocks * 32);
+                    }
+                    DTypeStorage::FloatPack(FloatPackScheme::Fp8) if packed_len >= 4 => {
+                        let dev = MetalDevice::new(0)?;
+                        return dev.dequantize_fp8_host(packed_bytes(), packed_len - 4);
+                    }
+                    DTypeStorage::KQuant(KQuantScheme::Q4K) => {
+                        let n_blocks = packed_len / 144;
+                        let dev = MetalDevice::new(0)?;
+                        return dev.dequantize_q4k_host(packed_bytes(), n_blocks * 256);
+                    }
+                    _ => {}
+                }
+                let contents = raw as *const f32;
                 let mut out = vec![0.0f32; self.shape.elem_count()];
                 unsafe {
                     std::ptr::copy_nonoverlapping(contents, out.as_mut_ptr(), out.len());
@@ -1070,15 +1097,12 @@ bytes.len(),
                         2,
                     );
                 }
-                // One threadgroup per `block_elems` weights: 256 threads for a
-                // 256-element IQ block, 32 for IQ4_NL (QK4_NL = 32). The hardcoded
-                // 256 made IQ4_NL dispatch 8x its real work.
+                // One threadgroup per packed block, each covering `block_elems`
+                // weights: 256 threads for a 256-element IQ block, 32 for
+                // IQ4_NL (QK4_NL = 32). Dividing by a hardcoded 256 made
+                // IQ4_NL dispatch only 1/8 of its blocks.
                 let tpb = block_elems as u64;
-                let grid = mtl_size(
-                    ((n_blocks as u64 * tpb).div_ceil(256)).max(1),
-                    1,
-                    1,
-                );
+                let grid = mtl_size((n_blocks as u64).max(1), 1, 1);
                 let threads = mtl_size(tpb, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
                 encoder.endEncoding();
@@ -3464,7 +3488,7 @@ mod tests {
                 .from_cpu(&[1.0, 2.0], &Shape::new(vec![1, 2]), DType::F32)
                 .unwrap();
             let b = dev
-                .from_cpu(&[3.0, 4.0], &Shape::new(vec![3, 1]), DType::F32)
+                .from_cpu(&[3.0, 4.0, 5.0], &Shape::new(vec![3, 1]), DType::F32)
                 .unwrap();
             let out_shape = Shape::new(vec![1, 1]);
             let res = dev.matmul(a.as_ref(), b.as_ref(), &out_shape);
@@ -3479,16 +3503,19 @@ mod tests {
         let host_data = vec![4.0f32, 9.0, 16.0, 25.0];
         let x = dev.from_cpu(&host_data, &shape, DType::F32).unwrap();
 
-        let (out_sqrt, _) = dev.sqrt(x.as_ref(), &shape).unwrap();
+        let (out_sqrt, handle_sqrt) = dev.sqrt(x.as_ref(), &shape).unwrap();
+        handle_sqrt.synchronize().unwrap();
         assert_eq!(out_sqrt.to_cpu_vec_f32().unwrap(), vec![2.0, 3.0, 4.0, 5.0]);
 
-        let (out_recip, _) = dev.recip(out_sqrt.as_ref(), &shape).unwrap();
+        let (out_recip, handle_recip) = dev.recip(out_sqrt.as_ref(), &shape).unwrap();
+        handle_recip.synchronize().unwrap();
         assert_eq!(
             out_recip.to_cpu_vec_f32().unwrap(),
             vec![0.5, 1.0 / 3.0, 0.25, 0.2]
         );
 
-        let (out_mul, _) = dev.mul_scalar(x.as_ref(), 0.5, &shape).unwrap();
+        let (out_mul, handle_mul) = dev.mul_scalar(x.as_ref(), 0.5, &shape).unwrap();
+        handle_mul.synchronize().unwrap();
         assert_eq!(out_mul.to_cpu_vec_f32().unwrap(), vec![2.0, 4.5, 8.0, 12.5]);
     }
 
@@ -3565,7 +3592,8 @@ mod tests {
                 .matmul(a.as_ref(), b.as_ref(), &Shape::new(vec![2, 2]))
                 .unwrap();
             handle.synchronize().unwrap();
-            assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![19.0, 22.0, 43.0, 50.0]);
+            // SPEED-ROC-16: matmul computes C = A @ B^T.
+            assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![17.0, 23.0, 39.0, 53.0]);
 
             let (out_add, handle_add) = dev
                 .add(a.as_ref(), b.as_ref(), &Shape::new(vec![4]))
@@ -3817,8 +3845,9 @@ mod simdgroup_parity_tests {
         for i in 0..m {
             for j in 0..n {
                 let mut want = 0.0f32;
+                // SPEED-ROC-16: B is stored [N, K]; C = A @ B^T.
                 for kk in 0..k {
-                    want += a_data[i * k + kk] * b_data[kk * n + j];
+                    want += a_data[i * k + kk] * b_data[j * k + kk];
                 }
                 assert!(
                     (got[i * n + j] - want).abs() < 1e-2 * want.abs().max(1.0),

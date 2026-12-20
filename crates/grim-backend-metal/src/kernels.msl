@@ -1,6 +1,13 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Tile configuration passed as a 12-byte payload (3 x int) from the host.
+struct TileConfig {
+    int block_m;
+    int block_n;
+    int block_k;
+};
+
 kernel void grim_add(
     device const float* a [[buffer(0)]],
     device const float* b [[buffer(1)]],
@@ -407,7 +414,6 @@ kernel void grim_softmax(
 ) {
     if (idx < uint(total)) {
         int row = idx / last_dim;
-        int col = idx % last_dim;
 
         float max_val = -1e30f;
         for (int j = 0; j < last_dim; ++j) {
@@ -430,7 +436,7 @@ kernel void grim_embedding(
     constant int& embedding_dim [[buffer(3)]],
     constant int& num_indices [[buffer(4)]],
     uint idx [[thread_position_in_grid]]
-|) {
+) {
     int total = num_indices * embedding_dim;
     if (idx < uint(total)) {
         int token_idx = idx / embedding_dim;
@@ -449,22 +455,21 @@ kernel void grim_rmsnorm_backward(
     device const float* w [[buffer(1)]],
     device const float* g [[buffer(2)]],
     device float* dx [[buffer(3)]],
-    device float* dw [[buffer(4)]],
+    device atomic_float* dw [[buffer(4)]],
     constant int& row_len [[buffer(5)]],
     constant float& eps [[buffer(6)]],
     constant int& total [[buffer(7)]],
     constant int& num_rows [[buffer(8)]],
-    uint2 gid [[threadgroup_position_in_grid]],
+    uint gid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]
 ) {
-    int warp_id = int(gid.y);
-    int lane = int(tid.y);
+    int warp_id = int(gid);
+    int lane = int(tid);
     int rows = num_rows;
     if (warp_id >= rows) return;
     const device float* x_row = x + (size_t)warp_id * row_len;
     const device float* g_row = g + (size_t)warp_id * row_len;
     device float* dx_row = dx + (size_t)warp_id * row_len;
-    const uint shfl_mask = 0xffffffffu;
 
     float ss = 0.0f;
     float sum_gw = 0.0f;
@@ -476,8 +481,8 @@ kernel void grim_rmsnorm_backward(
         sum_gw += gv * wv * xv;
     }
     for (int off = 16; off > 0; off >>= 1) {
-        ss += simd_xor(ss, off);
-        sum_gw += simd_xor(sum_gw, off);
+        ss += simd_shuffle_xor(ss, ushort(off));
+        sum_gw += simd_shuffle_xor(sum_gw, ushort(off));
     }
     float rms = sqrt(ss / (float)row_len + eps);
     float rms_inv = 1.0f / rms;
@@ -498,7 +503,7 @@ kernel void grim_rmsnorm_backward(
         float xv = x_row[col];
         float gv = g_row[col];
         float contrib = gv * (xv * rms_inv);
-        atomic_add_explicit(&dw[col], contrib, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dw[col], contrib, memory_order_relaxed);
     }
 }
 
@@ -542,7 +547,6 @@ kernel void grim_softmax_backward(
 ) {
     if (idx < uint(total)) {
         int row = idx / row_len;
-        int col = idx % row_len;
 
         float max_val = -1e30f;
         for (int j = 0; j < row_len; ++j) {
@@ -563,7 +567,7 @@ kernel void grim_softmax_backward(
 kernel void grim_embedding_scatter_add(
     device const float* out_grad [[buffer(0)]],
     device const uint* token_ids [[buffer(1)]],
-    device float* dweight [[buffer(2)]],
+    device atomic_float* dweight [[buffer(2)]],
     constant int& hidden_dim [[buffer(3)]],
     constant int& num_tokens [[buffer(4)]],
     uint idx [[thread_position_in_grid]]
@@ -574,7 +578,7 @@ kernel void grim_embedding_scatter_add(
         int h = idx % hidden_dim;
         uint word_idx = token_ids[t];
         float val = out_grad[idx];
-        atomic_add_explicit(&dweight[word_idx * hidden_dim + h], val, memory_order_relaxed);
+        atomic_fetch_add_explicit(&dweight[word_idx * hidden_dim + h], val, memory_order_relaxed);
     }
 }
 
@@ -600,12 +604,6 @@ kernel void grim_zeros_f32(
     }
 }
 
-// MSL Specialization constants for T7 per-candidate specialization
-constant int SPEC_BLOCK_M [[function_constant(0)]];
-constant int SPEC_BLOCK_N [[function_constant(1)]];
-constant int SPEC_BLOCK_K [[function_constant(2)]];
-constant bool HAS_SPEC_CONSTANTS [[function_constant(3)]];
-
 kernel void grim_matmul(
     device const float* a [[buffer(0)]],
     device const float* b [[buffer(1)]],
@@ -620,9 +618,9 @@ kernel void grim_matmul(
     threadgroup float tile_a[64][64];
     threadgroup float tile_b[64][64];
 
-    int block_m = HAS_SPEC_CONSTANTS ? SPEC_BLOCK_M : config.block_m;
-    int block_n = HAS_SPEC_CONSTANTS ? SPEC_BLOCK_N : config.block_n;
-    int block_k = HAS_SPEC_CONSTANTS ? SPEC_BLOCK_K : config.block_k;
+    int block_m = config.block_m;
+    int block_n = config.block_n;
+    int block_k = config.block_k;
 
     int row_start = tg_id.y * block_m;
     int col_start = tg_id.x * block_n;
@@ -641,7 +639,8 @@ kernel void grim_matmul(
 
         if (t_row < block_k && t_col < block_n) {
             if (bk + t_row < k && col_start + t_col < n) {
-                tile_b[t_row][t_col] = b[(bk + t_row) * n + (col_start + t_col)];
+                // SPEED-ROC-16: B is stored [N, K]; C = A @ B^T.
+                tile_b[t_row][t_col] = b[(col_start + t_col) * k + (bk + t_row)];
             } else {
                 tile_b[t_row][t_col] = 0.0f;
             }
@@ -672,7 +671,7 @@ kernel void grim_matmul_split_k(
     constant TileConfig& config [[buffer(6)]],
     constant int& num_k_splits [[buffer(7)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]]
+    uint3 tid [[thread_position_in_threadgroup]]
 ) {
     threadgroup float tile_a[32][32];
     threadgroup float tile_b[32][32];
@@ -700,7 +699,8 @@ kernel void grim_matmul_split_k(
         }
 
         if (bk + t_row < k_end && col_start + t_col < n) {
-            tile_b[t_row][t_col] = b[(bk + t_row) * n + (col_start + t_col)];
+            // SPEED-ROC-16: B is stored [N, K]; C = A @ B^T.
+            tile_b[t_row][t_col] = b[(col_start + t_col) * k + (bk + t_row)];
         } else {
             tile_b[t_row][t_col] = 0.0f;
         }
@@ -1032,8 +1032,8 @@ kernel void grim_kv_dequant_attention(
 
 kernel void grim_mul_scalar(
     device const float* x [[buffer(0)]],
-    constant float& scalar [[buffer(1)]],
-    device float* out [[buffer(2)]],
+    device float* out [[buffer(1)]],
+    constant float& scalar [[buffer(2)]],
     constant int& n [[buffer(3)]],
     uint id [[thread_position_in_grid]]
 ) {
@@ -1271,34 +1271,6 @@ kernel void grim_quantized_matmul_backward_q8_0(
     }
 }
 
-kernel void grim_quantized_matmul_q8_0(
-    device const float* a [[buffer(0)]],
-    device const uchar* b [[buffer(1)]],
-    device const float* b_scales [[buffer(2)]],
-    device float* out [[buffer(3)]],
-    constant int& m [[buffer(4)]],
-    constant int& n [[buffer(5)]],
-    constant int& k [[buffer(6)]],
-    uint2 id [[thread_position_in_grid]]
-) {
-    int row = id.y;
-    int col = id.x;
-    if (row < m && col < n) {
-        float sum = 0.0f;
-        int blocks_per_row = k / 32;
-        for (int b_idx = 0; b_idx < blocks_per_row; ++b_idx) {
-            float scale = b_scales[col * blocks_per_row + b_idx];
-            int b_offset = (col * blocks_per_row + b_idx) * 32;
-            int a_offset = row * k + b_idx * 32;
-            for (int i = 0; i < 32; ++i) {
-                char q = (char)b[b_offset + i];
-                sum += a[a_offset + i] * ((float)q * scale);
-            }
-        }
-        out[row * n + col] = sum;
-    }
-}
-
 // ── SCYTHE-2 all_reduce accumulate kernel ─────────────────────────────
 //   out[id] += a[id]
 // Caller pre-zeros `out`, then dispatches once per input tensor to
@@ -1443,7 +1415,14 @@ kernel void grim_dequant_q4k(
         device const uchar* scales = block_ptr + 4;
         device const uchar* qs = block_ptr + 16;
 
-        int is = in_sb / 32;
+        // llama.cpp layout: each 64-element chunk uses two 32-element
+        // sub-blocks (scale indices 2j and 2j+1) sharing one qs word:
+        //   y[j*64 + l]      = d1 * (qs[j*32 + l] & 0xF) - m1
+        //   y[j*64 + 32 + l] = d2 * (qs[j*32 + l] >> 4)  - m2
+        int chunk = in_sb / 64;
+        int r = in_sb % 64;
+        int l = r % 32;
+        int is = chunk * 2 + (r < 32 ? 0 : 1);
         uchar sc, m;
         if (is < 4) {
             sc = scales[is] & 63;
@@ -1453,13 +1432,8 @@ kernel void grim_dequant_q4k(
             m  = (scales[is + 4] >> 4)  | ((scales[is] >> 6) << 4);
         }
 
-        int il = in_sb % 32;
-        uchar q;
-        if (il < 16) {
-            q = qs[is * 16 + il] & 0xF;
-        } else {
-            q = qs[is * 16 + il - 16] >> 4;
-        }
+        uchar qb = qs[chunk * 32 + l];
+        uchar q = (r < 32) ? (qb & 0xF) : (qb >> 4);
 
         out[id] = d * (float)sc * (float)q - dmin * (float)m;
     }
@@ -1586,9 +1560,9 @@ kernel void grim_dequant_iq3s(
 // A: F32 row-major [M, K],	K: hidden dim
 // C: F32 row-major [M, N]
 kernel void grim_fused_dequant_gemm_iq2xxs(
-    device float* restrict out [[buffer(0)]],
-    device const float* restrict a [[buffer(1)]],
-    device const uchar* restrict b_packed [[buffer(2)]],
+    device float* __restrict out [[buffer(0)]],
+    device const float* __restrict a [[buffer(1)]],
+    device const uchar* __restrict b_packed [[buffer(2)]],
     constant int& m [[buffer(3)]],
     constant int& n [[buffer(4)]],
     constant int& k [[buffer(5)]],
@@ -1620,9 +1594,9 @@ kernel void grim_fused_dequant_gemm_iq2xxs(
 // B layout: IQ2XS, 2-bit per weight, 256 weights per block, 74 bytes/block
 //   block = [fp16_scale(2), codebook_bytes(64), per-channel-scale(8)]
 kernel void grim_fused_dequant_gemm_iq2xs(
-    device float* restrict out [[buffer(0)]],
-    device const float* restrict a [[buffer(1)]],
-    device const uchar* restrict b_packed [[buffer(2)]],
+    device float* __restrict out [[buffer(0)]],
+    device const float* __restrict a [[buffer(1)]],
+    device const uchar* __restrict b_packed [[buffer(2)]],
     constant int& m [[buffer(3)]],
     constant int& n [[buffer(4)]],
     constant int& k [[buffer(5)]],
@@ -1654,9 +1628,9 @@ kernel void grim_fused_dequant_gemm_iq2xs(
 // B layout: IQ2S, 2-bit per weight, 256 weights per block, 82 bytes/block
 //   block = [fp16_scale(2), codebook_bytes(64), per-channel-scale(16)]
 kernel void grim_fused_dequant_gemm_iq2s(
-    device float* restrict out [[buffer(0)]],
-    device const float* restrict a [[buffer(1)]],
-    device const uchar* restrict b_packed [[buffer(2)]],
+    device float* __restrict out [[buffer(0)]],
+    device const float* __restrict a [[buffer(1)]],
+    device const uchar* __restrict b_packed [[buffer(2)]],
     constant int& m [[buffer(3)]],
     constant int& n [[buffer(4)]],
     constant int& k [[buffer(5)]],
@@ -1689,9 +1663,9 @@ kernel void grim_fused_dequant_gemm_iq2s(
 //   block = [fp16_scale(2), codebook_bytes(256/3≈86 written as 94 incl padding)]
 // 3-bit decoding: 2 values per byte (6 bits used), plus 2 padding bits
 kernel void grim_fused_dequant_gemm_iq3xxs(
-    device float* restrict out [[buffer(0)]],
-    device const float* restrict a [[buffer(1)]],
-    device const uchar* restrict b_packed [[buffer(2)]],
+    device float* __restrict out [[buffer(0)]],
+    device const float* __restrict a [[buffer(1)]],
+    device const uchar* __restrict b_packed [[buffer(2)]],
     constant int& m [[buffer(3)]],
     constant int& n [[buffer(4)]],
     constant int& k [[buffer(5)]],
@@ -1723,9 +1697,9 @@ kernel void grim_fused_dequant_gemm_iq3xxs(
 // B layout: IQ3S, 3-bit per weight, 256 weights per block, 104 bytes/block
 //   block = [fp16_scale(2), codebook_bytes(94), per-channel-scale(8)]
 kernel void grim_fused_dequant_gemm_iq3s(
-    device float* restrict out [[buffer(0)]],
-    device const float* restrict a [[buffer(1)]],
-    device const uchar* restrict b_packed [[buffer(2)]],
+    device float* __restrict out [[buffer(0)]],
+    device const float* __restrict a [[buffer(1)]],
+    device const uchar* __restrict b_packed [[buffer(2)]],
     constant int& m [[buffer(3)]],
     constant int& n [[buffer(4)]],
     constant int& k [[buffer(5)]],
@@ -1759,15 +1733,20 @@ kernel void grim_dequant_iq4nl(
     constant int& n_blocks [[buffer(2)]],
     uint id [[thread_position_in_grid]]
 ) {
-    if (id < uint(n_blocks * 256)) {
-        int block_idx = id / 256;
-        int in_sb = id % 256;
-        device const uchar* block_ptr = packed + block_idx * 170;
+    // llama.cpp block_iq4_nl: fp16 d + 16 qs bytes = 18 bytes / 32 weights.
+    if (id < uint(n_blocks * 32)) {
+        int block_idx = id / 32;
+        int in_block = id % 32;
+        device const uchar* block_ptr = packed + block_idx * 18;
         device const ushort* h_ptr = (device const ushort*)block_ptr;
         float d = metal_fp16_to_float(h_ptr[0]);
-        uchar q = block_ptr[2 + in_sb / 2];
-        uchar nib = (in_sb % 2 == 0) ? (q & 0x0F) : (q >> 4);
-        out[id] = d * (float)nib;
+        uchar q = block_ptr[2 + (in_block % 16)];
+        uchar nib = (in_block < 16) ? (q & 0x0F) : (q >> 4);
+        const int kvalues[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10,
+            1, 13, 25, 38, 53, 69, 89, 113
+        };
+        out[id] = d * (float)kvalues[nib];
     }
 }
 
@@ -1996,10 +1975,11 @@ kernel void grim_mrope(
     constant int& section_w [[buffer(10)]],
     constant float& rope_theta [[buffer(11)]],
     uint2 gid [[threadgroup_position_in_grid]],
-    uint pair_idx [[thread_position_in_threadgroup]]
+    uint2 tid [[thread_position_in_threadgroup]]
 ) {
     int t = int(gid.x);
     int head_idx = int(gid.y);
+    int pair_idx = int(tid.x);
 
     int total_heads = num_q_heads + num_k_heads;
     if (t >= num_tokens || head_idx >= total_heads || int(pair_idx) >= (rotary_dim / 2)) return;
@@ -2170,23 +2150,23 @@ kernel void grim_fused_linear_ce_backward(
     device const float* lm_head [[buffer(1)]],
     device const uint* targets [[buffer(2)]],
     device const float* lse [[buffer(3)]],
-    device float* grad_h [[buffer(4)]],
+    device atomic_float* grad_h [[buffer(4)]],
     constant int& hidden_dim [[buffer(5)]],
     constant int& vocab_size [[buffer(6)]],
     constant int& v_tile_size [[buffer(7)]],
     constant float& inv_batch [[buffer(8)]],
     constant int& batch [[buffer(9)]],
-    uint row [[thread_position_in_grid]]
+    uint row [[thread_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bdim [[threads_per_threadgroup]]
 ) {
     if (int(row) >= batch) return;
 
-    int tid = thread_position_in_threadgroup;
-    int bdim = threads_per_threadgroup;
     int target = targets[row];
     float lse_row = lse[row];
 
     for (int d = tid; d < int(hidden_dim); d += int(bdim)) {
-        grad_h[row * hidden_dim + d] = 0.0f;
+        atomic_store_explicit(&grad_h[row * hidden_dim + d], 0.0f, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2199,7 +2179,7 @@ kernel void grim_fused_linear_ce_backward(
         }
         float dl = (exp(logit - lse_row) - (v == target ? 1.0f : 0.0f)) * inv_batch;
         for (int d = tid; d < int(hidden_dim); d += int(bdim)) {
-            atomic_add(&grad_h[row * hidden_dim + d], dl * lm_head[w_base + d]);
+            atomic_fetch_add_explicit(&grad_h[row * hidden_dim + d], dl * lm_head[w_base + d], memory_order_relaxed);
         }
     }
 }
@@ -2291,9 +2271,11 @@ kernel void grim_flash_decode_split_k(
     constant int& num_splits [[buffer(10)]],
     constant float& scale [[buffer(11)]],
     uint2 gid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
-    uint bdim [[threads_per_threadgroup]]
+    uint2 tid_v [[thread_position_in_threadgroup]],
+    uint2 bdim_v [[threads_per_threadgroup]]
 ) {
+    uint tid = tid_v.x;
+    uint bdim = bdim_v.x;
     int h = int(gid.x);
     int split_idx = int(gid.y);
 
@@ -2383,6 +2365,8 @@ kernel void grim_softmax_merge(
     threadgroup float s_global_sum;
     threadgroup float s_weights[64];
 
+    s_global_max = -1e20f;
+    s_global_sum = 1.0f;
     if (tid == 0) {
         float m_max = -1e20f;
         for (int s = 0; s < num_splits; ++s) {
@@ -2846,10 +2830,10 @@ kernel void grim_fused_rmsnorm_mxfp4_gemm_rope_kv(
     for (int d = 0; d < min(rotary_dim / 2, 64); ++d) {
         inv_freq[d] = exp(-rope_theta * float(d) * float(d + 2));
     }
-    auto apply_rope = [&](float* qk_ptr, int col_idx, int dim) {
+    auto apply_rope = [&](device float* qk_ptr, int col_idx) {
         if (col_idx < rotary_dim) {
-            int half = col_idx % (rotary_dim / 2);
-            float angle = pos * inv_freq[half];
+            int half_idx = col_idx % (rotary_dim / 2);
+            float angle = pos * inv_freq[half_idx];
             float c = cos(angle);
             float s = sin(angle);
             float vc = qk_ptr[col_idx];
@@ -2874,7 +2858,7 @@ kernel void grim_fused_rmsnorm_mxfp4_gemm_rope_kv(
             acc += xn[i] * w;
         }
         q_out_buf[row * q_dim + tid] = acc;
-        apply_rope(&q_out_buf[row * q_dim], tid, q_dim);
+        apply_rope(&q_out_buf[row * q_dim], tid);
     }
 
     // --- K projection (with RoPE) ---
@@ -2893,7 +2877,7 @@ kernel void grim_fused_rmsnorm_mxfp4_gemm_rope_kv(
             acc += xn[i] * w;
         }
         k_cache_buf[kv_base + tid] = acc;
-        apply_rope(&k_cache_buf[kv_base], tid, kv_dim);
+        apply_rope(&k_cache_buf[kv_base], tid);
     }
 
     // --- V projection (no RoPE) ---
@@ -3028,10 +3012,10 @@ kernel void grim_argmax(
 // Grid: 1D over sequence positions
 // ===========================================================================
 kernel void grim_selective_scan(
-    device float* restrict out [[buffer(0)]],
-    device float* restrict state [[buffer(1)]],
-    device const float* restrict input [[buffer(2)]],
-    device const float* restrict params [[buffer(3)]],
+    device float* __restrict out [[buffer(0)]],
+    device float* __restrict state [[buffer(1)]],
+    device const float* __restrict input [[buffer(2)]],
+    device const float* __restrict params [[buffer(3)]],
     uint id [[thread_position_in_grid]]
 ) {
     int seq_len = int(params[0]);
@@ -3062,10 +3046,10 @@ kernel void grim_selective_scan(
 // Each thread processes one (position, head) pair
 // ===========================================================================
 kernel void grim_selective_scan_headed(
-    device float* restrict out [[buffer(0)]],
-    device float* restrict state [[buffer(1)]],
-    device const float* restrict input [[buffer(2)]],
-    device const float* restrict params [[buffer(3)]],
+    device float* __restrict out [[buffer(0)]],
+    device float* __restrict state [[buffer(1)]],
+    device const float* __restrict input [[buffer(2)]],
+    device const float* __restrict params [[buffer(3)]],
     uint id [[thread_position_in_grid]]
 ) {
     int seq_len = int(params[0]);
@@ -3104,18 +3088,17 @@ kernel void grim_selective_scan_headed(
 // Params: dim(int), decay(float), gamma(float)
 // ===========================================================================
 kernel void grim_delta_rule_decode(
-    device float* restrict out_k [[buffer(0)]],
-    device float* restrict out_v [[buffer(1)]],
-    device const float* restrict in_k [[buffer(2)]],
-    device const float* restrict in_v [[buffer(3)]],
-    device float* restrict state_k [[buffer(4)]],
-    device float* restrict state_v [[buffer(5)]],
-    device const float* restrict params [[buffer(6)]],
+    device float* __restrict out_k [[buffer(0)]],
+    device float* __restrict out_v [[buffer(1)]],
+    device const float* __restrict in_k [[buffer(2)]],
+    device const float* __restrict in_v [[buffer(3)]],
+    device float* __restrict state_k [[buffer(4)]],
+    device float* __restrict state_v [[buffer(5)]],
+    device const float* __restrict params [[buffer(6)]],
     uint id [[thread_position_in_grid]]
 ) {
     int dim = int(params[0]);
     float decay = params[1];
-    float gamma = params[2];
 
     if (id >= uint(dim)) return;
 
@@ -3140,14 +3123,14 @@ kernel void grim_delta_rule_decode(
 // Params: dim(int), decay(float), gate_bias(float)
 // ===========================================================================
 kernel void grim_gated_delta_net_decode(
-    device float* restrict out_k [[buffer(0)]],
-    device float* restrict out_v [[buffer(1)]],
-    device const float* restrict in_k [[buffer(2)]],
-    device const float* restrict in_v [[buffer(3)]],
-    device const float* restrict gate [[buffer(4)]],
-    device float* restrict state_k [[buffer(5)]],
-    device float* restrict state_v [[buffer(6)]],
-    device const float* restrict params [[buffer(7)]],
+    device float* __restrict out_k [[buffer(0)]],
+    device float* __restrict out_v [[buffer(1)]],
+    device const float* __restrict in_k [[buffer(2)]],
+    device const float* __restrict in_v [[buffer(3)]],
+    device const float* __restrict gate [[buffer(4)]],
+    device float* __restrict state_k [[buffer(5)]],
+    device float* __restrict state_v [[buffer(6)]],
+    device const float* __restrict params [[buffer(7)]],
     uint id [[thread_position_in_grid]]
 ) {
     int dim = int(params[0]);
@@ -3181,13 +3164,13 @@ kernel void grim_gated_delta_net_decode(
 // Params: num_tokens(int), num_experts(int), hidden_dim(int), intermediate_dim(int)
 // ===========================================================================
 kernel void grim_moe_mega_kernel(
-    device float* restrict out [[buffer(0)]],
-    device const float* restrict in [[buffer(1)]],
-    device const float* restrict routing [[buffer(2)]],
-    device const float* restrict expert_weights [[buffer(3)]],
-    device const float* restrict expert_biases [[buffer(4)]],
-    device float* restrict state [[buffer(5)]],
-    device const float* restrict params [[buffer(6)]],
+    device float* __restrict out [[buffer(0)]],
+    device const float* __restrict in [[buffer(1)]],
+    device const float* __restrict routing [[buffer(2)]],
+    device const float* __restrict expert_weights [[buffer(3)]],
+    device const float* __restrict expert_biases [[buffer(4)]],
+    device float* __restrict state [[buffer(5)]],
+    device const float* __restrict params [[buffer(6)]],
     uint id [[thread_position_in_grid]]
 ) {
     int num_tokens = int(params[0]);
@@ -3255,18 +3238,17 @@ kernel void grim_moe_mega_kernel(
 // out = r_sig * wkv + tf * pp
 // ===========================================================================
 kernel void grim_rwkv_wkv_recurrence(
-    device float* restrict out [[buffer(0)]],
-    device float* restrict state_aa [[buffer(1)]],
-    device float* restrict state_bb [[buffer(2)]],
-    device float* restrict state_pp [[buffer(3)]],
-    device const float* restrict time_first [[buffer(4)]],
-    device const float* restrict time_decay [[buffer(5)]],
-    device const float* restrict k [[buffer(6)]],
-    device const float* restrict v [[buffer(7)]],
-    device const float* restrict r [[buffer(8)]],
+    device float* __restrict out [[buffer(0)]],
+    device float* __restrict state_aa [[buffer(1)]],
+    device float* __restrict state_bb [[buffer(2)]],
+    device float* __restrict state_pp [[buffer(3)]],
+    device const float* __restrict time_first [[buffer(4)]],
+    device const float* __restrict time_decay [[buffer(5)]],
+    device const float* __restrict k [[buffer(6)]],
+    device const float* __restrict v [[buffer(7)]],
+    device const float* __restrict r [[buffer(8)]],
     uint id [[thread_position_in_grid]]
 ) {
-    int dim = id; // one thread per channel; grid size = dim
     float td = time_decay[id];
     float tf = time_first[id];
     float k_v = k[id];
@@ -3282,7 +3264,7 @@ kernel void grim_rwkv_wkv_recurrence(
     float wkv_num = exp_td * aa + k_v * v_v;
     float wkv_den = exp_td * bb + k_v;
 
-    float wkv = (fabsf(wkv_den) > 1e-6) ? (wkv_num / wkv_den) : 0.0f;
+    float wkv = (fabs(wkv_den) > 1e-6) ? (wkv_num / wkv_den) : 0.0f;
 
     // Sigmoid on r
     float sig_r = 1.0f / (1.0f + exp(-r_v));
@@ -3302,14 +3284,13 @@ kernel void grim_rwkv_wkv_recurrence(
 // One thread per channel (dim). Channel-mix with token-shift + sigmoid/ReLU/FFN gates.
 // ===========================================================================
 kernel void grim_rwkv_channel_mix_full(
-    device float* restrict out [[buffer(0)]],
-    device const float* restrict x [[buffer(1)]],
-    device const float* restrict mix_k [[buffer(2)]],
-    device const float* restrict mix_r [[buffer(3)]],
-    device const float* restrict ffn_xx [[buffer(4)]],
+    device float* __restrict out [[buffer(0)]],
+    device const float* __restrict x [[buffer(1)]],
+    device const float* __restrict mix_k [[buffer(2)]],
+    device const float* __restrict mix_r [[buffer(3)]],
+    device const float* __restrict ffn_xx [[buffer(4)]],
     uint id [[thread_position_in_grid]]
 ) {
-    int dim = id; // one thread per channel
     float xd = x[id];
     float mk = mix_k[id];
     float mr = mix_r[id];
@@ -3329,3 +3310,98 @@ kernel void grim_rwkv_channel_mix_full(
 
     out[id] = sig_r * relu_k * ffn_gate;
 }
+
+// ── 2-D transpose and f32 SIMDgroup GEMM (merged from kernels/gemm.msl) ──
+
+// B5: 2-D transpose for [rows, cols] f32 -> [cols, rows]. One thread per
+// output element; coalesced reads along the source row, strided writes.
+kernel void grim_transpose_2d(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant uint& rows [[buffer(2)]],
+    constant uint& cols [[buffer(3)]],
+    uint id [[thread_position_in_grid]]
+) {
+    uint n = rows * cols;
+    if (id >= n) { return; }
+    uint r = id / cols;
+    uint c = id % cols;
+    dst[c * rows + r] = src[r * cols + c];
+}
+
+// B5/Metal-track: f32 SIMDgroup GEMM. `simdgroup_float8x8` gives each
+// simdgroup a hardware-accelerated 8x8 MMA; a 4-simdgroup threadgroup covers
+// a 32(row) x 8(col) output block. REQUIRES m % 8 == 0, n % 8 == 0, k % 8 == 0
+// (the host dispatch gate enforces this — simdgroup_load does not clip).
+//
+// Grid: (ceil(n/8), ceil(m/32)); threadsPerThreadgroup: 128 (4 warps).
+#if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 230)
+kernel void grim_matmul_simdgroup_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]]
+) {
+    simdgroup_float8x8 sg_a;
+    simdgroup_float8x8 sg_b;
+    simdgroup_float8x8 sg_c = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    int row_start = (int(tg_id.y) * 4 + int(simd_group_id)) * 8;
+    int col_start = int(tg_id.x) * 8;
+
+    if (row_start >= m || col_start >= n) return;
+
+    for (int bk = 0; bk < k; bk += 8) {
+        simdgroup_load(sg_a, a + row_start * k + bk, k);
+        // SPEED-ROC-16: B is stored [N, K]; load its tile transposed.
+        simdgroup_load(sg_b, b + col_start * k + bk, k, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(sg_c, sg_a, sg_b, sg_c);
+    }
+
+    simdgroup_store(sg_c, c + row_start * n + col_start, n);
+}
+
+// 16x16-output-per-threadgroup variant: each of the 4 simdgroups owns one
+// 8x8 quadrant, so A-tile loads are duplicated across column pairs — the
+// trade is fewer threadgroups / less scheduling overhead on large-M GEMMs.
+// Grid: (ceil(n/16), ceil(m/16)); threadsPerThreadgroup: 128 (4 warps).
+// Same m/n/k % 8 == 0 requirement (quadrants are 8x8).
+kernel void grim_matmul_simdgroup_f32_16(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]]
+) {
+    // Quadrant map: sg0=(0,0) sg1=(1,0) sg2=(0,1) sg3=(1,1) in (row, col).
+    int sub_r = int(simd_group_id) & 1;
+    int sub_c = int(simd_group_id) >> 1;
+
+    int row_start = int(tg_id.y) * 16 + sub_r * 8;
+    int col_start = int(tg_id.x) * 16 + sub_c * 8;
+
+    if (row_start >= m || col_start >= n) return;
+
+    simdgroup_float8x8 sg_a;
+    simdgroup_float8x8 sg_b;
+    simdgroup_float8x8 sg_c = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (int bk = 0; bk < k; bk += 8) {
+        simdgroup_load(sg_a, a + row_start * k + bk, k);
+        // SPEED-ROC-16: B is stored [N, K]; load its tile transposed.
+        simdgroup_load(sg_b, b + col_start * k + bk, k, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(sg_c, sg_a, sg_b, sg_c);
+    }
+
+    simdgroup_store(sg_c, c + row_start * n + col_start, n);
+}
+#endif
