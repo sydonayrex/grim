@@ -77,3 +77,4 @@ Unimplemented for 3-bit.
 - NVFP4 GEMV (`grim_nvfp4_gemv`, c = a . dequant(B[col, :])) implemented with a CPU-reference parity test.
 - Nutcracker GEMV (`grim_nutfp4_gemv`) implemented with a CPU-reference parity test.
 - Fused QK-Norm + RoPE implemented on Metal (`grim_qk_norm_rope`, in place on Q and K, interleaved or half-split) with a CPU-reference parity test.
+- Fused quantize-on-the-fly Q8_0 GEMM (`grim_fused_quant_gemm_q8_0`) implemented with a parity test against the backend quantizer + dequant reference.

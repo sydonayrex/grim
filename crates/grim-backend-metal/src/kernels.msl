@@ -6436,3 +6436,36 @@ kernel void grim_qk_norm_rope(
         base[i1] = x0 * sn + x1 * c;
     }
 }
+
+// C[M,N] = A[M,K] @ dequant_q8_0(B[N,K])^T: B is quantized on the fly with
+// the same block scale as grim_quant_q8_0 (amax/127, stored as f16).
+kernel void grim_fused_quant_gemm_q8_0(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    int blocks = k / 32;
+    float acc = 0.0f;
+    for (int blk = 0; blk < blocks; ++blk) {
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            amax = max(amax, abs(b[col * k + blk * 32 + j]));
+        }
+        float d = amax / 127.0f;
+        float dq = float(half(d));
+        float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            int ki = blk * 32 + j;
+            float q = clamp(round(b[col * k + ki] * id), -128.0f, 127.0f);
+            acc += a[row * k + ki] * q * dq;
+        }
+    }
+    out[row * n + col] = acc;
+}
