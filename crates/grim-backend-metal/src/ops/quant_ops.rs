@@ -20,7 +20,10 @@ impl QuantOps for MetalDevice {
         x: &dyn BackendStorage,
         format: QuantFormat,
     ) -> Result<Box<dyn BackendStorage>> {
-        let (out, _handle) = self.quantize_on_device(x, format)?;
+        let (out, handle) = self.quantize_on_device(x, format)?;
+        // This signature has no handle to hand back, so the caller has no way
+        // to wait on the GPU work: finish it here before returning the buffer.
+        handle.synchronize()?;
         Ok(out)
     }
 

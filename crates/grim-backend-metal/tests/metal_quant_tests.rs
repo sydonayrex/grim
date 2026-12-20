@@ -145,3 +145,28 @@ fn test_metal_fused_iq2xxs_gemm_covers_full_output() {
         );
     }
 }
+
+#[test]
+fn test_metal_quantize_is_ready_on_return() {
+    let dev = MetalDevice::new(0).unwrap();
+    let n = 64;
+    let input: Vec<f32> = (0..n).map(|i| (i as f32 - 32.0) / 8.0).collect();
+    let x = dev.from_cpu(&input, &Shape::new(vec![n]), DType::F32).unwrap();
+
+    // `quantize` returns storage without a handle: the GPU work must already
+    // be committed and finished, or this readback races it.
+    let q = dev.quantize(x.as_ref(), QuantFormat::Q8_0).unwrap();
+    let deq = q.to_cpu_vec_f32().unwrap();
+
+    let max_abs = input.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    let tolerance = (max_abs / 127.0).max(1e-6) * 1.01;
+    let max_err = input
+        .iter()
+        .zip(deq.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_err <= tolerance,
+        "quantize readback raced the GPU: max error {max_err} > {tolerance}"
+    );
+}
