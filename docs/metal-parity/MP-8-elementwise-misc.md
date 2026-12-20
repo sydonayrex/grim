@@ -14,3 +14,4 @@ Evidence: kernel-name mapping in [README.md](README.md).
 - Remaining: broadcast_bias, row_scale, scale_bias_epilogue, rms_norm_inplace,
   lora_accumulate, gather_rows_bytes, embedding_backward, optimizer step variants,
   scythe persistent loop.
+- `broadcast_bias` and `row_scale` device kernels implemented with a parity test.

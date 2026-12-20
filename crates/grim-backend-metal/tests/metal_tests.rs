@@ -586,3 +586,30 @@ fn test_metal_speculative_tree_verify() {
     assert_eq!(read_u32(best_idx.as_ref()), vec![0]);
     assert_eq!(read_u32(best_len.as_ref()), vec![2]);
 }
+
+#[test]
+fn test_metal_broadcast_bias_and_row_scale() {
+    use grim_tensor::{ElementwiseOps, FusionOps};
+    let dev = MetalDevice::new(0).unwrap();
+
+    let bias = dev
+        .from_cpu(&[1.0, 2.0], &Shape::new(vec![2]), DType::F32)
+        .unwrap();
+    let (bb, h) = dev
+        .broadcast_bias(bias.as_ref(), 2, 2, &Shape::new(vec![2, 2]))
+        .unwrap();
+    h.synchronize().unwrap();
+    assert_eq!(bb.to_cpu_vec_f32().unwrap(), vec![1.0, 2.0, 1.0, 2.0]);
+
+    let x = dev
+        .from_cpu(&[1.0, 2.0, 3.0, 4.0], &Shape::new(vec![2, 2]), DType::F32)
+        .unwrap();
+    let scale = dev
+        .from_cpu(&[2.0, 3.0], &Shape::new(vec![2]), DType::F32)
+        .unwrap();
+    let (rs, h) = dev
+        .row_scale(x.as_ref(), scale.as_ref(), 2, 2, &Shape::new(vec![2, 2]))
+        .unwrap();
+    h.synchronize().unwrap();
+    assert_eq!(rs.to_cpu_vec_f32().unwrap(), vec![2.0, 4.0, 9.0, 12.0]);
+}

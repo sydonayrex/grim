@@ -4002,3 +4002,29 @@ kernel void grim_speculative_tree_verify(
         best_path_idx[0] = (s_idx[0] == 0x7fffffff) ? 0 : s_idx[0];
     }
 }
+
+kernel void grim_broadcast_bias(
+    device const float* bias [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant float& out_dim_f [[buffer(2)]],
+    constant int& total [[buffer(3)]],
+    uint id [[thread_position_in_grid]]
+) {
+    int out_dim = int(out_dim_f);
+    if (id < uint(total) && out_dim > 0) {
+        out[id] = bias[id % uint(out_dim)];
+    }
+}
+
+kernel void grim_row_scale(
+    device const float* x [[buffer(0)]],
+    device const float* scale [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& cols [[buffer(3)]],
+    constant int& total [[buffer(4)]],
+    uint id [[thread_position_in_grid]]
+) {
+    if (id < uint(total) && cols > 0) {
+        out[id] = x[id] * scale[id / uint(cols)];
+    }
+}

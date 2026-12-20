@@ -273,6 +273,8 @@ struct MetalPipelines {
     reduce_sum: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     reduce_max: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     argmax: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    broadcast_bias: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    row_scale: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     sample_argmax: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     sample_logits_stochastic: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     repeat_penalty: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -500,6 +502,8 @@ impl MetalContext {
                 reduce_sum: get_pipeline("grim_reduce_sum")?,
                 reduce_max: get_pipeline("grim_reduce_max")?,
                 argmax: get_pipeline("grim_argmax")?,
+                broadcast_bias: get_pipeline("grim_broadcast_bias")?,
+                row_scale: get_pipeline("grim_row_scale")?,
                 sample_argmax: get_pipeline("grim_sample_argmax")?,
                 sample_logits_stochastic: get_pipeline("grim_sample_logits_stochastic")?,
                 repeat_penalty: get_pipeline("grim_repeat_penalty_apply")?,
@@ -3301,7 +3305,7 @@ bytes.len(),
 
 // The SamplingOps impl lives in `ops/elementwise_ops.rs`.
 
-impl FusionOps for MetalDevice {}
+// The FusionOps impl (broadcast_bias) lives in `ops/elementwise_ops.rs`.
 
 impl GraphCaptureOps for MetalDevice {
     fn begin_graph_capture(&self, key: &str) -> Result<()> {

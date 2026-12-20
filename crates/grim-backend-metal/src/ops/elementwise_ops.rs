@@ -38,6 +38,71 @@ impl ElementwiseOps for MetalDevice {
         Ok((out_storage, Box::new(grim_tensor::backend::ReadyHandle)))
     }
 
+    fn row_scale(
+        &self,
+        x: &dyn BackendStorage,
+        scale: &dyn BackendStorage,
+        _rows: usize,
+        cols: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let xb = x
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let sb = scale
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                if let (Some(xb), Some(sb)) = (xb, sb) {
+                    let out_storage = self.zeros(out_shape, x.dtype())?;
+                    let ob = out_storage
+                        .as_any()
+                        .downcast_ref::<MetalStorage>()
+                        .unwrap()
+                        .buffer
+                        .as_ref()
+                        .unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("row_scale: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.row_scale);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(xb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(sb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 2);
+                    }
+                    let cols_val = cols as i32;
+                    let total = out_shape.elem_count() as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&cols_val), 4, 3);
+                        enc.setBytes_length_atIndex(mtl_bytes(&total), 4, 4);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(((total as u64) + 255) / 256, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((
+                        out_storage,
+                        Box::new(MetalHandle {
+                            command_buffer: cmd,
+                        }),
+                    ));
+                }
+            }
+        }
+        let xv = x.to_cpu_vec_f32()?;
+        let sv = scale.to_cpu_vec_f32()?;
+        let res: Vec<f32> = (0..xv.len()).map(|i| xv[i] * sv[i / cols.max(1)]).collect();
+        let out_storage = self.from_cpu(&res, out_shape, x.dtype())?;
+        Ok((out_storage, Box::new(grim_tensor::backend::ReadyHandle)))
+    }
+
     fn mul_scalar(
         &self,
         x: &dyn BackendStorage,
@@ -576,5 +641,36 @@ impl grim_tensor::SamplingOps for MetalDevice {
         Err(Error::Unimplemented(
             "speculative_tree_verify not implemented for this backend".into(),
         ))
+    }
+}
+
+impl grim_tensor::FusionOps for MetalDevice {
+    fn broadcast_bias(
+        &self,
+        bias: &dyn BackendStorage,
+        _batch: usize,
+        out_dim: usize,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                return self.run_unary(
+                    inner,
+                    &inner.pipelines.broadcast_bias,
+                    bias,
+                    Some(out_dim as f32),
+                    out_shape,
+                    Some(2),
+                    3,
+                );
+            }
+        }
+        let bv = bias.to_cpu_vec_f32()?;
+        let res: Vec<f32> = (0..out_shape.elem_count())
+            .map(|i| bv[i % out_dim.max(1)])
+            .collect();
+        let out_storage = self.from_cpu(&res, out_shape, bias.dtype())?;
+        Ok((out_storage, Box::new(grim_tensor::backend::ReadyHandle)))
     }
 }
