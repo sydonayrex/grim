@@ -667,21 +667,27 @@ impl CudaDevice {
             let mut m_arg = m as i32;
             let mut n_arg = n as i32;
             let mut k_arg = k as i32;
-            let mut args: [*mut c_void; 6] = [
+            // Row groups per warp: one for skinny decode (no wasted rows),
+            // four when M is large enough to amortize the weight loads.
+            let row_groups: u32 = if m >= 128 { 4 } else { 1 };
+            let mut rg_arg = row_groups as i32;
+            let mut args: [*mut c_void; 7] = [
                 &mut a as *mut *const c_void as *mut c_void,
                 &mut b as *mut *const c_void as *mut c_void,
                 &mut out as *mut *mut c_void as *mut c_void,
                 &mut m_arg as *mut i32 as *mut c_void,
                 &mut n_arg as *mut i32 as *mut c_void,
                 &mut k_arg as *mut i32 as *mut c_void,
+                &mut rg_arg as *mut i32 as *mut c_void,
             ];
 
-            // 8 warps per block, each owning a 16-column x 8-token mma tile.
+            // 8 warps per block, each owning a 16-column x (8 * row_groups)-token
+            // mma tile.
             const BLOCK_THREADS: u32 = 256;
             const WARPS_PER_BLOCK: u32 = BLOCK_THREADS / 32;
             const COLS_PER_WARP: u32 = 16;
             let grid_x = (n as u32).div_ceil(WARPS_PER_BLOCK * COLS_PER_WARP);
-            let grid_y = (m as u32).div_ceil(8);
+            let grid_y = (m as u32).div_ceil(8 * row_groups);
 
             let launch_res = cuLaunchKernel(
                 func,

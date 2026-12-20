@@ -9,13 +9,7 @@ use grim_tensor::error::{Error, Result};
 use grim_tensor::{AttentionOps, BackendStorage, CoreTensorOps, Shape};
 
 #[cfg(target_vendor = "apple")]
-use objc2::rc::Retained;
-#[cfg(target_vendor = "apple")]
-use objc2::runtime::ProtocolObject;
-#[cfg(target_vendor = "apple")]
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice, MTLSize,
-};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
 
 use crate::*;
 
@@ -107,12 +101,14 @@ impl AttentionOps for MetalDevice {
                 })?;
 
                 encoder.setComputePipelineState(&inner.pipelines.kv_dequant_attn);
-                encoder.setBuffer_offset_atIndex(Some(q_buf), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(k_buf), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(ks_buf), 0, 2);
-                encoder.setBuffer_offset_atIndex(Some(v_buf), 0, 3);
-                encoder.setBuffer_offset_atIndex(Some(vs_buf), 0, 4);
-                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 5);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(q_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(k_buf), 0, 1);
+                    encoder.setBuffer_offset_atIndex(Some(ks_buf), 0, 2);
+                    encoder.setBuffer_offset_atIndex(Some(v_buf), 0, 3);
+                    encoder.setBuffer_offset_atIndex(Some(vs_buf), 0, 4);
+                    encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 5);
+                }
 
                 let num_heads_val = num_heads as i32;
                 let num_kv_heads_val = num_kv_heads as i32;
@@ -125,49 +121,49 @@ impl AttentionOps for MetalDevice {
 
                 unsafe {
                     encoder.setBytes_length_atIndex(
-                        &num_heads_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&num_heads_val),
                         4,
                         6,
                     );
                     encoder.setBytes_length_atIndex(
-                        &num_kv_heads_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&num_kv_heads_val),
                         4,
                         7,
                     );
                     encoder.setBytes_length_atIndex(
-                        &head_dim_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&head_dim_val),
                         4,
                         8,
                     );
                     encoder.setBytes_length_atIndex(
-                        &seq_len_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&seq_len_val),
                         4,
                         9,
                     );
                     encoder.setBytes_length_atIndex(
-                        &kv_seq_len_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&kv_seq_len_val),
                         4,
                         10,
                     );
                     encoder.setBytes_length_atIndex(
-                        &cache_offset_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&cache_offset_val),
                         4,
                         11,
                     );
                     encoder.setBytes_length_atIndex(
-                        &inv_sqrt_d as *const f32 as *const std::ffi::c_void,
+                        mtl_bytes(&inv_sqrt_d),
                         4,
                         12,
                     );
                     encoder.setBytes_length_atIndex(
-                        &quant_bits_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&quant_bits_val),
                         4,
                         13,
                     );
                 }
 
-                let threads_per_group = MTLSize::new(1, 1, 1);
-                let groups = MTLSize::new(seq_len as u64, num_heads as u64, 1);
+                let threads_per_group = mtl_size(1, 1, 1);
+                let groups = mtl_size(seq_len as u64, num_heads as u64, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads_per_group);
                 encoder.endEncoding();
 
@@ -306,11 +302,13 @@ impl AttentionOps for MetalDevice {
                 Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
             })?;
             encoder.setComputePipelineState(&inner.pipelines.qkv_paged_attn);
-            encoder.setBuffer_offset_atIndex(Some(q_buf), 0, 0);
-            encoder.setBuffer_offset_atIndex(Some(k_buf), 0, 1);
-            encoder.setBuffer_offset_atIndex(Some(v_buf), 0, 2);
-            encoder.setBuffer_offset_atIndex(Some(table_buf), 0, 3);
-            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 4);
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(q_buf), 0, 0);
+                encoder.setBuffer_offset_atIndex(Some(k_buf), 0, 1);
+                encoder.setBuffer_offset_atIndex(Some(v_buf), 0, 2);
+                encoder.setBuffer_offset_atIndex(Some(table_buf), 0, 3);
+                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 4);
+            }
             // SWA: window_lo = max(0, cache_offset - window + 1).
             let abs_first = cache_offset as usize;
             let window_lo_val: i32 = match window {
@@ -332,15 +330,15 @@ impl AttentionOps for MetalDevice {
             unsafe {
                 for (i, value) in vals.iter().enumerate() {
                     encoder.setBytes_length_atIndex(
-                        value as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(value as *const i32),
                         4,
                         5 + i,
                     );
                 }
             }
-            encoder.dispatchThreads(
-                MTLSize::new(dims[2] as u64, dims[1] as u64, dims[0] as u64),
-                MTLSize::new(32, 1, 1),
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                mtl_size(dims[2] as u64, dims[1] as u64, dims[0] as u64),
+                mtl_size(32, 1, 1),
             );
             encoder.endEncoding();
             return Ok((
@@ -425,11 +423,13 @@ impl AttentionOps for MetalDevice {
                 Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
             })?;
             encoder.setComputePipelineState(&inner.pipelines.tree_attn);
-            encoder.setBuffer_offset_atIndex(Some(q_buf), 0, 0);
-            encoder.setBuffer_offset_atIndex(Some(k_buf), 0, 1);
-            encoder.setBuffer_offset_atIndex(Some(v_buf), 0, 2);
-            encoder.setBuffer_offset_atIndex(Some(p_buf), 0, 3);
-            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 4);
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(q_buf), 0, 0);
+                encoder.setBuffer_offset_atIndex(Some(k_buf), 0, 1);
+                encoder.setBuffer_offset_atIndex(Some(v_buf), 0, 2);
+                encoder.setBuffer_offset_atIndex(Some(p_buf), 0, 3);
+                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 4);
+            }
             let vals = [
                 dims[0] as i32,
                 dims[2] as i32,
@@ -442,15 +442,15 @@ impl AttentionOps for MetalDevice {
             unsafe {
                 for (i, value) in vals.iter().enumerate() {
                     encoder.setBytes_length_atIndex(
-                        value as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(value as *const i32),
                         4,
                         5 + i,
                     );
                 }
             }
-            encoder.dispatchThreads(
-                MTLSize::new(dims[3] as u64, (dims[1] * dims[2]) as u64, dims[0] as u64),
-                MTLSize::new(256, 1, 1),
+            encoder.dispatchThreads_threadsPerThreadgroup(
+                mtl_size(dims[3] as u64, (dims[1] * dims[2]) as u64, dims[0] as u64),
+                mtl_size(256, 1, 1),
             );
             encoder.endEncoding();
             return Ok((
@@ -667,7 +667,7 @@ impl AttentionOps for MetalDevice {
                 let pos_buf = inner
                     .device
                     .newBufferWithLength_options(
-                        (positions.len() * std::mem::size_of::<u32>()) as u64,
+                        positions.len() * std::mem::size_of::<u32>(),
                         objc2_metal::MTLResourceOptions::StorageModeShared,
                     )
                     .ok_or_else(|| {
@@ -678,7 +678,7 @@ impl AttentionOps for MetalDevice {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         pos_data.as_ptr() as *const u8,
-                        pos_buf.contents() as *mut u8,
+                        pos_buf.contents().as_ptr() as *mut u8,
                         positions.len() * std::mem::size_of::<u32>(),
                     );
                 }
@@ -719,63 +719,65 @@ impl AttentionOps for MetalDevice {
                         None => (0i32, 1.0f32, 8192.0f32, 32.0f32, 1.0f32, 1.0f32),
                     };
                     encoder.setComputePipelineState(&inner.pipelines.rope_yarn);
-                    encoder.setBuffer_offset_atIndex(Some(x_buf), 0, 0);
-                    encoder.setBuffer_offset_atIndex(Some(&pos_buf), 0, 1);
-                    encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                    unsafe {
+                        encoder.setBuffer_offset_atIndex(Some(x_buf), 0, 0);
+                        encoder.setBuffer_offset_atIndex(Some(&pos_buf), 0, 1);
+                        encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                    }
                     // Scalar buffers 3..14.
                     unsafe {
                         encoder.setBytes_length_atIndex(
-                            &num_tokens_val as *const i32 as *const std::ffi::c_void,
+                            mtl_bytes(&num_tokens_val),
                             4,
                             3,
                         );
                         encoder.setBytes_length_atIndex(
-                            &num_heads_val as *const i32 as *const std::ffi::c_void,
+                            mtl_bytes(&num_heads_val),
                             4,
                             4,
                         );
                         encoder.setBytes_length_atIndex(
-                            &head_dim_val as *const i32 as *const std::ffi::c_void,
+                            mtl_bytes(&head_dim_val),
                             4,
                             5,
                         );
                         encoder.setBytes_length_atIndex(
-                            &rotary_dim as *const i32 as *const std::ffi::c_void,
+                            mtl_bytes(&rotary_dim),
                             4,
                             6,
                         );
                         encoder.setBytes_length_atIndex(
-                            &has_yarn as *const i32 as *const std::ffi::c_void,
+                            mtl_bytes(&has_yarn),
                             4,
                             7,
                         );
                         encoder.setBytes_length_atIndex(
-                            &base_val as *const f32 as *const std::ffi::c_void,
+                            mtl_bytes(&base_val),
                             4,
                             8,
                         );
                         encoder.setBytes_length_atIndex(
-                            &yarn_factor as *const f32 as *const std::ffi::c_void,
+                            mtl_bytes(&yarn_factor),
                             4,
                             9,
                         );
                         encoder.setBytes_length_atIndex(
-                            &yarn_orig_max as *const f32 as *const std::ffi::c_void,
+                            mtl_bytes(&yarn_orig_max),
                             4,
                             10,
                         );
                         encoder.setBytes_length_atIndex(
-                            &yarn_beta_fast as *const f32 as *const std::ffi::c_void,
+                            mtl_bytes(&yarn_beta_fast),
                             4,
                             11,
                         );
                         encoder.setBytes_length_atIndex(
-                            &yarn_beta_slow as *const f32 as *const std::ffi::c_void,
+                            mtl_bytes(&yarn_beta_slow),
                             4,
                             12,
                         );
                         encoder.setBytes_length_atIndex(
-                            &mscale as *const f32 as *const std::ffi::c_void,
+                            mtl_bytes(&mscale),
                             4,
                             13,
                         );
@@ -787,8 +789,8 @@ impl AttentionOps for MetalDevice {
                         * rotary_half
                             .max(if copy_len > 0 { copy_len } else { 0 })
                             .max(1)) as u64;
-                    let threads_per_group = MTLSize::new(256, 1, 1);
-                    let groups = MTLSize::new(((total_pairs + 255) / 256), 1, 1);
+                    let threads_per_group = mtl_size(256, 1, 1);
+                    let groups = mtl_size((total_pairs + 255) / 256, 1, 1);
                     encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads_per_group);
                     encoder.endEncoding();
                     return Ok((
@@ -801,28 +803,30 @@ impl AttentionOps for MetalDevice {
 
                 // Plain full-rotary RoPE.
                 encoder.setComputePipelineState(&inner.pipelines.rope);
-                encoder.setBuffer_offset_atIndex(Some(x_buf), 0, 0);
-                encoder.setBuffer_offset_atIndex(Some(&pos_buf), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(x_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(&pos_buf), 0, 1);
+                    encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                }
 
                 unsafe {
                     encoder.setBytes_length_atIndex(
-                        &num_tokens_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&num_tokens_val),
                         4,
                         3,
                     );
                     encoder.setBytes_length_atIndex(
-                        &num_heads_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&num_heads_val),
                         4,
                         4,
                     );
                     encoder.setBytes_length_atIndex(
-                        &head_dim_val as *const i32 as *const std::ffi::c_void,
+                        mtl_bytes(&head_dim_val),
                         4,
                         5,
                     );
                     encoder.setBytes_length_atIndex(
-                        &base_val as *const f32 as *const std::ffi::c_void,
+                        mtl_bytes(&base_val),
                         4,
                         6,
                     );
@@ -830,8 +834,8 @@ impl AttentionOps for MetalDevice {
 
                 let half_dim = dim / 2;
                 let total_pairs = (total / (half_dim * 2)).max(1);
-                let threads_per_group = MTLSize::new(256, 1, 1);
-                let groups = MTLSize::new(((total_pairs + 255) / 256) as u64, 1, 1);
+                let threads_per_group = mtl_size(256, 1, 1);
+                let groups = mtl_size(((total_pairs + 255) / 256) as u64, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads_per_group);
                 encoder.endEncoding();
 

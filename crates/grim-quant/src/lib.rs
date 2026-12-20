@@ -12684,7 +12684,7 @@ pub const Q6K_BLOCK_BYTES: usize = 210;
 ///
 /// Instruction-for-instruction the same mapping as [`dequant_q6k`], extracted
 /// so the GEMM below and the reference decoder cannot drift.
-#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn dequant_q6k_block(block: &[u8], out: &mut [f32]) {
     debug_assert!(block.len() >= Q6K_BLOCK_BYTES && out.len() >= Q6K_QK);
     dequant_q6k_block_into(block, out);
@@ -12771,10 +12771,10 @@ pub fn gemm_q6k_packed(
         return Ok(unsafe { packed_gemm::x86::gemm_q6k_packed_avx2(a, b_q6k_bytes, m, n, k) });
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", feature = "q6k_neon_simd"))]
     // SAFETY: shape / buffer-length validation above has passed. NEON is
     // baseline on aarch64, so no runtime feature check is needed.
-    return Ok(unsafe { packed_gemm::neon::gemm_q6k_packed_neon(a, b_q6k_bytes, m, n, k) });
+    return Ok(unsafe { packed_gemm::neon::gemm_q6k_packed_neon_simd(a, b_q6k_bytes, m, n, k) });
 
     Ok(gemm_q6k_packed_scalar_only(a, b_q6k_bytes, m, n, k))
 }

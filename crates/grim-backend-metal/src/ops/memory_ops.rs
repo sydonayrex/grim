@@ -8,13 +8,7 @@ use grim_tensor::error::Result;
 use grim_tensor::{BackendStorage, MemoryOps, Shape};
 
 #[cfg(target_vendor = "apple")]
-use objc2::rc::Retained;
-#[cfg(target_vendor = "apple")]
-use objc2::runtime::ProtocolObject;
-#[cfg(target_vendor = "apple")]
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice, MTLSize,
-};
+use objc2_metal::{MTLBuffer, MTLDevice};
 
 use crate::*;
 
@@ -32,7 +26,7 @@ impl MemoryOps for MetalDevice {
                 let buffer = inner
                     .device
                     .newBufferWithLength_options(
-                        data.len() as u64,
+                        data.len(),
                         MTLResourceOptions::StorageModeShared,
                     )
                     .ok_or_else(|| {
@@ -42,14 +36,14 @@ impl MemoryOps for MetalDevice {
                     })?;
 
                 let contents = buffer.contents();
-                if !contents.is_null() {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            data.as_ptr(),
-                            contents as *mut u8,
-                            data.len(),
-                        );
-                    }
+                // SAFETY: `data.len()` bytes were allocated in `buffer`, and
+                // `contents` points to its writable storage.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        contents.as_ptr() as *mut u8,
+                        data.len(),
+                    );
                 }
 
                 return Ok(Box::new(MetalStorage {

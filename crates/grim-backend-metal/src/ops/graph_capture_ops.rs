@@ -25,13 +25,16 @@ use objc2::rc::Retained;
 #[cfg(target_vendor = "apple")]
 use objc2::runtime::ProtocolObject;
 #[cfg(target_vendor = "apple")]
-use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLComputePassDescriptor, MTLComputePipelineState, MTLSize};
+use objc2_metal::{
+    MTLCommandEncoder, MTLCommandBuffer, MTLCommandQueue, MTLComputeCommandEncoder,
+    MTLComputePipelineState,
+};
 
 #[cfg(target_vendor = "apple")]
 #[derive(Debug, Clone)]
-pub(crate) struct RecordedMetalGraph {
+pub struct RecordedMetalGraph {
     /// Kernel pipeline — the compiled compute pipeline for this kernel.
-    pub pipeline: MTLComputePipelineState,
+    pub pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Kernel pipeline name (lookup key into MetalPipelines).
     pub kernel_name: String,
     /// Buffer device addresses (raw pointers as u64 for storage).
@@ -49,7 +52,7 @@ pub(crate) struct RecordedMetalGraph {
 #[cfg(target_vendor = "apple")]
 impl RecordedMetalGraph {
     pub fn new(
-        pipeline: MTLComputePipelineState,
+        pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         kernel_name: String,
         buffer_addresses: Vec<u64>,
         push_constants: Vec<u32>,
@@ -72,7 +75,7 @@ impl RecordedMetalGraph {
 /// Thread-safe store for recorded Metal graphs, keyed by capture key string.
 #[cfg(target_vendor = "apple")]
 #[derive(Debug)]
-pub(crate) struct MetalGraphStore {
+pub struct MetalGraphStore {
     map: Mutex<HashMap<String, RecordedMetalGraph>>,
 }
 
@@ -172,6 +175,25 @@ pub struct MetalGraphCaptureState {
     pub active_capture: Mutex<Option<(String, Retained<ProtocolObject<dyn MTLCommandBuffer>>)>>,
 }
 
+// SAFETY: the mutex serializes access to the recorded command buffer; the
+// `Retained<MTLCommandBuffer>` handle is only dereferenced while holding it.
+#[cfg(target_vendor = "apple")]
+unsafe impl Send for MetalGraphCaptureState {}
+// SAFETY: see the `Send` impl above — all mutable access goes through `Mutex`.
+#[cfg(target_vendor = "apple")]
+unsafe impl Sync for MetalGraphCaptureState {}
+
+#[cfg(target_vendor = "apple")]
+impl Clone for MetalGraphCaptureState {
+    fn clone(&self) -> Self {
+        let active = self.active_capture.lock().ok().and_then(|g| g.clone());
+        Self {
+            store: std::sync::Arc::clone(&self.store),
+            active_capture: Mutex::new(active),
+        }
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 impl MetalGraphCaptureState {
     pub fn new() -> Self {
@@ -215,58 +237,31 @@ pub(crate) fn replay_recorded_graph(
     command_queue: &ProtocolObject<dyn MTLCommandQueue>,
     graph: &RecordedMetalGraph,
 ) -> Result<()> {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
+    let cmd_buf = command_queue.commandBuffer().ok_or_else(|| {
+        Error::Backend("Failed to create command buffer for graph replay".into())
+    })?;
 
-    let cmd_buf: Retained<ProtocolObject<dyn MTLCommandBuffer>> =
-        unsafe { msg_send![command_queue, commandBuffer] }
-            .ok_or_else(|| {
-                Error::Backend("Failed to create command buffer for graph replay".into())
-            })?;
+    let kernel_label = objc2_foundation::NSString::from_str(&graph.kernel_name);
+    cmd_buf.setLabel(Some(&kernel_label));
 
-    cmd_buf.label(msg_send![&nsstring!(graph.kernel_name)]);
-
-    let pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>> =
-        unsafe { msg_send![&graph.pipeline, retain] };
-
-    unsafe {
-        let compute_pass_desc: MTLComputePassDescriptor = unsafe { std::mem::zeroed() };
-        let compute_pass: *mut AnyObject =
-            msg_send![&cmd_buf, computeCommandEncoderWithDescriptor: &compute_pass_desc];
-        if compute_pass.is_null() {
-            return Err(Error::Backend(
-                "Failed to create compute command encoder for graph replay".into(),
-            ));
-        }
-        msg_send![compute_pass, setComputePipelineState: &pipeline];
-        for (i, addr) in graph.buffer_addresses.iter().enumerate() {
-            tracing::warn!(
-                "Graph replay: buffer {} address {addr} — buffer handle storage not yet wired",
-                i
-            );
-        }
-        let grid_size = MTLSize {
-            width: graph.grid_dims.0,
-            height: graph.grid_dims.1,
-            depth: graph.grid_dims.2,
-        };
-        let tg_size = MTLSize {
-            width: graph.tg_dims.0,
-            height: graph.tg_dims.1,
-            depth: graph.tg_dims.2,
-        };
-        msg_send![compute_pass, dispatchThreadgroups: grid_size threadsPerThreadgroup: tg_size];
-        msg_send![compute_pass, endEncoding];
+    let encoder = cmd_buf.computeCommandEncoder().ok_or_else(|| {
+        Error::Backend("Failed to create compute command encoder for graph replay".into())
+    })?;
+    encoder.setComputePipelineState(&graph.pipeline);
+    for (i, addr) in graph.buffer_addresses.iter().enumerate() {
+        tracing::warn!(
+            "Graph replay: buffer {} address {addr} — buffer handle storage not yet wired",
+            i
+        );
     }
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+        crate::mtl_size(graph.grid_dims.0, graph.grid_dims.1, graph.grid_dims.2),
+        crate::mtl_size(graph.tg_dims.0, graph.tg_dims.1, graph.tg_dims.2),
+    );
+    encoder.endEncoding();
 
     cmd_buf.commit();
     Ok(())
-}
-
-#[cfg(target_vendor = "apple")]
-fn nsstring(name: &str) -> *const objc2::runtime::AnyObject {
-    use objc2::ns_string;
-    ns_string!(name)
 }
 
 /// Replay a recorded graph. Returns Ok(true) if the graph was found and replay
@@ -275,7 +270,6 @@ fn nsstring(name: &str) -> *const objc2::runtime::AnyObject {
 /// On non-Apple targets, always returns Ok(false) (no Metal device available).
 pub fn replay_graph_generic(
     #[cfg(target_vendor = "apple")] command_queue: &ProtocolObject<dyn MTLCommandQueue>,
-    #[cfg(target_vendor = "apple")] store: &std::sync::Arc<MetalGraphStore>,
     store: &std::sync::Arc<MetalGraphStore>,
     key: &str,
 ) -> Result<bool> {

@@ -440,7 +440,10 @@ pub unsafe fn hipGraphExecDestroy(exec: *mut c_void) -> HipErrorT {
     unsafe { ffi::hipGraphExecDestroy(exec as _) as HipErrorT }
 }
 // Not in the ROCm 7.16 headers (bindgen emits nothing for it) but present in
-// the runtime; the one hand-declared symbol left in this crate.
+// the runtime; the one hand-declared symbol left in this crate. On macOS no
+// ROCm runtime is linked, so Apple builds resolve HIP symbols through
+// `grim-hip-sys`'s dynamic bindings instead.
+#[cfg(not(target_vendor = "apple"))]
 #[allow(non_snake_case)]
 unsafe extern "C" {
     pub fn hipGraphExtendFromGlobalStream(
@@ -455,14 +458,40 @@ unsafe extern "C" {
         p_id: *mut u64,
     ) -> HipErrorT;
 }
+#[cfg(target_vendor = "apple")]
+#[allow(non_snake_case)]
+pub unsafe fn hipGraphExtendFromGlobalStream(
+    _exec: *mut *mut c_void,
+    _stream: *mut c_void,
+    _flags: u32,
+) -> HipErrorT {
+    ffi::hipError_t_hipErrorNotSupported as HipErrorT
+}
 pub unsafe fn hipGraphUpload(exec: *mut c_void, stream: *mut c_void) -> HipErrorT {
     unsafe { ffi::hipGraphUpload(exec as _, stream as _) as HipErrorT }
 }
 /// Query HIP capture state (0=none, 1=active, 2=invalidated).
 pub unsafe fn hipStreamGetCaptureInfo(stream: *mut c_void) -> (HipErrorT, i32) {
-    let mut status: i32 = 0;
-    let err = unsafe { hip_stream_get_capture_info_ffi(stream, &mut status, std::ptr::null_mut()) };
-    (err, status)
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let mut status: i32 = 0;
+        let err = unsafe {
+            hip_stream_get_capture_info_ffi(stream, &mut status, std::ptr::null_mut())
+        };
+        (err, status)
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut status: ffi::hipStreamCaptureStatus = 0;
+        let err = unsafe {
+            ffi::hipStreamGetCaptureInfo(
+                stream as ffi::hipStream_t,
+                &mut status,
+                std::ptr::null_mut(),
+            )
+        } as HipErrorT;
+        (err, status as i32)
+    }
 }
 
 pub unsafe fn hipStreamBeginCapture(stream: *mut c_void, mode: u32) -> HipErrorT {
