@@ -170,3 +170,140 @@ fn test_metal_quantize_is_ready_on_return() {
         "quantize readback raced the GPU: max error {max_err} > {tolerance}"
     );
 }
+
+fn pack_mxfp4(weights: &[Vec<f32>]) -> Vec<u8> {
+    // Inverse of mxfp4_row for weights drawn from the E2M1 set with exp 127.
+    let code = |v: f32| -> u8 {
+        let table = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let idx = table.iter().position(|t| (*t - v.abs()).abs() < 1e-6).unwrap();
+        idx as u8 | if v < 0.0 { 8 } else { 0 }
+    };
+    let k = weights[0].len();
+    let mut out = Vec::new();
+    for row in weights {
+        for i in (0..k).step_by(2) {
+            out.push(code(row[i]) | (code(row[i + 1]) << 4));
+        }
+        out.extend(std::iter::repeat_n(127u8, k / 32));
+    }
+    out
+}
+
+fn fused_reference(
+    x: &[f32],
+    gamma: &[f32],
+    q_w: &[Vec<f32>],
+    k_w: &[Vec<f32>],
+    v_w: &[Vec<f32>],
+    pos: f32,
+    head_dim: usize,
+    rotary_dim: usize,
+    theta: f32,
+    interleaved: bool,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let kdim = x.len();
+    let rms = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / kdim as f32 + 1e-5).sqrt();
+    let proj = |w: &[Vec<f32>], col: usize| -> f32 {
+        let mut acc = 0.0f32;
+        for i in 0..kdim {
+            acc += x[i] * gamma[i] * w[col][i];
+        }
+        acc * rms
+    };
+    let rope = |w: &[Vec<f32>], head_base: usize, d: usize, acc: f32| -> f32 {
+        if d >= rotary_dim {
+            return acc;
+        }
+        let rot_half = rotary_dim / 2;
+        let pair_idx = if interleaved { d / 2 } else { d % rot_half };
+        let is_second = if interleaved { d % 2 == 1 } else { d >= rot_half };
+        let freq = 1.0 / theta.powf(2.0 * pair_idx as f32 / rotary_dim as f32);
+        let angle = pos * freq;
+        let (s, c) = angle.sin_cos();
+        let partner_d = if interleaved {
+            d ^ 1
+        } else if d < rot_half {
+            d + rot_half
+        } else {
+            d - rot_half
+        };
+        let partner = proj(w, head_base + partner_d);
+        if is_second {
+            partner * s + acc * c
+        } else {
+            acc * c - partner * s
+        }
+    };
+    let q = (0..q_w.len())
+        .map(|j| rope(q_w, (j / head_dim) * head_dim, j % head_dim, proj(q_w, j)))
+        .collect();
+    let k = (0..k_w.len())
+        .map(|j| rope(k_w, (j / head_dim) * head_dim, j % head_dim, proj(k_w, j)))
+        .collect();
+    let v = (0..v_w.len()).map(|j| proj(v_w, j)).collect();
+    (q, k, v)
+}
+
+#[test]
+fn test_metal_fused_rmsnorm_mxfp4_gemm_rope_kv() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, k, head_dim, n_kv_heads, rotary, theta) = (1usize, 32usize, 4usize, 1usize, 4usize, 10000.0f32);
+    let q_dim = 2 * head_dim; // two query heads
+    let kv_dim = n_kv_heads * head_dim;
+    let x: Vec<f32> = (0..k).map(|i| (i as f32) * 0.1 - 1.0).collect();
+    let gamma: Vec<f32> = (0..k).map(|i| 1.0 + (i % 3) as f32 * 0.25).collect();
+
+    // Non-uniform weights so per-head RoPE and partner exchange are observable.
+    let e2m1 = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let make_w = |cols: usize, seed: usize| -> Vec<Vec<f32>> {
+        (0..cols)
+            .map(|c| (0..k).map(|i| e2m1[(c + i + seed) % 8]).collect())
+            .collect()
+    };
+    let q_w = make_w(q_dim, 0);
+    let k_w = make_w(kv_dim, 3);
+    let v_w = make_w(kv_dim, 5);
+
+    for interleaved in [false, true] {
+        let x_s = dev.from_cpu(&x, &Shape::new(vec![m, k]), DType::F32).unwrap();
+        let gamma_s = dev.from_cpu(&gamma, &Shape::new(vec![k]), DType::F32).unwrap();
+        let wq = dev.from_cpu_bytes(&pack_mxfp4(&q_w), &Shape::new(vec![q_dim * (k / 2 + k / 32)]), DType::F32).unwrap();
+        let wk = dev.from_cpu_bytes(&pack_mxfp4(&k_w), &Shape::new(vec![kv_dim * (k / 2 + k / 32)]), DType::F32).unwrap();
+        let wv = dev.from_cpu_bytes(&pack_mxfp4(&v_w), &Shape::new(vec![kv_dim * (k / 2 + k / 32)]), DType::F32).unwrap();
+        let q_out = dev.zeros(&Shape::new(vec![m, q_dim]), DType::F32).unwrap();
+        let seq = 8usize;
+        let k_cache = dev.zeros(&Shape::new(vec![seq, kv_dim]), DType::F32).unwrap();
+        let v_cache = dev.zeros(&Shape::new(vec![seq, kv_dim]), DType::F32).unwrap();
+        let pos = 3.0f32;
+        let positions = dev.from_cpu(&[pos], &Shape::new(vec![m]), DType::F32).unwrap();
+
+        let handle = dev
+            .fused_rmsnorm_mxfp4_gemm_rope_kv(
+                x_s.as_ref(), gamma_s.as_ref(), wq.as_ref(), wk.as_ref(), wv.as_ref(),
+                Some(q_out.as_ref()), Some(k_cache.as_ref()), Some(v_cache.as_ref()),
+                Some(positions.as_ref()),
+                m, k, q_dim, kv_dim, rotary, theta, n_kv_heads, head_dim, interleaved,
+            )
+            .unwrap();
+        handle.synchronize().unwrap();
+
+        let (q_ref, k_ref, v_ref) =
+            fused_reference(&x, &gamma, &q_w, &k_w, &v_w, pos, head_dim, rotary, theta, interleaved);
+        let q_got = q_out.to_cpu_vec_f32().unwrap();
+        let k_got = k_cache.to_cpu_vec_f32().unwrap();
+        let v_got = v_cache.to_cpu_vec_f32().unwrap();
+        let ctx = if interleaved { "interleaved" } else { "half-split" };
+
+        for j in 0..q_dim {
+            assert!((q_got[j] - q_ref[j]).abs() < 1e-3, "{ctx} q[{j}]: got {} want {}", q_got[j], q_ref[j]);
+        }
+        // KV caches are indexed by position, and V must not be offset by kv_dim.
+        let p = pos as usize;
+        for j in 0..kv_dim {
+            assert!((k_got[p * kv_dim + j] - k_ref[j]).abs() < 1e-3, "{ctx} k[{j}]");
+            assert_eq!(k_got[j], 0.0, "{ctx} k cache wrote at the wrong position");
+            assert!((v_got[p * kv_dim + j] - v_ref[j]).abs() < 1e-3, "{ctx} v[{j}]");
+            assert_eq!(v_got[j], 0.0, "{ctx} v cache wrote at the wrong position");
+        }
+    }
+}

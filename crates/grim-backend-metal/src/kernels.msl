@@ -2789,25 +2789,11 @@ kernel void grim_fused_rmsnorm_mxfp4_gemm(
     out[row * n + col] = acc;
 }
 
-// In-place RoPE on one head's columns (shared by the Q and K paths).
-static inline void grim_rope_apply(device float* qk_ptr, int col_idx,
-                                  int rotary_dim, float pos,
-                                  thread const float* inv_freq) {
-    if (col_idx < rotary_dim) {
-        int hf = col_idx % (rotary_dim / 2);
-        float angle = pos * inv_freq[hf];
-        float c = cos(angle);
-        float s = sin(angle);
-        float vc = qk_ptr[col_idx];
-        float vs = qk_ptr[col_idx + rotary_dim / 2];
-        qk_ptr[col_idx] = vc * c - vs * s;
-        qk_ptr[col_idx + rotary_dim / 2] = vc * s + vs * c;
-    }
-}
-
 // Fused RMSNorm + MXFP4 GEMM + RoPE + KV scatter.
-// Computes the fused op then writes Q/K/V projections with RoPE on the rotary columns.
-// Grid: (m) × (max(q_dim, kv_dim)), 16×16 threadgroups.
+// Mirrors the ROCm `fused_rmsnorm_mxfp4_gemm_rope_kv` semantics: plain RMSNorm
+// (no mean subtraction), MXFP4 dot with gamma folded in, RoPE applied per head
+// on the rotary columns (half-split or interleaved), and position-indexed KV.
+// Grid: (max(q_dim, kv_dim), m), 16x16 threadgroups.
 kernel void grim_fused_rmsnorm_mxfp4_gemm_rope_kv(
     device const float* x [[buffer(0)]],
     device const float* gamma [[buffer(1)]],
@@ -2826,89 +2812,74 @@ kernel void grim_fused_rmsnorm_mxfp4_gemm_rope_kv(
     constant float& rope_theta [[buffer(14)]],
     constant int& num_kv_heads [[buffer(15)]],
     constant int& head_dim [[buffer(16)]],
+    constant int& rope_interleaved [[buffer(17)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     int row = int(gid.y);
     int tid = int(gid.x);
     if (row >= m) return;
-
-    // --- RMSNorm over x[row, :] ---
-    float mean = 0.0f;
-    for (int i = 0; i < k_dim; ++i) mean += x[row * k_dim + i];
-    mean /= k_dim;
-    float sum_sq = 0.0f;
-    for (int i = 0; i < k_dim; ++i) {
-        float dc = x[row * k_dim + i] - mean;
-        sum_sq += dc * dc;
-    }
-    float rms = sqrt(sum_sq / k_dim + 1e-5f);
-    float inv_rms = 1.0f / rms;
-
-    // Normalized row (cap at 2048 — sufficient for consumer models).
-    float xn[2048];
-    for (int i = 0; i < k_dim && i < 2048; ++i) {
-        xn[i] = x[row * k_dim + i] * inv_rms * gamma[i];
+    int hd = max(head_dim, 1);
+    bool interleaved = rope_interleaved != 0;
+    float pos = positions ? positions[row] : float(row);
+    float rms = 0.0f;
+    {
+        float sum_sq = 0.0f;
+        for (int i = 0; i < k_dim; ++i) {
+            float v = x[row * k_dim + i];
+            sum_sq += v * v;
+        }
+        rms = rsqrt(sum_sq / float(k_dim) + 1e-5f);
     }
 
-    // --- RoPE freq (recompute per thread; production should pass inv_freq buffer) ---
-    float pos = positions ? positions[row] : 0.0f;
-    float inv_freq[64];
-    for (int d = 0; d < min(rotary_dim / 2, 64); ++d) {
-        inv_freq[d] = exp(-rope_theta * float(d) * float(d + 2));
-    }
-    // --- Q projection ---
-    if (q_out_buf && q_dim > 0) {
+    // One output column: dot(normalized x, dequantized weight row) * rms.
+    auto project = [&](device const uchar* w_packed, int out_col) -> float {
         int codes_bytes = (k_dim + 1) / 2;
         int exps_bytes = k_dim / 32;
-        device const uchar* wq_row = wq_packed + tid * (codes_bytes + exps_bytes);
+        device const uchar* w_row = w_packed + out_col * (codes_bytes + exps_bytes);
         float acc = 0.0f;
         for (int i = 0; i < k_dim; ++i) {
-            int byte_idx = i / 2;
-            uchar packed = wq_row[byte_idx];
+            uchar packed = w_row[i / 2];
             uchar nib = (i % 2 == 0) ? (packed & 0x0F) : (packed >> 4);
-            uchar shared_exp = wq_row[codes_bytes + (i / 32)];
-            float w = metal_mxfp4_to_float(nib, shared_exp);
-            acc += xn[i] * w;
+            uchar shared_exp = w_row[codes_bytes + (i / 32)];
+            acc += (x[row * k_dim + i] * gamma[i]) *
+                   metal_mxfp4_to_float(nib, shared_exp);
         }
-        q_out_buf[row * q_dim + tid] = acc;
-        grim_rope_apply(&q_out_buf[row * q_dim], tid, rotary_dim, pos, inv_freq);
-    }
+        return acc * rms;
+    };
 
-    // --- K projection (with RoPE) ---
-    if (k_cache_buf && kv_dim > 0) {
-        int kv_base = row * num_kv_heads * head_dim;
-        int codes_bytes = (k_dim + 1) / 2;
-        int exps_bytes = k_dim / 32;
-        device const uchar* wk_row = wk_packed + tid * (codes_bytes + exps_bytes);
-        float acc = 0.0f;
-        for (int i = 0; i < k_dim; ++i) {
-            int byte_idx = i / 2;
-            uchar packed = wk_row[byte_idx];
-            uchar nib = (i % 2 == 0) ? (packed & 0x0F) : (packed >> 4);
-            uchar shared_exp = wk_row[codes_bytes + (i / 32)];
-            float w = metal_mxfp4_to_float(nib, shared_exp);
-            acc += xn[i] * w;
-        }
-        k_cache_buf[kv_base + tid] = acc;
-        grim_rope_apply(&k_cache_buf[kv_base], tid, rotary_dim, pos, inv_freq);
-    }
+    // RoPE for element `d` of a head: recompute the partner element instead
+    // of racing on the in-place buffer. Returns the rotated value.
+    auto rope = [&](device const uchar* w_packed, int head_base, int d,
+                    float acc) -> float {
+        if (d >= rotary_dim) return acc;
+        int rot_half = rotary_dim / 2;
+        int pair_idx = interleaved ? (d / 2) : (d % rot_half);
+        int is_second = interleaved ? (d % 2) : (d >= rot_half);
+        float freq = 1.0f / pow(rope_theta, (2.0f * float(pair_idx)) / float(rotary_dim));
+        float angle = pos * freq;
+        float c = cos(angle);
+        float s = sin(angle);
+        int partner_d = interleaved ? (d ^ 1)
+                                   : ((d < rot_half) ? d + rot_half : d - rot_half);
+        float partner = project(w_packed, head_base + partner_d);
+        return is_second ? (partner * s + acc * c) : (acc * c - partner * s);
+    };
 
-    // --- V projection (no RoPE) ---
-    if (v_cache_buf && kv_dim > 0) {
-        int kv_base = row * num_kv_heads * head_dim + kv_dim;
-        int codes_bytes = (k_dim + 1) / 2;
-        int exps_bytes = k_dim / 32;
-        device const uchar* wv_row = wv_packed + tid * (codes_bytes + exps_bytes);
-        float acc = 0.0f;
-        for (int i = 0; i < k_dim; ++i) {
-            int byte_idx = i / 2;
-            uchar packed = wv_row[byte_idx];
-            uchar nib = (i % 2 == 0) ? (packed & 0x0F) : (packed >> 4);
-            uchar shared_exp = wv_row[codes_bytes + (i / 32)];
-            float w = metal_mxfp4_to_float(nib, shared_exp);
-            acc += xn[i] * w;
+    if (q_out_buf && tid < q_dim) {
+        float acc = project(wq_packed, tid);
+        q_out_buf[row * q_dim + tid] =
+            rope(wq_packed, (tid / hd) * hd, tid % hd, acc);
+    }
+    if ((k_cache_buf || v_cache_buf) && tid < kv_dim) {
+        int p = int(pos);
+        if (k_cache_buf) {
+            float acc = project(wk_packed, tid);
+            float val = rope(wk_packed, (tid / hd) * hd, tid % hd, acc);
+            k_cache_buf[p * kv_dim + tid] = val;
         }
-        v_cache_buf[kv_base + tid] = acc;
+        if (v_cache_buf) {
+            v_cache_buf[p * kv_dim + tid] = project(wv_packed, tid);
+        }
     }
 }
 
