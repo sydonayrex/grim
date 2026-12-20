@@ -5316,3 +5316,26 @@ kernel void grim_decode_gemm_f16(
     }
     c[row * n + col] = acc;
 }
+
+// C[M,N] = (A[M,K] @ B[N,K]^T) * a_scale * b_scale, with A and B as FP8 E4M3.
+kernel void grim_w8a8_fp8_gemm(
+    device const uchar* a [[buffer(0)]],
+    device const uchar* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    constant float& a_scale [[buffer(6)]],
+    constant float& b_scale [[buffer(7)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    float acc = 0.0f;
+    for (int kk = 0; kk < k; ++kk) {
+        acc += metal_fp8_e4m3_to_float(a[row * k + kk])
+             * metal_fp8_e4m3_to_float(b[col * k + kk]);
+    }
+    c[row * n + col] = acc * a_scale * b_scale;
+}

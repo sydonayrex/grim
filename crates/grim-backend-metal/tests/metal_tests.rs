@@ -2278,3 +2278,42 @@ fn test_metal_decode_gemm_f16() {
         assert!((g - w).abs() < 1e-6, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_w8a8_fp8_gemm() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 4usize);
+    // Normal E4M3 codes: 0x38=1.0, 0x3C=1.5, 0x40=2.0, 0x30=0.5, 0xB8=-1.0, 0x34=0.25.
+    let a_codes: [u8; 8] = [0x38, 0x3C, 0x40, 0x30, 0xB8, 0x34, 0x38, 0x40];
+    let b_codes: [u8; 8] = [0x30, 0x38, 0xB8, 0x40, 0x3C, 0x40, 0x34, 0x38];
+    let (a_scale, b_scale) = (0.5f32, 2.0f32);
+    let dec = |c: u8| -> f32 {
+        let sign = if c & 0x80 != 0 { -1.0f32 } else { 1.0 };
+        let exp = ((c >> 3) & 0x0F) as i32;
+        let mant = (c & 0x07) as f32;
+        if exp == 0 { sign * mant * 2.0f32.powi(-9) } else { sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7) }
+    };
+    let fp8_dtype = DType { arith: ArithType::F32, storage: Storage::FloatPack(FloatPackScheme::Fp8) };
+    let a = dev.from_cpu_bytes(&a_codes, &Shape::new(vec![m, k]), fp8_dtype.clone()).unwrap();
+    let b = dev.from_cpu_bytes(&b_codes, &Shape::new(vec![n, k]), fp8_dtype).unwrap();
+
+    let (out, h) = dev
+        .w8a8_fp8_gemm(a.as_ref(), b.as_ref(), &Shape::new(vec![m, n]), a_scale, b_scale)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let mut want = vec![0.0f32; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                acc += dec(a_codes[i * k + kk]) * dec(b_codes[j * k + kk]);
+            }
+            want[i * n + j] = acc * a_scale * b_scale;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
+    }
+}
