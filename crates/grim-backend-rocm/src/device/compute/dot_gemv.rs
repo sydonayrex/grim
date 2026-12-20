@@ -3496,17 +3496,13 @@ impl RocmDevice {
                 k,
             );
         }
-        if m == 1 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
-            return self.launch_dot4_4row_u4_for_ab(
-                "grim_dot4_iq4xs_q81_gemv_4row_u4",
-                act_q81,
-                b_storage,
-                out_storage,
-                m,
-                n,
-                k,
-            );
-        }
+        // M=1 (A/B 2026-12-19, gfx1201): sub_v8 is the arm at both regimes -
+        // 730 GB/s vs 4row_u4's 295 GB/s kernel-only at N=K=4096 (IC-resident)
+        // and 581 GB/s vs 544 GB/s at N=K=14336 (DRAM-honest, 92% vs 86% of
+        // the HBM ceiling, two process runs each). The old `m == 1` 4row_u4
+        // branch (added for "2.5-3.2x cold DRAM") predates the v8 ship
+        // override and is a measured loss now, so M=1 falls through to the
+        // v8 default below.
         static SUB_V2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sub_v2 = *SUB_V2.get_or_init(|| {
             !matches!(
