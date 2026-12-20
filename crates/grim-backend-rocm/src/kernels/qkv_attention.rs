@@ -7951,6 +7951,166 @@ extern "C" __global__ void grim_qsa_prefill_gather_attend_k8v4(
     }
 }
 
+// K8V4 gather-attend with a packed-int8 Q x K dot (v_dot4_i32_iu8) - the same
+// dot technique as the Inkling-2 K8V4 attention. Q is quantized once per
+// 32-element block (4 lanes share a block, amax reduced over xor 1,2), K is
+// staged as raw int8 words, and each lane's 8-element partial is ONE pair of
+// sudot4 ops instead of eight scalar FMAs. Same contract as
+// grim_qsa_prefill_gather_attend_k8v4; V staging and the V update are
+// unchanged. Select with GRIM_QSA_K8V4_DOT4=1.
+extern "C" __global__ void grim_qsa_prefill_gather_attend_k8v4_dot4(
+    const float* __restrict__ q,          // [seq_len, n_heads*256]
+    const unsigned char* __restrict__ k_src, // [cap, n_kv_heads*(256/32)*36]
+    const unsigned char* __restrict__ v_src, // [cap, n_kv_heads*(256/32)*20]
+    const int* __restrict__ sel,          // [seq_len, max_sel], -1 = pad
+    const int* __restrict__ sel_n,        // [seq_len]
+    float* __restrict__ out,              // [seq_len, n_heads*256]
+    int n_heads,
+    int n_kv_heads,
+    int max_sel,
+    float inv_sqrt_d
+) {
+    constexpr int HD = 256;
+    constexpr int TT = 8;
+    constexpr int NB = HD / 32;
+    const int row = blockIdx.x;
+    const int kvh = blockIdx.y;
+    const int q_per_kv = n_heads / n_kv_heads;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const bool active = warp < q_per_kv;
+    const int h = kvh * q_per_kv + warp;
+    const int blk = lane >> 2;        // this lane's 8 elements live in one 32-block
+    const int sub = (lane & 3) * 8;   // 0, 8, 16, 24 inside the block
+    const long long k_row_bytes = (long long)n_kv_heads * NB * 36;
+    const long long v_row_bytes = (long long)n_kv_heads * NB * 20;
+    const long long q_stride = (long long)n_heads * HD;
+
+    // Pack Q once: 8 elements -> two int8 words plus the block scale.
+    int qp0 = 0;
+    int qp1 = 0;
+    float qd = 0.0f;
+    {
+        float qv[8];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            qv[e] = active ? q[(long long)row * q_stride + (long long)h * HD + blk * 32 + sub + e] : 0.0f;
+            amax = fmaxf(amax, fabsf(qv[e]));
+        }
+        amax = fmaxf(amax, __shfl_xor(amax, 1));
+        amax = fmaxf(amax, __shfl_xor(amax, 2));
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        qd = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        unsigned int p0 = 0u, p1 = 0u;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            int a = __float2int_rn(qv[e] * inv_d);
+            a = a < -127 ? -127 : (a > 127 ? 127 : a);
+            p0 |= ((unsigned int)(a & 0xFF)) << (e * 8);
+            int b = __float2int_rn(qv[e + 4] * inv_d);
+            b = b < -127 ? -127 : (b > 127 ? 127 : b);
+            p1 |= ((unsigned int)(b & 0xFF)) << (e * 8);
+        }
+        qp0 = (int)p0;
+        qp1 = (int)p1;
+    }
+
+    __shared__ int sKq[TT][HD / 4];   // raw Q8_1 int8 words
+    __shared__ float sKd[TT][NB];     // per-32-block K scale
+    __shared__ float sV[TT][HD];
+
+    float acc[8];
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+    float m = -1e30f;
+    float l = 0.0f;
+
+    const int n = sel_n[row];
+    const int* my_sel = sel + (long long)row * max_sel;
+    for (int t0 = 0; t0 < n; t0 += TT) {
+        __syncthreads();
+        const int tv = (t0 + TT <= n) ? TT : (n - t0);
+        // K: copy raw int8 words (4 bytes at a time) + the block scales.
+        for (int i = threadIdx.x; i < TT * (HD / 4); i += blockDim.x) {
+            const int t = i / (HD / 4);
+            const int w = i - t * (HD / 4);
+            int word = 0;
+            if (t < tv) {
+                const int cell = my_sel[t0 + t];
+                if (cell >= 0) {
+                    const int wb = w >> 3;          // 32-block
+                    const int within = w & 7;       // word inside the block
+                    word = *reinterpret_cast<const int*>(
+                        k_src + (long long)cell * k_row_bytes
+                        + (long long)kvh * NB * 36 + wb * 36 + 4 + within * 4);
+                }
+            }
+            sKq[t][w] = word;
+        }
+        for (int i = threadIdx.x; i < TT * NB; i += blockDim.x) {
+            const int t = i / NB;
+            const int b = i - t * NB;
+            float kd = 0.0f;
+            if (t < tv) {
+                const int cell = my_sel[t0 + t];
+                if (cell >= 0) {
+                    const unsigned char* kb = k_src + (long long)cell * k_row_bytes
+                                            + (long long)kvh * NB * 36 + b * 36;
+                    kd = __half2float(*reinterpret_cast<const __half*>(kb));
+                }
+            }
+            sKd[t][b] = kd;
+        }
+        for (int idx = threadIdx.x; idx < TT * HD; idx += blockDim.x) {
+            const int t = idx / HD;
+            const int d = idx - t * HD;
+            float vv = 0.0f;
+            if (t < tv) {
+                const int cell = my_sel[t0 + t];
+                if (cell >= 0) {
+                    const int b = d >> 5;
+                    const int e = d & 31;
+                    const unsigned char* vb = v_src + (long long)cell * v_row_bytes
+                                            + (long long)kvh * NB * 20 + b * 20;
+                    const float vd = __half2float(*reinterpret_cast<const __half*>(vb));
+                    const float vm = __half2float(*reinterpret_cast<const __half*>(vb + 2));
+                    const int nib = (e < 16) ? (vb[4 + e] & 0xF) : (vb[4 + (e - 16)] >> 4);
+                    vv = vd * (float)nib + vm;
+                }
+            }
+            sV[t][d] = vv;
+        }
+        __syncthreads();
+        if (!active) continue;
+        for (int t = 0; t < tv; ++t) {
+            const int w0 = sKq[t][lane * 2];
+            const int w1 = sKq[t][lane * 2 + 1];
+            // Independent accumulators: chaining the two sudot4 ops through
+            // one register serializes them on the dot unit's latency.
+            const int d0 = __builtin_amdgcn_sudot4(true, qp0, true, w0, 0, false);
+            const int d1 = __builtin_amdgcn_sudot4(true, qp1, true, w1, 0, false);
+            float dot = (float)(d0 + d1) * (qd * sKd[t][blk]);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off);
+            dot *= inv_sqrt_d;
+            const float m_new = fmaxf(m, dot);
+            const float alpha = __expf(m - m_new);
+            const float p = __expf(dot - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = acc[e] * alpha + p * sV[t][lane * 8 + e];
+        }
+    }
+    if (!active) return;
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        out[(long long)row * q_stride + (long long)h * HD + lane * 8 + e] = acc[e] * inv_l;
+    }
+}
+
 // QSA D2D KV append: copy one token's f32 K and V rows into device-resident
 // arenas at `pos`, avoiding per-token D2H.
 extern "C" __global__ void grim_qsa_kv_append(
@@ -14451,8 +14611,19 @@ pub fn launch_qsa_prefill_gather_attend_k8v4(
     let mut inv = 1.0f32 / (head_dim as f32).sqrt();
     let grid = crate::HipDim3::new(seq_len as u32, n_kv_heads as u32, 1);
     let block = crate::HipDim3::new(256, 1, 1);
+    // Packed-int8 Q x K dot (v_dot4_i32_iu8) arm - the Inkling-2 K8V4 dot
+    // technique applied to the gather-attend prefill. Same grid/block/args.
+    let dot4 = matches!(
+        std::env::var("GRIM_QSA_K8V4_DOT4").as_deref(),
+        Ok("1" | "true" | "on")
+    );
+    let kernel = if dot4 {
+        "grim_qsa_prefill_gather_attend_k8v4_dot4"
+    } else {
+        "grim_qsa_prefill_gather_attend_k8v4"
+    };
     dev.launch_compute_kernel(
-        "grim_qsa_prefill_gather_attend_k8v4",
+        kernel,
         grid,
         block,
         &mut [

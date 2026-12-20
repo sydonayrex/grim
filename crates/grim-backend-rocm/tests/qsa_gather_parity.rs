@@ -1006,7 +1006,11 @@ fn qsa_prefill_gather_attend_k8v4_matches_f32_source() -> TestResult {
     };
     let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
     let (n_heads, n_kv, hd) = (16usize, 2usize, 256usize);
-    let (seq, cap, max_sel) = (12usize, 96usize, 64usize);
+    // Long-prefix shape: the per-key dot loop is what the dot4 arm changes,
+    // so the selection must be large enough that it dominates staging, and
+    // the row count must fill the GPU (a 12-row grid is latency-bound and
+    // hides instruction-count differences).
+    let (seq, cap, max_sel) = (128usize, 1024usize, 512usize);
     let q_stride = n_heads * hd;
     let kv_stride = n_kv * hd;
     let mut rng = Lcg(0x5A12);
@@ -1017,10 +1021,9 @@ fn qsa_prefill_gather_attend_k8v4_matches_f32_source() -> TestResult {
     let mut sel = vec![-1i32; seq * max_sel];
     let mut sel_n = vec![0i32; seq];
     for row in 0..seq {
-        let mut ids: Vec<usize> = (0..=row).collect();
-        if ids.len() > max_sel {
-            ids.drain(0..ids.len() - max_sel);
-        }
+        // Every row attends to max_sel distinct cells (row-rotated), the
+        // long-context regime; the f32 reference sees the same selection.
+        let ids: Vec<usize> = (0..max_sel).map(|i| (row * 37 + i) % cap).collect();
         for (i, &id) in ids.iter().enumerate() {
             sel[row * max_sel + i] = id as i32;
         }
@@ -1099,6 +1102,55 @@ fn qsa_prefill_gather_attend_k8v4_matches_f32_source() -> TestResult {
     let md = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
     eprintln!("[qsa-k8v4-attend] n={} diffs={nd} max|d|={md:.3e}", a.len());
     assert_eq!(nd, 0, "k8v4 gather-attend != f32 source over the same dequantized values (max {md:.3e})");
+
+    // ── Dot4 arm (GRIM_QSA_K8V4_DOT4) ───────────────────────────────────────
+    // Packed-int8 Q x K via v_dot4_i32_iu8, the Inkling-2 K8V4 dot technique.
+    // Not bitwise: Q is quantized to int8 per 32-block, so the gate is a
+    // pre-registered absolute epsilon on the attended output (inputs are
+    // O(0.3) and a wrong block/word index would be O(0.1), far above it).
+    const DOT4_EPS: f32 = 1e-2;
+    let out_h = as_rocm(out_new.as_ref()).unwrap();
+    let time_arm = |iters: usize| -> f64 {
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            grim_backend_rocm::launch_qsa_prefill_gather_attend_k8v4(
+                &dev,
+                q_t.as_ref(),
+                k8_t.as_ref(),
+                v4_t.as_ref(),
+                sel_t.as_ref(),
+                seln_t.as_ref(),
+                out_h,
+                n_heads,
+                n_kv,
+                seq,
+                max_sel,
+                hd,
+            )
+            .unwrap();
+        }
+        dev.synchronize();
+        t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+    };
+    const ITERS: usize = 200;
+    let ms_scalar = time_arm(ITERS);
+    unsafe { std::env::set_var("GRIM_QSA_K8V4_DOT4", "1") };
+    time_arm(1); // warm the dot4 arm's JIT/VMEM path before timing
+    let ms_dot4 = time_arm(ITERS);
+    let dot = read(out_h);
+    unsafe { std::env::remove_var("GRIM_QSA_K8V4_DOT4") };
+    let nd4 = a.iter().zip(&dot).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    let md4 = a.iter().zip(&dot).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    eprintln!(
+        "[qsa-k8v4-dot4] n={} diffs={nd4} max|d|={md4:.3e} eps={DOT4_EPS:.0e} \
+         scalar={ms_scalar:.4}ms dot4={ms_dot4:.4}ms ratio={:.3}",
+        a.len(),
+        ms_scalar / ms_dot4
+    );
+    assert!(
+        md4 <= DOT4_EPS,
+        "dot4 gather-attend deviates from the f32 source by {md4:.3e} > eps {DOT4_EPS:.0e}"
+    );
     Ok(())
 }
 
