@@ -201,8 +201,9 @@ Lane M re-checked the Lane I claim "col8 / expert-run / Q3_K-restructured,
 all bitwise-equal, none faster e2e" against the committed tree.
 
 **Now reproducible from code.** The variant kernels were never committed and
-their source is unrecoverable (below), so the arms that can be reconstructed
-exactly from the surviving run log were rebuilt as test-local HIP source in
+their source is unrecoverable (below), so the arms were reconstructed from the
+surviving run log (same entries, wave tiling and scheduling) as test-local HIP
+source in
 `crates/grim-backend-rocm/tests/moe_grouped_gemv_bench.rs`
 (`moe_grouped_iq4nl_col8_bitwise`, `moe_grouped_q3k_col8_bitwise`,
 `moe_grouped_iq4nl_run_bitwise`), compiled through the same hipRTC path and
