@@ -611,4 +611,140 @@ impl AutogradOps for MetalDevice {
         #[cfg(not(target_vendor = "apple"))]
         Ok((dw_storage, Box::new(MetalHandle)))
     }
+
+    fn lora_accumulate(
+        &self,
+        base: &dyn BackendStorage,
+        x: &dyn BackendStorage,
+        a: &dyn BackendStorage,
+        b: &dyn BackendStorage,
+        scale: f32,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let xd = x.shape().dims();
+        let (batch, in_features) = match xd.len() {
+            1 => (1, xd[0]),
+            2 => (xd[0], xd[1]),
+            _ => (
+                xd[..xd.len() - 1].iter().product(),
+                xd[xd.len() - 1],
+            ),
+        };
+        let rank = a.shape().dims()[0];
+        let out_features = b.shape().dims()[0];
+
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let xb = x
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let ab = a
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let bb = b
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let baseb = base
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                if let (Some(xb), Some(ab), Some(bb), Some(baseb)) = (xb, ab, bb, baseb) {
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage
+                        .as_any()
+                        .downcast_ref::<MetalStorage>()
+                        .unwrap()
+                        .buffer
+                        .as_ref()
+                        .unwrap();
+                    let h_storage = self.zeros(&Shape::new(vec![batch, rank]), DType::F32)?;
+                    let hb = h_storage
+                        .as_any()
+                        .downcast_ref::<MetalStorage>()
+                        .unwrap()
+                        .buffer
+                        .as_ref()
+                        .unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("lora_accumulate: encoder failed".into()))
+                    })?;
+
+                    enc.setComputePipelineState(&inner.pipelines.lora_h);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(xb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(ab), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(hb), 0, 2);
+                    }
+                    let in_f = in_features as i32;
+                    let rk = rank as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&in_f), 4, 3);
+                        enc.setBytes_length_atIndex(mtl_bytes(&rk), 4, 4);
+                    }
+                    enc.dispatchThreads_threadsPerThreadgroup(
+                        mtl_size(rank as u64, batch as u64, 1),
+                        mtl_size(16, 16, 1),
+                    );
+
+                    enc.setComputePipelineState(&inner.pipelines.lora_out);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(hb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(bb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(baseb), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 3);
+                    }
+                    let of = out_features as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&rk), 4, 4);
+                        enc.setBytes_length_atIndex(mtl_bytes(&of), 4, 5);
+                        enc.setBytes_length_atIndex(mtl_bytes(&scale), 4, 6);
+                    }
+                    enc.dispatchThreads_threadsPerThreadgroup(
+                        mtl_size(out_features as u64, batch as u64, 1),
+                        mtl_size(16, 16, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((
+                        out_storage,
+                        Box::new(MetalHandle {
+                            command_buffer: cmd,
+                        }),
+                    ));
+                }
+            }
+        }
+
+        // Host fallback.
+        let xv = x.to_cpu_vec_f32()?;
+        let av = a.to_cpu_vec_f32()?;
+        let bv = b.to_cpu_vec_f32()?;
+        let basev = base.to_cpu_vec_f32()?;
+        let mut h = vec![0.0f32; batch * rank];
+        for i in 0..batch {
+            for r in 0..rank {
+                let mut acc = 0.0f32;
+                for kk in 0..in_features {
+                    acc += xv[i * in_features + kk] * av[r * in_features + kk];
+                }
+                h[i * rank + r] = acc;
+            }
+        }
+        let mut outv = vec![0.0f32; batch * out_features];
+        for i in 0..batch {
+            for j in 0..out_features {
+                let mut acc = 0.0f32;
+                for r in 0..rank {
+                    acc += h[i * rank + r] * bv[j * rank + r];
+                }
+                outv[i * out_features + j] = basev[i * out_features + j] + scale * acc;
+            }
+        }
+        let out_storage = self.from_cpu(&outv, out_shape, DType::F32)?;
+        Ok((out_storage, Box::new(grim_tensor::backend::ReadyHandle)))
+    }
 }

@@ -4101,3 +4101,73 @@ kernel void grim_gather_rows(
         dst[uint(dst_byte_off) + i] = src[uint(indices[row]) * rb + off];
     }
 }
+
+// LoRA stage 1: h[i, r] = sum_k x[i, k] * A[r, k]   (h: [batch, rank])
+kernel void grim_lora_h(
+    device const float* x [[buffer(0)]],
+    device const float* a [[buffer(1)]],
+    device float* h [[buffer(2)]],
+    constant int& in_features [[buffer(3)]],
+    constant int& rank [[buffer(4)]],
+    uint2 id [[thread_position_in_grid]]
+) {
+    int i = int(id.y);
+    int r = int(id.x);
+    float acc = 0.0f;
+    for (int kk = 0; kk < in_features; ++kk) {
+        acc += x[i * in_features + kk] * a[r * in_features + kk];
+    }
+    h[i * rank + r] = acc;
+}
+
+// LoRA stage 2: out[i, j] = base[i, j] + scale * sum_r h[i, r] * B[j, r]
+kernel void grim_lora_out(
+    device const float* h [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device const float* base [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant int& rank [[buffer(4)]],
+    constant int& out_features [[buffer(5)]],
+    constant float& scale [[buffer(6)]],
+    uint2 id [[thread_position_in_grid]]
+) {
+    int i = int(id.y);
+    int j = int(id.x);
+    float acc = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        acc += h[i * rank + r] * b[j * rank + r];
+    }
+    out[i * out_features + j] = base[i * out_features + j] + scale * acc;
+}
+
+// MADAM: Adam with magnitude-aware damping (mirrors the CUDA kernel).
+kernel void grim_fused_madam_step(
+    device float* p [[buffer(0)]],
+    device const float* g [[buffer(1)]],
+    device float* m [[buffer(2)]],
+    device float* v [[buffer(3)]],
+    constant int& total [[buffer(4)]],
+    constant float& lr [[buffer(5)]],
+    constant float& beta1 [[buffer(6)]],
+    constant float& beta2 [[buffer(7)]],
+    constant float& eps [[buffer(8)]],
+    constant float& gamma [[buffer(9)]],
+    constant float& weight_decay [[buffer(10)]],
+    constant float& bc1 [[buffer(11)]],
+    constant float& bc2 [[buffer(12)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (int(idx) >= total) return;
+    float grad = g[idx];
+    float m_val = beta1 * m[idx] + (1.0f - beta1) * grad;
+    float v_val = beta2 * v[idx] + (1.0f - beta2) * grad * grad;
+    m[idx] = m_val;
+    v[idx] = v_val;
+    float m_hat = m_val / bc1;
+    float v_hat = v_val / bc2;
+    float denom = sqrt(v_hat) + eps;
+    float mult_scale = 1.0f / (1.0f + gamma * (abs(grad) / denom));
+    float step_val = (m_hat / denom) * mult_scale;
+    float param_val = p[idx];
+    p[idx] = param_val - lr * (step_val + weight_decay * param_val);
+}

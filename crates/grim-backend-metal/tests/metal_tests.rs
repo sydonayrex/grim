@@ -695,3 +695,79 @@ fn test_metal_gather_rows_into() {
         .gather_rows_into(dst.as_ref(), 0, src.as_ref(), &[9], 2)
         .is_err());
 }
+
+#[test]
+fn test_metal_lora_accumulate() {
+    use grim_tensor::AutogradOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let x = dev
+        .from_cpu(&[1.0, 2.0, 3.0, 0.0, 1.0, 0.0], &Shape::new(vec![2, 3]), DType::F32)
+        .unwrap();
+    let a = dev
+        .from_cpu(&[1.0, 0.0, 0.0, 0.0, 1.0, 1.0], &Shape::new(vec![2, 3]), DType::F32)
+        .unwrap();
+    let b = dev
+        .from_cpu(&[1.0, 1.0, 2.0, 0.0], &Shape::new(vec![2, 2]), DType::F32)
+        .unwrap();
+    let base = dev
+        .from_cpu(&[1.0, 1.0, 2.0, 2.0], &Shape::new(vec![2, 2]), DType::F32)
+        .unwrap();
+    let (out, h) = dev
+        .lora_accumulate(base.as_ref(), x.as_ref(), a.as_ref(), b.as_ref(), 0.5, &Shape::new(vec![2, 2]))
+        .unwrap();
+    h.synchronize().unwrap();
+    // h = [[1, 5], [0, 1]]; out = base + 0.5 * h @ B^T.
+    assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![4.0, 2.0, 2.5, 2.0]);
+}
+
+#[test]
+fn test_metal_optimizer_steps_write_back() {
+    use grim_tensor::OptimizerOps;
+    let dev = MetalDevice::new(0).unwrap();
+
+    // AdamW: p must be updated in place (it previously was not).
+    let p = dev.from_cpu(&[1.0, 2.0], &Shape::new(vec![2]), DType::F32).unwrap();
+    let g = dev.from_cpu(&[0.5, -1.0], &Shape::new(vec![2]), DType::F32).unwrap();
+    let m = dev.zeros(&Shape::new(vec![2]), DType::F32).unwrap();
+    let v = dev.zeros(&Shape::new(vec![2]), DType::F32).unwrap();
+    let h = dev
+        .fused_adamw_step(p.as_ref(), g.as_ref(), m.as_ref(), v.as_ref(), 0.1, 0.9, 0.999, 1e-8, 0.0, 1.0, 1.0, 2)
+        .unwrap();
+    h.synchronize().unwrap();
+    let pv = p.to_cpu_vec_f32().unwrap();
+    // m = (1-b1)g, v = (1-b2)g^2 on the first step.
+    let want0 = 1.0 - 0.1 * (0.05f32 / (0.00025f32.sqrt() + 1e-8));
+    let want1 = 2.0 - 0.1 * (-0.1f32 / (0.001f32.sqrt() + 1e-8));
+    assert!((pv[0] - want0).abs() < 1e-5, "adamw p[0] = {}", pv[0]);
+    assert!((pv[1] - want1).abs() < 1e-5, "adamw p[1] = {}", pv[1]);
+    assert!((m.to_cpu_vec_f32().unwrap()[0] - 0.05).abs() < 1e-6);
+
+    // Lion.
+    let p = dev.from_cpu(&[1.0], &Shape::new(vec![1]), DType::F32).unwrap();
+    let g = dev.from_cpu(&[0.5], &Shape::new(vec![1]), DType::F32).unwrap();
+    let ea = dev.zeros(&Shape::new(vec![1]), DType::F32).unwrap();
+    let h = dev
+        .fused_lion_step(p.as_ref(), g.as_ref(), ea.as_ref(), 0.1, 0.9, 0.999, 0.0, 1)
+        .unwrap();
+    h.synchronize().unwrap();
+    assert!((p.to_cpu_vec_f32().unwrap()[0] - 0.9).abs() < 1e-6);
+    assert!((ea.to_cpu_vec_f32().unwrap()[0] - 0.0005).abs() < 1e-7);
+
+    // MADAM with gamma = 0 is an Adam step; with gamma > 0 the step shrinks.
+    let run = |gamma: f32| {
+        let p = dev.from_cpu(&[1.0], &Shape::new(vec![1]), DType::F32).unwrap();
+        let g = dev.from_cpu(&[0.5], &Shape::new(vec![1]), DType::F32).unwrap();
+        let m = dev.zeros(&Shape::new(vec![1]), DType::F32).unwrap();
+        let v = dev.zeros(&Shape::new(vec![1]), DType::F32).unwrap();
+        let h = dev
+            .fused_madam_step(p.as_ref(), g.as_ref(), m.as_ref(), v.as_ref(), 0.1, 0.9, 0.999, 1e-8, gamma, 0.0, 1.0, 1.0, 1)
+            .unwrap();
+        h.synchronize().unwrap();
+        p.to_cpu_vec_f32().unwrap()[0]
+    };
+    let plain = run(0.0);
+    let damped = run(1.0);
+    let adam_step = 1.0 - 0.1 * (0.05f32 / (0.00025f32.sqrt() + 1e-8));
+    assert!((plain - adam_step).abs() < 1e-5, "madam gamma=0 -> {plain}");
+    assert!(damped > plain, "magnitude damping must shrink the step: {damped} vs {plain}");
+}

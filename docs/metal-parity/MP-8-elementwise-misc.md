@@ -17,3 +17,4 @@ Evidence: kernel-name mapping in [README.md](README.md).
 - `broadcast_bias` and `row_scale` device kernels implemented with a parity test.
 - `rms_norm_inplace` (row-per-threadgroup, alias-safe) and `scale_bias_epilogue` implemented with parity tests.
 - `gather_rows_into` device kernel (byte-addressed row gather) with parity + bounds tests.
+- `lora_accumulate` fused two-stage kernels and the AdamW/Lion/MADAM optimizer steps now dispatch on the GPU and write back (previously the result was discarded).
