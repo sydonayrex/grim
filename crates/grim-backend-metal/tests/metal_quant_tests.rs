@@ -995,3 +995,59 @@ fn test_metal_fused_dequant_backward_gemm_iq3s() {
         assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "dx[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_fused_dequant_backward_gemm_awq() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k, group_size, bits, vpw) = (2usize, 2usize, 8usize, 4usize, 4u8, 8usize);
+    let dy_data = [0.5f32, -1.0, 2.0, 0.25];
+    let dy = dev.from_cpu(&dy_data, &Shape::new(vec![m, n]), DType::F32).unwrap();
+
+    let qw: [u32; 2] = [0x8765_4321, 0xFEDC_BA98];
+    let qz: [u32; 2] = [0x21, 0x43];
+    let sc: [f32; 4] = [0.5, 2.0, 1.0, 0.25];
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    for w in qw { blob.extend_from_slice(&w.to_le_bytes()); }
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    for w in qz { blob.extend_from_slice(&w.to_le_bytes()); }
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    for v in sc { blob.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes()); }
+
+    let b = dev
+        .from_cpu_bytes(
+            &blob,
+            &Shape::new(vec![blob.len()]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Awq(grim_tensor::dtype::AwqStorageConfig { bits, group_size }),
+            },
+        )
+        .unwrap();
+
+    let (dx, h) = dev
+        .quantized_matmul_backward_dx(dy.as_ref(), b.as_ref(), &[], 8, m, n, k, &Shape::new(vec![m, k]), None)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let groups_per_row = k.div_ceil(group_size);
+    let mut want = vec![0.0f32; m * k];
+    for row in 0..m {
+        for kk in 0..k {
+            let mut acc = 0.0f32;
+            for col in 0..n {
+                let group = kk / group_size;
+                let code = ((qw[col] >> ((kk % vpw) * bits as usize)) & 0xF) as f32;
+                let zero = ((qz[group] >> (col * bits as usize)) & 0xF) as f32;
+                acc += dy_data[row * n + col]
+                    * (code - zero)
+                    * sc[col * groups_per_row + group];
+            }
+            want[row * k + kk] = acc;
+        }
+    }
+    let got = dx.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "dx[{i}]: got {g} want {w}");
+    }
+}

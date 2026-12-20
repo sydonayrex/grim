@@ -5699,3 +5699,41 @@ kernel void grim_fused_dequant_backward_gemm_iq3s(
     }
     dx[row * k + kk] = acc;
 }
+
+// dX[M,K] = dY[M,N] @ dequant(B[N,K])^T for AWQ B (packed nibbles + f16 scales).
+kernel void grim_fused_dequant_backward_gemm_awq(
+    device const float* dy [[buffer(0)]],
+    device const uchar* B [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    constant int& bits [[buffer(6)]],
+    constant int& group_size [[buffer(7)]],
+    constant int& vpw [[buffer(8)]],
+    constant long& qw_off [[buffer(9)]],
+    constant long& qz_off [[buffer(10)]],
+    constant long& sc_off [[buffer(11)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int kk = int(tid.x);
+    if (row >= m || kk >= k) return;
+    device const uint* qweight = (device const uint*)(B + qw_off);
+    device const uint* qzeros = (device const uint*)(B + qz_off);
+    device const half* scales = (device const half*)(B + sc_off);
+    int groups_per_row = (k + group_size - 1) / group_size;
+    int zpw = (n + vpw - 1) / vpw;
+    uint mask = (1u << uint(bits)) - 1u;
+    int group = kk / group_size;
+    float acc = 0.0f;
+    for (int col = 0; col < n; ++col) {
+        uint w_word = qweight[(kk / vpw) * n + col];
+        uint code = (w_word >> ((kk % vpw) * bits)) & mask;
+        uint z_word = qzeros[group * zpw + col / vpw];
+        float zero = float((z_word >> ((col % vpw) * bits)) & mask);
+        float scale = float(scales[col * groups_per_row + group]);
+        acc += dy[row * n + col] * (float(code) - zero) * scale;
+    }
+    dx[row * k + kk] = acc;
+}
