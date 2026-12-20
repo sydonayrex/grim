@@ -2524,3 +2524,36 @@ fn test_metal_selective_scan_backward() {
         assert!((g - w).abs() < 1e-6, "dh[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_scythe_persistent_ring() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (capacity, n_tasks) = (4u32, 3u32);
+    // Slots are 64 bytes each; all nop descriptors start pending (status 0).
+    let slots = vec![0u8; (capacity * 64) as usize];
+    let u32_dtype = DType { arith: ArithType::U32, storage: Storage::Native };
+    // Shape in u32 elements so readback covers exactly the allocated bytes.
+    let slots_s = dev
+        .from_cpu_bytes(&slots, &Shape::new(vec![slots.len() / 4]), u32_dtype.clone())
+        .unwrap();
+    let head = dev
+        .from_cpu_bytes(&n_tasks.to_le_bytes(), &Shape::new(vec![1]), u32_dtype.clone())
+        .unwrap();
+    let tail = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    let stop = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+
+    let handle = dev
+        .launch_scythe_persistent_dispatch(
+            slots_s.as_ref(), capacity, tail.as_ref(), head.as_ref(), stop.as_ref(), n_tasks, 0,
+        )
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let words = slots_s.to_cpu_vec_f32().unwrap();
+    let tail_val = tail.to_cpu_vec_f32().unwrap()[0].to_bits();
+    assert_eq!(tail_val, n_tasks, "tail must advance over every task");
+    for t in 0..n_tasks as usize {
+        // status lives at byte offset t*64 + 48 -> u32 index t*16 + 12.
+        assert_eq!(words[t * 16 + 12].to_bits(), 2, "slot {t} not complete");
+    }
+}

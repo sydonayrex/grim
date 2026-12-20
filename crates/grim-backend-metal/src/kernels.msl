@@ -6121,3 +6121,63 @@ kernel void grim_selective_scan_backward(
     }
     dx[bi * d_inner + int(n)] = dx_val;
 }
+
+// Persistent Scythe ring worker. Descriptors are 64-byte slots:
+//   +0 opcode u32, +48 status u32 (0 pending, 1 running, 2 complete).
+// Bounded mode (resident == 0) drains `max_tasks`; resident mode runs until
+// `stop` is set. Opcode arms are added incrementally; unknown opcodes are
+// completed as no-ops rather than wedging the ring.
+kernel void grim_scythe_persistent_dispatch(
+    device uchar* slots [[buffer(0)]],
+    device uint* head [[buffer(1)]],
+    device uint* tail [[buffer(2)]],
+    device uint* stop [[buffer(3)]],
+    constant uint& capacity [[buffer(4)]],
+    constant uint& max_tasks [[buffer(5)]],
+    constant uint& resident [[buffer(6)]],
+    uint2 tid2 [[thread_position_in_threadgroup]]
+) {
+    uint tid = tid2.x;
+    // All loop state is threadgroup-uniform: thread 0 decides, then a barrier
+    // publishes the decision so every thread takes the same path (a barrier
+    // inside divergent control flow would deadlock).
+    threadgroup uint s_go;
+    threadgroup uint s_slot;
+    threadgroup uint s_done;
+    if (tid == 0u) s_done = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    while (true) {
+        if (tid == 0u) {
+            uint lt = tail[0];
+            bool more = (stop[0] == 0u) && ((resident != 0u) || (s_done < max_tasks));
+            s_go = 0u;
+            if (!more) {
+                s_go = 2u;
+            } else if (lt != head[0]) {
+                uint slot = lt % capacity;
+                device uint* status = (device uint*)(slots + slot * 64u + 48u);
+                if (status[0] == 0u) {
+                    status[0] = 1u;
+                    s_slot = slot;
+                    s_go = 1u;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (s_go == 2u) break;
+        if (s_go == 0u) continue;
+        uint opcode = *(device uint*)(slots + s_slot * 64u);
+        switch (opcode) {
+            case 0u: break; // nop
+            default: break;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            device uint* status = (device uint*)(slots + s_slot * 64u + 48u);
+            status[0] = 2u;
+            tail[0] = tail[0] + 1u;
+            s_done += 1u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

@@ -36,3 +36,4 @@ whole (a direct move fails with `cannot find type RocmStorage in the crate root`
 The prerequisite is to split it: descriptors + opcode constants into a neutral
 `grim-tensor::scythe`, and the ROCm ring exec (storage-dependent) left in
 `grim-backend-rocm`. Only then can a Metal persistent-loop launcher share the contract.
+- Metal persistent ring worker implemented (`grim_scythe_persistent_dispatch` + `MetalDevice::launch_scythe_persistent_dispatch`): 64-byte descriptor slots, status lifecycle, bounded and resident modes, uniform threadgroup control flow. Ring protocol test added. Opcode arms beyond nop (RMSNorm/GEMM/MoE) remain.

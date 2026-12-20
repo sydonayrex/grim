@@ -348,6 +348,7 @@ struct MetalPipelines {
     /// Falcon-H1 / Mamba-2 selective scan (single-head).
     selective_scan: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     selective_scan_backward: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    scythe_persistent: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Head-indexed selective scan.
     selective_scan_headed: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Delta rule recurrence (DeltaNet / SolarOpen2).
@@ -632,6 +633,7 @@ impl MetalContext {
                 //  Falcon-H1 / Mamba-2 selective scan (single-head).
                 selective_scan: get_pipeline("grim_selective_scan")?,
                 selective_scan_backward: get_pipeline("grim_selective_scan_backward")?,
+                scythe_persistent: get_pipeline("grim_scythe_persistent_dispatch")?,
                 //  Head-indexed selective scan.
                 selective_scan_headed: get_pipeline("grim_selective_scan_headed")?,
                 //  Delta rule recurrence (DeltaNet / SolarOpen2).
@@ -4614,4 +4616,57 @@ mod simdgroup_parity_tests {
             }
         }
     }
+}
+
+impl MetalDevice {
+    /// Launch one persistent Scythe ring worker over `slots`.
+    pub fn launch_scythe_persistent_dispatch(
+        &self,
+        slots: &dyn BackendStorage,
+        capacity: u32,
+        tail: &dyn BackendStorage,
+        head: &dyn BackendStorage,
+        stop: &dyn BackendStorage,
+        max_tasks: u32,
+        resident: u32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let sb = slots.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let tb = tail.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let hb = head.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let stb = stop.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(sb), Some(tb), Some(hb), Some(stb)) = (sb, tb, hb, stb) {
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("scythe persistent: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.scythe_persistent);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(sb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(hb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(tb), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(stb), 0, 3);
+                    }
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&capacity), 4, 4);
+                        enc.setBytes_length_atIndex(mtl_bytes(&max_tasks), 4, 5);
+                        enc.setBytes_length_atIndex(mtl_bytes(&resident), 4, 6);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(1, 1, 1),
+                        mtl_size(128, 1, 1),
+                    );
+                    enc.endEncoding();
+                    cmd.commit();
+                    return Ok(Box::new(MetalHandle { command_buffer: cmd }));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "launch_scythe_persistent_dispatch not implemented for this backend".into(),
+        ))
+    }
+
 }
