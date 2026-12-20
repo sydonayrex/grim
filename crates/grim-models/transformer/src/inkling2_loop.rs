@@ -1354,6 +1354,8 @@ struct ContiguousIq4nlBank {
     /// safe on the grouped path when the union over both banks covers every
     /// expert (see `moe_gpu`'s coverage guard).
     covered: usize,
+    /// Device ordinal that owns this bank's storage.
+    ordinal: usize,
     /// Weight block layout inside `w13_bank` and `w2_bank`. Selects the grouped
     /// dot4 kernel at dispatch (supports mixed pairs like Q3_K w13 + IQ4_NL w2).
     w13_layout: BankLayout,
@@ -1405,6 +1407,8 @@ struct ContiguousNvFp4Bank {
     /// Host mirror of how many experts `expert_map` actually banks (slot >= 0).
     /// See `ContiguousIq4nlBank::covered`.
     covered: usize,
+    /// Device ordinal that owns this bank's storage.
+    ordinal: usize,
     /// `[slots]` per-slot second-level scale (amax/2688) for the w13 plane.
     slot_scale13: Box<dyn grim_tensor::BackendStorage>,
     /// `[slots]` per-slot second-level scale for the w2 plane.
@@ -1704,6 +1708,88 @@ fn p2p_copy_f32_storage_impl(
     }
     let host = src_st.to_cpu_vec_f32()?;
     dst_rocm.from_cpu(&host, shape, grim_tensor::DType::F32)
+}
+
+/// Run one grouped-bank body per bank on the bank's owning device.
+///
+/// The token's activation/ids/weights are crossed to a peer only when the
+/// bank's owner differs from the executing ordinal; a bank that already lives
+/// on the executing ordinal runs in place. When EVERY bank lives on the
+/// executing ordinal the cross-device leg is skipped entirely: the legacy code
+/// copied a device's activations onto itself (4 copies + 2 syncs per
+/// layer-pass) just to run the bank on the same card.
+///
+/// `run` writes its output row into the given `[1, hidden]` buffer on the
+/// device it is handed. The first body's row is the base; later bodies are
+/// added onto it, so the combine order is fixed by `banks` order.
+///
+/// `GRIM_INKLING2_PEER_SKIP=0` restores the legacy always-cross behavior for
+/// A/B measurement.
+#[allow(clippy::too_many_arguments)]
+fn run_grouped_banks_routed<B, F>(
+    rocm0: &grim_backend_rocm::RocmDevice,
+    banks: &[(usize, bool, &B)],
+    hidden: usize,
+    k_top: usize,
+    x_tok: &dyn grim_tensor::BackendStorage,
+    ids_tok: &dyn grim_tensor::BackendStorage,
+    wts_tok: &dyn grim_tensor::BackendStorage,
+    out_tok: &dyn grim_tensor::BackendStorage,
+    mut run: F,
+) -> grim_tensor::error::Result<()>
+where
+    F: FnMut(
+        &grim_backend_rocm::RocmDevice,
+        &B,
+        &dyn grim_tensor::BackendStorage,
+        &dyn grim_tensor::BackendStorage,
+        &dyn grim_tensor::BackendStorage,
+        &dyn grim_tensor::BackendStorage,
+    ) -> grim_tensor::error::Result<()>,
+{
+    use grim_tensor::CoreTensorOps;
+    let exec = rocm0.ordinal();
+    let peer_skip = std::env::var("GRIM_INKLING2_PEER_SKIP").as_deref() != Ok("0");
+    // Legacy (A/B) arm: the secondary bank crosses unconditionally, exactly as
+    // it did before the exact-skip; the primary bank stays on the executing
+    // device. Exact-skip arm: every bank whose owner is the executing ordinal
+    // stays, the rest cross to their owner.
+    let wants_cross = |ord: usize, secondary: bool| {
+        if peer_skip { ord != exec } else { secondary }
+    };
+    let cross_needed = banks.iter().any(|(ord, sec, _)| wants_cross(*ord, *sec));
+    if cross_needed && !rocm0.is_capturing() {
+        note_p2p_sync();
+        rocm0.synchronize();
+    }
+    let mut wrote = false;
+    for (ord, sec, bank) in banks.iter() {
+        if !wants_cross(*ord, *sec) {
+            if !wrote {
+                run(rocm0, bank, x_tok, ids_tok, wts_tok, out_tok)?;
+                wrote = true;
+            } else {
+                // reduce_w overwrites its output: stage then add.
+                let tmp = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                run(rocm0, bank, x_tok, ids_tok, wts_tok, tmp.as_ref())?;
+                rocm0.inkling2_add_inplace(out_tok, tmp.as_ref(), hidden)?;
+            }
+            continue;
+        }
+        let peer = grim_backend_rocm::RocmDevice::shared(*ord);
+        let x1 = p2p_copy_f32_storage(exec, &peer, *ord, x_tok, &Shape::new(vec![1, hidden]))?;
+        let i1 = p2p_copy_f32_storage(exec, &peer, *ord, ids_tok, &Shape::new(vec![k_top]))?;
+        let w1 = p2p_copy_f32_storage(exec, &peer, *ord, wts_tok, &Shape::new(vec![k_top]))?;
+        let o1 = peer.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+        run(&peer, bank, x1.as_ref(), i1.as_ref(), w1.as_ref(), o1.as_ref())?;
+        if !peer.is_capturing() {
+            note_p2p_sync();
+            peer.synchronize();
+        }
+        let o1_g0 = p2p_copy_f32_storage(*ord, rocm0, exec, o1.as_ref(), &Shape::new(vec![1, hidden]))?;
+        rocm0.inkling2_add_inplace(out_tok, o1_g0.as_ref(), hidden)?;
+    }
+    Ok(())
 }
 
 impl Inkling2GpuKvArena {
@@ -2999,6 +3085,7 @@ impl Inkling2Loop {
                         w2_bank: w2_st,
                         expert_map: map_st,
                         covered: map.iter().filter(|&&v| v >= 0).count(),
+                        ordinal: ord,
                         w13_layout: l13,
                         w2_layout: l2,
                     })
@@ -3090,6 +3177,7 @@ impl Inkling2Loop {
                         w2_bank: w2_st,
                         expert_map: map_st,
                         covered: map.iter().filter(|&&v| v >= 0).count(),
+                        ordinal: ord,
                         slot_scale13: s13_st,
                         slot_scale2: s2_st,
                     })
@@ -3160,6 +3248,7 @@ impl Inkling2Loop {
                         w2_bank: w2_st,
                         expert_map: map_st,
                         covered: map.iter().filter(|&&v| v >= 0).count(),
+                        ordinal: ord,
                         w13_layout: BankLayout::Q80,
                         w2_layout: BankLayout::Q80,
                     })
@@ -5545,7 +5634,6 @@ impl Inkling2Loop {
         if let Some(bank) = self.expert_gpu_banks.get(layer_idx) {
             if nvfp4_cover == Some(n_exp) {
                 use grim_tensor::MemoryOps;
-                let base_ord = rocm0.ordinal();
                 let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                 let run_grouped_nvfp4_one_tok = |rocm: &grim_backend_rocm::RocmDevice,
                                                  cb: &ContiguousNvFp4Bank,
@@ -5610,27 +5698,17 @@ impl Inkling2Loop {
                         let o = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
                         (x_c, i_c, w_c, o)
                     };
-                    if let Some(ref cb0) = bank.nvfp4_gpu0 {
-                        run_grouped_nvfp4_one_tok(rocm0, cb0, x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref())?;
-                    }
-                    if let Some((ord1, ref cb1)) = bank.nvfp4_gpu1 {
-                        if !rocm0.is_capturing() {
-                            note_p2p_sync();
-                            rocm0.synchronize();
-                        }
-                        let rocm1 = grim_backend_rocm::RocmDevice::shared(ord1);
-                        let x1 = p2p_copy_f32_storage(base_ord, &rocm1, ord1, x_tok.as_ref(), &Shape::new(vec![1, hidden]))?;
-                        let i1 = p2p_copy_f32_storage(base_ord, &rocm1, ord1, ids_tok.as_ref(), &Shape::new(vec![k_top]))?;
-                        let w1 = p2p_copy_f32_storage(base_ord, &rocm1, ord1, wts_tok.as_ref(), &Shape::new(vec![k_top]))?;
-                        let o1 = rocm1.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-                        run_grouped_nvfp4_one_tok(&rocm1, cb1, x1.as_ref(), i1.as_ref(), w1.as_ref(), o1.as_ref())?;
-                        if !rocm1.is_capturing() {
-                            note_p2p_sync();
-                            rocm1.synchronize();
-                        }
-                        let o1_g0 = p2p_copy_f32_storage(ord1, rocm0, base_ord, o1.as_ref(), &Shape::new(vec![1, hidden]))?;
-                        rocm0.inkling2_add_inplace(out_tok.as_ref(), o1_g0.as_ref(), hidden)?;
-                    }
+                    let banks: Vec<(usize, bool, &ContiguousNvFp4Bank)> = bank
+                        .nvfp4_gpu0
+                        .iter()
+                        .map(|b| (b.ordinal, false, b))
+                        .chain(bank.nvfp4_gpu1.iter().map(|(_, b)| (b.ordinal, true, b)))
+                        .collect();
+                    run_grouped_banks_routed(
+                        rocm0, &banks, hidden, k_top,
+                        x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref(),
+                        |rocm, cb, x, ids, wts, out| run_grouped_nvfp4_one_tok(rocm, cb, x, ids, wts, out),
+                    )?;
                     rocm0.copy_bytes_into(out0_dev.as_ref(), s * hidden * 4, out_tok.as_ref(), 0, hidden * 4)?;
                 }
                 return Ok(out0_dev);
@@ -5640,7 +5718,6 @@ impl Inkling2Loop {
         if let Some(bank) = self.expert_gpu_banks.get(layer_idx) {
             if iq4nl_cover == Some(n_exp) {
                 use grim_tensor::MemoryOps;
-                let base_ord = rocm0.ordinal();
                 let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                 let gu_reuse = rocm0.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
                 let run_grouped_one_tok = |rocm: &grim_backend_rocm::RocmDevice,
@@ -5726,27 +5803,20 @@ impl Inkling2Loop {
                         rocm0.copy_bytes_into(w_c.as_ref(), 0, wts_dev.as_ref(), s * k_top * 4, k_top * 4)?;
                         (x_c, i_c, w_c, o)
                     };
-                    if let Some(ref cb0) = bank.iq4nl_gpu0 {
-                        run_grouped_one_tok(rocm0, cb0, x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref(), Some(gu_reuse.as_ref()))?;
-                    }
-                    if let Some((ord1, ref cb1)) = bank.iq4nl_gpu1 {
-                        if !rocm0.is_capturing() {
-                            note_p2p_sync();
-                            rocm0.synchronize();
-                        }
-                        let rocm1 = grim_backend_rocm::RocmDevice::shared(ord1);
-                        let x1 = p2p_copy_f32_storage(base_ord, &rocm1, ord1, x_tok.as_ref(), &Shape::new(vec![1, hidden]))?;
-                        let i1 = p2p_copy_f32_storage(base_ord, &rocm1, ord1, ids_tok.as_ref(), &Shape::new(vec![k_top]))?;
-                        let w1 = p2p_copy_f32_storage(base_ord, &rocm1, ord1, wts_tok.as_ref(), &Shape::new(vec![k_top]))?;
-                        let o1 = rocm1.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-                        run_grouped_one_tok(&rocm1, cb1, x1.as_ref(), i1.as_ref(), w1.as_ref(), o1.as_ref(), None)?;
-                        if !rocm1.is_capturing() {
-                            note_p2p_sync();
-                            rocm1.synchronize();
-                        }
-                        let o1_g0 = p2p_copy_f32_storage(ord1, rocm0, base_ord, o1.as_ref(), &Shape::new(vec![1, hidden]))?;
-                        rocm0.inkling2_add_inplace(out_tok.as_ref(), o1_g0.as_ref(), hidden)?;
-                    }
+                    let banks: Vec<(usize, bool, &ContiguousIq4nlBank)> = bank
+                        .iq4nl_gpu0
+                        .iter()
+                        .map(|b| (b.ordinal, false, b))
+                        .chain(bank.iq4nl_gpu1.iter().map(|(_, b)| (b.ordinal, true, b)))
+                        .collect();
+                    run_grouped_banks_routed(
+                        rocm0, &banks, hidden, k_top,
+                        x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref(),
+                        |rocm, cb, x, ids, wts, out| {
+                            let gu = if rocm.ordinal() == rocm0.ordinal() { Some(gu_reuse.as_ref()) } else { None };
+                            run_grouped_one_tok(rocm, cb, x, ids, wts, out, gu)
+                        },
+                    )?;
                     rocm0.copy_bytes_into(out0_dev.as_ref(), s * hidden * 4, out_tok.as_ref(), 0, hidden * 4)?;
                 }
                 return Ok(out0_dev);
@@ -10917,6 +10987,171 @@ mod tests {
         // Guarded: ~4e-9 (the fallback runs the same host math as the oracle).
         // Guard removed: 2.4e-3 (the grouped kernel drops the host expert).
         assert!(max < 1e-5, "host-tier fallback diverged from CPU oracle: {max}");
+    }
+
+    /// C2: a loop layer executing on GPU1 with its whole expert bank there
+    /// must not cross to itself. A/B with the C0 counters:
+    /// `GRIM_INKLING2_PEER_SKIP=0` (legacy) records 4 copies + 2 syncs per
+    /// layer-pass, exact skip records none, and the outputs stay bitwise equal.
+    #[test]
+    fn gpu_exact_skip_removes_self_peer_block() {
+        if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+            eprintln!("[test-skip] set GRIM_GPU_TEST=1 to run");
+            return;
+        }
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+        unsafe { std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1") };
+        unsafe { std::env::set_var("GRIM_INKLING2_PLACEMENT_ORD", "1") };
+        let cfg = small_cfg();
+        let provider = build_provider(&cfg);
+        let ws = WeightSource::root(&provider, Device::Rocm(0));
+        let model = Inkling2Loop::load(Device::Rocm(0), &ws, cfg.clone()).expect("gpu load");
+        let ids: Vec<f32> = (3u32..9).map(|t| t as f32).collect();
+        // Measure a ONE-TOKEN decode step (seq=1) after an identical prefill:
+        // the peer block is per layer-pass, so the expected counts are exactly
+        // 4 copies + 2 syncs for each loop layer-pass.
+        let pre_input = grim_backend_cpu::cpu_tensor(ids.clone(), Shape::new(vec![6]));
+        let pre_pos = grim_backend_cpu::cpu_tensor(
+            (0u32..6).map(|p| p as f32).collect::<Vec<_>>(),
+            Shape::new(vec![6]),
+        );
+        let one_input = grim_backend_cpu::cpu_tensor(vec![8.0], Shape::new(vec![1]));
+        let one_pos = grim_backend_cpu::cpu_tensor(vec![6.0], Shape::new(vec![1]));
+        let run = |skip: bool| -> (Vec<f32>, P2pCounters) {
+            unsafe {
+                std::env::set_var("GRIM_INKLING2_PEER_SKIP", if skip { "1" } else { "0" });
+            }
+            let mut sess = model.new_session();
+            let _ = model
+                .forward(sess.as_mut(), &pre_input, &pre_pos, &[])
+                .unwrap();
+            let before = p2p_counters();
+            let out = model
+                .forward(sess.as_mut(), &one_input, &one_pos, &[])
+                .unwrap()
+                .to_vec_f32()
+                .unwrap();
+            let after = p2p_counters();
+            (
+                out,
+                P2pCounters {
+                    calls: after.calls - before.calls,
+                    bytes: after.bytes - before.bytes,
+                    syncs: after.syncs - before.syncs,
+                },
+            )
+        };
+        let (out_skip, c_skip) = run(true);
+        let (out_legacy, c_legacy) = run(false);
+        eprintln!(
+            "[c2-gate] skip: calls={} bytes={} syncs={} | legacy: calls={} bytes={} syncs={}",
+            c_skip.calls, c_skip.bytes, c_skip.syncs, c_legacy.calls, c_legacy.bytes, c_legacy.syncs
+        );
+        assert_eq!(out_skip, out_legacy, "exact skip changed the math");
+        let passes = (cfg.loop_layer_index_end - cfg.loop_layer_index_start) * cfg.loop_num_passes;
+        assert_eq!(
+            c_legacy.calls - c_skip.calls,
+            (4 * passes) as u64,
+            "expected 4 self-copies per layer-pass in the legacy arm"
+        );
+        assert_eq!(
+            c_legacy.syncs - c_skip.syncs,
+            (2 * passes) as u64,
+            "expected 2 syncs per layer-pass in the legacy arm"
+        );
+
+        // Capture arm (recorded recipe: placement 1, 256 MB scratch, ctx 128):
+        // under the capture bracket the loop layer on GPU1 used to RECORD the
+        // self peer block into the graph. With exact skip the capture call
+        // records zero P2P copies/syncs, and the replayed token still matches
+        // an eager decode of the same session state.
+        unsafe {
+            std::env::set_var("GRIM_INKLING2_PEER_SKIP", "1");
+            std::env::set_var("GRIM_INKLING2_SCRATCH_MB", "256");
+            std::env::set_var("GRIM_KV_ARENA", "f32");
+            std::env::set_var("GRIM_INKLING2_CAPTURE_PLACEMENT", "1");
+            std::env::set_var("GRIM_INKLING2_PLACEMENT_ORD", "1");
+        }
+        let mut cfg_cap = small_cfg();
+        // Graph ctx 128 must stay below the frozen-tau floor.
+        cfg_cap.log_scaling_n_floor = 512;
+        let provider_cap = build_provider(&cfg_cap);
+        let ws_cap = WeightSource::root(&provider_cap, Device::Rocm(0));
+        let model_cap = Inkling2Loop::load(Device::Rocm(0), &ws_cap, cfg_cap.clone()).expect("capture load");
+        let ids_t = |ids: &[u32]| {
+            grim_backend_cpu::cpu_tensor(ids.iter().map(|&i| i as f32).collect(), Shape::new(vec![ids.len()]))
+        };
+        let pos_t = |n: usize| {
+            grim_backend_cpu::cpu_tensor((0..n).map(|p| p as f32).collect(), Shape::new(vec![n]))
+        };
+        let argmax = |v: &[f32]| -> u32 {
+            let mut best = 0usize;
+            for (i, &x) in v.iter().enumerate() {
+                if x > v[best] {
+                    best = i;
+                }
+            }
+            best as u32
+        };
+        let rel = |a: &[f32], b: &[f32]| -> f64 {
+            let na: f64 = a.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+            let d: f64 = a.iter().zip(b).map(|(x, y)| ((*x as f64) - (*y as f64)).powi(2)).sum::<f64>().sqrt();
+            d / (na.max(nb) + 1e-9)
+        };
+        use crate::decode_graph::DecodeGraphModel;
+        let prompt: Vec<u32> = (3..9).collect();
+        let kv_cap = 128usize;
+        // Reference: independent eager session.
+        let mut b = model_cap.new_session();
+        let lb = model_cap
+            .forward(b.as_mut(), &ids_t(&prompt), &pos_t(prompt.len()), &[])
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        let warm_tok = argmax(&lb);
+        let one_pos = grim_backend_cpu::cpu_tensor(
+            vec![prompt.len() as f32],
+            Shape::new(vec![1]),
+        );
+        let lb1 = model_cap
+            .forward(b.as_mut(), &ids_t(&[warm_tok]), &one_pos, &[])
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        drop(b);
+        // Capture session.
+        let mut a = model_cap.new_session();
+        let _ = model_cap
+            .forward(a.as_mut(), &ids_t(&prompt), &pos_t(prompt.len()), &[])
+            .unwrap();
+        model_cap.inkling2_attach_graph(a.as_mut(), kv_cap).expect("attach");
+        let mut g = model_cap.get_or_create_decode_graph(kv_cap, 1).expect("graph");
+        assert_eq!(g.segments.len(), 3, "capture placement must span 3 segments");
+        g.buffers.current_pos = prompt.len() as u32;
+        model_cap.inkling2_forward_capture_step(&mut g, warm_tok, true).expect("warmup");
+        g.begin_capture().expect("begin");
+        let cap_before = p2p_counters();
+        model_cap.inkling2_forward_capture_step(&mut g, warm_tok, false).expect("capture");
+        let cap_after = p2p_counters();
+        g.end_capture().expect("end");
+        assert!(g.is_captured, "capture failed");
+        eprintln!(
+            "[c2-gate] capture: calls={} bytes={} syncs={}",
+            cap_after.calls - cap_before.calls,
+            cap_after.bytes - cap_before.bytes,
+            cap_after.syncs - cap_before.syncs
+        );
+        assert_eq!(cap_after.calls - cap_before.calls, 0, "self peer block was recorded into the graph");
+        assert_eq!(cap_after.syncs - cap_before.syncs, 0, "sync inside capture bracket");
+        g.buffers.current_pos = prompt.len() as u32;
+        model_cap.inkling2_write_replay_scalars(&mut g).expect("scalars");
+        model_cap.forward_replay(&mut g, warm_tok).expect("replay");
+        g.buffers.current_pos += 1;
+        let flat = g.read_logits_f32().expect("graph logits");
+        let d = rel(&flat, &lb1);
+        eprintln!("[c2-gate] replay-vs-eager rel={d:.3e}");
+        assert!(d < 5e-2, "captured replay diverged from eager: {d:.3e}");
     }
 
     /// Weight-diff probe vs the HF reference dump (env-gated): loads the real
