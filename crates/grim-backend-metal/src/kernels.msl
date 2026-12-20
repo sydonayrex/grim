@@ -6656,3 +6656,25 @@ kernel void grim_gelu_tanh_mul(
     float g = 0.5f * v * (1.0f + tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
     out[id] = g * y[id];
 }
+
+// C[M,N] = A[M,K] @ dequant_fp8(B[N,K])^T: B is rounded to E4M3 in-register
+// (no header-prefixed buffer ever crosses the GEMM boundary).
+kernel void grim_fused_quant_gemm_fp8(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    float acc = 0.0f;
+    for (int ki = 0; ki < k; ++ki) {
+        uchar code = float_to_fp8_e4m3_msl(b[col * k + ki]);
+        acc += a[row * k + ki] * metal_fp8_e4m3_to_float(code);
+    }
+    out[row * n + col] = acc;
+}
