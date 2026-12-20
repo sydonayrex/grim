@@ -406,8 +406,17 @@ impl QuantOps for MetalDevice {
                             ));
                         }
 
-                        // Q8_0 scaled-quantized fallback (k >= 32, k % 32 == 0)
-                        if k >= 32 && k % 32 == 0 {
+                        // Q8_0 scaled-quantized fallback (k >= 32, k % 32 == 0).
+                        // Gate on the storage scheme: IQ/MX formats have their
+                        // own dequant branches below and must not be decoded as
+                        // int8 with a bogus scale.
+                        if k >= 32
+                            && k % 32 == 0
+                            && matches!(
+                                b_packed.dtype().storage,
+                                DTypeStorage::KQuant(KQuantScheme::Q80)
+                            )
+                        {
                             // Pad / truncate scales to exactly n * (k/32) entries.
                             let blocks_per_col = k / 32;
                             let scales_len = n * blocks_per_col;
@@ -498,9 +507,9 @@ impl QuantOps for MetalDevice {
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq2xxs);
                             unsafe {
-                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 2);
                             }
                             let m_val = m as i32;
                             let n_val = n as i32;
@@ -539,9 +548,9 @@ impl QuantOps for MetalDevice {
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq2xs);
                             unsafe {
-                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 2);
                             }
                             let m_val = m as i32;
                             let n_val = n as i32;
@@ -580,9 +589,9 @@ impl QuantOps for MetalDevice {
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq2s);
                             unsafe {
-                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 2);
                             }
                             let m_val = m as i32;
                             let n_val = n as i32;
@@ -621,9 +630,9 @@ impl QuantOps for MetalDevice {
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq3xxs);
                             unsafe {
-                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 2);
                             }
                             let m_val = m as i32;
                             let n_val = n as i32;
@@ -662,9 +671,9 @@ impl QuantOps for MetalDevice {
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq3s);
                             unsafe {
-                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 2);
                             }
                             let m_val = m as i32;
                             let n_val = n as i32;
@@ -705,9 +714,9 @@ impl QuantOps for MetalDevice {
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq2xxs);
                             unsafe {
-                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 2);
                             }
                             let m_val = m as i32;
                             let n_val = n as i32;
@@ -737,9 +746,9 @@ impl QuantOps for MetalDevice {
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq2xs);
                             unsafe {
-                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 2);
                             }
                             let m_val = m as i32;
                             let n_val = n as i32;
@@ -769,9 +778,9 @@ impl QuantOps for MetalDevice {
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq2s);
                             unsafe {
-                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 2);
                             }
                             let m_val = m as i32;
                             let n_val = n as i32;
@@ -801,9 +810,9 @@ impl QuantOps for MetalDevice {
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq3xxs);
                             unsafe {
-                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 2);
                             }
                             let m_val = m as i32;
                             let n_val = n as i32;
@@ -833,9 +842,9 @@ impl QuantOps for MetalDevice {
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq3s);
                             unsafe {
-                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 2);
                             }
                             let m_val = m as i32;
                             let n_val = n as i32;

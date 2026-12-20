@@ -5,8 +5,8 @@
 //! the CPU `grim_quant` reference.
 
 use grim_backend_metal::MetalDevice;
-use grim_tensor::dtype::{DType, FloatPackScheme, KQuantScheme, QuantFormat, Storage};
-use grim_tensor::{CoreTensorOps, Shape};
+use grim_tensor::dtype::{ArithType, DType, FloatPackScheme, KQuantScheme, QuantFormat, Storage};
+use grim_tensor::{CoreTensorOps, MemoryOps, QuantOps, Shape};
 
 #[test]
 fn test_metal_quantize_q8_0_and_fp8() {
@@ -101,4 +101,47 @@ fn test_metal_quantize_fp8_roundtrip() {
         max_err < 0.5,
         "Metal FP8 roundtrip max error {max_err} exceeds 0.5"
     );
+}
+
+#[test]
+fn test_metal_fused_iq2xxs_gemm_covers_full_output() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 64usize, 256usize);
+
+    let a = dev
+        .from_cpu(&vec![1.0f32; m * k], &Shape::new(vec![m, k]), DType::F32)
+        .unwrap();
+
+    // One 66-byte IQ2XXS block per output column: fp16 scale 1.0 + code bytes.
+    let mut bytes = Vec::with_capacity(n * 66);
+    for _ in 0..n {
+        bytes.extend_from_slice(&[0x00, 0x3C]); // half 1.0
+        bytes.extend_from_slice(&[0xFFu8; 64]);
+    }
+    let b_dtype = DType {
+        arith: ArithType::F32,
+        storage: Storage::KQuant(KQuantScheme::IQ2XXS),
+    };
+    let b = dev
+        .from_cpu_bytes(&bytes, &Shape::new(vec![n * k]), b_dtype)
+        .unwrap();
+
+    let (out, handle) = dev
+        .quantized_matmul(a.as_ref(), b.as_ref(), &[], QuantFormat::Q8_0, &Shape::new(vec![m, n]))
+        .unwrap();
+    handle.synchronize().unwrap();
+    let v = out.to_cpu_vec_f32().unwrap();
+    assert_eq!(v.len(), m * n);
+
+    // Identical blocks mean every output element must be the same positive
+    // value. The old row/col swap only wrote the first few entries under the
+    // wrong guard, so unwritten zeros expose it.
+    for (idx, got) in v.iter().enumerate() {
+        assert!(*got > 0.0, "output[{idx}] was not computed: {got}");
+        assert!(
+            (got - v[0]).abs() < 1e-3,
+            "output[{idx}] = {got} differs from output[0] = {}",
+            v[0]
+        );
+    }
 }

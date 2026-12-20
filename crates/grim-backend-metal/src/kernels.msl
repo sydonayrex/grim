@@ -1575,8 +1575,8 @@ kernel void grim_fused_dequant_gemm_iq2xxs(
     constant int& k [[buffer(5)]],
     uint2 tid [[thread_position_in_grid]]
 ) {
-    int row = tid.x;
-    int col = tid.y;
+    int row = tid.y;
+    int col = tid.x;
     if (row >= m || col >= n) return;
 
     float acc = 0.0f;
@@ -1609,8 +1609,8 @@ kernel void grim_fused_dequant_gemm_iq2xs(
     constant int& k [[buffer(5)]],
     uint2 tid [[thread_position_in_grid]]
 ) {
-    int row = tid.x;
-    int col = tid.y;
+    int row = tid.y;
+    int col = tid.x;
     if (row >= m || col >= n) return;
 
     float acc = 0.0f;
@@ -1643,8 +1643,8 @@ kernel void grim_fused_dequant_gemm_iq2s(
     constant int& k [[buffer(5)]],
     uint2 tid [[thread_position_in_grid]]
 ) {
-    int row = tid.x;
-    int col = tid.y;
+    int row = tid.y;
+    int col = tid.x;
     if (row >= m || col >= n) return;
 
     float acc = 0.0f;
@@ -1678,8 +1678,8 @@ kernel void grim_fused_dequant_gemm_iq3xxs(
     constant int& k [[buffer(5)]],
     uint2 tid [[thread_position_in_grid]]
 ) {
-    int row = tid.x;
-    int col = tid.y;
+    int row = tid.y;
+    int col = tid.x;
     if (row >= m || col >= n) return;
 
     float acc = 0.0f;
@@ -1712,8 +1712,8 @@ kernel void grim_fused_dequant_gemm_iq3s(
     constant int& k [[buffer(5)]],
     uint2 tid [[thread_position_in_grid]]
 ) {
-    int row = tid.x;
-    int col = tid.y;
+    int row = tid.y;
+    int col = tid.x;
     if (row >= m || col >= n) return;
 
     float acc = 0.0f;
