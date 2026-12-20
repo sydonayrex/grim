@@ -1901,6 +1901,65 @@ pub struct LayerQuotaExpertCache {
     foresight: ForesightSwapWindow,
 }
 
+/// Integer weighted split of `capacity` slots over layers with a hard per-layer
+/// ceiling: a layer that reaches `max_per_layer` leaves the pool and its excess
+/// is re-split over the layers that can still take experts by the same weights,
+/// iterating until the capacity is spent or every layer is at its ceiling.
+/// Every layer gets at least one slot (the existing quota contract).
+fn weighted_quotas_capped(
+    capacity: usize,
+    layer_weights: &[usize],
+    max_per_layer: usize,
+) -> Vec<usize> {
+    let n_layers = layer_weights.len().max(1);
+    let cap = capacity.max(n_layers);
+    let ceiling = max_per_layer.max(1);
+    let weights: Vec<usize> = if layer_weights.is_empty() {
+        vec![1]
+    } else {
+        layer_weights.iter().map(|&w| w.max(1)).collect()
+    };
+    let mut quotas = vec![1usize; n_layers];
+    let mut remaining = cap - n_layers;
+    let mut active: Vec<usize> = (0..n_layers).collect();
+    while remaining > 0 && !active.is_empty() {
+        let total_w: usize = active.iter().map(|&i| weights[i]).sum();
+        let mut assigned = 0usize;
+        let mut clamped = false;
+        for &i in &active {
+            let want = (remaining * weights[i]) / total_w;
+            let room = ceiling - quotas[i];
+            let add = want.min(room);
+            quotas[i] += add;
+            assigned += add;
+            if add < want {
+                clamped = true;
+            }
+        }
+        remaining -= assigned;
+        // Rounding remainder: one slot per layer, highest weight first. This
+        // is the uncapped split's remainder rule, so a ceiling that binds
+        // nowhere leaves the quotas exactly as they were.
+        let mut order = active.clone();
+        order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then(a.cmp(&b)));
+        for i in order {
+            if remaining == 0 {
+                break;
+            }
+            if quotas[i] < ceiling {
+                quotas[i] += 1;
+                remaining -= 1;
+            }
+        }
+        active.retain(|&i| quotas[i] < ceiling);
+        if !clamped {
+            // No layer had to be cut this round: nothing left to redistribute.
+            break;
+        }
+    }
+    quotas
+}
+
 impl LayerQuotaExpertCache {
     pub fn new(capacity: usize, num_layers: usize, foresight_depth: usize) -> Self {
         let weights = vec![1usize; num_layers.max(1)];
@@ -1913,33 +1972,27 @@ impl LayerQuotaExpertCache {
         layer_weights: &[usize],
         foresight_depth: usize,
     ) -> Self {
-        let n_layers = layer_weights.len().max(1);
-        let cap = capacity.max(n_layers);
-        let norm_weights: Vec<usize> = if layer_weights.is_empty() {
-            vec![1]
-        } else {
-            layer_weights.iter().map(|&w| w.max(1)).collect()
-        };
-        let total_w: usize = norm_weights.iter().sum();
-        let mut quotas = vec![1usize; n_layers];
-        let remaining = cap - n_layers;
-        let mut assigned = 0usize;
-        for (i, &w) in norm_weights.iter().enumerate() {
-            let extra = (remaining * w) / total_w;
-            quotas[i] += extra;
-            assigned += extra;
-        }
-        // Distribute any rounding remainder to highest-weight layers first.
-        let mut rem = remaining.saturating_sub(assigned);
-        let mut order: Vec<usize> = (0..n_layers).collect();
-        order.sort_by(|&a, &b| norm_weights[b].cmp(&norm_weights[a]).then(a.cmp(&b)));
-        for idx in order {
-            if rem == 0 {
-                break;
-            }
-            quotas[idx] += 1;
-            rem -= 1;
-        }
+        Self::with_layer_weights_capped(capacity, layer_weights, usize::MAX, foresight_depth)
+    }
+
+    /// Construct with per-layer quota weights under a hard per-layer expert cap
+    /// (`max_per_layer`, normally `num_experts`): a layer never receives more
+    /// slots than it has experts, and a capped layer's excess is redistributed
+    /// over the layers that can still take experts, keeping the weighted ratio
+    /// among them (iterated until the capacity is spent or every layer is at
+    /// its cap). With a cap that binds nowhere this is exactly
+    /// [`Self::with_layer_weights`].
+    pub fn with_layer_weights_capped(
+        capacity: usize,
+        layer_weights: &[usize],
+        max_per_layer: usize,
+        foresight_depth: usize,
+    ) -> Self {
+        let quotas = weighted_quotas_capped(capacity, layer_weights, max_per_layer);
+        let total: usize = quotas.iter().sum();
+        // Slots a layer could never use are not capacity: report the effective
+        // value instead of parking the excess on the last layer.
+        let cap = capacity.min(total).max(quotas.len());
         Self::from_quotas(cap, &quotas, foresight_depth)
     }
 
@@ -2228,6 +2281,69 @@ mod tests {
         );
         let total: usize = (0..24).map(|l| cache.layer_quota(l)).sum();
         assert_eq!(total, 480);
+    }
+
+    #[test]
+    fn test_weighted_layer_quota_clamps_to_expert_count_and_redistributes() {
+        // Inkling-2-Mini shape: 24 layers x 128 experts, looped core 6..18 at 3x.
+        let (num_layers, num_experts) = (24usize, 128usize);
+        let capacity = num_layers * num_experts;
+        let weights: Vec<usize> = (0..num_layers)
+            .map(|l| if (6..18).contains(&l) { 3 } else { 1 })
+            .collect();
+
+        // The uncapped split hands each loop layer 192 slots - 64 more than it
+        // has experts - so 768 of the 3072 slots can never hold an expert.
+        let uncapped = LayerQuotaExpertCache::with_layer_weights(capacity, &weights, 4);
+        assert_eq!(uncapped.layer_quota(6), 192);
+        let uncapped_assigned: usize = (0..num_layers)
+            .map(|l| uncapped.layer_quota(l).min(num_experts))
+            .sum();
+        assert_eq!(uncapped_assigned, capacity - 768);
+
+        // Capped: no layer above its expert count, and the excess is
+        // redistributed so that every expert gets a slot.
+        let capped =
+            LayerQuotaExpertCache::with_layer_weights_capped(capacity, &weights, num_experts, 4);
+        for l in 0..num_layers {
+            assert!(
+                capped.layer_quota(l) <= num_experts,
+                "layer {l} quota {} exceeds its {num_experts} experts",
+                capped.layer_quota(l)
+            );
+        }
+        let assigned: usize = (0..num_layers)
+            .map(|l| capped.layer_quota(l).min(num_experts))
+            .sum();
+        assert_eq!(assigned, capacity.min(num_layers * num_experts));
+    }
+
+    #[test]
+    fn test_weighted_quota_redistributes_one_oversubscribed_layer() {
+        // 4 layers x 8 experts, capacity 30. Layer 0's weight alone would claim
+        // most of the bank; everything beyond its 8 experts must go to 1..3.
+        let weights = [100usize, 1, 1, 1];
+        let (num_experts, capacity) = (8usize, 30usize);
+        let cache =
+            LayerQuotaExpertCache::with_layer_weights_capped(capacity, &weights, num_experts, 4);
+        assert_eq!(cache.layer_quota(0), num_experts);
+        assert_eq!(
+            (0..4).map(|l| cache.layer_quota(l)).collect::<Vec<_>>(),
+            vec![8, 8, 7, 7]
+        );
+        let assigned: usize = (0..4).map(|l| cache.layer_quota(l).min(num_experts)).sum();
+        assert_eq!(assigned, capacity.min(4 * num_experts));
+    }
+
+    #[test]
+    fn test_weighted_layer_quota_capped_is_unchanged_when_cap_does_not_bind() {
+        let weights = [1usize, 3, 2, 1, 4];
+        let legacy = LayerQuotaExpertCache::with_layer_weights(100, &weights, 4);
+        let capped = LayerQuotaExpertCache::with_layer_weights_capped(100, &weights, 128, 4);
+        assert_eq!(
+            (0..5).map(|l| legacy.layer_quota(l)).collect::<Vec<_>>(),
+            (0..5).map(|l| capped.layer_quota(l)).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -2950,9 +3066,10 @@ impl TieredExpertPlacement {
     }
 
     pub fn new(cfg: TieredExpertConfig) -> Self {
-        let primary_cache = LayerQuotaExpertCache::with_layer_weights(
+        let primary_cache = LayerQuotaExpertCache::with_layer_weights_capped(
             cfg.primary_gpu_slots.max(cfg.num_layers.max(1)),
             &cfg.layer_weights,
+            cfg.num_experts,
             4,
         );
         let mut tiers = vec![vec![ExpertPlacementTier::PinnedRam; cfg.num_experts]; cfg.num_layers];

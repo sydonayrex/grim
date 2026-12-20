@@ -44,6 +44,30 @@ fn oracle_per_layer_quota_eliminates_cross_layer_prefill_thrashing() {
     );
 }
 
+/// Inkling-2-Mini one-card shape: 24 layers x 128 experts, looped core 6..18
+/// weighted 3:1. The weighted split alone hands each loop layer 192 slots (64
+/// unusable) and strands 768 slots; with the expert cap every expert gets one.
+#[test]
+fn oracle_weighted_quota_never_strands_slots_above_a_layer_expert_count() {
+    let weights: Vec<usize> = (0..24)
+        .map(|l| if (6..18).contains(&l) { 3 } else { 1 })
+        .collect();
+    let cache = LayerQuotaExpertCache::with_layer_weights_capped(24 * 128, &weights, 128, 4);
+    for l in 0..24 {
+        assert!(
+            cache.layer_quota(l) <= 128,
+            "layer {l} quota {} exceeds its 128 experts",
+            cache.layer_quota(l)
+        );
+    }
+    let total: usize = (0..24).map(|l| cache.layer_quota(l)).sum();
+    assert_eq!(
+        total,
+        24 * 128,
+        "the whole expert bank must have a primary slot"
+    );
+}
+
 /// Adaptive 64-step window switches to LFU under Zipfian hot-expert traffic + one-shot scan noise.
 #[test]
 fn oracle_adaptive_window_switches_to_lfu_under_scan_plus_hot_set() {
