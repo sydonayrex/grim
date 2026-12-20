@@ -156,7 +156,172 @@ impl ElementwiseOps for MetalDevice {
 #[cfg(target_vendor = "apple")]
 use objc2_metal::{MTLCommandBuffer, MTLDevice};
 
+/// Host-side multinomial sampler used when no Metal GPU path applies.
+fn cpu_sample_logits(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    seed: u64,
+) -> Result<u32> {
+    if logits.is_empty() {
+        return Err(Error::Backend("sample_on_device: empty logits".into()));
+    }
+    if temperature <= 0.0 || (top_k == 1 && (top_p >= 1.0 || top_p <= 0.0)) {
+        return Ok(logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0));
+    }
+    let mut scaled: Vec<(usize, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (i, l / temperature))
+        .collect();
+    scaled.sort_by(|(_, a), (_, b)| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    if top_k > 0 && (top_k as usize) < scaled.len() {
+        scaled.truncate(top_k as usize);
+    }
+    let mx = scaled[0].1;
+    if !mx.is_finite() {
+        return Err(Error::Backend(format!(
+            "sample_on_device: logits have non-finite maximum ({mx})"
+        )));
+    }
+    let mut probs: Vec<(usize, f32)> = scaled
+        .iter()
+        .map(|&(i, l)| (i, (l - mx).exp()))
+        .collect();
+    let sum: f32 = probs.iter().map(|p| p.1).sum();
+    for p in probs.iter_mut() {
+        p.1 /= sum.max(1e-12);
+    }
+    if top_p > 0.0 && top_p < 1.0 {
+        let mut cum = 0.0f32;
+        let mut cut = probs.len();
+        for (i, p) in probs.iter().enumerate() {
+            cum += p.1;
+            if cum >= top_p {
+                cut = i + 1;
+                break;
+            }
+        }
+        probs.truncate(cut);
+    }
+    // Small xorshift draw; the GPU path uses its own counter-based RNG.
+    let mut r = seed ^ 0x9E37_79B9_7F4A_7C15u64;
+    r ^= r >> 12;
+    r ^= r << 25;
+    r ^= r >> 27;
+    let u = ((r.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / ((1u32 << 24) as f32);
+    let mut cum = 0.0f32;
+    for (idx, p) in &probs {
+        cum += p;
+        if u < cum {
+            return Ok(*idx as u32);
+        }
+    }
+    Ok(probs.last().map(|p| p.0 as u32).unwrap_or(0))
+}
+
 impl grim_tensor::SamplingOps for MetalDevice {
+    fn sample_on_device(
+        &self,
+        logits: &dyn BackendStorage,
+        temperature: f32,
+        top_p: f32,
+        top_k: u32,
+        seed: u64,
+    ) -> Result<u32> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let greedy =
+                    temperature <= 0.0 || (top_k == 1 && (top_p >= 1.0 || top_p <= 0.0));
+                if greedy {
+                    // Reuse the device argmax in the penalty path.
+                    return self.sample_on_device_with_penalty(
+                        logits, temperature, top_p, top_k, seed, 1.0, &[],
+                    );
+                }
+                if let Some(logits_s) = logits.as_any().downcast_ref::<MetalStorage>() {
+                    if let Some(logits_buf) = logits_s.buffer.as_ref() {
+                        let vocab = logits_s.shape.elem_count();
+                        if vocab > 0 {
+                            let out_buf = inner
+                                .device
+                                .newBufferWithLength_options(
+                                    4,
+                                    objc2_metal::MTLResourceOptions::StorageModeShared,
+                                )
+                                .ok_or_else(|| {
+                                    Error::from(MetalError::AllocationFailed(
+                                        "sample: alloc token failed".into(),
+                                    ))
+                                })?;
+                            let status_buf = inner
+                                .device
+                                .newBufferWithLength_options(
+                                    4,
+                                    objc2_metal::MTLResourceOptions::StorageModeShared,
+                                )
+                                .ok_or_else(|| {
+                                    Error::from(MetalError::AllocationFailed(
+                                        "sample: alloc status failed".into(),
+                                    ))
+                                })?;
+                            let cmd = self.get_or_create_command_buffer()?;
+                            let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                                Error::from(MetalError::Ffi("sample: encoder failed".into()))
+                            })?;
+                            enc.setComputePipelineState(
+                                &inner.pipelines.sample_logits_stochastic,
+                            );
+                            unsafe {
+                                enc.setBuffer_offset_atIndex(Some(logits_buf), 0, 0);
+                                enc.setBuffer_offset_atIndex(Some(&out_buf), 0, 1);
+                                enc.setBuffer_offset_atIndex(Some(&status_buf), 0, 2);
+                            }
+                            let vocab_val = vocab as i32;
+                            let top_k_val = top_k as i32;
+                            let seed_lo = seed as u32;
+                            let position = 0i32;
+                            unsafe {
+                                enc.setBytes_length_atIndex(mtl_bytes(&vocab_val), 4, 3);
+                                enc.setBytes_length_atIndex(mtl_bytes(&temperature), 4, 4);
+                                enc.setBytes_length_atIndex(mtl_bytes(&top_k_val), 4, 5);
+                                enc.setBytes_length_atIndex(mtl_bytes(&top_p), 4, 6);
+                                enc.setBytes_length_atIndex(mtl_bytes(&seed_lo), 4, 7);
+                                enc.setBytes_length_atIndex(mtl_bytes(&position), 4, 8);
+                            }
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size(1, 1, 1),
+                                mtl_size(256, 1, 1),
+                            );
+                            enc.endEncoding();
+                            cmd.commit();
+                            cmd.waitUntilCompleted();
+                            let status =
+                                unsafe { *(status_buf.contents().as_ptr() as *const i32) };
+                            if status != 0 {
+                                return Err(Error::Backend(
+                                    "sample_on_device: logits have a non-finite maximum"
+                                        .into(),
+                                ));
+                            }
+                            return Ok(unsafe {
+                                *(out_buf.contents().as_ptr() as *const u32)
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        cpu_sample_logits(&logits.to_cpu_vec_f32()?, temperature, top_p, top_k, seed)
+    }
+
     /// Repeat penalty runs in place on the device, then greedy draws use the
     /// device argmax. Stochastic draws delegate to the shared trait path.
     fn sample_on_device_with_penalty(
@@ -281,6 +446,20 @@ impl grim_tensor::SamplingOps for MetalDevice {
                 }
             }
         }
-        self.sample_on_device(logits, temperature, top_p, top_k, seed)
+        // No GPU path: apply the penalty on the host copy, then sample.
+        let mut cpu = logits.to_cpu_vec_f32()?;
+        if repeat_penalty > 1.0 && !history.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            for t in history.iter().copied().filter(|t| seen.insert(*t)) {
+                if let Some(l) = cpu.get_mut(t as usize) {
+                    *l = if *l < 0.0 {
+                        *l * repeat_penalty
+                    } else {
+                        *l / repeat_penalty
+                    };
+                }
+            }
+        }
+        cpu_sample_logits(&cpu, temperature, top_p, top_k, seed)
     }
 }

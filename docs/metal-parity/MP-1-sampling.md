@@ -15,3 +15,11 @@ Evidence: kernel-name mapping in [README.md](README.md).
   stochastic draws still use the shared trait path.
 - Remaining: MSL stochastic sampler (temperature/top-k/top-p), speculative
   rejection and tree verification.
+
+## Progress
+
+- MSL stochastic sampler (`grim_sample_logits_stochastic`) with temperature,
+  top-k/top-p threshold bisection and a counter-based Gumbel-max draw, wired
+  into `SamplingOps::sample_on_device` with a host fallback; parity test covers
+  a peaked distribution and the top-k support.
+- Remaining: speculative rejection sampling and tree verification.

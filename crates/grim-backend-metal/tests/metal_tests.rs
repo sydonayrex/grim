@@ -467,3 +467,32 @@ fn test_metal_repeat_penalty_and_greedy_sampling() {
     let tok3 = dev.sample_on_device(logits2.as_ref(), 1.0, 1.0, 0, 7).unwrap();
     assert!(tok3 < 3);
 }
+
+#[test]
+fn test_metal_stochastic_sampling() {
+    use grim_tensor::SamplingOps;
+    let dev = MetalDevice::new(0).unwrap();
+
+    // A peaked distribution always returns the peak.
+    let peaked = dev
+        .from_cpu(&[100.0, 0.0, 0.0], &Shape::new(vec![3]), DType::F32)
+        .unwrap();
+    for seed in 0..8 {
+        assert_eq!(
+            dev.sample_on_device(peaked.as_ref(), 1.0, 1.0, 0, seed).unwrap(),
+            0
+        );
+    }
+
+    // top_k = 2 excludes the third token, and both survivors are reachable.
+    let logits = dev
+        .from_cpu(&[2.0, 1.0, -5.0], &Shape::new(vec![3]), DType::F32)
+        .unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for seed in 0..64 {
+        let t = dev.sample_on_device(logits.as_ref(), 1.0, 1.0, 2, seed).unwrap();
+        assert!(t < 2, "top_k=2 returned {t}");
+        seen.insert(t);
+    }
+    assert!(seen.contains(&0) && seen.contains(&1), "expected both top tokens, got {seen:?}");
+}

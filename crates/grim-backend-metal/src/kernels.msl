@@ -3716,3 +3716,172 @@ kernel void grim_repeat_penalty_apply(
         }
     }
 }
+
+// ── Stochastic sampler ──────────────────────────────────────────────
+// Shared threadgroup reductions (all threads execute them uniformly).
+static inline void tg_max_f(threadgroup float* s, uint tid, uint bdim) {
+    for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+        if (tid < st) s[tid] = max(s[tid], s[tid + st]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+static inline void tg_min_f(threadgroup float* s, uint tid, uint bdim) {
+    for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+        if (tid < st) s[tid] = min(s[tid], s[tid + st]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+static inline void tg_sum_f(threadgroup float* s, uint tid, uint bdim) {
+    for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+        if (tid < st) s[tid] += s[tid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+static inline void tg_sum_i(threadgroup uint* s, uint tid, uint bdim) {
+    for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+        if (tid < st) s[tid] += s[tid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+static inline void tg_max_index(threadgroup float* s_val, threadgroup uint* s_idx,
+                                uint tid, uint bdim) {
+    for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+        if (tid < st) {
+            if (s_val[tid + st] > s_val[tid] ||
+                (s_val[tid + st] == s_val[tid] && s_idx[tid + st] > s_idx[tid])) {
+                s_val[tid] = s_val[tid + st];
+                s_idx[tid] = s_idx[tid + st];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Counter-based uniform in (0, 1), keyed by (seed, position, thread, draw).
+static inline float grim_sampler_uniform(uint seed, int position, uint tid, int n) {
+    ulong z = ulong(seed) + ulong(position) * 0x9E3779B97F4A7C15ul
+            + ulong(tid) * 0xD1B54A32D192ED03ul + ulong(uint(n)) * 0x94D049BB133111EBul;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    z ^= z >> 31;
+    return (float(uint(z)) + 0.5f) * 2.3283064365386963e-10f;
+}
+
+kernel void grim_sample_logits_stochastic(
+    device const float* logits [[buffer(0)]],
+    device uint* out_token [[buffer(1)]],
+    device int* status [[buffer(2)]],
+    constant int& vocab_size [[buffer(3)]],
+    constant float& temperature [[buffer(4)]],
+    constant int& top_k [[buffer(5)]],
+    constant float& top_p [[buffer(6)]],
+    constant uint& seed [[buffer(7)]],
+    constant int& position [[buffer(8)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bdim [[threads_per_threadgroup]]
+) {
+    threadgroup float s_val[256];
+    threadgroup uint s_idx[256];
+    if (tid == 0u) status[0] = 0;
+
+    float inv_t = 1.0f / temperature;
+
+    // Pass 1: min/max of the scaled logits.
+    float lmax = -INFINITY;
+    float lmin = INFINITY;
+    for (int v = int(tid); v < vocab_size; v += int(bdim)) {
+        float s = logits[v] * inv_t;
+        lmax = max(lmax, s);
+        lmin = min(lmin, s);
+    }
+    s_val[tid] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_max_f(s_val, tid, bdim);
+    float s_max = s_val[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s_val[tid] = lmin;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_min_f(s_val, tid, bdim);
+    float s_min = s_val[0];
+    if (!((s_max - s_max) == 0.0f)) {
+        if (tid == 0u) status[0] = 1;
+        return;
+    }
+
+    // Pass 2: top-k threshold by count bisection.
+    float t_k = -1e30f;
+    if (top_k > 0 && top_k < vocab_size) {
+        float lo = s_min;
+        float hi = s_max;
+        for (int it = 0; it < 24; ++it) {
+            float mid = 0.5f * (lo + hi);
+            if (!(mid > lo) || !(mid < hi)) break;
+            uint cnt = 0u;
+            for (int v = int(tid); v < vocab_size; v += int(bdim)) {
+                cnt += (logits[v] * inv_t >= mid) ? 1u : 0u;
+            }
+            s_idx[tid] = cnt;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tg_sum_i(s_idx, tid, bdim);
+            if (int(s_idx[0]) >= top_k) lo = mid; else hi = mid;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        t_k = lo;
+    }
+
+    // Pass 3: top-p threshold by mass bisection.
+    float t_p = -1e30f;
+    if (top_p < 1.0f) {
+        float local_z = 0.0f;
+        for (int v = int(tid); v < vocab_size; v += int(bdim)) {
+            float s = logits[v] * inv_t;
+            if (s >= t_k) local_z += exp(s - s_max);
+        }
+        s_val[tid] = local_z;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_sum_f(s_val, tid, bdim);
+        float inv_z = 1.0f / max(s_val[0], 1e-30f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (inv_z >= top_p) {
+            t_p = s_max;
+        } else {
+            float lo = s_min;
+            float hi = s_max;
+            for (int it = 0; it < 24; ++it) {
+                float mid = 0.5f * (lo + hi);
+                if (!(mid > lo) || !(mid < hi)) break;
+                float mass = 0.0f;
+                for (int v = int(tid); v < vocab_size; v += int(bdim)) {
+                    float s = logits[v] * inv_t;
+                    if (s >= mid && s >= t_k) mass += exp(s - s_max);
+                }
+                s_val[tid] = mass;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                tg_sum_f(s_val, tid, bdim);
+                if (s_val[0] * inv_z >= top_p) lo = mid; else hi = mid;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            t_p = lo;
+        }
+    }
+
+    // Pass 4: Gumbel-max draw over the filtered support.
+    float best_key = -1e30f;
+    uint best_v = 0u;
+    int n = 0;
+    for (int v = int(tid); v < vocab_size; v += int(bdim), ++n) {
+        float s = logits[v] * inv_t;
+        if (s < t_k || s < t_p) continue;
+        float u = grim_sampler_uniform(seed, position, tid, n);
+        float key = s - log(-log(u));
+        if (key > best_key) {
+            best_key = key;
+            best_v = uint(v);
+        }
+    }
+    s_val[tid] = best_key;
+    s_idx[tid] = best_v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_max_index(s_val, s_idx, tid, bdim);
+    if (tid == 0u) out_token[0] = s_idx[0];
+}
