@@ -76,6 +76,9 @@ fn hysteresis_prevents_oscillation_on_marginal_gain() {
 fn periodic_neighbor_probe_fires() {
     let mut bandit = AdaptiveDepthBandit::new(AdaptiveDepthConfig {
         explore_interval: 16,
+        // Pure periodicity arm: the marginal-cost cap has its own gate in
+        // depth_tuner's unit tests.
+        explore_max_marginal_cost: f64::INFINITY,
         ..AdaptiveDepthConfig::default()
     });
     bandit.record(0, 0, 10.0);
