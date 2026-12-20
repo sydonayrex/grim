@@ -2917,40 +2917,9 @@ kernel void grim_fused_dequant_gemm_q4k(
 
     for (int sb = 0; sb < num_sb; ++sb) {
         device const uchar* block_ptr = b_packed + (col_sb_base + sb) * 144;
-        device const ushort* h_ptr = (device const ushort*)block_ptr;
-        float d = metal_fp16_to_float(h_ptr[0]);
-        float dmin = metal_fp16_to_float(h_ptr[1]);
-
-        device const uchar* scales = block_ptr + 4;
-        device const uchar* qs = block_ptr + 16;
         int a_sb_base = row * k + sb * 256;
-
-        for (int is = 0; is < 8; ++is) {
-            uchar sc, mins;
-            if (is < 4) {
-                sc   = scales[is] & 63;
-                mins = scales[is + 4] & 63;
-            } else {
-                sc   = (scales[is + 4] & 0xF) | ((scales[is - 4] >> 6) << 4);
-                mins = (scales[is + 4] >> 4)  | ((scales[is] >> 6) << 4);
-            }
-            float d_sc = d * float(sc);
-            float dmin_m = dmin * float(mins);
-
-            int a_chunk_base = a_sb_base + is * 32;
-            int q_offset = is * 16;
-
-            for (int il = 0; il < 16; ++il) {
-                uchar q_byte = qs[q_offset + il];
-                uchar q0 = q_byte & 0x0F;
-                uchar q1 = q_byte >> 4;
-
-                float w0 = d_sc * float(q0) - dmin_m;
-                float w1 = d_sc * float(q1) - dmin_m;
-
-                acc += a[a_chunk_base + il] * w0;
-                acc += a[a_chunk_base + il + 16] * w1;
-            }
+        for (int e = 0; e < 256; ++e) {
+            acc += a[a_sb_base + e] * q4k_decode(block_ptr, e);
         }
     }
 

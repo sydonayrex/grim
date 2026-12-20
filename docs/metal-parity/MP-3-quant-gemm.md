@@ -81,3 +81,4 @@ Unimplemented for 3-bit.
 - `reshape_and_cache_preshuffled` (vector-tiled K/V cache ingest) implemented with a parity test. The pre-shuffled paged attention reader remains.
 - `preshuffled_paged_attention` reader implemented (online softmax over the swizzled K/V cache) with a parity test that feeds it through the ingest kernel.
 - `gelu_tanh_mul` (tanh-approximate GELU times a gate) implemented on Metal with a parity test.
+- `fused_quant_gemm_q4_k` implemented as the on-device composition of the Q4_K quantizer and fused dequant GEMM. Its parity test exposed and fixed the fused Q4_K forward kernel still using the old interleaved nibble mapping (now `q4k_decode`).

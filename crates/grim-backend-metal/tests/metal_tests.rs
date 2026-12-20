@@ -3248,3 +3248,35 @@ fn test_metal_gelu_tanh_mul() {
         assert!((got[i] - want).abs() < 1e-6, "out[{i}]: got {} want {want}", got[i]);
     }
 }
+
+#[test]
+fn test_metal_fused_quant_gemm_q4_k() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 256usize);
+    let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32) * 0.1 - 0.3).collect();
+    let b_data: Vec<f32> = (0..n * k).map(|i| ((i % 11) as f32) * 0.2 - 1.0).collect();
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let b = dev.from_cpu(&b_data, &Shape::new(vec![n, k]), DType::F32).unwrap();
+
+    let (out, h) = dev.fused_quant_gemm_q4_k(a.as_ref(), b.as_ref(), &Shape::new(vec![m, n])).unwrap();
+    h.synchronize().unwrap();
+
+    // Oracle: the backend quantizer, dequantized by the CPU Q4_K reference.
+    let (packed, qh) = dev.quantize_on_device(b.as_ref(), QuantFormat::Q4K).unwrap();
+    qh.synchronize().unwrap();
+    let w = packed.to_cpu_vec_f32().unwrap();
+    let mut want = vec![0.0f32; m * n];
+    for i in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0f32;
+            for ki in 0..k {
+                acc += a_data[i * k + ki] * w[col * k + ki];
+            }
+            want[i * n + col] = acc;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
+    }
+}
