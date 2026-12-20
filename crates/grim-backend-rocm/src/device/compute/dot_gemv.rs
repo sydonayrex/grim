@@ -3939,7 +3939,7 @@ impl RocmDevice {
     }
 
     /// High-occupancy grouped MoE `dot4` GEMV (`grid = (ceil(N/4), top_k, 1)` wave32 CTAs).
-    /// `fmt`: `0 = IQ3_S`, `2 = IQ3_XXS`.
+    /// `fmt`: `0 = IQ3_S`, `2 = IQ3_XXS`, `7 = IQ4_XS` (needs `K % 256 == 0`).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_dot4_moe_grouped(
         &self,
@@ -3989,6 +3989,16 @@ impl RocmDevice {
             4 => "grim_dot4_iq2xs_q81_moe_grouped",
             5 => "grim_dot4_iq2xxs_q81_moe_grouped",
             6 => "grim_dot4_iq1m_q81_moe_ptrs",
+            // IQ4_XS walks 256-weight super-blocks (sub_v8 lane decomposition);
+            // a K that is not a multiple of 256 has no correct walk here. The
+            // callers refuse the fused path for such K (try_build returns None),
+            // so this is a loud backstop, never a silent wrong answer.
+            7 if k % 256 == 0 => "grim_dot4_iq4xs_q81_moe_grouped",
+            7 => {
+                return Err(Error::Backend(format!(
+                    "launch_dot4_moe_grouped: IQ4_XS (fmt 7) requires K % 256 == 0, got K={k}"
+                )));
+            }
             _ => {
                 return Err(Error::Backend(format!(
                     "launch_dot4_moe_grouped: unsupported fmt {fmt}"

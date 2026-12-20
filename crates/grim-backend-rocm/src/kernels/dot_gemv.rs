@@ -20367,6 +20367,115 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_q81_moe_grouped(
     }
 }
 
+// ─── IQ4_XS grouped MoE decode GEMV ─────────────────────────────────────────
+// Same ABI, lane walk and pair-major C as grim_dot4_iq3s_q81_moe_grouped:
+// one 32-lane wave per (pair, 4-column) tile, expert selected through
+// B_ptrs[router_experts[row]], sb walked 4 at a time (slot = lane >> 3),
+// sub = lane & 7. The decode body is grim_dot4_iq4xs_q81_gemv_sub_v8's:
+//   - sub is the 32-weight group inside a 256-weight super-block; its scales
+//     are ls = (scales_l nibble) | ((scales_h >> 2*sub) & 3) << 4, dl = d*(ls-32);
+//   - its 16 qs bytes are two uint2 loads, dotted as 8 words through the
+//     word-wide kvalues codebook (grim_kv4_iq4xs_valu_fast - v_perm_b32, so
+//     NO LDS codebook table is needed);
+//   - B loads are issued before the A block (v8 ordering), so the DRAM
+//     requests are in flight while the fp16 A scale converts.
+// K % 256 == 0 is required (n_sb = K/256); the Rust registration refuses
+// other K.
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq4xs_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int top_k, int N, int K, int shared_a)
+{
+    const int lane = threadIdx.x;
+    const int col_base = blockIdx.x * 4;
+    const int row = blockIdx.y;
+    if (row >= top_k || col_base >= N) return;
+
+    const int exp = (int)router_experts[row];
+    const unsigned char* B_iq4xs = (const unsigned char*)B_ptrs[exp];
+
+    const int sub  = lane & 7;
+    const int slot = lane >> 3;
+
+    const int n_sb = K / GRIM_Q4K_SUPERBLOCK_SIZE;
+    const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const long long a_idx = (shared_a > 1) ? ((long long)row / (long long)shared_a) : (shared_a ? 0LL : (long long)row);
+    const unsigned char* a_row = A_q81 + a_idx * a_row_bytes;
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 136;
+    const unsigned char* b0 = B_iq4xs + (long long)col_base * col_stride;
+
+    float facc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+        const int sb = sb_base + slot;
+        const bool sb_valid = (sb < n_sb);
+
+        // (1) B first: 4 columns x (8 B header + 16 B quants), the long-latency loads.
+        uint2 hdr_col[4];
+        uint2 qv0_col[4];
+        uint2 qv1_col[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (sb_valid && j < active_cols) {
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 136;
+                hdr_col[j] = ((const uint2*)b_sb)[0];
+                const uint2* qs2 = (const uint2*)(b_sb + 8 + sub * 16);
+                qv0_col[j] = qs2[0];
+                qv1_col[j] = qs2[1];
+            } else {
+                hdr_col[j] = make_uint2(0u, 0u);
+                qv0_col[j] = make_uint2(0u, 0u);
+                qv1_col[j] = make_uint2(0u, 0u);
+            }
+        }
+
+        // (2) Then the A scale + activation bytes for this sub's group.
+        float d_a = 0.0f;
+        int a4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (sb_valid) {
+            const unsigned char* a_blk = a_row + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+            const unsigned short a_scale = ((const unsigned short*)a_blk)[0];
+            __builtin_memcpy(a4, a_blk + 4, 32);
+            d_a = fp16_to_float_device(a_scale);
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            const unsigned hdr = hdr_col[j].x;
+            const unsigned sc_l4 = hdr_col[j].y;
+            const float d = fp16_to_float_device((unsigned short)(hdr & 0xFFFFu));
+            const unsigned scales_h = hdr >> 16;
+            const int ls = (int)((sc_l4 >> (4 * sub)) & 0x0Fu)
+                         | (((int)((scales_h >> (2 * sub)) & 3u)) << 4);
+            const float dl = d * (float)(ls - 32);
+
+            const unsigned qw[4] = {qv0_col[j].x, qv0_col[j].y, qv1_col[j].x, qv1_col[j].y};
+            int pos = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; w++) {
+                pos = grim_sdot4(a4[w],     grim_kv4_iq4xs_valu_fast(qw[w]),       pos);
+                pos = grim_sdot4(a4[w + 4], grim_kv4_iq4xs_valu_fast(qw[w] >> 4), pos);
+            }
+            facc[j] += dl * d_a * (float)pos;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            facc[j] += __shfl_xor(facc[j], off);
+    }
+    if (lane == 0) {
+        for (int j = 0; j < active_cols; j++)
+            C[(long long)row * N + col_base + j] = facc[j];
+    }
+}
+
 // Fused gate + up grouped MoE decode GEMV for IQ3_S: shares s_grid[512] LDS load
 // and x_q81 register load across both gate and up projections.
 extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_q81_moe_gate_up(
