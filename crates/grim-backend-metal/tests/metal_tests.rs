@@ -1493,3 +1493,33 @@ fn test_metal_qkv_attention_paged_quant_fp4() {
     }
 }
 
+
+#[test]
+fn test_metal_paged_mxfp4_decode_single() {
+    use grim_tensor::{AttentionOps, PagedKvQuantFormat};
+    let dev = MetalDevice::new(0).unwrap();
+    // One slot, one head, head_dim = 1: out[0] is exactly dequant(v[0]).
+    let v_bytes: [u8; 17] = std::array::from_fn(|j| if j == 0 { 127 } else { ((j * 5 + 1) & 0xFF) as u8 });
+    let k_bytes: [u8; 17] = std::array::from_fn(|j| if j == 0 { 127 } else { ((j * 3 + 2) & 0xFF) as u8 });
+    let table: Vec<u8> = 0u32.to_le_bytes().to_vec();
+    let u8_dtype = DType { arith: ArithType::U8, storage: Storage::Native };
+    let q = dev.from_cpu(&[1.0], &Shape::new(vec![1, 1, 1]), DType::F32).unwrap();
+    let bt = dev.from_cpu_bytes(&table, &Shape::new(vec![1]), u8_dtype.clone()).unwrap();
+    let kp = dev.from_cpu_bytes(&k_bytes, &Shape::new(vec![17]), u8_dtype.clone()).unwrap();
+    let vp = dev.from_cpu_bytes(&v_bytes, &Shape::new(vec![17]), u8_dtype).unwrap();
+    let v_scale = 0.25f32;
+
+    let (out, handle) = dev
+        .qkv_attention_paged_quant(
+            q.as_ref(), bt.as_ref(), kp.as_ref(), vp.as_ref(), 1, 1, 1, 1, 0,
+            &Shape::new(vec![1, 1, 1]), PagedKvQuantFormat::MxFp4, 0.5, v_scale,
+        )
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let nib = (v_bytes[1] & 0x0F) as i32;
+    let mag = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(nib & 7) as usize];
+    let want = (if nib & 8 != 0 { -mag } else { mag }) * v_scale;
+    let got = out.to_cpu_vec_f32().unwrap()[0];
+    assert!((got - want).abs() < 1e-5, "got {got} want {want}");
+}
