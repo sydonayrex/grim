@@ -6970,3 +6970,33 @@ kernel void grim_tanh(
     if (int(id) >= total) return;
     out[id] = tanh(x[id]);
 }
+
+// C[M,N] = A[M,K] @ dequant_q8_0(B[N,K])^T where B is packed as standard
+// 34-byte Q8_0 blocks (f16 scale + 32 int8 codes). `row_groups` is the CUDA
+// kernel's row tiling; it does not change the result.
+kernel void grim_fused_quant_gemm_q8_0_packed(
+    device const float* A [[buffer(0)]],
+    device const uchar* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant int& M [[buffer(3)]],
+    constant int& N [[buffer(4)]],
+    constant int& K [[buffer(5)]],
+    constant int& row_groups [[buffer(6)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    (void)row_groups;
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= M || col >= N) return;
+    int blocks = K / 32;
+    float acc = 0.0f;
+    for (int blk = 0; blk < blocks; ++blk) {
+        device const uchar* blk_ptr = B + (col * blocks + blk) * 34;
+        float d = metal_fp16_to_float(*(device const ushort*)blk_ptr);
+        device const char* codes = (device const char*)(blk_ptr + 2);
+        for (int j = 0; j < 32; ++j) {
+            acc += A[row * K + blk * 32 + j] * float(codes[j]) * d;
+        }
+    }
+    C[row * N + col] = acc;
+}

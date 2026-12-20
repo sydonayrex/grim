@@ -3614,3 +3614,40 @@ fn test_metal_tanh() {
         assert!((got[i] - v.tanh()).abs() < 1e-6, "out[{i}]: got {} want {}", got[i], v.tanh());
     }
 }
+
+#[test]
+fn test_metal_fused_quant_gemm_q8_0_packed() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 32usize);
+    let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32) * 0.1 - 0.3).collect();
+    let scales = [2.0f32, 0.5];
+    let codes: Vec<Vec<i8>> = (0..n)
+        .map(|c| (0..k).map(|j| ((c * 7 + j * 3) % 19) as i8 - 9).collect())
+        .collect();
+    let mut b_bytes = Vec::new();
+    for c in 0..n {
+        b_bytes.extend_from_slice(&half::f16::from_f32(scales[c]).to_bits().to_le_bytes());
+        b_bytes.extend(codes[c].iter().map(|&q| q as u8));
+    }
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let b = dev
+        .from_cpu_bytes(&b_bytes, &Shape::new(vec![b_bytes.len()]),
+            DType { arith: ArithType::F32, storage: Storage::KQuant(KQuantScheme::Q80) })
+        .unwrap();
+    let (out, h) = dev
+        .fused_quant_gemm_q8_0_packed(a.as_ref(), b.as_ref(), &Shape::new(vec![m, n]), 8)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let got = out.to_cpu_vec_f32().unwrap();
+    for i in 0..m {
+        for c in 0..n {
+            let mut want = 0.0f32;
+            for j in 0..k {
+                want += a_data[i * k + j] * (codes[c][j] as f32) * scales[c];
+            }
+            let idx = i * n + c;
+            assert!((got[idx] - want).abs() < 1e-4, "out[{idx}]: got {} want {want}", got[idx]);
+        }
+    }
+}
