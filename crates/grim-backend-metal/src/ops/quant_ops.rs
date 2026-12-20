@@ -2206,6 +2206,173 @@ impl QuantOps for MetalDevice {
             }
         }
 
+        if let DTypeStorage::FloatPack(FloatPackScheme::NutFp4) = b_packed.dtype().storage {
+            if let Some(ref inner) = self.inner {
+                let dy_b = dy.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let b_b = b_packed.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(dy_b), Some(b_b)) = (dy_b, b_b) {
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("backward iq2xxs: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.fused_dequant_backward_gemm_nutfp4);
+                    let metal_ctx = MetalContext::get().map_err(Error::from)?;
+                    let grid_buf = metal_ctx
+                        .cached_table(
+                            "iq2s_grid",
+                            table_bytes(&grim_quant::iq_tables::IQ2S_GRID),
+                        )
+                        .map_err(Error::from)?;
+                    let signs_buf = metal_ctx
+                        .cached_table("iq2_signs", &grim_quant::iq_tables::KSIGNS_IQ2XS)
+                        .map_err(Error::from)?;
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(&grid_buf), 0, 6);
+                        enc.setBuffer_offset_atIndex(Some(&signs_buf), 0, 7);
+                    }
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(dy_b), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(b_b), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 2);
+                    }
+                    let (m_v, n_v, k_v) = (m as i32, n as i32, k as i32);
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&m_v), 4, 3);
+                        enc.setBytes_length_atIndex(mtl_bytes(&n_v), 4, 4);
+                        enc.setBytes_length_atIndex(mtl_bytes(&k_v), 4, 5);
+                    }
+                    enc.dispatchThreads_threadsPerThreadgroup(
+                        mtl_size(k as u64, m as u64, 1),
+                        mtl_size(16, 16, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+
+        if let DTypeStorage::KQuant(KQuantScheme::IQ4XS) = b_packed.dtype().storage {
+            if let Some(ref inner) = self.inner {
+                let dy_b = dy.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let b_b = b_packed.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(dy_b), Some(b_b)) = (dy_b, b_b) {
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("backward iq4xs: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.fused_dequant_backward_gemm_iq4xs);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(dy_b), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(b_b), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 2);
+                    }
+                    let (m_v, n_v, k_v) = (m as i32, n as i32, k as i32);
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&m_v), 4, 3);
+                        enc.setBytes_length_atIndex(mtl_bytes(&n_v), 4, 4);
+                        enc.setBytes_length_atIndex(mtl_bytes(&k_v), 4, 5);
+                    }
+                    enc.dispatchThreads_threadsPerThreadgroup(
+                        mtl_size(k as u64, m as u64, 1),
+                        mtl_size(16, 16, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+
+        if let DTypeStorage::Awq(cfg) = b_packed.dtype().storage {
+            if let Some(ref inner) = self.inner {
+                let dy_b = dy.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let b_b = b_packed.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(dy_b), Some(b_b)) = (dy_b, b_b) {
+                    let (qw_off, qz_off, sc_off) =
+                        grim_quant::awq_segment_offsets(cfg.bits, cfg.group_size, k, n)?;
+                    let vpw: i32 = match cfg.bits {
+                        2 => 16,
+                        4 => 8,
+                        _ => 1,
+                    };
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("backward awq: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.awq_backward_gemm);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(dy_b), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(b_b), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 2);
+                    }
+                    let m_v = m as i32;
+                    let n_v = n as i32;
+                    let k_v = k as i32;
+                    let bits_v = cfg.bits as i32;
+                    let gs_v = cfg.group_size as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&m_v), 4, 3);
+                        enc.setBytes_length_atIndex(mtl_bytes(&n_v), 4, 4);
+                        enc.setBytes_length_atIndex(mtl_bytes(&k_v), 4, 5);
+                        enc.setBytes_length_atIndex(mtl_bytes(&bits_v), 4, 6);
+                        enc.setBytes_length_atIndex(mtl_bytes(&gs_v), 4, 7);
+                        enc.setBytes_length_atIndex(mtl_bytes(&vpw), 4, 8);
+                        enc.setBytes_length_atIndex(mtl_bytes(&qw_off), 4, 9);
+                        enc.setBytes_length_atIndex(mtl_bytes(&qz_off), 4, 10);
+                        enc.setBytes_length_atIndex(mtl_bytes(&sc_off), 4, 11);
+                    }
+                    enc.dispatchThreads_threadsPerThreadgroup(
+                        mtl_size(k as u64, m as u64, 1),
+                        mtl_size(16, 16, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+
+        if let DTypeStorage::W4A16(cfg) = b_packed.dtype().storage {
+            if let Some(ref inner) = self.inner {
+                let dy_b = dy.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let b_b = b_packed.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(dy_b), Some(b_b)) = (dy_b, b_b) {
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("backward marlin: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.marlin_backward_gemm);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(dy_b), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(b_b), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 2);
+                    }
+                    let m_v = m as i32;
+                    let n_v = n as i32;
+                    let k_v = k as i32;
+                    let gs_v = cfg.group_size as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&m_v), 4, 3);
+                        enc.setBytes_length_atIndex(mtl_bytes(&n_v), 4, 4);
+                        enc.setBytes_length_atIndex(mtl_bytes(&k_v), 4, 5);
+                        enc.setBytes_length_atIndex(mtl_bytes(&gs_v), 4, 6);
+                    }
+                    enc.dispatchThreads_threadsPerThreadgroup(
+                        mtl_size(k as u64, m as u64, 1),
+                        mtl_size(16, 16, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+
         // Basic validation - only Q8_0 (8-bit) supported, requires k >= 32 and block-aligned
         if default_bpw != 8 || k < 32 || k % 32 != 0 {
             return Err(Error::Unimplemented(

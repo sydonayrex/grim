@@ -72,3 +72,4 @@ Unimplemented for 3-bit.
 - W8A8 int8 GEMM (`grim_w8a8_int8_gemm`, signed int8 operands with per-tensor scales) with a parity test.
 - Fused `silu_mul` + Q8_0 quantization (`grim_silu_mul_quant_q8_0`) with a CPU-reference parity test.
 - NVFP4 backward GEMM (`grim_fused_dequant_backward_gemm_nvfp4`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
+- NutFp4 backward GEMM (`grim_fused_dequant_backward_gemm_nutfp4`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.

@@ -6006,3 +6006,37 @@ kernel void grim_fused_dequant_backward_gemm_nvfp4(
     }
     dx[row * k + kk] = acc;
 }
+
+// dX[M,K] = dY[M,N] @ dequant(B[N,K])^T for Nutcracker B (9-byte sub-blocks).
+kernel void grim_fused_dequant_backward_gemm_nutfp4(
+    device const float* dy [[buffer(0)]],
+    device const uchar* b_packed [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int kk = int(tid.x);
+    if (row >= m || kk >= k) return;
+    int subs = (k + 15) / 16;
+    float acc = 0.0f;
+    for (int col = 0; col < n; ++col) {
+        device const uchar* blk = b_packed + (col * subs + kk / 16) * 9;
+        int sel = int(blk[0]) & 3;
+        float blk_scale = exp2(float(int(blk[0]) >> 2) - 31.0f);
+        int in_sub = kk % 16;
+        uchar cb = blk[1 + in_sub / 2];
+        int nib = (in_sub & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
+        float wv;
+        if ((nib & 7) == 0) {
+            float mag = (sel & 1) ? 2.5f : 5.0f;
+            wv = ((sel & 2) ? -mag : mag) * blk_scale;
+        } else {
+            wv = metal_mxfp4_to_float(nib, 127) * blk_scale;
+        }
+        acc += dy[row * n + col] * wv;
+    }
+    dx[row * k + kk] = acc;
+}
