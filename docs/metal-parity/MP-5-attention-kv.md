@@ -15,3 +15,4 @@ Evidence: kernel-name mapping in [README.md](README.md).
 - `qkv_attention_i4` implemented (4-bit packed KV codes) with a parity test.
 - `qkv_attention_i2v4` implemented (2-bit K / 4-bit V packed codes) with a parity test.
 - `qkv_attention_paged_quant` implemented for the Int8 format (per-tensor scales expanded into the per-slot scale arrays, existing paged-dequant kernel); other formats return Unsupported. Parity test added.
+- `qkv_attention_whitecrow` implemented (67-byte blocks: nibbles + bf16 scale + u8 zero) with a parity test.

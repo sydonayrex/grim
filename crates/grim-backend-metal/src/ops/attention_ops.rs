@@ -231,6 +231,78 @@ impl AttentionOps for MetalDevice {
     }
 
     #[allow(unused_variables)] // params only used on the cfg-gated Apple path
+    fn qkv_attention_whitecrow(
+        &self,
+        q: &dyn BackendStorage,
+        k_arena: &dyn BackendStorage,
+        v_arena: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        window: Option<usize>,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let qb = q.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let kb = k_arena.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let vb = v_arena.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(qb), Some(kb), Some(vb)) = (qb, kb, vb) {
+                    let dims = out_shape.dims();
+                    if dims.len() == 3 {
+                        let (seq_len, num_heads, head_dim) = (dims[0], dims[1], dims[2]);
+                        let out_storage = self.zeros(out_shape, DType::F32)?;
+                        let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                        let cmd = self.get_or_create_command_buffer()?;
+                        let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                            Error::from(MetalError::Ffi("qkv_attention_whitecrow: encoder failed".into()))
+                        })?;
+                        enc.setComputePipelineState(&inner.pipelines.qkv_attn_whitecrow);
+                        unsafe {
+                            enc.setBuffer_offset_atIndex(Some(qb), 0, 0);
+                            enc.setBuffer_offset_atIndex(Some(kb), 0, 1);
+                            enc.setBuffer_offset_atIndex(Some(vb), 0, 2);
+                            enc.setBuffer_offset_atIndex(Some(ob), 0, 3);
+                        }
+                        let abs_first = cache_offset as usize;
+                        let window_lo = match window {
+                            Some(w) => abs_first.saturating_sub(w.saturating_sub(1)),
+                            None => 0,
+                        };
+                        let abs_i = cache_offset as i32;
+                        let nh = num_heads as i32;
+                        let nkv = num_kv_heads as i32;
+                        let hd = head_dim as i32;
+                        let sl = seq_len as i32;
+                        let ksl = kv_seq_len as i32;
+                        let wl = window_lo as i32;
+                        let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
+                        unsafe {
+                            enc.setBytes_length_atIndex(mtl_bytes(&nh), 4, 4);
+                            enc.setBytes_length_atIndex(mtl_bytes(&nkv), 4, 5);
+                            enc.setBytes_length_atIndex(mtl_bytes(&hd), 4, 6);
+                            enc.setBytes_length_atIndex(mtl_bytes(&sl), 4, 7);
+                            enc.setBytes_length_atIndex(mtl_bytes(&ksl), 4, 8);
+                            enc.setBytes_length_atIndex(mtl_bytes(&abs_i), 4, 9);
+                            enc.setBytes_length_atIndex(mtl_bytes(&inv_sqrt_d), 4, 10);
+                            enc.setBytes_length_atIndex(mtl_bytes(&wl), 4, 11);
+                        }
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(
+                            mtl_size(seq_len as u64, num_heads as u64, 1),
+                            mtl_size(256, 1, 1),
+                        );
+                        enc.endEncoding();
+                        return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                    }
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "qkv_attention_whitecrow not implemented for this backend".into(),
+        ))
+    }
+
     fn qkv_attention_paged_quant(
         &self,
         q: &dyn BackendStorage,

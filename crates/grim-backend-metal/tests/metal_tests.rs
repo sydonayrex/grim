@@ -1206,3 +1206,47 @@ fn test_metal_qkv_attention_paged_quant_int8() {
         assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_qkv_attention_whitecrow() {
+    use grim_tensor::AttentionOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (seq, heads, kv_heads, hd, kv_seq) = (1usize, 1usize, 1usize, 128usize, 1usize);
+    let zero = 1u8;
+    let build = |mul: u8| -> Vec<u8> {
+        let mut b = vec![0u8; 67];
+        for j in 0..64 {
+            let n0 = ((j * 2 % 8) as u8 + mul) % 8 + 1;
+            let n1 = ((j * 2 + 1) % 8) as u8 + mul % 2 + 1;
+            b[j] = (n0 & 0x0F) | ((n1 & 0x0F) << 4);
+        }
+        b[64] = 0x80; // bf16 1.0 = 0x3F80
+        b[65] = 0x3F;
+        b[66] = zero;
+        b
+    };
+    let k_codes = build(0);
+    let v_codes = build(3);
+    let u8_dtype = DType { arith: ArithType::U8, storage: Storage::Native };
+    let q = dev.from_cpu(&vec![1.0f32; hd], &Shape::new(vec![1, heads, hd]), DType::F32).unwrap();
+    let ka = dev.from_cpu_bytes(&k_codes, &Shape::new(vec![k_codes.len()]), u8_dtype.clone()).unwrap();
+    let va = dev.from_cpu_bytes(&v_codes, &Shape::new(vec![v_codes.len()]), u8_dtype).unwrap();
+
+    let (out, handle) = dev
+        .qkv_attention_whitecrow(q.as_ref(), ka.as_ref(), va.as_ref(), kv_heads, kv_seq, 0, None, &Shape::new(vec![seq, heads, hd]))
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    // Single query over a single key: softmax is 1, so out = dequant(v).
+    let want: Vec<f32> = (0..hd)
+        .map(|d| {
+            let byte = v_codes[d >> 1];
+            let nib = if d % 2 == 0 { byte & 0x0F } else { (byte >> 4) & 0x0F };
+            1.0f32 * ((nib as i32) - zero as i32) as f32
+        })
+        .collect();
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
+    }
+}

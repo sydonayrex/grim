@@ -4631,3 +4631,94 @@ kernel void grim_qkv_attention_i2v4kv(
         out[q_offset + d] = acc * inv;
     }
 }
+
+// WhiteCrow KV attention: each 128-weight block is 67 bytes - 64 B of 4-bit
+// nibbles, a bf16 scale (bytes 64..65) and a u8 zero point (byte 66).
+kernel void grim_qkv_attention_whitecrow(
+    device const float* q [[buffer(0)]],
+    device const uchar* k_arena [[buffer(1)]],
+    device const uchar* v_arena [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant int& num_heads [[buffer(4)]],
+    constant int& num_kv_heads [[buffer(5)]],
+    constant int& head_dim [[buffer(6)]],
+    constant int& seq_len [[buffer(7)]],
+    constant int& kv_seq_len [[buffer(8)]],
+    constant int& cache_offset [[buffer(9)]],
+    constant float& inv_sqrt_d [[buffer(10)]],
+    constant int& window_lo [[buffer(11)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 bdim2 [[threads_per_threadgroup]]
+) {
+    uint tid = tid2.x;
+    uint bdim = bdim2.x;
+    int i = int(tg.x);
+    int h = int(tg.y);
+    if (i >= seq_len || h >= num_heads) return;
+    int q_per_kv = num_heads / max(num_kv_heads, 1);
+    int kv_head = h / max(q_per_kv, 1);
+    int q_offset = (i * num_heads + h) * head_dim;
+    int abs_i = cache_offset + i;
+    int hi = min(abs_i + 1, kv_seq_len);
+    int lo = window_lo;
+    int blocks_per_head = head_dim >> 7;
+    int kv_stride = num_kv_heads * blocks_per_head * 67;
+    int head_bytes = kv_head * blocks_per_head * 67;
+
+    auto wc = [&](device const uchar* arena, long row_base, int d) -> float {
+        device const uchar* blk = arena + row_base + head_bytes + (d >> 7) * 67;
+        uint sc_u32 = ((uint(blk[64]) | (uint(blk[65]) << 8)) << 16);
+        float sc = as_type<float>(sc_u32);
+        int in_grp = d & 127;
+        int bb = int(blk[in_grp >> 1]);
+        int nib = (in_grp & 1) ? ((bb >> 4) & 0x0F) : (bb & 0x0F);
+        return sc * float(nib - int(blk[66]));
+    };
+
+    threadgroup float s_dot[256];
+    threadgroup float s_max;
+    threadgroup float s_sum;
+    threadgroup float s_alpha;
+    threadgroup float s_w;
+    if (tid == 0u) {
+        s_max = -INFINITY;
+        s_sum = 0.0f;
+    }
+    float acc = 0.0f;
+
+    for (int t = lo; t < hi; ++t) {
+        long row_base = (long)t * kv_stride;
+        float part = 0.0f;
+        for (int d = int(tid); d < head_dim; d += int(bdim)) {
+            part += q[q_offset + d] * wc(k_arena, row_base, d);
+        }
+        s_dot[tid] = part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+            if (tid < st) s_dot[tid] += s_dot[tid + st];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            float score = s_dot[0] * inv_sqrt_d;
+            float m_new = max(s_max, score);
+            s_alpha = exp(s_max - m_new);
+            s_w = exp(score - m_new);
+            s_sum = s_sum * s_alpha + s_w;
+            s_max = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float alpha = s_alpha;
+        float w = s_w;
+        acc *= alpha;
+        for (int d = int(tid); d < head_dim; d += int(bdim)) {
+            acc += w * wc(v_arena, row_base, d);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv = (s_sum > 0.0f) ? (1.0f / s_sum) : 0.0f;
+    for (int d = int(tid); d < head_dim; d += int(bdim)) {
+        out[q_offset + d] = acc * inv;
+    }
+}
