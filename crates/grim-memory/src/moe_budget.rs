@@ -1240,6 +1240,29 @@ impl ExpertTierPlanConfig {
     }
 }
 
+/// Optional plan-construction settings for [`plan_expert_tiers_with`].
+///
+/// Every field is a *plan* setting: it shapes the static placement plan
+/// computed at load time. None of these are runtime residency policy (the
+/// serving-time promotion/demotion hysteresis lives in
+/// [`TieredExpertConfig::promotion_hysteresis`] and [`LayerQuotaExpertCache`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExpertTierPlanOptions {
+    /// Bytes available on the secondary GPU (peer tier); requires
+    /// [`ExpertTierPlanConfig::secondary_gpu`].
+    ///
+    /// With no explicit tier budget (`secondary_gpu_bytes` and
+    /// `pinned_ram_bytes` both `None`) the historical behavior is kept: the
+    /// fastest off-card tier gets `host_bytes` (unlimited when unset) and the
+    /// tiers below it get nothing. Once either budget is explicit the off-card
+    /// ladder is exact: peer = `secondary_gpu_bytes` (0 when unset) and pinned
+    /// RAM = `pinned_ram_bytes` falling back to `host_bytes`.
+    pub secondary_gpu_bytes: Option<u64>,
+    /// Bytes available in pinned host RAM (the tier between the peer GPU and
+    /// NVMe). `None` falls back to [`ExpertTierPlanConfig::host_bytes`].
+    pub pinned_ram_bytes: Option<u64>,
+}
+
 /// Result of [`plan_expert_tiers`]: one placement tier per (layer, expert).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExpertTierPlan {
@@ -1300,11 +1323,40 @@ impl ExpertTierPlan {
 /// - With `weighted`, spare card slots go one at a time to the layer whose next
 ///   most-used expert has the largest share of that layer's picks per byte
 ///   (size-aware: a 4x expert costs 4x).
-/// - Host bytes then keep the next-most-used experts off disk; the rest spill.
+/// - Off-card experts then fill the ladder in most-used order: secondary GPU
+///   (peer), pinned host RAM, NVMe spill, each capped by its own byte budget.
 pub fn plan_expert_tiers(
     byte_model: &ExpertByteModel,
     heat: &HeatProfile,
     cfg: &ExpertTierPlanConfig,
+) -> Result<ExpertTierPlan> {
+    plan_expert_tiers_with(byte_model, heat, cfg, &ExpertTierPlanOptions::default())
+}
+
+/// Per-tier byte budgets for the off-card ladder. See
+/// [`ExpertTierPlanOptions::secondary_gpu_bytes`] for the exact rules.
+fn ladder_budgets(cfg: &ExpertTierPlanConfig, opts: &ExpertTierPlanOptions) -> (u64, u64) {
+    let explicit = opts.secondary_gpu_bytes.is_some() || opts.pinned_ram_bytes.is_some();
+    match cfg.secondary_gpu {
+        Some(_) if explicit => (
+            opts.secondary_gpu_bytes.unwrap_or(0),
+            opts.pinned_ram_bytes.or(cfg.host_bytes).unwrap_or(u64::MAX),
+        ),
+        // Legacy: host_bytes capped the fastest off-card tier only.
+        Some(_) => (cfg.host_bytes.unwrap_or(u64::MAX), 0),
+        None => (
+            0,
+            opts.pinned_ram_bytes.or(cfg.host_bytes).unwrap_or(u64::MAX),
+        ),
+    }
+}
+
+/// [`plan_expert_tiers`] with explicit plan options.
+pub fn plan_expert_tiers_with(
+    byte_model: &ExpertByteModel,
+    heat: &HeatProfile,
+    cfg: &ExpertTierPlanConfig,
+    opts: &ExpertTierPlanOptions,
 ) -> Result<ExpertTierPlan> {
     let layers = byte_model.layers();
     if layers != heat.layers() {
@@ -1373,50 +1425,48 @@ pub fn plan_expert_tiers(
         }
     }
 
-    let host_tier = match cfg.secondary_gpu {
-        Some(ord) => ExpertPlacementTier::SecondaryGpu(ord),
-        None => ExpertPlacementTier::PinnedRam,
-    };
-    let mut tiers = vec![vec![host_tier; experts]; layers];
+    // Off-card ladder in most-used order: peer GPU -> pinned RAM -> NVMe,
+    // each tier capped by its own byte budget.
+    let mut tiers = vec![vec![ExpertPlacementTier::NvmeSpill; experts]; layers];
     for l in 0..layers {
         for &e in &heat.order(l)[..take[l]] {
             tiers[l][e] = ExpertPlacementTier::PrimaryGpu;
         }
     }
     let card_bytes_used: u64 = (0..layers).map(|l| cost(l) * take[l] as u64).sum();
+    let (mut peer_room, mut pinned_room) = ladder_budgets(cfg, opts);
     let mut host_bytes_used = 0u64;
-    match cfg.host_bytes {
-        Some(host_bytes) => {
-            // Most used of the rest first (by share), deterministic tie-break.
-            let mut rest: Vec<(f64, usize, usize)> = Vec::new();
-            for l in 0..layers {
-                let total = heat.layer_total(l).max(1) as f64;
-                for &e in &heat.order(l)[take[l]..] {
-                    rest.push((heat.counts(l)[e] as f64 / total, l, e));
-                }
-            }
-            rest.sort_by(|a, b| {
-                b.0.partial_cmp(&a.0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.2.cmp(&b.2))
-            });
-            let mut room = host_bytes;
-            for (_, l, e) in rest {
-                let c = cost(l);
-                if c <= room {
-                    room -= c;
-                    host_bytes_used += c;
-                } else {
-                    tiers[l][e] = ExpertPlacementTier::NvmeSpill;
-                }
+    // Most used of the rest first (by share), deterministic tie-break.
+    let mut rest: Vec<(f64, usize, usize)> = Vec::new();
+    for l in 0..layers {
+        let total = heat.layer_total(l).max(1) as f64;
+        for &e in &heat.order(l)[take[l]..] {
+            rest.push((heat.counts(l)[e] as f64 / total, l, e));
+        }
+    }
+    rest.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (_, l, e) in rest {
+        let c = cost(l);
+        if let Some(ord) = cfg.secondary_gpu {
+            if c <= peer_room {
+                peer_room -= c;
+                host_bytes_used += c;
+                tiers[l][e] = ExpertPlacementTier::SecondaryGpu(ord);
+                continue;
             }
         }
-        None => {
-            host_bytes_used = (0..layers)
-                .map(|l| cost(l) * (experts - take[l]) as u64)
-                .sum();
+        if c <= pinned_room {
+            pinned_room -= c;
+            host_bytes_used += c;
+            tiers[l][e] = ExpertPlacementTier::PinnedRam;
+            continue;
         }
+        tiers[l][e] = ExpertPlacementTier::NvmeSpill;
     }
 
     let total_picks = heat.total_picks();
@@ -2245,6 +2295,46 @@ mod tests {
         assert_eq!(plan.tier(0, 0), ExpertPlacementTier::PrimaryGpu);
         assert_eq!(plan.tier(0, 1), ExpertPlacementTier::SecondaryGpu(1));
         assert_eq!(plan.tier(0, 2), ExpertPlacementTier::NvmeSpill);
+    }
+
+    /// B1: with explicit per-tier budgets the off-card ladder fills
+    /// Peer -> PinnedRam -> NVMe, so a configured peer GPU no longer starves
+    /// pinned RAM. Without explicit budgets the historical fill is kept.
+    #[test]
+    fn tier_plan_ladder_fills_peer_then_pinned_then_nvme() {
+        let bm = byte_model(&[100]);
+        let h = heat(&[&[10, 8, 6, 4, 2, 0]], "m", 1);
+        let cfg = ExpertTierPlanConfig {
+            card_bytes: 100,
+            host_bytes: Some(200),
+            min_card_per_layer: 1,
+            weighted: true,
+            secondary_gpu: Some(1),
+        };
+        let opts = ExpertTierPlanOptions {
+            secondary_gpu_bytes: Some(100),
+            pinned_ram_bytes: None, // falls back to host_bytes
+        };
+        let plan = plan_expert_tiers_with(&bm, &h, &cfg, &opts).unwrap();
+        // Hottest expert on the card, then one peer, then two pinned, rest disk.
+        assert_eq!(plan.tier(0, 0), ExpertPlacementTier::PrimaryGpu);
+        assert_eq!(plan.tier(0, 1), ExpertPlacementTier::SecondaryGpu(1));
+        assert_eq!(plan.tier(0, 2), ExpertPlacementTier::PinnedRam);
+        assert_eq!(plan.tier(0, 3), ExpertPlacementTier::PinnedRam);
+        assert_eq!(plan.tier(0, 4), ExpertPlacementTier::NvmeSpill);
+        assert_eq!(plan.tier(0, 5), ExpertPlacementTier::NvmeSpill);
+        assert_eq!(plan.host_bytes_used(), 300, "peer + pinned bytes are charged");
+        // Legacy default (no explicit tier budgets): host_bytes caps the peer
+        // tier and no expert reaches pinned RAM - unchanged by this option.
+        let legacy = plan_expert_tiers(&bm, &h, &cfg).unwrap();
+        assert_eq!(legacy.tier(0, 1), ExpertPlacementTier::SecondaryGpu(1));
+        assert_eq!(legacy.tier(0, 2), ExpertPlacementTier::SecondaryGpu(1));
+        assert_eq!(legacy.tier(0, 3), ExpertPlacementTier::NvmeSpill);
+        assert!(
+            (0..6).all(|e| legacy.tier(0, e) != ExpertPlacementTier::PinnedRam),
+            "legacy fill never reaches pinned RAM when a peer GPU is set"
+        );
+        assert_eq!(legacy.host_bytes_used(), 200);
     }
 
     /// T3.2: a plan installs into the live placement table and primary cache,
