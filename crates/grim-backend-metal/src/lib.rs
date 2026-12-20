@@ -228,7 +228,6 @@ struct MetalPipelines {
     rmsnorm_backward: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     rope_backward: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     softmax_backward: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-    embedding_backward: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     embedding_scatter_add: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     quantized_matmul: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     residualpacked_matmul: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -468,7 +467,6 @@ impl MetalContext {
                 rmsnorm_backward: get_pipeline("grim_rmsnorm_backward")?,
                 rope_backward: get_pipeline("grim_rope_backward")?,
                 softmax_backward: get_pipeline("grim_softmax_backward")?,
-                embedding_backward: get_pipeline("grim_embedding_backward")?,
                 embedding_scatter_add: get_pipeline("grim_embedding_scatter_add")?,
                 fused_linear_ce: get_pipeline("grim_fused_linear_ce")?,
                 fused_linear_ce_backward: get_pipeline("grim_fused_linear_ce_backward")?,
@@ -515,6 +513,12 @@ impl ComputeHandle for MetalHandle {
     fn synchronize(&self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
+            use objc2_metal::MTLCommandBufferStatus;
+            // Some ops return their handle before committing the command
+            // buffer; commit here so waiting for completion cannot deadlock.
+            if self.command_buffer.status() == MTLCommandBufferStatus::NotEnqueued {
+                self.command_buffer.commit();
+            }
             self.command_buffer.waitUntilCompleted();
         }
         Ok(())
@@ -3464,7 +3468,7 @@ mod tests {
                 .from_cpu(&[1.0, 2.0], &Shape::new(vec![1, 2]), DType::F32)
                 .unwrap();
             let b = dev
-                .from_cpu(&[3.0, 4.0], &Shape::new(vec![3, 1]), DType::F32)
+                .from_cpu(&[3.0, 4.0, 5.0], &Shape::new(vec![3, 1]), DType::F32)
                 .unwrap();
             let out_shape = Shape::new(vec![1, 1]);
             let res = dev.matmul(a.as_ref(), b.as_ref(), &out_shape);
@@ -3479,16 +3483,19 @@ mod tests {
         let host_data = vec![4.0f32, 9.0, 16.0, 25.0];
         let x = dev.from_cpu(&host_data, &shape, DType::F32).unwrap();
 
-        let (out_sqrt, _) = dev.sqrt(x.as_ref(), &shape).unwrap();
+        let (out_sqrt, handle) = dev.sqrt(x.as_ref(), &shape).unwrap();
+        handle.synchronize().unwrap();
         assert_eq!(out_sqrt.to_cpu_vec_f32().unwrap(), vec![2.0, 3.0, 4.0, 5.0]);
 
-        let (out_recip, _) = dev.recip(out_sqrt.as_ref(), &shape).unwrap();
+        let (out_recip, handle) = dev.recip(out_sqrt.as_ref(), &shape).unwrap();
+        handle.synchronize().unwrap();
         assert_eq!(
             out_recip.to_cpu_vec_f32().unwrap(),
             vec![0.5, 1.0 / 3.0, 0.25, 0.2]
         );
 
-        let (out_mul, _) = dev.mul_scalar(x.as_ref(), 0.5, &shape).unwrap();
+        let (out_mul, handle) = dev.mul_scalar(x.as_ref(), 0.5, &shape).unwrap();
+        handle.synchronize().unwrap();
         assert_eq!(out_mul.to_cpu_vec_f32().unwrap(), vec![2.0, 4.5, 8.0, 12.5]);
     }
 
