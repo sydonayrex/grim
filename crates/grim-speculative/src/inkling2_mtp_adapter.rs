@@ -170,9 +170,12 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
                 // the multi-row eager forward. Each row is a plain 1-row decode
                 // forward on the state left by the previous rows, i.e. exactly
                 // the chain the decode path is defined by.
-                if tokens.len() > 1
-                    && grim_models_transformer::decode_graph::inkling2_multi_row_verify_refused()
-                {
+                if inkling2_verify_guard_serves_per_row(
+                    tokens.len(),
+                    grim_models_transformer::decode_graph::inkling2_multi_row_verify_refused_for(
+                        std::env::var("GRIM_INKLING2_PAD_REPLAY").ok().as_deref(),
+                    ),
+                ) {
                     let mut rows: Vec<f32> = Vec::new();
                     let mut vocab = 0usize;
                     for r in 0..tokens.len() {
@@ -222,4 +225,11 @@ fn empty_logits() -> Tensor {
         QuantProvenance::GrimNative,
         Device::Cpu,
     )
+}
+
+/// Pure: does the MTP per-row verify guard serve this window itself? Only a
+/// multi-row window while multi-row verify is refused (the same predicate the
+/// decode graph's refusal reads - `inkling2_multi_row_verify_refused_for`).
+pub fn inkling2_verify_guard_serves_per_row(n_tokens: usize, refused: bool) -> bool {
+    n_tokens > 1 && refused
 }

@@ -443,6 +443,33 @@ impl RocmDevice {
         })
     }
 
+    /// Write a single `f32` scalar to device storage at `elem_offset`
+    /// asynchronously on the active stream (same contract as
+    /// `write_i32_scalar`, with an element offset).
+    ///
+    /// GPU-unverified as of 2026-12-20 (no device run in that pass); the
+    /// ignored test `spec_verifier_point_mass_matches_host_rule` covers it.
+    pub fn write_f32_scalar_at(
+        &self,
+        dst: &RocmStorage,
+        elem_offset: usize,
+        val: f32,
+    ) -> Result<()> {
+        let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let base = dst
+            .device_ptr_u64()
+            .ok_or_else(|| Error::Backend("write_f32_scalar_at: dst has no device ptr".into()))?;
+        crate::check_hip("write_f32_scalar_at hipMemcpyAsync", unsafe {
+            crate::device::handles::hipMemcpyAsync(
+                (base + (elem_offset * 4) as u64) as *mut c_void,
+                &val as *const f32 as *const c_void,
+                4,
+                crate::HipMemcpyKind::HostToDevice,
+                self.active_stream(),
+            )
+        })
+    }
+
     /// Allocate raw device bytes for an engine-owned persistent dispatch ring.
     pub fn alloc_scythe_ring_bytes(&self, bytes: usize) -> Result<RocmStorage> {
         let storage = RocmStorage::alloc_gpu_with_bytes(

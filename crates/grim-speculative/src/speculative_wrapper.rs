@@ -100,6 +100,46 @@ fn greedy_accept_penalized(
     Ok(accepted)
 }
 
+/// Pure: what a FULL accept does to the session position. Extracted from
+/// `commit_full_accept` so the rule is testable without a graph or a model.
+///
+/// D4 (plans/MTP-audit-im.md, open): an adapter that serves the window with
+/// per-row eager forwards already advanced the session, but reports it as a
+/// graph serve (`eager_fallback == false`) and so gets `Advance` on top. The
+/// test below PINS that current behaviour; it is documentation, not approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FullAcceptPos {
+    /// Not a graph-served window: the forward already advanced the session.
+    None,
+    /// Graph serve: the graph did not advance, advance by the window size.
+    Advance(usize),
+    /// Graph serve with an eager fallback: the fallback advanced by
+    /// `1 + verify_len`; normalise absolutely instead of advancing again.
+    Set(usize),
+}
+
+fn full_accept_pos(
+    use_m2_graph: bool,
+    eager_fallback: bool,
+    pos_pre_verify: usize,
+    accepted_count: usize,
+) -> FullAcceptPos {
+    if !use_m2_graph {
+        FullAcceptPos::None
+    } else if eager_fallback {
+        FullAcceptPos::Set(pos_pre_verify + 1 + accepted_count)
+    } else {
+        FullAcceptPos::Advance(1 + accepted_count)
+    }
+}
+
+/// Pure: `draft_logits` is the point-mass placeholder a deterministic drafter
+/// hands the wrapper (a single element, no real rows) rather than a draft
+/// distribution. Real rows always carry at least `vocab_size` elements.
+fn draft_logits_is_point_mass(draft_logits: &Tensor, vocab_size: usize) -> bool {
+    vocab_size > 1 && draft_logits.shape().elem_count() <= 1
+}
+
 fn draft_chain_enabled() -> bool {
     // Read per call, not OnceLock-cached: the value is process-global state that
     // tests must be able to set and clear, and a decode step dwarfes a getenv.
@@ -362,10 +402,14 @@ struct WindowCtx<'a> {
 
 /// Effective max draft depth: the head's native depth, raised by
 /// `GRIM_MTP_DRAFT_ITERS` when set (one nextn block iterated twice = m=3).
+/// Most drafts a verify window may carry, whatever the MTP or the env asks for.
+/// Matches the deepest provider in tree (Inkling 2 clamps `GRIM_MTP_DEPTH` to
+/// 1..7), so a configured depth is no longer cut down silently.
+pub const MTP_WRAPPER_MAX_DEPTH: usize = 7;
+
 fn effective_mtp_depth(mtp: &dyn NativeMtp) -> usize {
-    // Same hard cap as the model-side `MTP_MAX_DRAFT_DEPTH` (C4): the env may
-    // raise the single-block iteration, but the tuner/tree ranker must never
-    // see a depth the head cannot serve.
+    // The env may raise the single-block iteration, but the tuner/tree ranker
+    // must never see a depth past what a window can serve.
     mtp.mtp_depth()
         .max(
             std::env::var("GRIM_MTP_DRAFT_ITERS")
@@ -373,7 +417,7 @@ fn effective_mtp_depth(mtp: &dyn NativeMtp) -> usize {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
         )
-        .min(4)
+        .min(MTP_WRAPPER_MAX_DEPTH)
 }
 
 /// Debug-only fingerprint of layer 0's recurrent state in a captured graph.
@@ -487,6 +531,12 @@ pub struct SpeculativeCausalLm {
     /// Optional device greedy verifier (`GRIM_SPEC_GREEDY_DEVICE`, Lane E);
     /// `None` keeps the host accept path.
     greedy_verifier: Option<Arc<dyn crate::hooks::greedy::GreedyVerifier>>,
+    /// B6 (plans/MTP-audit-im.md): decision-path host reads - every copy of
+    /// DECISION data (verify logits, accepted ids) from a device-resident
+    /// tensor to the host in order to accept. Emit-side reads (emitted ids and
+    /// rows handed to the sampler) are outputs and are not counted. The D2D
+    /// contract is zero on the primary route.
+    host_decision_reads: std::sync::atomic::AtomicU64,
 }
 
 /// Result of one lossless verification pass.
@@ -630,6 +680,7 @@ impl SpeculativeCausalLm {
             stop_tokens: Mutex::new(Vec::new()),
             spec_stats: Mutex::new(Default::default()),
             greedy_verifier: None,
+            host_decision_reads: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -687,6 +738,7 @@ impl SpeculativeCausalLm {
             stop_tokens: Mutex::new(Vec::new()),
             spec_stats: Mutex::new(Default::default()),
             greedy_verifier: None,
+            host_decision_reads: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -721,6 +773,7 @@ impl SpeculativeCausalLm {
             stop_tokens: Mutex::new(Vec::new()),
             spec_stats: Mutex::new(Default::default()),
             greedy_verifier: None,
+            host_decision_reads: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1022,6 +1075,9 @@ impl SpeculativeCausalLm {
             self.gpu_verifier.is_some(),
             matches!(target_logits.device(), Device::Rocm(_)),
             matches!(draft_logits.device(), Device::Rocm(_)),
+            // A point-mass draft carries no draft logits (a [1, 1] placeholder);
+            // the verifier builds its one-hot q on device.
+            draft_logits_is_point_mass(draft_logits, vocab_size),
             uniforms.len(),
             verify_len,
         );
@@ -1040,7 +1096,29 @@ impl SpeculativeCausalLm {
                 }
             }
         }
-        if greedy && matches!(target_logits.device(), Device::Rocm(_)) {
+        // Point-mass draft (no draft logits) on a sampled window: the exact
+        // host point-mass rule. Reached when the device verifier is not ready
+        // or failed; the generic ratio loop below would read q == 0 and
+        // accept every draft. `base_tok` only matters under a repeat penalty,
+        // and an active penalty never routes here (identity transform gate).
+        if !greedy && draft_logits_is_point_mass(draft_logits, vocab_size) {
+            self.note_host_decision_read(target_logits.device());
+            return hooks::verify::point_mass_path_with_params(
+                target_logits,
+                target_row_offset,
+                vocab_size,
+                &draft_tokens[..verify_len.min(draft_tokens.len())],
+                verify_len,
+                uniforms,
+                &params,
+                session.generated_history(),
+                None,
+            );
+        }
+        // The rp > 1 branch below is host math on a D2H/CPU copy, so it serves
+        // every device (D1: a CPU-logits model used to skip it and accept on
+        // the raw argmax); only the device-argmax section needs ROCm logits.
+        if greedy {
             let mut accepted_count = 0usize;
             let base_row = target_row_offset;
             // WI-2 probe: the batch is [base, draft...], so row r predicts the
@@ -1069,6 +1147,7 @@ impl SpeculativeCausalLm {
             // the SAME generated history (session.generated_history). Thin
             // branch: one D2H, then one call that owns the history source.
             if rp > 1.0 {
+                self.note_host_decision_read(target_logits.device());
                 let host = target_logits.to_vec_f32().map_err(|e| {
                     grim_core::error::Error::Backend(format!(
                         "verify: D2H for repeat_penalty: {e}"
@@ -1102,6 +1181,10 @@ impl SpeculativeCausalLm {
                     emitted_tokens,
                 });
             }
+            if !matches!(target_logits.device(), Device::Rocm(_)) {
+                // rp == 1 on host-resident logits: fall through to the host
+                // loop below (raw argmax).
+            } else {
             // Device-resident greedy accept (Lane E): one kernel, one host wait.
             // `None` (default) keeps the host loop below.
             if let Some(gv) = self.greedy_verifier.as_ref() {
@@ -1147,6 +1230,7 @@ impl SpeculativeCausalLm {
                                 .is_ok()
                             {
                                 if let Ok(idx) = dev.argmax(s.as_ref()) {
+                                    self.note_host_decision_read(target_logits.device());
                                     row_idx = Some(idx as usize);
                                 }
                             }
@@ -1177,7 +1261,9 @@ impl SpeculativeCausalLm {
                 accepted_count,
                 emitted_tokens: Vec::new(),
             });
+            }
         }
+        self.note_host_decision_read(target_logits.device());
         let target_probs = target_logits.to_vec_f32()?;
         let draft_logits_cpu = if greedy {
             Vec::new()
@@ -1305,6 +1391,22 @@ impl SpeculativeCausalLm {
             accepted_count,
             emitted_tokens,
         })
+    }
+
+    /// B6: count one decision-path host read. Only device-resident data
+    /// crosses a bus; a CPU-lane read is free and not counted. The counter is
+    /// what a GPU run asserts against.
+    fn note_host_decision_read(&self, device: &Device) {
+        if matches!(device, Device::Rocm(_)) {
+            self.host_decision_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// B6: decision-path host reads since the wrapper was built.
+    pub fn host_decision_reads(&self) -> u64 {
+        self.host_decision_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn strategy(&self) -> Strategy {
@@ -2916,7 +3018,20 @@ impl SpeculativeCausalLm {
                     0
                 };
                 let t_accept0 = std::time::Instant::now();
-                let verification = match hooks::verify::verify_dispatch(&draft_block, greedy) {
+                let verification = match hooks::verify::verify_dispatch(
+                    &draft_block,
+                    greedy,
+                    self.gpu_verifier.is_some()
+                        && matches!(batched_logits.device(), Device::Rocm(_))
+                        && hooks::verify::point_mass_device_ready(
+                            &session.sampling_params(),
+                            session.repeat_penalty(),
+                            true,
+                            true,
+                            uniforms.len(),
+                            verify_len,
+                        ),
+                ) {
                     hooks::verify::VerifyRoute::Existing => self.verify_accepted_count(
                         &batched_logits,
                         &draft_block.base_logits,
@@ -2931,6 +3046,7 @@ impl SpeculativeCausalLm {
                         input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
                     )?,
                     hooks::verify::VerifyRoute::PointMass => {
+                        self.note_host_decision_read(batched_logits.device());
                         let base_tok_val = input_ids
                             .to_vec_f32()
                             .ok()
@@ -3437,7 +3553,20 @@ impl SpeculativeCausalLm {
 
         let uniforms: Vec<f32> = draw_verify_uniforms(session, verify_len + 1);
         let greedy = session.sampling_greedy();
-        let verification = match hooks::verify::verify_dispatch(&draft_block, greedy) {
+        let verification = match hooks::verify::verify_dispatch(
+                    &draft_block,
+                    greedy,
+                    self.gpu_verifier.is_some()
+                        && matches!(combined.device(), Device::Rocm(_))
+                        && hooks::verify::point_mass_device_ready(
+                            &session.sampling_params(),
+                            session.repeat_penalty(),
+                            true,
+                            true,
+                            uniforms.len(),
+                            verify_len,
+                        ),
+                ) {
             hooks::verify::VerifyRoute::Existing => self.verify_accepted_count(
                 &combined,
                 &draft_block.base_logits,
@@ -3452,6 +3581,7 @@ impl SpeculativeCausalLm {
                 input_ids.to_vec_f32().ok().and_then(|v| v.first().copied()).unwrap_or(0.0) as u32,
             )?,
             hooks::verify::VerifyRoute::PointMass => {
+                        self.note_host_decision_read(combined.device());
                 let base_tok_val = input_ids
                     .to_vec_f32()
                     .ok()
@@ -3904,10 +4034,15 @@ impl SpeculativeCausalLm {
             // The graph does not advance the session, but the eager
             // fallback already did (by 1+verify_len): normalise
             // absolutely in that case instead of advancing again.
-            if eager_fallback {
-                session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
-            } else {
-                session.advance_pos(1 + accepted_count);
+            match full_accept_pos(
+                use_m2_graph,
+                eager_fallback,
+                pos_pre_verify as usize,
+                accepted_count,
+            ) {
+                FullAcceptPos::None => {}
+                FullAcceptPos::Advance(by) => session.advance_pos(by),
+                FullAcceptPos::Set(pos) => session.set_pos(pos),
             }
             // WI-2 probe: where the next window resumes.
             if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
@@ -4657,6 +4792,136 @@ mod tests {
         assert_eq!(penalized_argmax_row(&row, rp, history), sampler_pick);
         // 8.0/1.5=5.33 and 7.9/1.5=5.27 both fall below 7.8 -> token 9.
         assert_eq!(sampler_pick, 9);
+    }
+
+    /// D1 (plans/MTP-audit-im.md): on the CPU leg the greedy accept compared
+    /// the RAW argmax while the emit published the PENALISED one, so a draft
+    /// that wins raw but loses under penalty was accepted and committed. Raw
+    /// winner is token 3 (10.0) but token 3 is in history; rp=2.0 puts it at
+    /// 5.0, below token 7 (9.5). Mutation: accept on the raw argmax -> RED.
+    #[test]
+    fn cpu_leg_greedy_accept_uses_the_penalized_argmax() {
+        let mut s = Inner::new(grim_tensor::Device::Cpu);
+        s.set_sampling_greedy(true);
+        s.set_repeat_penalty(2.0);
+        s.push_generated(3);
+        let mut row = vec![0.0f32; 16];
+        row[3] = 10.0;
+        row[7] = 9.5;
+        let r = grim_backend_cpu::cpu_tensor(row, Shape::new(vec![1, 16]));
+        let target = stacked_rows(&[r.clone(), r.clone()]);
+        let draft = logits_from_probs(&[1.0]);
+        let outcome = SpeculativeCausalLm::verify_accepted_count(
+            &tiny_wrapper(),
+            &target,
+            &draft,
+            0,
+            16,
+            &[3],
+            1,
+            &[0.0, 0.5],
+            true,
+            2.0,
+            &s,
+            3,
+        )
+        .unwrap();
+        assert_eq!(outcome.accepted_count, 0, "raw winner must not be accepted under penalty");
+        // The emitted id is the penalised argmax of the bonus row - exactly
+        // what `penalized_emitted_ids` would publish for that row.
+        let emitted = SpeculativeCausalLm::penalized_emitted_ids(
+            &stacked_rows(&[r.clone()]),
+            1,
+            16,
+            2.0,
+            &s,
+            3,
+            &[3],
+        )
+        .unwrap();
+        assert_eq!(emitted, &[7]);
+        assert_eq!(outcome.emitted_tokens, emitted);
+        // rp = 1: no penalty, the raw winner token 3 is accepted as-is.
+        let plain = Inner::new(grim_tensor::Device::Cpu);
+        let outcome = SpeculativeCausalLm::verify_accepted_count(
+            &tiny_wrapper(),
+            &target,
+            &draft,
+            0,
+            16,
+            &[3],
+            1,
+            &[0.0, 0.5],
+            true,
+            1.0,
+            &plain,
+            0,
+        )
+        .unwrap();
+        assert_eq!(outcome.accepted_count, 1);
+    }
+
+    /// T4: the full-accept position rule, pinned (D4 is open, see
+    /// `full_accept_pos`). Mutation: swap the two graph arms -> RED.
+    #[test]
+    fn full_accept_pos_advances_only_for_a_graph_serve() {
+        use FullAcceptPos::*;
+        // Eager window: the forward advanced the session already.
+        assert_eq!(full_accept_pos(false, false, 10, 2), None);
+        assert_eq!(full_accept_pos(false, true, 10, 2), None);
+        // Graph serve: the graph does not advance the session.
+        assert_eq!(full_accept_pos(true, false, 10, 2), Advance(3));
+        // Graph serve that fell back to eager: normalise absolutely.
+        assert_eq!(full_accept_pos(true, true, 10, 2), Set(13));
+        // D4 (open): a per-row eager serve reported as a graph serve gets a
+        // SECOND relative advance - pinned as the current behaviour.
+        assert_eq!(full_accept_pos(true, false, 10, 0), Advance(1));
+    }
+
+    /// B6: the CPU lane makes no decision-path host read (nothing is
+    /// device-resident). The seam is what a GPU run asserts against; mutation:
+    /// count CPU reads too -> RED.
+    #[test]
+    fn cpu_lane_makes_no_decision_path_host_read() {
+        let w = tiny_wrapper();
+        assert_eq!(w.host_decision_reads(), 0);
+        let vocab = 8usize;
+        let uni = |n| logits_from_probs(&vec![0.125; n]);
+        let target = stacked_rows(&[uni(vocab), uni(vocab), uni(vocab)]);
+        let draft = stacked_rows(&[uni(vocab), uni(vocab)]);
+        // Sampled ratio arm.
+        let out = w
+            .verify_accepted_count(
+                &target,
+                &draft,
+                0,
+                vocab,
+                &[1, 2],
+                2,
+                &[0.0, 0.0, 0.5],
+                false,
+                1.0,
+                &Inner::new(grim_tensor::Device::Cpu),
+                0,
+            )
+            .unwrap();
+        assert_eq!(out.accepted_count, 2);
+        // Greedy arm.
+        w.verify_accepted_count(
+            &target,
+            &draft,
+            0,
+            vocab,
+            &[1, 2],
+            2,
+            &[0.0, 0.0, 0.5],
+            true,
+            1.0,
+            &Inner::new(grim_tensor::Device::Cpu),
+            0,
+        )
+        .unwrap();
+        assert_eq!(w.host_decision_reads(), 0);
     }
 
     /// WI-0b item 3 (PLAN-qwen35-decode-ttft) / Open Q3: the verify window has

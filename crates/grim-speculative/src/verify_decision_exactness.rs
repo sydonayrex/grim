@@ -244,6 +244,8 @@ struct FakeMtp {
     draft: Mutex<Option<DraftBlock>>,
     events: Option<Arc<Mutex<Vec<String>>>>,
     enqueue_chain: bool,
+    /// What `mtp_depth()` reports: the window is never wider than this.
+    depth: usize,
 }
 
 impl Model for FakeMtp {
@@ -281,7 +283,7 @@ impl NativeMtp for FakeMtp {
         self
     }
     fn mtp_depth(&self) -> usize {
-        2
+        self.depth
     }
     fn reset_for_new_session(
         &self,
@@ -360,6 +362,33 @@ fn wrapper() -> SpeculativeCausalLm {
     wrapper_scripted(Vec::new(), empty_block(), false)
 }
 
+/// [`wrapper_scripted`] whose MTP reports `depth`.
+fn wrapper_scripted_depth(
+    logits: Vec<CoreResult<Tensor>>,
+    draft: DraftBlock,
+    recurrent: bool,
+    depth: usize,
+) -> SpeculativeCausalLm {
+    let cfg = FakeConfig;
+    SpeculativeCausalLm::with_native_mtp(
+        Box::new(FakeTarget {
+            cfg: FakeConfig,
+            dev: Device::Cpu,
+            queue: Mutex::new(logits.into()),
+            recurrent,
+            vocab: 8,
+        }),
+        Arc::new(FakeMtp {
+            depth,
+            cfg,
+            dev: Device::Cpu,
+            draft: Mutex::new(Some(draft)),
+            events: None,
+            enqueue_chain: false,
+        }),
+    )
+}
+
 /// Wrapper whose target returns `logits` in call order and whose MTP drafts
 /// `draft` once; `recurrent` selects the recurrent KV reject path.
 fn wrapper_scripted(
@@ -376,7 +405,7 @@ fn wrapper_scripted(
             recurrent,
             vocab: 8,
         }),
-        Arc::new(FakeMtp { cfg, dev: Device::Cpu, draft: Mutex::new(Some(draft)), events: None, enqueue_chain: false }),
+        Arc::new(FakeMtp { depth: 2, cfg, dev: Device::Cpu, draft: Mutex::new(Some(draft)), events: None, enqueue_chain: false }),
     )
 }
 
@@ -748,6 +777,202 @@ fn verify_window_position_accounting() {
 }
 
 
+/// Depth sweep (plans/MTP-audit-im.md): the window contract must hold for
+/// EVERY draft depth the wrapper serves (1..=7:
+/// `MTP_WRAPPER_MAX_DEPTH`), on both the non-recurrent and the recurrent path - not only the depth-2
+/// cases above. For depth d and accepted count a, the greedy
+/// accept takes exactly the first a drafts, the position ends at
+/// base + 1 + a, and KV holds a rows more than before the window.
+#[test]
+fn verify_window_contract_holds_at_every_depth() {
+    let vocab = 32usize;
+    let hit = |t: usize| {
+        let mut v = vec![0.0f32; vocab];
+        v[t] = 1.0;
+        v
+    };
+    let peaked = |depth: usize| {
+        // Peaked so tree ranking keeps the whole path.
+        let peak: Vec<Vec<f32>> = (0..depth)
+            .map(|i| {
+                let mut r = vec![0.0f32; vocab];
+                r[i] = 10.0;
+                r
+            })
+            .collect();
+        let peak: Vec<&[f32]> = peak.iter().map(|v| v.as_slice()).collect();
+        rows(&peak)
+    };
+    for recurrent in [false, true] {
+        for depth in 1..=7usize {
+            // Draft i proposes token i; target row i answers token i when it is
+            // accepted and token 20 otherwise. Token 30 is the bonus answer.
+            let drafts: Vec<u32> = (0..depth as u32).collect();
+            for accepted_want in [0usize, 1, depth / 2, depth.max(1) - 1, depth] {
+                let mut target_rows: Vec<Vec<f32>> = Vec::with_capacity(depth + 1);
+                for i in 0..depth {
+                    target_rows.push(if i < accepted_want { hit(i) } else { hit(20) });
+                }
+                target_rows.push(hit(30));
+                let draft = DraftBlock {
+                    tokens: drafts.clone(),
+                    base_logits: peaked(depth),
+                    confidence: vec![1.0; depth],
+                    point_mass: true,
+                };
+                let (mut sess, kv_len) = FakeSession::with_kv(Arc::new(Mutex::new(Vec::new())));
+                sess.greedy = true;
+                let refs: Vec<&[f32]> = target_rows.iter().map(|r| r.as_slice()).collect();
+                let w = wrapper_scripted_depth(
+                    vec![Ok(row(&vec![0.0f32; vocab])), Ok(rows(&refs))],
+                    draft,
+                    recurrent,
+                    depth,
+                );
+                let ids = row(&[3.0]);
+                let pos = row(&[0.0]);
+                w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("seed");
+                let base = sess.current_pos();
+                let pos = row(&[base as f32]);
+                let kv_base = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
+                w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("verify");
+                let case = format!(
+                    "{} depth {depth}, accepted {accepted_want}",
+                    if recurrent { "recurrent" } else { "non-recurrent" }
+                );
+                let accepted = sess.last_accepted_tokens().saturating_sub(1);
+                assert_eq!(accepted, accepted_want, "{case}: drafts accepted");
+                assert_eq!(sess.current_pos(), base + 1 + accepted, "{case}: position");
+                let kv = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
+                // Non-recurrent: the wrapper commits exactly `accepted` rows.
+                // Recurrent + PARTIAL accept: the snapshot is restored and the
+                // accepted rows are re-forwarded; a real model's forward
+                // appends them, the scripted fake's does not, so KV is asserted
+                // only where a commit keeps nothing or everything.
+                if !recurrent || accepted == 0 || accepted == depth {
+                    assert_eq!(kv, kv_base + accepted, "{case}: KV rows (pre-window {kv_base})");
+                }
+            }
+        }
+    }
+}
+
+/// Depth sweep, stop tokens: a stop token accepted at draft index s ends the
+/// window at s + 1 for every depth, whatever the rows after it would accept.
+#[test]
+fn stop_token_truncates_at_every_depth() {
+    let vocab = 32usize;
+    let hit = |t: usize| {
+        let mut v = vec![0.0f32; vocab];
+        v[t] = 1.0;
+        v
+    };
+    for depth in 2..=7usize {
+        for stop_at in 0..depth {
+            // Every draft is accepted by its row; draft `stop_at` is a stop id.
+            let drafts: Vec<u32> = (0..depth as u32).collect();
+            let mut target_rows: Vec<Vec<f32>> = (0..depth).map(hit).collect();
+            target_rows.push(hit(30));
+            let peak: Vec<Vec<f32>> = (0..depth)
+                .map(|i| {
+                    let mut r = vec![0.0f32; vocab];
+                    r[i] = 10.0;
+                    r
+                })
+                .collect();
+            let peak: Vec<&[f32]> = peak.iter().map(|v| v.as_slice()).collect();
+            let draft = DraftBlock {
+                tokens: drafts.clone(),
+                base_logits: rows(&peak),
+                confidence: vec![1.0; depth],
+                point_mass: true,
+            };
+            let (mut sess, kv_len) = FakeSession::with_kv(Arc::new(Mutex::new(Vec::new())));
+            sess.greedy = true;
+            let refs: Vec<&[f32]> = target_rows.iter().map(|r| r.as_slice()).collect();
+            let w = wrapper_scripted_depth(
+                vec![Ok(row(&vec![0.0f32; vocab])), Ok(rows(&refs))],
+                draft,
+                true,
+                depth,
+            );
+            w.set_stop_tokens(vec![stop_at as u32]);
+            let ids = row(&[3.0]);
+            let pos = row(&[0.0]);
+            w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("seed");
+            let base = sess.current_pos();
+            let pos = row(&[base as f32]);
+            let kv_base = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
+            w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("verify");
+            let case = format!("depth {depth}, stop at {stop_at}");
+            let accepted = sess.last_accepted_tokens().saturating_sub(1);
+            assert_eq!(accepted, stop_at + 1, "{case}: the stop row is kept, nothing after it");
+            assert_eq!(sess.current_pos(), base + 1 + accepted, "{case}: position");
+            // A stop short of the last row is a PARTIAL accept: on the
+            // recurrent path KV comes from the re-forward (not assertable with
+            // the scripted fake), so only the full-depth stop is a commit.
+            let kv = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
+            if stop_at + 1 == depth {
+                assert_eq!(kv, kv_base + accepted, "{case}: KV rows");
+            }
+        }
+    }
+}
+
+/// Depth cap: the wrapper never verifies more than 7 drafts per window
+/// (`MTP_WRAPPER_MAX_DEPTH`); Inkling 2's provider allows exactly 1..7, so no
+/// configured depth is cut. An MTP that reports more is truncated to 7.
+#[test]
+fn verify_window_is_capped_at_seven_drafts() {
+    let vocab = 32usize;
+    let hit = |t: usize| {
+        let mut v = vec![0.0f32; vocab];
+        v[t] = 1.0;
+        v
+    };
+    for depth in [8usize, 9, 12] {
+        let drafts: Vec<u32> = (0..depth as u32).collect();
+        // Every row accepts its draft, so only the cap can stop the accept.
+        let mut target_rows: Vec<Vec<f32>> = (0..depth).map(hit).collect();
+        target_rows.push(hit(30));
+        let peak: Vec<Vec<f32>> = (0..depth)
+            .map(|i| {
+                let mut r = vec![0.0f32; vocab];
+                r[i] = 10.0;
+                r
+            })
+            .collect();
+        let peak: Vec<&[f32]> = peak.iter().map(|v| v.as_slice()).collect();
+        let draft = DraftBlock {
+            tokens: drafts.clone(),
+            base_logits: rows(&peak),
+            confidence: vec![1.0; depth],
+            point_mass: true,
+        };
+        let (mut sess, kv_len) = FakeSession::with_kv(Arc::new(Mutex::new(Vec::new())));
+        sess.greedy = true;
+        let refs: Vec<&[f32]> = target_rows.iter().map(|r| r.as_slice()).collect();
+        let w = wrapper_scripted_depth(
+            vec![Ok(row(&vec![0.0f32; vocab])), Ok(rows(&refs))],
+            draft,
+            false,
+            depth,
+        );
+        let ids = row(&[3.0]);
+        let pos = row(&[0.0]);
+        w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("seed");
+        let base = sess.current_pos();
+        let kv_base = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = row(&[base as f32]);
+        w.decode_one(&mut sess, &ids, &pos, 0.0, 0, &[]).expect("verify");
+        let accepted = sess.last_accepted_tokens().saturating_sub(1);
+        assert_eq!(accepted, 7, "depth {depth}: capped at seven drafts");
+        assert_eq!(sess.current_pos(), base + 1 + 7, "depth {depth}: position");
+        let kv = *kv_len.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(kv, kv_base + 7, "depth {depth}: KV rows");
+    }
+}
+
 /// T2b: a fresh session must reset the wrapper state BEFORE decode_tree can
 /// consume a stale pending draft. The event log records both the reset and the
 /// tree consumption, so the assertion cannot pass vacuously.
@@ -772,6 +997,7 @@ fn fresh_session_resets_before_tree_consumes_stale_draft() {
             vocab: 8,
         }),
         Arc::new(FakeMtp {
+            depth: 2,
             cfg: FakeConfig,
             dev: Device::Cpu,
             draft: Mutex::new(Some(draft)),
@@ -916,6 +1142,7 @@ fn chained_eager_fallback_forwards_one_row() {
         vocab,
     };
     let mtp = Arc::new(FakeMtp {
+            depth: 2,
         cfg: FakeConfig,
         dev: Device::Cpu,
         draft: Mutex::new(Some(draft)),
@@ -954,7 +1181,7 @@ fn min_p_forces_the_exact_cpu_path() {
 
     // Every other device condition holds, so only the transform can veto.
     let ready =
-        |params: &SamplingParams| gpu_verify_ready(params, 1.0, false, true, true, true, 4, 2);
+        |params: &SamplingParams| gpu_verify_ready(params, 1.0, false, true, true, true, false, 4, 2);
     assert!(
         ready(&SamplingParams::default()),
         "identity transform -> the device path is allowed"

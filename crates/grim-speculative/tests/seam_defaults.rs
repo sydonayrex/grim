@@ -119,11 +119,11 @@ fn rate_at_is_zero_without_drafts() {
 fn verify_dispatch_defaults_to_existing() {
     let b = test_block();
     assert_eq!(
-        hooks::verify::verify_dispatch(&b, true),
+        hooks::verify::verify_dispatch(&b, true, false),
         hooks::verify::VerifyRoute::Existing
     );
     assert_eq!(
-        hooks::verify::verify_dispatch(&b, false),
+        hooks::verify::verify_dispatch(&b, false, false),
         hooks::verify::VerifyRoute::Existing,
         "even a non-greedy block stays on the existing path until Lane C fills it"
     );

@@ -5,6 +5,9 @@ pub mod bank;
 pub mod bolt_on;
 pub mod convert;
 pub mod format;
+/// `.grim` container v2: 128-byte header, tagged tensor descriptors, TLV
+/// extensions and the four-kind sidecar directory.
+pub mod format_v2;
 pub mod ftw;
 /// Fusion-pattern detection over checkpoint tensor names (folded in from
 /// the former grim-tensor-graph crate; `GrimFusionOp` lives here).

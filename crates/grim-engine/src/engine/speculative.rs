@@ -209,6 +209,23 @@ impl Engine {
 
 pub struct RocmSpeculativeVerifier;
 
+/// Pure: the draft probability rows for a point-mass (deterministic) draft,
+/// `q = one-hot(d)` per row. Host oracle for the device build below.
+pub fn point_mass_q_rows(draft_tokens: &[u32], vocab_size: usize) -> Vec<f32> {
+    let mut q = vec![0.0f32; draft_tokens.len() * vocab_size];
+    for (i, &t) in draft_tokens.iter().enumerate() {
+        if let Some(slot) = q.get_mut(i * vocab_size + t as usize) {
+            *slot = 1.0;
+        }
+    }
+    q
+}
+
+/// True when `draft_logits` is the point-mass placeholder (no real rows).
+fn draft_is_point_mass(draft_logits: &grim_tensor::Tensor, vocab_size: usize) -> bool {
+    vocab_size > 1 && draft_logits.shape().elem_count() <= 1
+}
+
 impl grim_speculative::speculative_wrapper::SpeculativeVerifier for RocmSpeculativeVerifier {
     fn verify(
         &self,
@@ -270,16 +287,33 @@ impl grim_speculative::speculative_wrapper::SpeculativeVerifier for RocmSpeculat
         let bonus_probs = dev.softmax(bonus_row.as_ref(), &Shape::new(vec![1, vocab_size]))?.0;
         dev.write_rows(t_buf.as_mut(), k, bonus_probs.as_ref(), 1, vocab_size)?;
 
-        let d_rows = dev
-            .narrow_rows(
-                draft_logits.storage().as_ref(),
-                0,
-                k,
-                vocab_size,
-                &Shape::new(vec![k, vocab_size]),
-            )?
-            .0;
-        let d_probs = dev.softmax(d_rows.as_ref(), &Shape::new(vec![k, vocab_size]))?.0;
+        // A point-mass draft carries no draft logits: q = one-hot(d), built on
+        // device (zeroed buffer + one 1.0 per row) and used AS probabilities,
+        // never softmaxed. With q one-hot the rejection kernel is exactly the
+        // point-mass rule: accept iff the device draw lands on the draft token,
+        // residual = p minus the draft column, bonus from row k.
+        // GPU-unverified as of 2026-12-20; the ignored test
+        // `spec_verifier_point_mass_matches_host_rule` is its parity gate.
+        let d_probs = if draft_is_point_mass(draft_logits, vocab_size) {
+            let q = dev.zeros(&Shape::new(vec![k, vocab_size]), DType::F32)?;
+            let q_rocm = grim_backend_rocm::device::util::as_rocm(q.as_ref())?;
+            let q_ref: &grim_backend_rocm::RocmStorage = q_rocm;
+            for (i, &t) in draft_tokens.iter().enumerate() {
+                dev.write_f32_scalar_at(q_ref, i * vocab_size + t as usize, 1.0)?;
+            }
+            q
+        } else {
+            let d_rows = dev
+                .narrow_rows(
+                    draft_logits.storage().as_ref(),
+                    0,
+                    k,
+                    vocab_size,
+                    &Shape::new(vec![k, vocab_size]),
+                )?
+                .0;
+            dev.softmax(d_rows.as_ref(), &Shape::new(vec![k, vocab_size]))?.0
+        };
 
         // draft_tokens as raw i32 bytes (kernel dereferences `const int*` —
         // f32 bit patterns would be garbage).

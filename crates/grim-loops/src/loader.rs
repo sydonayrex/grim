@@ -122,8 +122,56 @@ fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     dst
 }
 
+/// Read a loop sidecar from a `.grim` v2 file: the `LoopConfig` JSON plus
+/// every tensor as `(shape, f32 data)`.
+pub fn read_loop_sidecar(
+    path: &Path,
+) -> Result<(serde_json::Value, HashMap<String, (Vec<usize>, Vec<f32>)>)> {
+    use grim_format::format_v2::{GrimFileV2, GrimSidecar, sidecar_kind};
+    let mut r = File::open(path)
+        .map_err(|e| Error::Backend(format!("open {}: {e}", path.display())))?;
+    let v2 = GrimFileV2::read(&mut r)
+        .map_err(|e| Error::Backend(format!("read {} as .grim v2: {e}", path.display())))?;
+    let (_entry, blob) = v2
+        .sidecars
+        .iter()
+        .zip(&v2.sidecar_blobs)
+        .find(|(e, _)| e.kind == sidecar_kind::LOOP)
+        .ok_or_else(|| {
+            Error::Backend(format!("{} has no loop sidecar", path.display()))
+        })?;
+    let side = GrimSidecar::decode(blob)
+        .map_err(|e| Error::Backend(format!("decode loop sidecar: {e}")))?;
+    let mut tensors = HashMap::with_capacity(side.tensors.len());
+    for t in &side.tensors {
+        let start = t.payload_off as usize;
+        let len = t.payload_size as usize;
+        if start.checked_add(len).map(|e| e > side.payload.len()).unwrap_or(true) {
+            return Err(Error::Backend(format!(
+                "loop sidecar tensor {} payload out of bounds",
+                t.name
+            )));
+        }
+        let data: Vec<f32> = side.payload[start..start + len]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        tensors.insert(
+            t.name.clone(),
+            (t.shape.iter().map(|d| *d as usize).collect(), data),
+        );
+    }
+    Ok((side.config, tensors))
+}
+
 /// Load a loop adapter `.safetensors` file (auto-reading sibling `.json` if present) and apply overrides.
 pub fn load_loop_adapter(path: &Path, overrides: &LoopOverrides) -> Result<LoadedLoopAdapter> {
+    // A `.grim` file carries the loop adapter as a v2 sidecar.
+    if path.extension().and_then(|e| e.to_str()) == Some("grim") {
+        let (meta_json, tensors) = read_loop_sidecar(path)?;
+        let cfg = LoopConfig::from_metadata_json(&meta_json, overrides);
+        return build_adapter_from_tensors(cfg, &tensors);
+    }
     let meta_path = path.with_extension("json");
     let meta_json: serde_json::Value = if meta_path.is_file() {
         let text = std::fs::read_to_string(&meta_path)

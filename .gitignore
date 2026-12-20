@@ -28,3 +28,13 @@ plans/
 
 # ad-hoc verification harnesses (Hermes)
 .hermes-verify-*/
+
+# test/bench dump scratch (large GPU dumps - never commit)
+scratch/
+
+# GPU/JIT runtime caches (regenerated on each run, never commit)
+.hsaco_fresh/
+.hsacocache/
+.jit_fresh/
+.jitcache/
+.rocm-nightly/
