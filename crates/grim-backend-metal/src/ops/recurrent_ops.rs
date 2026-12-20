@@ -250,6 +250,74 @@ impl RecurrentOps for MetalDevice {
         ))
     }
 
+    fn selective_scan_backward(
+        &self,
+        a_log: &dyn BackendStorage,
+        b: &dyn BackendStorage,
+        d: &dyn BackendStorage,
+        d_y: &dyn BackendStorage,
+        _x: &dyn BackendStorage,
+        batch_index: i32,
+        d_inner: i32,
+        d_state: i32,
+        d_x_shape: &Shape,
+        d_h_prev_shape: &Shape,
+    ) -> Result<(
+        Box<dyn BackendStorage>,
+        Box<dyn BackendStorage>,
+        Box<dyn ComputeHandle>,
+    )> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let ab = a_log.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let bb = b.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let db = d.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let yb = d_y.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                if let (Some(ab), Some(bb), Some(db), Some(yb)) = (ab, bb, db, yb) {
+                    let dx_storage = self.zeros(d_x_shape, DType::F32)?;
+                    let dh_storage = self.zeros(d_h_prev_shape, DType::F32)?;
+                    let dxb = dx_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let dhb = dh_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("selective_scan_backward: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.selective_scan_backward);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(ab), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(bb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(db), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(yb), 0, 3);
+                        enc.setBuffer_offset_atIndex(Some(dxb), 0, 4);
+                        enc.setBuffer_offset_atIndex(Some(dhb), 0, 5);
+                    }
+                    let bi = batch_index;
+                    let di = d_inner;
+                    let ds = d_state;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&bi), 4, 6);
+                        enc.setBytes_length_atIndex(mtl_bytes(&di), 4, 7);
+                        enc.setBytes_length_atIndex(mtl_bytes(&ds), 4, 8);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(((d_inner as u64) + 255) / 256, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((
+                        dx_storage,
+                        dh_storage,
+                        Box::new(MetalHandle { command_buffer: cmd }),
+                    ));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "selective_scan_backward not implemented for this backend".into(),
+        ))
+    }
+
     fn kda_gated_delta_rule_batched(
         &self,
         conv_out: &dyn BackendStorage,

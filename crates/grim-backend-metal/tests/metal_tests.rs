@@ -2478,3 +2478,49 @@ fn test_metal_log_softmax_vjp() {
         assert!((g - w).abs() < 1e-5, "dx[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_selective_scan_backward() {
+    use grim_tensor::RecurrentOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (batch, d_inner, d_state, bi) = (2usize, 2usize, 3usize, 1i32);
+    let a_data: Vec<f32> = (0..d_inner * d_state).map(|i| (i as f32) * 0.1 - 0.2).collect();
+    let b_data: Vec<f32> = (0..d_inner * d_state).map(|i| 0.5 - (i as f32) * 0.05).collect();
+    let d_data = [0.3f32, -0.4];
+    let dy_data: Vec<f32> = (0..batch * d_inner).map(|i| (i as f32) * 0.2 - 0.1).collect();
+    let one = |v: &[f32], n: usize| dev.from_cpu(v, &Shape::new(vec![n]), DType::F32).unwrap();
+    let a = one(&a_data, a_data.len());
+    let b = one(&b_data, b_data.len());
+    let d = one(&d_data, d_inner);
+    let dy = one(&dy_data, dy_data.len());
+    let x = dev.zeros(&Shape::new(vec![batch, d_inner]), DType::F32).unwrap();
+    let d_x_shape = Shape::new(vec![batch, d_inner]);
+    let d_h_shape = Shape::new(vec![batch, d_inner, d_state]);
+
+    let (dx, dh, h) = dev
+        .selective_scan_backward(a.as_ref(), b.as_ref(), d.as_ref(), dy.as_ref(), x.as_ref(), bi, d_inner as i32, d_state as i32, &d_x_shape, &d_h_shape)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let mut want_dx = vec![0.0f32; batch * d_inner];
+    let mut want_dh = vec![0.0f32; batch * d_inner * d_state];
+    for n in 0..d_inner {
+        let dy_n = dy_data[bi as usize * d_inner + n];
+        let mut dx_val = d_data[n] * dy_n;
+        for s in 0..d_state {
+            let a_val = a_data[n * d_state + s];
+            let b_val = b_data[n * d_state + s];
+            want_dh[(bi as usize * d_inner + n) * d_state + s] = a_val * dy_n;
+            dx_val += b_val * dy_n;
+        }
+        want_dx[bi as usize * d_inner + n] = dx_val;
+    }
+    let got_dx = dx.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got_dx.iter().zip(want_dx.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-6, "dx[{i}]: got {g} want {w}");
+    }
+    let got_dh = dh.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got_dh.iter().zip(want_dh.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-6, "dh[{i}]: got {g} want {w}");
+    }
+}

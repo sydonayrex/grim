@@ -6093,3 +6093,31 @@ kernel void grim_log_softmax_vjp(
         }
     }
 }
+
+// Selective-scan backward for one batch row: dx and the previous-state
+// gradient from dY, mirroring the CPU reference.
+kernel void grim_selective_scan_backward(
+    device const float* a_log [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device const float* d [[buffer(2)]],
+    device const float* d_y [[buffer(3)]],
+    device float* dx [[buffer(4)]],
+    device float* dh [[buffer(5)]],
+    constant int& batch_index [[buffer(6)]],
+    constant int& d_inner [[buffer(7)]],
+    constant int& d_state [[buffer(8)]],
+    uint n [[thread_position_in_grid]]
+) {
+    if (int(n) >= d_inner) return;
+    int bi = batch_index;
+    float dy_n = d_y[bi * d_inner + int(n)];
+    float dx_val = d[int(n)] * dy_n;
+    int base = (bi * d_inner + int(n)) * d_state;
+    for (int s = 0; s < d_state; ++s) {
+        float a_val = a_log[int(n) * d_state + s];
+        float b_val = b[int(n) * d_state + s];
+        dh[base + s] = a_val * dy_n;
+        dx_val += b_val * dy_n;
+    }
+    dx[bi * d_inner + int(n)] = dx_val;
+}

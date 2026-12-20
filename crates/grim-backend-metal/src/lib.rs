@@ -347,6 +347,7 @@ struct MetalPipelines {
     softmax_merge: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Falcon-H1 / Mamba-2 selective scan (single-head).
     selective_scan: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    selective_scan_backward: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Head-indexed selective scan.
     selective_scan_headed: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Delta rule recurrence (DeltaNet / SolarOpen2).
@@ -630,6 +631,7 @@ impl MetalContext {
                 softmax_merge: get_pipeline("grim_softmax_merge")?,
                 //  Falcon-H1 / Mamba-2 selective scan (single-head).
                 selective_scan: get_pipeline("grim_selective_scan")?,
+                selective_scan_backward: get_pipeline("grim_selective_scan_backward")?,
                 //  Head-indexed selective scan.
                 selective_scan_headed: get_pipeline("grim_selective_scan_headed")?,
                 //  Delta rule recurrence (DeltaNet / SolarOpen2).
