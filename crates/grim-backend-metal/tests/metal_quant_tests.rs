@@ -357,3 +357,65 @@ fn test_metal_quantize_mxfp4_mxfp8_q4k_roundtrip() {
         "Q4K roundtrip error {q4k} too large (max_abs {max_abs})"
     );
 }
+
+#[test]
+fn test_metal_gptq_dequant_gemm() {
+    use grim_tensor::dtype::{GroupQuantScheme, GpuIntConfig};
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k, group_size, bits) = (2usize, 2usize, 8usize, 4usize, 4u8);
+    let vpw = 8usize;
+
+    // qweight: one u32 per (k/vpw, col); qzeros: one u32 per (group, col/vpw).
+    let qw: [u32; 2] = [0x8765_4321, 0xFEDC_BA98];
+    let qz: [u32; 2] = [0x21, 0x43];
+    let sc: [f32; 4] = [0.5, 1.0, 2.0, 0.25];
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    for w in qw { blob.extend_from_slice(&w.to_le_bytes()); }
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    for w in qz { blob.extend_from_slice(&w.to_le_bytes()); }
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    for v in sc { blob.extend_from_slice(&v.to_le_bytes()); }
+    blob.extend_from_slice(&0u64.to_le_bytes());
+
+    let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32) * 0.25 - 0.5).collect();
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let b = dev
+        .from_cpu_bytes(
+            &blob,
+            &Shape::new(vec![blob.len()]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::GroupInt(GpuIntConfig {
+                    bits,
+                    group_size,
+                    scheme: GroupQuantScheme::Symmetric,
+                    desc_act: false,
+                }),
+            },
+        )
+        .unwrap();
+
+    let (out, h) = dev
+        .quantized_matmul(a.as_ref(), b.as_ref(), &[], QuantFormat::Q8_0, &Shape::new(vec![m, n]))
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let mut want = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                let group = kk / group_size;
+                let code = ((qw[col] >> ((kk % vpw) * bits as usize)) & 0xF) as f32;
+                let zero = ((qz[group] >> (col * bits as usize)) & 0xF) as f32;
+                acc += a_data[row * k + kk] * (code - zero) * sc[group * n + col];
+            }
+            want[row * n + col] = acc;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
+    }
+}

@@ -13937,3 +13937,83 @@ mod q6k_packed_tests {
         assert!(err.to_string().contains("too short"), "{err}");
     }
 }
+
+/// Segment offsets of a GPTQ/GroupInt packed blob:
+/// `(qweight, qzeros, scales, g_idx, has_g_idx)`. Each segment is preceded by
+/// an 8-byte length prefix.
+pub fn gptq_segment_offsets(
+    bits: u8,
+    group_size: usize,
+    k: usize,
+    n: usize,
+    blob_bytes: usize,
+) -> Result<(i64, i64, i64, i64, bool)> {
+    let vpw: usize = match bits {
+        2 => 16,
+        4 => 8,
+        8 => 1,
+        _ => {
+            return Err(Error::Backend(format!(
+                "gptq gemm: unsupported bit width {bits}"
+            )));
+        }
+    };
+    if group_size == 0 {
+        return Err(Error::Backend(
+            "gptq gemm: group_size must be non-zero".into(),
+        ));
+    }
+    let overflow = || Error::Backend("gptq gemm: segment size overflow".to_string());
+    let qw_len = k
+        .div_ceil(vpw)
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(overflow)?;
+    let groups = k.div_ceil(group_size);
+    let qz_len = groups
+        .checked_mul(n.div_ceil(vpw))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(overflow)?;
+    let sc_len = groups
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(overflow)?;
+
+    let qz_data = 8usize
+        .checked_add(qw_len)
+        .and_then(|v| v.checked_add(8))
+        .ok_or_else(overflow)?;
+    let sc_data = qz_data
+        .checked_add(qz_len)
+        .and_then(|v| v.checked_add(8))
+        .ok_or_else(overflow)?;
+    let gi_data = sc_data
+        .checked_add(sc_len)
+        .and_then(|v| v.checked_add(8))
+        .ok_or_else(overflow)?;
+
+    let no_gi_total = gi_data;
+    let gi_total_u32 = gi_data
+        .checked_add(k.checked_mul(4).ok_or_else(overflow)?)
+        .ok_or_else(overflow)?;
+    let gi_total_u64 = gi_data
+        .checked_add(k.checked_mul(8).ok_or_else(overflow)?)
+        .ok_or_else(overflow)?;
+
+    let has_g_idx = if blob_bytes == no_gi_total {
+        false
+    } else if blob_bytes == gi_total_u32 {
+        true
+    } else if blob_bytes == gi_total_u64 {
+        return Err(Error::Backend(
+            "gptq gemm: 64-bit g_idx entries not supported by the fused kernel".into(),
+        ));
+    } else {
+        return Err(Error::Backend(format!(
+            "gptq gemm: packed blob size {blob_bytes} matches no valid GroupInt layout for bits={bits} group_size={group_size} k={k} n={n}"
+        )));
+    };
+
+    Ok((8, qz_data as i64, sc_data as i64, gi_data as i64, has_g_idx))
+}
+

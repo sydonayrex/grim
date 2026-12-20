@@ -529,6 +529,74 @@ impl QuantOps for MetalDevice {
                             ));
                         }
 
+                        if let DTypeStorage::GroupInt(cfg) = b_packed.dtype().storage {
+                            if cfg.bits == 3 {
+                                return Err(Error::Unimplemented(
+                                    "Metal GPTQ: 3-bit packing is not supported".into(),
+                                ));
+                            }
+                            let blob_bytes = b_buf.length();
+                            let (qw_off, qz_off, sc_off, gi_off, has_g_idx) =
+                                grim_quant::gptq_segment_offsets(
+                                    cfg.bits,
+                                    cfg.group_size,
+                                    k,
+                                    n,
+                                    blob_bytes,
+                                )?;
+                            let vpw: i32 = match cfg.bits {
+                                2 => 16,
+                                4 => 8,
+                                _ => 1,
+                            };
+                            let out_storage = self.zeros(out_shape, DType::F32)?;
+                            let out_s =
+                                out_storage.as_any().downcast_ref::<MetalStorage>().unwrap();
+                            let out_buf = out_s.buffer.as_ref().unwrap();
+                            let cmd_buffer = self.get_or_create_command_buffer()?;
+                            let encoder = cmd_buffer.computeCommandEncoder().ok_or_else(|| {
+                                Error::from(MetalError::Ffi(
+                                    "Failed to create compute encoder".into(),
+                                ))
+                            })?;
+                            encoder.setComputePipelineState(&ctx.pipelines.gptq_gemm);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
+                            let m_val = m as i32;
+                            let n_val = n as i32;
+                            let k_val = k as i32;
+                            let bits_val = cfg.bits as i32;
+                            let gs_val = cfg.group_size as i32;
+                            let hg_val = i32::from(has_g_idx);
+                            unsafe {
+                                encoder.setBytes_length_atIndex(mtl_bytes(&m_val), 4, 3);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&n_val), 4, 4);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&k_val), 4, 5);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&bits_val), 4, 6);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&gs_val), 4, 7);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&vpw), 4, 8);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&hg_val), 4, 9);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&qw_off), 4, 10);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&qz_off), 4, 11);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&sc_off), 4, 12);
+                                encoder.setBytes_length_atIndex(mtl_bytes(&gi_off), 4, 13);
+                            }
+                            encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1),
+                                mtl_size(16, 16, 1),
+                            );
+                            encoder.endEncoding();
+                            return Ok((
+                                out_storage,
+                                Box::new(MetalHandle {
+                                    command_buffer: cmd_buffer,
+                                }),
+                            ));
+                        }
+
                         // Q8_0 scaled-quantized fallback (k >= 32, k % 32 == 0).
                         // Gate on the storage scheme: IQ/MX formats have their
                         // own dequant branches below and must not be decoded as

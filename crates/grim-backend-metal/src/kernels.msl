@@ -5339,3 +5339,44 @@ kernel void grim_w8a8_fp8_gemm(
     }
     c[row * n + col] = acc * a_scale * b_scale;
 }
+
+// GPTQ/GroupInt fused dequant GEMM (4/2/8-bit, no 3-bit):
+//   C[row,col] = sum_k A[row,k] * (code(k,col) - zero(group,col)) * scale(group,col)
+kernel void grim_gptq_dequant_gemm(
+    device const float* A [[buffer(0)]],
+    device const uchar* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant int& M [[buffer(3)]],
+    constant int& N [[buffer(4)]],
+    constant int& K [[buffer(5)]],
+    constant int& bits [[buffer(6)]],
+    constant int& group_size [[buffer(7)]],
+    constant int& vpw [[buffer(8)]],
+    constant int& has_g_idx [[buffer(9)]],
+    constant long& qw_off [[buffer(10)]],
+    constant long& qz_off [[buffer(11)]],
+    constant long& sc_off [[buffer(12)]],
+    constant long& gi_off [[buffer(13)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= M || col >= N) return;
+    device const uint* qweight = (device const uint*)(B + qw_off);
+    device const uint* qzeros = (device const uint*)(B + qz_off);
+    device const float* scales = (device const float*)(B + sc_off);
+    device const uint* g_idx = (device const uint*)(B + gi_off);
+    int zpw = (N + vpw - 1) / vpw;
+    uint mask = (1u << uint(bits)) - 1u;
+    float acc = 0.0f;
+    for (int kk = 0; kk < K; ++kk) {
+        int group = (has_g_idx != 0) ? int(g_idx[kk]) : (kk / group_size);
+        uint word = qweight[(kk / vpw) * N + col];
+        uint code = (word >> ((kk % vpw) * bits)) & mask;
+        uint zword = qzeros[group * zpw + col / vpw];
+        float zero = float((zword >> ((col % vpw) * bits)) & mask);
+        float scale = scales[group * N + col];
+        acc += A[row * K + kk] * (float(code) - zero) * scale;
+    }
+    C[row * N + col] = acc;
+}
