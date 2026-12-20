@@ -65,3 +65,4 @@ Unimplemented for 3-bit.
 - IQ2_XS backward GEMM (`grim_fused_dequant_backward_gemm_iq2xs`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
 - IQ2_S backward GEMM (`grim_fused_dequant_backward_gemm_iq2s`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
 - IQ3_XXS backward GEMM (`grim_fused_dequant_backward_gemm_iq3xxs`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
+- IQ3_S backward GEMM (`grim_fused_dequant_backward_gemm_iq3s`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test. IQ backward coverage is now complete.
