@@ -82,3 +82,13 @@ Unimplemented for 3-bit.
 - `preshuffled_paged_attention` reader implemented (online softmax over the swizzled K/V cache) with a parity test that feeds it through the ingest kernel.
 - `gelu_tanh_mul` (tanh-approximate GELU times a gate) implemented on Metal with a parity test.
 - `fused_quant_gemm_q4_k` implemented as the on-device composition of the Q4_K quantizer and fused dequant GEMM. Its parity test exposed and fixed the fused Q4_K forward kernel still using the old interleaved nibble mapping (now `q4k_decode`).
+
+## FP8 fused-quant GEMM: convention mismatch
+
+Composing `quantize_on_device(Fp8)` with the fused FP8 GEMM is wrong: the
+quantizer writes a 4-byte f32 scale header before the E4M3 codes, while
+`grim_fused_dequant_gemm_fp8` reads B from byte 0. The measured parity error
+confirms the off-by-4. Needs a decision: either FP8 weight buffers never carry
+the header (and the composition must strip it), or the GEMM takes a header
+offset. Same question applies to the other `fused_quant_gemm_*` members built by
+composition.
