@@ -194,3 +194,63 @@ Operational definitions used here, since the plan's I-items are only named:
   `/tmp/lane-d-ref-f32.jsonl` (fresh plain f32 reference),
   `/tmp/lane-d-soak25-plain-f32.jsonl`, `/tmp/lane-d-soak25-f32.jsonl`.
 - Private hsaco cache used for the fresh-lloyd-compile check: `/tmp/lane-d-hsaco/`.
+
+## Lane M follow-up (2026-12-20): MoE variant evidence
+
+Lane M re-checked the Lane I claim "col8 / expert-run / Q3_K-restructured,
+all bitwise-equal, none faster e2e" against the committed tree.
+
+**Now reproducible from code.** The variant kernels were never committed and
+their source is unrecoverable (below), so the arms that can be reconstructed
+exactly from the surviving run log were rebuilt as test-local HIP source in
+`crates/grim-backend-rocm/tests/moe_grouped_gemv_bench.rs`
+(`moe_grouped_iq4nl_col8_bitwise`, `moe_grouped_q3k_col8_bitwise`,
+`moe_grouped_iq4nl_run_bitwise`), compiled through the same hipRTC path and
+gated BITWISE against the production grouped GEMV.
+
+Run log (gfx1201, RX 9070 XT, `GRIM_GPU_TEST=1`, 20 reps/arm after 3 warmups;
+shared box - timings move up to 2x run to run, `ndiff` is the gate):
+
+```text
+[moe-variant] iq4nl-col8     base=   84.9 us arm=   87.9 us ndiff=0/18432 ids=[0, 1, 2, 3, 4, 5, 6, 7] ipe=0 dup=0
+[moe-variant] iq4nl-col8-w2  base=   68.7 us arm=   69.3 us ndiff=0/18432 ids=[0, 1, 2, 3, 4, 5, 6, 7] ipe=1 dup=0
+[moe-variant] iq4nl-run      base=   62.2 us arm=   66.1 us ndiff=0/18432 ids=[0, 1, 2, 3, 4, 5, 6, 7] ipe=0 dup=0
+[moe-variant] iq4nl-run-dup2 base=   85.7 us arm=   82.8 us ndiff=0/18432 ids=[0, 0, 1, 1, 2, 2, 3, 3] ipe=0 dup=2
+[moe-variant] iq4nl-run-dup4 base=   85.7 us arm=   73.6 us ndiff=0/18432 ids=[0, 0, 0, 0, 1, 1, 1, 1] ipe=0 dup=4
+[moe-variant] iq4nl-run-w2   base=   68.5 us arm=   67.9 us ndiff=0/18432 ids=[0, 0, 1, 1, 2, 2, 3, 3] ipe=1 dup=2
+[moe-variant] q3k-col8       base=   97.3 us arm=  100.2 us ndiff=0/18432 ids=[0, 1, 2, 3, 4, 5, 6, 7] ipe=0 dup=0
+[moe-variant] q3k-col8-w2    base=  100.3 us arm=  102.7 us ndiff=0/18432 ids=[0, 1, 2, 3, 4, 5, 6, 7] ipe=1 dup=0
+```
+
+**The decline is the e2e A/B's, not the microbench's.** The surviving
+microbench logs do not show the variants slower - `q3k-col8` measured
+**63.2 us vs 80.7 us** for the baseline (`/tmp/lane-I-bench/microbench7.log`),
+and iq4nl-col8 was mixed (61.4 vs 78.8 faster in microbench5, 83.3 vs 71.5
+slower in microbench8, 72.1 vs 69.1 slower in microbench7). The end-to-end
+paired A/B on 1-card Inkling decode is what declined them:
+
+| arm | runs tok/s | control tok/s |
+|---|---|---|
+| col8 | 41.813, 41.833 | 42.243, 42.246 |
+| Q3_K col8 | 41.874, 40.928 | 42.067, 42.073 |
+
+(all runs 64 tokens, same output sha256 `03b8422cd5d05d9f...`). The honest
+claim is "bitwise-equal, and not faster end-to-end in the paired A/B", not
+"the microbench showed no win".
+
+**NOT reproducible: the Q3_K-restructured (v2) arm.** Its source is gone.
+Three recovery variations were tried, all failed:
+
+1. `git fsck --unreachable` over the shared object DB: all 539 unreachable
+   blobs scanned for `moe_grouped_col8|run|v2` - none found;
+   `git log --all -S` for each name - 0 commits.
+2. Branches and worktrees: `lane/I-moe-kernels` and `/tmp/lane-I` are at the
+   final commit with a clean tree; no branch ever contained the variants.
+3. Built artifacts: the Lane I `grim-cli` binary and the release
+   `moe_grouped_gemv_bench` test binary contain none of the variant entry
+   names or env switches (both were built after the revert), and the hsaco
+   cache holds compiled code only.
+
+Only the numbers survive: `q3k-v2` 86.5 us vs 47.7 us baseline, 84.8 vs
+77.2 us at pool 8 (microbench8.log). The Q3_K-restructured claim is
+UNVERIFIED, not reproducible evidence.
