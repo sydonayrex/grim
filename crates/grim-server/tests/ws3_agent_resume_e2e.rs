@@ -90,23 +90,11 @@ async fn ws3b_server_e2e_initializes_wait_mode_and_serves_agent_turns() {
 
     let app = build_router(state.clone());
     for turn in 0..2 {
-        let body = json!({
-            "model": "default",
-            "messages": [
-                {"role": "system", "content": "hello grim"},
-                {"role": "user", "content": "world"},
-                {"role": "tool", "content": format!("tool {turn}")}
-            ],
-            "max_tokens": 2,
-            "temperature": 0.0
-        });
-        let req = Request::builder()
-            .method("POST")
-            .uri("/v1/chat/completions")
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .expect("build request");
-        let resp = app.clone().oneshot(req).await.expect("router response");
+        let resp = app
+            .clone()
+            .oneshot(chat_turn_request(turn))
+            .await
+            .expect("router response");
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
@@ -116,4 +104,50 @@ async fn ws3b_server_e2e_initializes_wait_mode_and_serves_agent_turns() {
         .expect("engine lock")
         .resume_telemetry();
     assert_eq!(lora_bypasses, 0, "base requests must not trip LoRA bypass");
+
+    // Read-only `GRIM_PREFIX_DIR` (WS-3a Conflict #4): the server's construction
+    // path must auto-disable the disk prefix store and keep serving instead of
+    // panicking. The store-level `open_or_disable` behaviour is covered once by
+    // grim-memory/tests/prefix_store_env_and_sandbox.rs; this asserts the
+    // engine path the server actually builds.
+    unsafe { std::env::set_var("GRIM_PREFIX_DIR", "/proc/grim_ro_sandbox_probe_dir") };
+    let ro_state = build_e2e_state();
+    unsafe { std::env::remove_var("GRIM_PREFIX_DIR") };
+    assert!(
+        ro_state
+            .engine
+            .lock()
+            .expect("engine lock")
+            .disk_prefix_store
+            .is_none(),
+        "read-only GRIM_PREFIX_DIR must auto-disable the disk prefix store"
+    );
+    let resp = build_router(ro_state)
+        .oneshot(chat_turn_request(0))
+        .await
+        .expect("router response with read-only prefix dir");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "server must keep serving with a read-only GRIM_PREFIX_DIR"
+    );
+}
+
+fn chat_turn_request(turn: usize) -> Request<Body> {
+    let body = json!({
+        "model": "default",
+        "messages": [
+            {"role": "system", "content": "hello grim"},
+            {"role": "user", "content": "world"},
+            {"role": "tool", "content": format!("tool {turn}")}
+        ],
+        "max_tokens": 2,
+        "temperature": 0.0
+    });
+    Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("build request")
 }

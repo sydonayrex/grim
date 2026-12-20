@@ -1550,6 +1550,9 @@ async fn chat_handler(
             input_ids: None,
             session: None,
             turn_boundaries: Vec::new(),
+            token_bytes: None,
+            text_alignment: None,
+            generation_reserve: 0,
         }) {
             eprintln!("[chat_handler] enqueue_request failed: {e}");
         }

@@ -627,6 +627,9 @@ impl AgentRuntime {
             input_ids: Some(prompt_ids.clone()),
             session: None,
             turn_boundaries: Vec::new(),
+            token_bytes: None,
+            text_alignment: None,
+            generation_reserve: 0,
         };
 
         let mut history: Vec<u32> = prompt_ids.clone();
