@@ -5870,6 +5870,11 @@ impl RocmDevice {
     /// Generic host launcher for any `grim_mmq_<tag>_wmma_<tm>x<tn>` entry of
     /// the MMQ engine: q8_1 activations, packed weights, f32 `[m, n]` output.
     /// Grid follows the kernel's own tile; thread count from `wmma_threads`.
+    ///
+    /// When [`Self::mmq_split_k_for_launch`] returns a factor > 1 the K range is
+    /// split across `grid.z`, the kernel writes `splits` `[m, n]` f32 planes
+    /// into a partials buffer, and `grim_split_k_reduction_f32` sums them into
+    /// `out_storage` on the same stream (ascending, no atomics - deterministic).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_mmq_wmma_for_ab(
         &self,
@@ -5893,19 +5898,58 @@ impl RocmDevice {
             .device_ptr
             .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no device ptr")))?;
         let threads = crate::kernels::mmq_rdna::wmma_threads(tile_m, tile_n);
-        let grid_dim = HipDim3::new(
-            (n as u32).div_ceil(tile_n as u32),
-            (m as u32).div_ceil(tile_m as u32),
-            1,
+        let grid_x = (n as u32).div_ceil(tile_n as u32);
+        let grid_y = (m as u32).div_ceil(tile_m as u32);
+        let splits = self.mmq_split_k_for_launch(
+            kernel_name,
+            grid_x as usize * grid_y as usize,
+            k / 32,
+            threads,
+            m,
+            n,
+            out_storage,
         );
+        // splits > 1: the kernel writes each split's plane into partials, then
+        // the reduction sums them into the real output. A failed allocation
+        // degrades to the unsplit launch instead of failing the matmul.
+        let partials = if splits > 1 {
+            let dtype = DType {
+                arith: ArithType::F32,
+                storage: grim_tensor::dtype::Storage::Native,
+            };
+            match RocmStorage::alloc_gpu(
+                &Shape::new(vec![splits, m, n]),
+                dtype,
+                &self.allocator,
+                self.ordinal(),
+            ) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!(
+                        "[mmq-splitk] {kernel_name}: partials alloc failed ({e}); running unsplit"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let splits = if partials.is_some() { splits } else { 1 };
+        let c_ptr = match &partials {
+            Some(p) => p.device_ptr.ok_or_else(|| {
+                Error::Backend(format!("{kernel_name}: partials has no device ptr"))
+            })?,
+            None => out_ptr,
+        };
+        let grid_dim = HipDim3::new(grid_x, grid_y, splits as u32);
         let block_dim = HipDim3::new(threads, 1, 1);
         let mut aptr = a_ptr;
         let mut bptr = b_ptr;
-        let mut optr = out_ptr;
+        let mut optr = c_ptr;
         let mut mm = m as i32;
         let mut nn = n as i32;
         let mut kk = k as i32;
-        self.launch_compute_kernel(
+        let stream = self.launch_compute_kernel(
             kernel_name,
             grid_dim,
             block_dim,
@@ -5917,7 +5961,73 @@ impl RocmDevice {
                 arg(&mut nn),
                 arg(&mut kk),
             ],
-        )
+        )?;
+        if let Some(partials) = &partials {
+            self.launch_split_k_reduction(partials, out_storage, m, n, splits as u32)?;
+        }
+        Ok(stream)
+    }
+
+    /// Split-K factor for one MMQ WMMA launch.
+    ///
+    /// Always 1 for non-WMMA entries (the DP4A kernel has no split-K), for the
+    /// residual-add entries - their epilogue adds `resid` per split, which the
+    /// reduction would sum `splits` times - and while capturing a graph (the
+    /// partials allocation and the extra reduction must not enter the graph).
+    /// Otherwise it is [`crate::kernels::mmq_rdna::mmq_split_k_for`], pinned by
+    /// `GRIM_MMQ_SPLITK=0|<n>` when set, then clamped so the `[splits, m, n]`
+    /// f32 partials stay under 25% of the free VRAM (printed when it binds).
+    fn mmq_split_k_for_launch(
+        &self,
+        entry: &str,
+        grid_ctas: usize,
+        k_blocks: usize,
+        threads: u32,
+        m: usize,
+        n: usize,
+        out_storage: &RocmStorage,
+    ) -> usize {
+        use crate::kernels::mmq_rdna;
+        if !entry.contains("_wmma_")
+            || entry.ends_with("_resid")
+            || k_blocks == 0
+            || out_storage.dtype.arith != ArithType::F32
+            || self.is_capturing()
+        {
+            return 1;
+        }
+        let requested = match mmq_rdna::mmq_split_k_env_override() {
+            Some(0) => return 1,
+            Some(n) => n,
+            None if !mmq_rdna::MMQ_SPLITK_AUTO_ENABLED => return 1,
+            None => {
+                let cu_count = crate::device::probe::active_cu_count(self.ordinal()) as usize;
+                let blocks_per_cu = self
+                    .kernel_max_blocks_per_cu(entry, threads)
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                mmq_rdna::mmq_split_k_for(grid_ctas, k_blocks, cu_count, blocks_per_cu)
+            }
+        };
+        // One block per split is the useful floor: empty splits would only
+        // cost a CTA and a reduction lane.
+        let mut splits = requested.clamp(1, k_blocks);
+        if splits > 1 {
+            if let Some(free) = crate::free_device_memory(self.ordinal()) {
+                let (clamped, changed) = mmq_rdna::mmq_split_k_vram_clamp(splits, m, n, free);
+                if changed {
+                    eprintln!(
+                        "[mmq-splitk] {entry} m={m} n={n}: splits {splits} -> {clamped}: \
+                         partials {} MB exceeds 1/{} of {} MB free VRAM",
+                        (splits as u64) * (m as u64) * (n as u64) * 4 / 1_000_000,
+                        mmq_rdna::MMQ_SPLITK_VRAM_DIVISOR,
+                        free / 1_000_000
+                    );
+                    splits = clamped;
+                }
+            }
+        }
+        splits
     }
 
     /// LDS-tiled MMQ (TILE_M=16, TILE_N=64, TILE_K=256) for Q4_K x Q8_1 prefill (`m >= 8`).

@@ -977,9 +977,9 @@ fn wmma_kernel(fmt: MmqFormat, tile_m: usize, tile_n: usize, add_resid: bool) ->
         ""
     };
     let store_expr = if add_resid {
-        "if (row < M) { const long long oi = (long long)row * N + col; C[oi] = f_acc[mt][nt][e] + resid[oi]; }"
+        "if (row < M) { const long long oi = (long long)row * N + col; C_split[oi] = f_acc[mt][nt][e] + resid[oi]; }"
     } else {
-        "if (row < M) C[(long long)row * N + col] = f_acc[mt][nt][e];"
+        "if (row < M) C_split[(long long)row * N + col] = f_acc[mt][nt][e];"
     };
 
     // Unprefixed aliases into one half of the double-buffered ring, so the
@@ -1105,17 +1105,29 @@ extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{til
     const int b_blocks_per_row = K / {blk_elems};
     const long long b_row_bytes = (long long)b_blocks_per_row * {blk_bytes};
 
+    // Split-K: grid.z carries (split, splits). The K range is partitioned in
+    // 32-element Q8_1 block units, so every boundary is 32-element aligned;
+    // each split writes its own [M, N] plane of C, reduced afterwards by
+    // grim_split_k_reduction_f32. grid.z == 1 is the unsplit launch: split 0
+    // of 1 covers every block and stores into C itself (bit-identical to the
+    // pre-split kernel).
+    const int split = blockIdx.z;
+    const int splits = gridDim.z;
+    const int kb_begin = (n_blocks * split) / splits;
+    const int kb_end = (n_blocks * (split + 1)) / splits;
+    float* __restrict__ C_split = C + (long long)split * (long long)M * N;
+
     const int r_idx = tid / {tpr};
     const int k_seg = tid % {tpr};
     const int k_off = k_seg * {bytes_per_thr};
 
-    if (n_blocks > 0) {{
+    if (kb_begin < kb_end) {{
 {stage_prime}
     }}
     __syncthreads();
 
-    for (int kb = 0, buf = 0; kb < n_blocks; ++kb, buf ^= 1) {{
-        if (kb + 1 < n_blocks) {{
+    for (int kb = kb_begin, buf = 0; kb < kb_end; ++kb, buf ^= 1) {{
+        if (kb + 1 < kb_end) {{
 {stage_next}
         }}
         {{
@@ -1210,7 +1222,7 @@ extern "C" __global__ __launch_bounds__({threads}) void grim_mmq_{tag}_wmma_{til
         blk_elems = fmt.block_elems(),
         blk_bytes = fmt.block_bytes(),
         epilogue = epilogue,
-        stage_prime = stage("0", "0"),
+        stage_prime = stage("0", "kb_begin"),
         stage_next = stage("buf ^ 1", "kb + 1"),
         aliases_buf = aliases("buf"),
     )
@@ -2148,6 +2160,96 @@ pub fn mmq_tile(arch: GcnArch, m: usize, n: usize) -> (usize, usize) {
             }
         }
     }
+}
+
+/// Hard cap on the automatic MMQ WMMA split-K factor.
+pub const MMQ_SPLITK_MAX: usize = 8;
+/// Minimum K work per split: 512 elements (16 Q8_1 blocks).
+const MMQ_SPLITK_MIN_KB: usize = 16;
+
+/// Whether [`mmq_split_k_for`] drives the production MMQ WMMA route.
+///
+/// Measured 2026-12-20 on gfx1201 (paired, interleaved, min-of-medians, 7
+/// reps x 5 rounds; see `tests/mmq_splitk_parity.rs`): split-K wins big when
+/// the unsplit grid is tiny - Q2_K 64x512x8192 301 -> 73 us at splits=8,
+/// IQ4_NL 64x512x8192 620 -> 104 us - but loses once the grid already fills
+/// the CUs: Q2_K 256x4096x4096 315 -> 514 us at splits=2 and IQ4_NL
+/// 64x5120x17408 1477 -> 2010 us on the auto factor. NOT every paired arm
+/// improves, so the automatic route stays OFF; `GRIM_MMQ_SPLITK=<n>` still
+/// pins the factor for experiments and the parity gate.
+pub const MMQ_SPLITK_AUTO_ENABLED: bool = false;
+
+/// Split-K factor for one MMQ WMMA launch.
+///
+/// The grid is split only when the unsplit `(x, y)` grid underfills the
+/// device: `target = cu_count * blocks_per_cu` resident workgroups is what the
+/// CUs can hold and `grid_ctas` is what one K pass gives. The factor is the
+/// largest power of two covering the shortfall, capped at [`MMQ_SPLITK_MAX`],
+/// never giving a split less than 512 K elements, and always dividing
+/// `k_blocks` so every split gets the same K range - in 32-element Q8_1 block
+/// units, so every boundary is 32-element aligned by construction. When K is a
+/// whole number of 256-element superblocks (`k_blocks % 8 == 0`) each split
+/// must also be a whole number of superblocks, so a superblock is never cut.
+///
+/// Returns 1 when the grid already fills the device or K is too short.
+pub fn mmq_split_k_for(
+    grid_ctas: usize,
+    k_blocks: usize,
+    cu_count: usize,
+    blocks_per_cu: usize,
+) -> usize {
+    if grid_ctas == 0 || k_blocks == 0 || cu_count == 0 {
+        return 1;
+    }
+    let target = cu_count.saturating_mul(blocks_per_cu.max(1));
+    if grid_ctas >= target {
+        return 1;
+    }
+    let want = target / grid_ctas;
+    let mut splits = 1;
+    while splits * 2 <= want && splits * 2 <= MMQ_SPLITK_MAX {
+        splits *= 2;
+    }
+    while splits > 1 {
+        let per_split = k_blocks / splits;
+        let ok = k_blocks % splits == 0
+            && per_split >= MMQ_SPLITK_MIN_KB
+            && !(k_blocks % 8 == 0 && per_split % 8 != 0);
+        if ok {
+            break;
+        }
+        splits /= 2;
+    }
+    splits
+}
+
+/// `GRIM_MMQ_SPLITK=0|<n>` override for the MMQ WMMA split-K factor.
+///
+/// `0` disables split-K; `n` pins the factor (the caller still clamps it to the
+/// K depth and the VRAM budget). Read per launch - not latched - so an A/B
+/// harness can toggle it inside one process. An unparsable value is ignored.
+pub fn mmq_split_k_env_override() -> Option<usize> {
+    std::env::var("GRIM_MMQ_SPLITK")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+/// Share of free VRAM the split-K partials may occupy: one quarter.
+pub const MMQ_SPLITK_VRAM_DIVISOR: u64 = 4;
+
+/// Clamp `splits` so the `[splits, m, n]` f32 partials stay under
+/// `1 / MMQ_SPLITK_VRAM_DIVISOR` of `free_bytes` (the target is a 16 GB
+/// consumer card; at m=4096, n=14336, splits=4 the partials alone are ~0.94 GB).
+///
+/// Returns `(splits, clamped)`; `clamped` tells the caller to print the change.
+pub fn mmq_split_k_vram_clamp(splits: usize, m: usize, n: usize, free_bytes: u64) -> (usize, bool) {
+    let budget = free_bytes / MMQ_SPLITK_VRAM_DIVISOR;
+    let bytes = |s: usize| (s as u64).saturating_mul(m as u64).saturating_mul(n as u64) * 4;
+    let mut clamped = splits;
+    while clamped > 1 && bytes(clamped) > budget {
+        clamped /= 2;
+    }
+    (clamped, clamped != splits)
 }
 
 /// Opt-in occupancy veto for the WMMA tile choice
