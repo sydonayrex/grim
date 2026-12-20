@@ -495,7 +495,17 @@ fn cmd_bench_decode(
             .map(|p| parse_prompt_arg(p, tokenizer.as_ref()))
             .collect::<Result<Vec<_>>>()?
     };
+    let p2p_before = grim_models_transformer::inkling2_loop::p2p_counters();
     let reports = crate::bench_decode::run_decode_bench(model, &prompt_ids, max_new, temperature)?;
+    let p2p = grim_models_transformer::inkling2_loop::p2p_counters();
+    // The cross-device block cost is part of the decode report: process-wide,
+    // monotonic counters snapshotted around this run (0/0/0 for non-Inkling).
+    println!(
+        "[bench] p2p: calls={} bytes={} syncs={}",
+        p2p.calls.saturating_sub(p2p_before.calls),
+        p2p.bytes.saturating_sub(p2p_before.bytes),
+        p2p.syncs.saturating_sub(p2p_before.syncs),
+    );
     let json = serde_json::to_string_pretty(&reports)
         .map_err(|e| Error::Config(format!("decode bench: serialize report: {e}")))?;
     println!("{json}");
@@ -507,25 +517,6 @@ fn cmd_bench_decode(
         save_heat_artifact(model, std::path::Path::new(path))?;
     }
     Ok(())
-}
-
-/// Env hooks under which the loop side may hand out a grouped routing
-/// histogram path. Lane C owns `inkling2_loop.rs` and its exact name is not in
-/// this worktree, so the documented candidates are accepted in order; none set
-/// means no histogram is written. TODO(lane-C): collapse to the real name once
-/// the grouped histogram lands.
-const LANE_C_HISTOGRAM_ENVS: &[&str] = &[
-    "GRIM_MOE_ROUTE_HISTOGRAM_OUT",
-    "GRIM_MOE_GROUP_HISTOGRAM_OUT",
-    "GRIM_MOE_HISTOGRAM_OUT",
-];
-
-fn lane_c_histogram_out() -> Option<std::path::PathBuf> {
-    LANE_C_HISTOGRAM_ENVS.iter().find_map(|k| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-    })
 }
 
 /// A3: write the model's observed expert usage as a HeatProfile v1 artifact,
@@ -544,16 +535,23 @@ fn save_heat_artifact(model: &dyn CausalLm, path: &std::path::Path) -> Result<()
     // The v1 path: expert_usage_counts() -> HeatProfile::from_usage_matrix
     // with the model's own top-k provenance, versioned by grim-memory.
     let heat = inkling.heat_profile();
-    write_heat_artifacts(&heat, path, lane_c_histogram_out())
+    // The real device-side routing record (C3): only present when
+    // `GRIM_INKLING2_ROUTE_HIST=1` was set before load; read back once here.
+    let histogram = inkling
+        .read_route_hist()
+        .map_err(|e| Error::Config(format!("--save-heat: route histogram readback failed: {e}")))?
+        .map(RoutingHistogram::from_counts)
+        .transpose()?;
+    write_heat_artifacts(&heat, path, histogram)
 }
 
 /// The artifact-writing half of A3, split out so it is testable without a
-/// loaded model: save the v1 profile and, when a Lane C histogram path is
-/// present, the routing-count text A2 parses.
+/// loaded model: save the v1 profile and, when a recorded routing histogram is
+/// supplied, the routing-count text A2 parses next to it.
 fn write_heat_artifacts(
     heat: &HeatProfile,
     path: &std::path::Path,
-    histogram_out: Option<std::path::PathBuf>,
+    histogram: Option<RoutingHistogram>,
 ) -> Result<()> {
     heat.save(path)?;
     println!(
@@ -564,8 +562,8 @@ fn write_heat_artifacts(
         heat.provenance().top_k,
         heat.total_picks()
     );
-    if let Some(hist_path) = histogram_out {
-        let hist = RoutingHistogram::from_heat(heat);
+    if let Some(hist) = histogram {
+        let hist_path = path.with_extension("hist.txt");
         std::fs::write(&hist_path, hist.to_text()).map_err(|e| {
             Error::Config(format!(
                 "routing histogram: cannot write {}: {e}",
@@ -573,9 +571,12 @@ fn write_heat_artifacts(
             ))
         })?;
         println!("[bench] routing histogram: {}", hist_path.display());
+    } else {
+        println!(
+            "[bench] routing histogram: none recorded \
+             (set GRIM_INKLING2_ROUTE_HIST=1 before the run to record it)"
+        );
     }
-    // TODO(lane-C): when p2p_counters() lands in inkling2_loop, print its
-    // calls/bytes/syncs here (feature-gated until then; not blocking A3).
     Ok(())
 }
 
@@ -783,9 +784,12 @@ pub const HEAT_MODERATE_GINI: f64 = 0.25;
 
 /// Placement verdict of a heat profile. SKEWED means the top-20% of experts
 /// absorb half (or a Gini-high share) of the picks, so a hot set is worth
-/// pinning; FLAT means usage is spread and placement barely matters.
+/// pinning; FLAT means usage is spread and placement barely matters; NO-DATA
+/// means no pick was recorded at all, so the profile carries no evidence and
+/// must not be read as FLAT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeatVerdict {
+    NoData,
     Skewed,
     Moderate,
     Flat,
@@ -806,6 +810,7 @@ impl HeatVerdict {
 
     pub fn label(self) -> &'static str {
         match self {
+            HeatVerdict::NoData => "NO-DATA",
             HeatVerdict::Skewed => "SKEWED",
             HeatVerdict::Moderate => "MODERATE",
             HeatVerdict::Flat => "FLAT",
@@ -902,11 +907,18 @@ impl HeatReport {
         };
         let mean_top20 = mean(&|l| l.top20_share);
         let mean_gini = mean(&|l| l.gini);
+        // Zero picks is absence of evidence, not even usage: FLAT would claim
+        // placement cannot help, which the profile has not shown.
+        let verdict = if layers.iter().map(|l| l.total).sum::<u64>() == 0 {
+            HeatVerdict::NoData
+        } else {
+            HeatVerdict::classify(mean_top20, mean_gini)
+        };
         Self {
             layers,
             mean_top20,
             mean_gini,
-            verdict: HeatVerdict::classify(mean_top20, mean_gini),
+            verdict,
         }
     }
 
@@ -1384,26 +1396,41 @@ mod heat_tests {
     }
 
     /// A3: the artifact writer saves a v1 profile that loads back identical,
-    /// and writes the A2 histogram text only when a path is supplied.
+    /// and writes the A2 histogram text next to it only when one is supplied.
     #[test]
     fn save_heat_artifacts_roundtrip_and_histogram() {
         let dir = tempfile::tempdir().unwrap();
         let profile_path = dir.path().join("heat.json");
-        let hist_path = dir.path().join("routing.hist.txt");
         let h = repeated(&[&[9, 1, 0, 4], &[2, 2, 2, 2]], 2);
-        write_heat_artifacts(&h, &profile_path, Some(hist_path.clone())).unwrap();
+        let hist = RoutingHistogram::from_heat(&h);
+        write_heat_artifacts(&h, &profile_path, Some(hist.clone())).unwrap();
         let back = HeatProfile::load(&profile_path).unwrap();
         assert_eq!(back.version(), 1);
         assert_eq!(back.provenance(), h.provenance());
         for l in 0..h.layers() {
             assert_eq!(back.counts(l), h.counts(l));
         }
-        let hist = RoutingHistogram::parse(&std::fs::read_to_string(&hist_path).unwrap()).unwrap();
-        assert_eq!(hist, RoutingHistogram::from_heat(&h));
-        // No histogram path -> only the profile is written.
+        let hist_path = profile_path.with_extension("hist.txt");
+        let written = RoutingHistogram::parse(&std::fs::read_to_string(&hist_path).unwrap()).unwrap();
+        assert_eq!(written, hist);
+        // No histogram -> only the profile is written.
         let only = dir.path().join("only.json");
         write_heat_artifacts(&h, &only, None).unwrap();
         assert!(only.exists());
+        assert!(!only.with_extension("hist.txt").exists());
+    }
+
+    /// A profile with no recorded picks is NO-DATA, never FLAT: FLAT is a
+    /// positive claim (usage is even) that an empty profile cannot support.
+    #[test]
+    fn empty_profile_reports_no_data() {
+        let h = repeated(&[&[0, 0, 0, 0], &[0, 0, 0, 0]], 2);
+        let r = HeatReport::from_profile(&h);
+        assert_eq!(r.verdict, HeatVerdict::NoData, "{}", r.render());
+        assert!(r.render().contains("verdict=NO-DATA"), "{}", r.render());
+        // Even usage WITH picks stays FLAT.
+        let flat = repeated(&[&[1, 1, 1, 1]], 2);
+        assert_eq!(HeatReport::from_profile(&flat).verdict, HeatVerdict::Flat);
     }
 
     /// Known coverage on a hand-computable histogram: one layer, [10, 10, 0, 0],

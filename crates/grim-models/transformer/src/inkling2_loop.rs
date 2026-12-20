@@ -1741,10 +1741,14 @@ fn p2p_copy_f32_storage_impl(
 /// copied a device's activations onto itself (4 copies + 2 syncs per
 /// layer-pass) just to run the bank on the same card.
 ///
-/// `run` writes its output into the given `[1, n_elems]` buffer on the device
-/// it is handed (a `[k_top, hidden]` rows buffer for the C4 combine). The first
-/// body's output is the base; later bodies are added onto it, so the combine
-/// order is fixed by `banks` order.
+/// `run` writes its output into the given `[1, out_elems]` buffer on the device
+/// it is handed (a `[k_top, hidden]` rows buffer for the C4 combine). `x_elems`
+/// is the width of the INPUT activation (`x_tok` is `[1, x_elems]`) and is
+/// independent of `out_elems`: the C4 rows arm reads a `hidden`-wide token but
+/// writes `k_top * hidden` rows. Contributions from every bank - local or peer
+/// - accumulate into one buffer: whichever bank runs first establishes the
+/// base and later banks add, so a peer add can never be overwritten by a
+/// subsequent local write. The combine order is fixed by `banks` order.
 ///
 /// `GRIM_INKLING2_PEER_SKIP=0` restores the legacy always-cross behavior for
 /// A/B measurement.
@@ -1752,7 +1756,8 @@ fn p2p_copy_f32_storage_impl(
 fn run_grouped_banks_routed<B, F>(
     rocm0: &grim_backend_rocm::RocmDevice,
     banks: &[(usize, bool, &B)],
-    n_elems: usize,
+    x_elems: usize,
+    out_elems: usize,
     k_top: usize,
     x_tok: &dyn grim_tensor::BackendStorage,
     ids_tok: &dyn grim_tensor::BackendStorage,
@@ -1770,7 +1775,7 @@ where
         &dyn grim_tensor::BackendStorage,
     ) -> grim_tensor::error::Result<()>,
 {
-    use grim_tensor::CoreTensorOps;
+    use grim_tensor::{CoreTensorOps, MemoryOps};
     let exec = rocm0.ordinal();
     let peer_skip = std::env::var("GRIM_INKLING2_PEER_SKIP").as_deref() != Ok("0");
     // Legacy (A/B) arm: the secondary bank crosses unconditionally, exactly as
@@ -1785,32 +1790,43 @@ where
         note_p2p_sync();
         rocm0.synchronize();
     }
-    let mut wrote = false;
+    // True once `out_tok` holds a contribution (local OR peer). The first
+    // writer establishes the base; every later bank adds.
+    let mut have_out = false;
     for (ord, sec, bank) in banks.iter() {
         if !wants_cross(*ord, *sec) {
-            if !wrote {
+            if !have_out {
                 run(rocm0, bank, x_tok, ids_tok, wts_tok, out_tok)?;
-                wrote = true;
+                have_out = true;
             } else {
                 // reduce_w overwrites its output: stage then add.
-                let tmp = rocm0.zeros(&Shape::new(vec![1, n_elems]), grim_tensor::DType::F32)?;
+                let tmp = rocm0.zeros(&Shape::new(vec![1, out_elems]), grim_tensor::DType::F32)?;
                 run(rocm0, bank, x_tok, ids_tok, wts_tok, tmp.as_ref())?;
-                rocm0.inkling2_add_inplace(out_tok, tmp.as_ref(), n_elems)?;
+                rocm0.inkling2_add_inplace(out_tok, tmp.as_ref(), out_elems)?;
             }
             continue;
         }
         let peer = grim_backend_rocm::RocmDevice::shared(*ord);
-        let x1 = p2p_copy_f32_storage(exec, &peer, *ord, x_tok, &Shape::new(vec![1, n_elems]))?;
+        // x is the token activation [1, x_elems]; only the OUTPUT is
+        // out_elems wide (k_top * hidden for the C4 rows combine).
+        let x1 = p2p_copy_f32_storage(exec, &peer, *ord, x_tok, &Shape::new(vec![1, x_elems]))?;
         let i1 = p2p_copy_f32_storage(exec, &peer, *ord, ids_tok, &Shape::new(vec![k_top]))?;
         let w1 = p2p_copy_f32_storage(exec, &peer, *ord, wts_tok, &Shape::new(vec![k_top]))?;
-        let o1 = peer.zeros(&Shape::new(vec![1, n_elems]), grim_tensor::DType::F32)?;
+        let o1 = peer.zeros(&Shape::new(vec![1, out_elems]), grim_tensor::DType::F32)?;
         run(&peer, bank, x1.as_ref(), i1.as_ref(), w1.as_ref(), o1.as_ref())?;
         if !peer.is_capturing() {
             note_p2p_sync();
             peer.synchronize();
         }
-        let o1_g0 = p2p_copy_f32_storage(*ord, rocm0, exec, o1.as_ref(), &Shape::new(vec![1, n_elems]))?;
-        rocm0.inkling2_add_inplace(out_tok, o1_g0.as_ref(), n_elems)?;
+        let o1_g0 = p2p_copy_f32_storage(*ord, rocm0, exec, o1.as_ref(), &Shape::new(vec![1, out_elems]))?;
+        if !have_out {
+            // First contribution came from a peer: move it in instead of
+            // adding onto a buffer no bank has written yet.
+            rocm0.copy_bytes_into(out_tok, 0, o1_g0.as_ref(), 0, out_elems * 4)?;
+            have_out = true;
+        } else {
+            rocm0.inkling2_add_inplace(out_tok, o1_g0.as_ref(), out_elems)?;
+        }
     }
     Ok(())
 }
@@ -3674,7 +3690,10 @@ impl Inkling2Loop {
             if route_hist_enabled() && is_rocm {
                 use grim_tensor::CoreTensorOps;
                 let mut v = Vec::new();
-                for ord in 0..2usize {
+                // Derive the device count instead of assuming two cards: the
+                // record must cover every device the loop can execute on.
+                let n_dev = grim_backend_rocm::enumerate_devices().unwrap_or(0);
+                for ord in 0..n_dev {
                     if ord > 0 && grim_backend_rocm::vram_info_detailed(ord).2 == 0 {
                         continue;
                     }
@@ -3740,14 +3759,16 @@ impl Inkling2Loop {
     }
 
     /// Read the accumulated router top-k histogram ONCE: `[num_layers][num_experts]`
-    /// counts, summed across the per-device buffers. `None` unless
+    /// counts, summed across the per-device buffers. `Ok(None)` unless
     /// `GRIM_INKLING2_ROUTE_HIST=1` was set at load.
     ///
     /// This is the only host readback of the routing record: one D2H per
-    /// participating device, never per layer.
-    pub fn read_route_hist(&self) -> Option<Vec<Vec<u64>>> {
+    /// participating device, never per layer. A failed readback is returned as
+    /// an error, never folded into `None` - a caller must not mistake a copy
+    /// failure for "recording disabled".
+    pub fn read_route_hist(&self) -> grim_tensor::error::Result<Option<Vec<Vec<u64>>>> {
         if self.route_hist_dev.is_empty() {
-            return None;
+            return Ok(None);
         }
         let layers = self.cfg.num_hidden_layers;
         let n_exp = self.cfg.n_routed_experts.max(1);
@@ -3755,13 +3776,20 @@ impl Inkling2Loop {
         for (ord, buf) in &self.route_hist_dev {
             let rocm = grim_backend_rocm::RocmDevice::shared(*ord);
             rocm.synchronize();
-            let st = buf.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>()?;
-            let raw = st.copy_to_host().ok()?;
+            let st = buf
+                .as_any()
+                .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                .ok_or_else(|| {
+                    grim_tensor::error::Error::Backend(format!(
+                        "read_route_hist: device {ord} histogram buffer is not ROCm storage"
+                    ))
+                })?;
+            let raw = st.copy_to_host()?;
             for (i, c) in raw.chunks_exact(4).enumerate().take(acc.len()) {
                 acc[i] += u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64;
             }
         }
-        Some(acc.chunks(n_exp).map(|r| r.to_vec()).collect())
+        Ok(Some(acc.chunks(n_exp).map(|r| r.to_vec()).collect()))
     }
 
     #[inline]
@@ -5806,7 +5834,7 @@ impl Inkling2Loop {
                         // so the result cannot depend on the partition.
                         let rows = rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
                         run_grouped_banks_routed(
-                            rocm0, &banks, k_top * hidden, k_top,
+                            rocm0, &banks, hidden, k_top * hidden, k_top,
                             x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), rows.as_ref(),
                             |rocm, cb, x, ids, wts, out| run_grouped_nvfp4_rows(rocm, cb, x, ids, wts, out),
                         )?;
@@ -5822,7 +5850,7 @@ impl Inkling2Loop {
                         )?;
                     } else {
                         run_grouped_banks_routed(
-                            rocm0, &banks, hidden, k_top,
+                            rocm0, &banks, hidden, hidden, k_top,
                             x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref(),
                             |rocm, cb, x, ids, wts, out| run_grouped_nvfp4_one_tok(rocm, cb, x, ids, wts, out),
                         )?;
@@ -5947,7 +5975,7 @@ impl Inkling2Loop {
                         // so the result cannot depend on the partition.
                         let rows = rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
                         run_grouped_banks_routed(
-                            rocm0, &banks, k_top * hidden, k_top,
+                            rocm0, &banks, hidden, k_top * hidden, k_top,
                             x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), rows.as_ref(),
                             |rocm, cb, x, ids, wts, out| {
                                 let gu = if rocm.ordinal() == rocm0.ordinal() { Some(gu_reuse.as_ref()) } else { None };
@@ -5966,7 +5994,7 @@ impl Inkling2Loop {
                         )?;
                     } else {
                         run_grouped_banks_routed(
-                            rocm0, &banks, hidden, k_top,
+                            rocm0, &banks, hidden, hidden, k_top,
                             x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref(),
                             |rocm, cb, x, ids, wts, out| {
                                 let gu = if rocm.ordinal() == rocm0.ordinal() { Some(gu_reuse.as_ref()) } else { None };
@@ -11347,7 +11375,10 @@ mod tests {
         let d0 = d2h();
         forward(&model);
         let d_hist_fwd = d2h() - d0;
-        let h1 = model.read_route_hist().expect("hist enabled");
+        let h1 = model
+            .read_route_hist()
+            .expect("read_route_hist must not fail")
+            .expect("hist enabled");
         let slots = model.total_slots();
         let one_tok = 6 * cfg.num_experts_per_tok;
         let total: u64 = h1.iter().flatten().sum();
@@ -11361,13 +11392,16 @@ mod tests {
         );
         // Single readback: one D2H per device buffer.
         let d1 = d2h();
-        let _ = model.read_route_hist().unwrap();
+        let _ = model.read_route_hist().expect("readback must not fail");
         assert_eq!(d2h() - d1, model.route_hist_dev.len() as u64, "readback is not one D2H per device");
         // Same forward without the record issues the same D2H count.
         unsafe { std::env::set_var("GRIM_INKLING2_ROUTE_HIST", "0") };
         let ws2 = WeightSource::root(&provider, Device::Rocm(0));
         let model2 = Inkling2Loop::load(Device::Rocm(0), &ws2, cfg.clone()).expect("gpu load 2");
-        assert!(model2.read_route_hist().is_none(), "record enabled without the env");
+        assert!(
+            model2.read_route_hist().expect("readback must not fail").is_none(),
+            "record enabled without the env"
+        );
         forward(&model2);
         let d2 = d2h();
         forward(&model2);
@@ -11393,7 +11427,7 @@ mod tests {
         g.buffers.current_pos = 6;
         model_cap.inkling2_forward_capture_step(&mut g, tok, true).expect("warmup");
         let sum = |m: &Inkling2Loop| -> u64 {
-            m.read_route_hist().unwrap().iter().flatten().sum()
+            m.read_route_hist().expect("readback must not fail").unwrap().iter().flatten().sum()
         };
         let hb = sum(&model_cap);
         g.begin_capture().expect("begin");
@@ -11406,6 +11440,81 @@ mod tests {
         model_cap.forward_replay(&mut g, tok).expect("replay");
         let hd = sum(&model_cap);
         assert_eq!(hd - hc, (slots * cfg.num_experts_per_tok) as u64, "replay did not execute the recorded histogram");
+    }
+
+    /// R2: the peer leg must cross the INPUT activation width (`x_elems`,
+    /// `x_tok` is `[1, hidden]`) and not the wider C4 rows OUTPUT width, and a
+    /// peer contribution must survive a later local write. Banks are ordered
+    /// peer-first (GPU 1) then local (GPU 0 = executing), which is the order a
+    /// GPU-1 executor sees; the old code added the peer rows and then let the
+    /// first local `reduce_w` overwrite them.
+    #[test]
+    fn gpu_peer_first_contribution_survives_local_write() {
+        if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+            eprintln!("[test-skip] set GRIM_GPU_TEST=1 to run");
+            return;
+        }
+        use grim_tensor::CoreTensorOps;
+        use grim_tensor::MemoryOps;
+        assert!(
+            grim_backend_rocm::enumerate_devices().unwrap_or(0) >= 2,
+            "needs two GPUs"
+        );
+        let rocm0 = grim_backend_rocm::RocmDevice::shared(0);
+        let x_elems = 3usize;
+        // C4 output: k_top * hidden rows, wider than the token activation.
+        let out_elems = 6usize;
+        let k_top = 2usize;
+        let x_vals = vec![1.0f32, 2.0, 3.0];
+        let x = rocm0
+            .from_cpu(&x_vals, &Shape::new(vec![1, x_elems]), grim_tensor::DType::F32)
+            .expect("x");
+        let ids = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::U32).expect("ids");
+        let wts = rocm0
+            .from_cpu(&[0.5f32, 0.5], &Shape::new(vec![k_top]), grim_tensor::DType::F32)
+            .expect("wts");
+        let out = rocm0
+            .zeros(&Shape::new(vec![1, out_elems]), grim_tensor::DType::F32)
+            .expect("out");
+        let unit = ();
+        let banks: Vec<(usize, bool, &())> = vec![(1, true, &unit), (0, false, &unit)];
+        let mut seen_x: Vec<Vec<f32>> = Vec::new();
+        run_grouped_banks_routed(
+            &rocm0,
+            &banks,
+            x_elems,
+            out_elems,
+            k_top,
+            x.as_ref(),
+            ids.as_ref(),
+            wts.as_ref(),
+            out.as_ref(),
+            |rocm, _b, xd, _ids, _wts, od| {
+                seen_x.push(xd.to_cpu_vec_f32()?);
+                let ones = rocm.from_cpu(
+                    &vec![1.0f32; out_elems],
+                    &Shape::new(vec![1, out_elems]),
+                    grim_tensor::DType::F32,
+                )?;
+                rocm.copy_bytes_into(od, 0, ones.as_ref(), 0, out_elems * 4)?;
+                Ok(())
+            },
+        )
+        .expect("grouped run");
+        assert_eq!(seen_x.len(), 2, "both banks must run");
+        for got in &seen_x {
+            assert_eq!(
+                got, &x_vals,
+                "activation crossed to the peer with the wrong width/content"
+            );
+        }
+        let got = out.to_cpu_vec_f32().expect("read out");
+        eprintln!("[r2-gate] out={got:?} (want 2.0 per element)");
+        assert_eq!(
+            got,
+            vec![2.0f32; out_elems],
+            "peer contribution was overwritten by the first local write"
+        );
     }
 
     /// C4: the default-off peer-rows combine must make the MoE result
@@ -11495,6 +11604,47 @@ mod tests {
         );
         // The combine is a real bit-pattern change (A/B), not a no-op.
         assert_ne!(on_split, off_split, "peer-rows combine changed nothing");
+        // Cross-device permutation: the same 1+1 split, second bank on GPU 1.
+        // (The A/B above pins both banks to GPU 0; this arms the PCIe peer leg
+        // that the C4 rows combine actually crosses.)
+        unsafe {
+            std::env::set_var("GRIM_MOE_GPU0_EXPERTS", "6");
+            std::env::set_var("GRIM_MOE_SECONDARY_GPU", "1");
+            std::env::set_var("GRIM_MOE_GPU1_EXPERTS", "6");
+            std::env::set_var("GRIM_MOE_RAM_EXPERTS", "0");
+        }
+        let model_cross = load();
+        for (i, b) in model_cross.expert_gpu_banks.iter().enumerate() {
+            assert_eq!(
+                b.nvfp4_gpu0.as_ref().unwrap().ordinal, 0,
+                "P3 layer {i} bank 1 is not on GPU 0"
+            );
+            assert_eq!(
+                b.nvfp4_gpu1.as_ref().unwrap().0, 1,
+                "P3 layer {i} bank 2 is not on GPU 1"
+            );
+        }
+        unsafe { std::env::set_var("GRIM_INKLING2_PEER_ROWS", "0") };
+        let off_cross = fwd(&model_cross);
+        unsafe { std::env::set_var("GRIM_INKLING2_PEER_ROWS", "1") };
+        let on_cross = fwd(&model_cross);
+        eprintln!(
+            "[c4-gate] cross ON-vs-sameON maxdiff={:.3e} | cross OFF-vs-sameOFF maxdiff={:.3e} | cross ON-vs-ref maxdiff={:.3e}",
+            maxdiff(&on_cross, &on_split),
+            maxdiff(&off_cross, &off_split),
+            maxdiff(&on_cross, &on_ref),
+        );
+        assert!(
+            on_cross.iter().all(|v| v.is_finite()),
+            "cross-device combine produced non-finite output"
+        );
+        // The fixed-order combine must stay partition independent across the
+        // PCIe leg too; measured bitwise here (same as the same-device arm).
+        assert_eq!(
+            on_cross, on_ref,
+            "cross-device peer-rows combine depends on the partition"
+        );
+        unsafe { std::env::set_var("GRIM_MOE_SECONDARY_GPU", "0") };
         // Parity reference for the new bit pattern (final-position logits).
         let ref_path = "/tmp/inkling2/c4_ref_logits.bin";
         if std::env::var("GRIM_C4_REGENERATE").as_deref() == Ok("1") {

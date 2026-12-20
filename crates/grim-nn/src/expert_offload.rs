@@ -138,9 +138,10 @@ impl ExpertFrequencyProfile {
 
 /// Use-capped / ClassLRU usage bookkeeping for the offloaded expert banks.
 ///
-/// One access bumps a monotonic sequence, saturates the per-expert count at
-/// the u16 cap and stamps recency. It is a plain data type so the eviction
-/// policy and the public usage accessors can be tested without a GGUF.
+/// One access bumps a monotonic sequence, saturates the per-expert use count
+/// at 15 (a 4-bit cap stored in a u16) and stamps recency. It is a plain data
+/// type so the eviction policy and the public usage accessors can be tested
+/// without a GGUF.
 #[derive(Debug, Clone, Default)]
 pub struct ExpertUsageStats {
     counts: Vec<u16>,
