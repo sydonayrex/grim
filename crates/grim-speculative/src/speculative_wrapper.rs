@@ -33,6 +33,23 @@ fn decode_graph_m2_enabled() -> bool {
     })
 }
 
+/// Whether the captured M=2 graph may serve the VERIFY window.
+///
+/// DEFAULT OFF. The radiance contract (old/repo/radiance/spec.md section 10)
+/// is that every emitted token is the target's; the graph's captured M-row
+/// kernels are not bit-equal to the M=1 decode rows, and the rowwise exactness
+/// switches are inert inside a captured graph. The eager window with the exact
+/// per-row path armed is the only configuration measured lossless at 2k
+/// context (0 divergences over 256 tokens vs 1 HARD for the graph at token
+/// 99). `GRIM_MTP_VERIFY_GRAPH=1` restores the graph for speed experiments;
+/// the replay-ring path (GRIM_SPEC_REPLAY_STATE) still requires it.
+fn mtp_verify_graph_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_MTP_VERIFY_GRAPH").as_deref(),
+        Ok("1") | Ok("true") | Ok("on")
+    )
+}
+
 /// Pure: the history a verify row's accept must use — everything emitted so
 /// far, then the window's base token, then the drafts accepted before this row.
 fn verify_row_history(emitted: &[u32], base_tok: u32, drafts: &[u32], row: usize) -> Vec<u32> {
@@ -1397,16 +1414,21 @@ impl SpeculativeCausalLm {
         // whenever the M=2 graph serves the window (the two commit the same live
         // state by different mechanisms), so printing the raw env default
         // (`plane=true` next to `graph=true`) would misdescribe every run.
+        // The exact verify window (default) serves the verify eagerly with the
+        // per-row path armed, so neither the graph nor the plane is active.
+        let exact = !Self::m1_verify_enabled()
+            && self.replay_ring.is_none()
+            && !mtp_verify_graph_enabled();
         let graph = decode_graph_m2_enabled()
             && self
                 .mtp_target
                 .as_ref()
                 .map(|m| m.supports_m2_graph())
                 .unwrap_or(false)
-            && !Self::m1_verify_enabled();
+            && !exact;
         MtpArmSummary {
             graph,
-            plane: hooks::commit_plane_enabled() && !graph,
+            plane: hooks::commit_plane_enabled() && !graph && !exact,
             chained: draft_chain_enabled(),
             m1_verify: Self::m1_verify_enabled(),
             depth: self
@@ -2481,11 +2503,19 @@ impl SpeculativeCausalLm {
                             .needs_flush(verify_len)
                     })
                     .unwrap_or(false);
+                // Exactness contract: unless the graph is explicitly opted in
+                // (or a replay ring needs it), the verify runs eagerly with the
+                // exact per-row window armed - the only measured-lossless
+                // configuration. See `mtp_verify_graph_enabled`.
+                let exact_verify = !Self::m1_verify_enabled()
+                    && self.replay_ring.is_none()
+                    && !mtp_verify_graph_enabled();
                 let use_m2_graph = verify_len >= 1
                     && decode_graph_m2_enabled()
                     && mtp.supports_m2_graph()
                     && !replay_flush
-                    && !Self::m1_verify_enabled();
+                    && !Self::m1_verify_enabled()
+                    && !exact_verify;
                 if let Some(ring) = self.replay_ring.as_ref() {
                     let mut ring = ring.lock().unwrap_or_else(|e| e.into_inner());
                     if replay_flush {
@@ -2517,22 +2547,24 @@ impl SpeculativeCausalLm {
                     .is_some();
                 // The row-wise arms run each row separately and never record
                 // the per-row window inputs the plane's commit kernels read,
-                // so they keep the snapshot path.
-                let rowwise_gdn = [
-                    "GRIM_MTP_ROWWISE_BLOCK",
-                    "GRIM_KDA_STEP_WINDOW",
-                    "GRIM_KDA_ROWWISE_SCAN",
-                    "GRIM_KDA_ROWWISE_CONV",
-                    "GRIM_KDA_ROWWISE_ALPHA",
-                    "GRIM_KDA_ROWWISE_HEAD",
-                ]
-                .iter()
-                .any(|k| {
-                    matches!(
-                        std::env::var(k).as_deref(),
-                        Ok("1" | "true" | "on")
-                    )
-                });
+                // so they keep the snapshot path. The exact verify window is
+                // row-wise by construction.
+                let rowwise_gdn = exact_verify
+                    || [
+                        "GRIM_MTP_ROWWISE_BLOCK",
+                        "GRIM_KDA_STEP_WINDOW",
+                        "GRIM_KDA_ROWWISE_SCAN",
+                        "GRIM_KDA_ROWWISE_CONV",
+                        "GRIM_KDA_ROWWISE_ALPHA",
+                        "GRIM_KDA_ROWWISE_HEAD",
+                    ]
+                    .iter()
+                    .any(|k| {
+                        matches!(
+                            std::env::var(k).as_deref(),
+                            Ok("1" | "true" | "on")
+                        )
+                    });
                 // m=2 only: at 3 rows the plane's committed state is wrong
                 // (8-run K8V4 soak: 6/8 HARD with the plane, 0/8 without), so
                 // the wider window keeps the snapshot path.
@@ -2825,8 +2857,8 @@ impl SpeculativeCausalLm {
                         Err(e) => Err(e),
                     }
                     } else {
-                    // The M=2 graph replay is OPT-IN (GRIM_DECODE_GRAPH_M2,
-                    // which sets use_m2_graph): its verify rows are not
+                    // The M=2 graph replay is OPT-IN (GRIM_MTP_VERIFY_GRAPH,
+                    // which clears use_m2_graph): its verify rows are not
                     // bit-equal to the M=1 decode rows and it silently flips
                     // greedy tokens. Measured on Qwen3.5-27B-MTP with the
                     // corrected soak harness: graph replay = 2/2 runs HARD
@@ -2834,7 +2866,18 @@ impl SpeculativeCausalLm {
                     // See docs/mtp_p2_divergence.md.
                     log_verify_path_once(MtpVerifyPath::EagerDraftRows);
                     eager_fallback = true;
-                    self.target.forward(session, &batched_input, &batched_positions, adapters)
+                    // Every op runs its per-row M=1 kernel for this window,
+                    // so the accepted rows ARE the target's own rows (the
+                    // radiance contract). Disarmed right after the forward.
+                    grim_models_transformer::qwen35::set_exact_verify_window(exact_verify);
+                    let out = self.target.forward(
+                        session,
+                        &batched_input,
+                        &batched_positions,
+                        adapters,
+                    );
+                    grim_models_transformer::qwen35::set_exact_verify_window(false);
+                    out
                     }
                 } else {
                     // Graph adopted the session state: every trunk verify must
@@ -3194,6 +3237,9 @@ impl SpeculativeCausalLm {
                         self.commit_partial_accept(ctx)?
                     }
                 };
+                // Release-mode position mirror (not a debug_assert: the soak
+                // runs release builds where debug_assert compiles out).
+                self.check_graph_position(session)?;
                 let t_rb_ms = timing.rb_ms;
                 let t_draft_ms = timing.draft_ms;
                 ledger.draft_ms = t_draft_ms;
@@ -3906,6 +3952,21 @@ impl SpeculativeCausalLm {
             } else {
                 session.advance_pos(1 + accepted_count);
             }
+            // Position mirror: the graph cursor is re-anchored from the
+            // session at every window start, but a stale value between
+            // windows hides desyncs from every probe that reads it. The
+            // commit advances the session (and KV), not the cursor, so carry
+            // the cursor forward here; `check_graph_position` then verifies
+            // the mirror in RELEASE after the step.
+            if let Some(g) = self
+                .graph_m2
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+                .and_then(|b| b.downcast_mut::<grim_backend_rocm::FullDecodeGraph>())
+            {
+                g.buffers.current_pos = session.current_pos() as u32;
+            }
             // WI-2 probe: where the next window resumes.
             if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                 eprintln!(
@@ -4407,6 +4468,29 @@ impl SpeculativeCausalLm {
                 .unwrap_or_else(|e| e.into_inner()) = Some(next_draft);
         }
         t0.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Release-mode position mirror check: after a verify step the graph's
+    /// host cursor must equal the session's committed position. The graph
+    /// re-anchors its cursor from the session at every window start, which is
+    /// exactly why a desync between windows is invisible to every probe that
+    /// reads the cursor: this check turns it into an error.
+    fn check_graph_position(&self, session: &dyn SessionT) -> Result<()> {
+        let g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(g) = g_guard
+            .as_ref()
+            .and_then(|b| b.downcast_ref::<grim_backend_rocm::FullDecodeGraph>())
+        else {
+            return Ok(());
+        };
+        let cursor = g.buffers.current_pos as usize;
+        let sess = session.current_pos();
+        if cursor != sess {
+            return Err(Error::Session(format!(
+                "position mirror desync: graph cursor {cursor} != session position {sess}"
+            )));
+        }
+        Ok(())
     }
 
     /// Reject fast path, run AFTER the pre-window snapshot restore: let the model

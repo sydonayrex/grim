@@ -6686,10 +6686,13 @@ fn kda_probe_host_post(ssm_state: &[f32], seq_len: usize) {
 /// op OFF (`=0`) to measure its contribution. `op` is one of:
 /// `alpha`, `out_proj`, `attn_out`, `attn_qkv`, `conv`, `scan`.
 fn rowwise_op_enabled(op: &str, seq_len: usize) -> bool {
+    let exact = exact_verify_window();
     // The rowwise paths are per-row loops, so they are valid for any window
     // width; the gate used to be pinned to exactly 2 rows, which silently
     // disabled every per-op exact switch at M=3 (measured: MTP depth 2).
-    if !(2..=3).contains(&seq_len) {
+    // The exact verify window covers the whole native MTP window (base row +
+    // up to MTP_MAX_DRAFT_DEPTH=4 drafts = 5 rows).
+    if !(2..=3).contains(&seq_len) && !(exact && (2..=5).contains(&seq_len)) {
         return false;
     }
     let master = matches!(
@@ -6710,8 +6713,37 @@ fn rowwise_op_enabled(op: &str, seq_len: usize) -> bool {
         // GREEN, but every real-model arm is unchanged (graph soak 6/25 HARD,
         // plane 6 near-tie, rp 2/10 HARD), so the cost bought only a synthetic
         // gate. Reverted to opt-in.
-        _ => master,
+        //
+        // EXCEPT in the exact verify window (the speculative wrapper's
+        // default): there the M-row forward MUST reproduce the M=1 rows, or
+        // the accepted rows are not the target's own tokens. The process-wide
+        // flag is set only around that forward, so normal decode keeps the
+        // batched kernels. The explicit `GRIM_KDA_ROWWISE_<OP>=0` above is the
+        // ablation escape and intentionally still wins.
+        _ => master || exact,
     }
+}
+
+/// Process-wide "the next M-row forward is a speculative verify window".
+///
+/// Set by the speculative wrapper around the eager verify pass. It exists
+/// because the rowwise exactness switches were env-only: the env master could
+/// not be set from inside the wrapper (process env mutation is racy), and the
+/// captured decode graph ignores them entirely. In the exact window every op
+/// runs its per-row M=1 kernel, which is the only configuration measured
+/// bit-identical to plain decode.
+static EXACT_VERIFY_WINDOW: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Arm/disarm the exact verify window (see [`EXACT_VERIFY_WINDOW`]). The
+/// forward is synchronous, so a plain load/store pair around it is enough.
+pub fn set_exact_verify_window(on: bool) {
+    EXACT_VERIFY_WINDOW.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the exact verify window is armed.
+pub fn exact_verify_window() -> bool {
+    EXACT_VERIFY_WINDOW.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn linear_forward_verify(linear: &Linear, x: &Tensor, seq_len: usize, out_dim: usize) -> Result<Tensor> {
@@ -7290,7 +7322,12 @@ fn gated_delta_net_forward_d2d(
     let step_parity_max = std::env::var("GRIM_KDA_STEP_PARITY_MAX")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(2);
+        .unwrap_or(2)
+        // The exact verify window must cover its OWN width: at depth 2 (3
+        // rows) the default 2 sent the window to the chunked scan, whose
+        // reduction order differs from the decode kernel - the m=3 gate
+        // flipped the same near-tie as the un-fixed graph while m=2 passed.
+        .max(if exact_verify_window() { seq_len } else { 0 });
     let (branch, _) = if seq_len == 1 {
         dev.kda_gated_delta_rule_batched(
             conv_out.as_ref(),
@@ -11670,6 +11707,26 @@ fn bound_kv_arena(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exact verify window must cover the whole native MTP window (up to
+    /// 5 rows) with the per-row M=1 kernels; outside it the width stays 2..=3.
+    /// Mutation: drop the `exact` arm from the range check -> seq_len 5 is
+    /// refused and the 2k depth-3 arm runs the batched kernels -> RED.
+    #[test]
+    fn exact_verify_window_covers_the_full_mtp_width() {
+        set_exact_verify_window(false);
+        assert!(!rowwise_op_enabled("mtp_exact_probe", 5));
+        assert!(!rowwise_op_enabled("mtp_exact_probe", 1));
+        set_exact_verify_window(true);
+        for m in 2..=5 {
+            assert!(
+                rowwise_op_enabled("mtp_exact_probe", m),
+                "exact window must run the per-row path at m={m}"
+            );
+        }
+        assert!(!rowwise_op_enabled("mtp_exact_probe", 6));
+        set_exact_verify_window(false);
+    }
 
     /// `SessionT::set_pos` has a default NO-OP body. The MTP window rewinds the
     /// trunk after a rejected draft with `set_pos(base + 1 + accepted)`, so a
