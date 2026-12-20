@@ -1831,6 +1831,15 @@ where
     Ok(())
 }
 
+/// Graph capture with a K8V4 arena: opt-in until the captured K8V4 attention
+/// is validated end-to-end. Unset keeps the historical f32-only capture.
+fn k8v4_capture_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_INKLING2_K8V4_CAPTURE").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
 impl Inkling2GpuKvArena {
     fn new(ordinal: usize, is_k8v4: bool, is_f32: bool, nkv: usize, hd: usize, init_cap: usize) -> Option<Self> {
         use grim_tensor::CoreTensorOps;
@@ -2138,6 +2147,19 @@ impl Inkling2GpuKvArena {
             return false;
         }
         if self.is_k8v4 {
+            // K8V4 graph capture is opt-in: the on-device append works, but
+            // the captured K8V4 attention has not been validated end-to-end
+            // (a 2k-context CLI run faulted the GPU on capture at step 1).
+            // Unset = the historical f32-only behavior (eager fallback).
+            if !k8v4_capture_enabled() {
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                    eprintln!(
+                        "[gpu-kv-append] reject k8v4 capture: opt-in only (GRIM_INKLING2_K8V4_CAPTURE=1), len={} seq={}",
+                        self.len, seq
+                    );
+                }
+                return false;
+            }
             let rocm = grim_backend_rocm::RocmDevice::shared(self.ordinal);
             return grim_backend_rocm::kernels::qkv_attention::launch_kv_quantize_rows_q81_devidx(
                 &rocm,
@@ -7201,6 +7223,16 @@ impl Inkling2Loop {
                 .as_ref()
                 .map(|a| (a.is_k8v4, a.is_f32, a.ordinal, a.cap, a.nkv, a.hd, a.len));
             if let Some((is_k8v4, is_f32, aord, acap, nkv, hd, alen)) = arena_info {
+                // K8V4 capture is opt-in (see k8v4_capture_enabled): a CLI
+                // run faulted the GPU capturing K8V4 attention at step 1, so
+                // the default keeps the historical f32-only capture.
+                if is_k8v4 && !is_f32 && !k8v4_capture_enabled() {
+                    return Err(grim_core::error::Error::Backend(
+                        "inkling2 placement: capture requires GRIM_KV_ARENA=f32 \
+                         (or GRIM_INKLING2_K8V4_CAPTURE=1 for the unvalidated K8V4 path)"
+                            .into(),
+                    ));
+                }
                 // Capture placement preserves the arena's representation: the
                 // capture attention path dispatches on is_k8v4 / is_f32 / f16
                 // (see the arena.is_k8v4 branch in the forward walk), so a
