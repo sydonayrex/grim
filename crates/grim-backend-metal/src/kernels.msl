@@ -3584,6 +3584,7 @@ kernel void grim_mla_absorbed_decode(
     constant int& kv_lora_rank [[buffer(4)]],
     constant int& qk_rope_dim [[buffer(5)]],
     constant int& seq_len [[buffer(6)]],
+    constant float& inv_sqrt_d [[buffer(7)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint bdim [[threads_per_threadgroup]]
@@ -3596,7 +3597,7 @@ kernel void grim_mla_absorbed_decode(
 
     int r = kv_lora_rank;
     int d_total = r + qk_rope_dim;
-    float scale = rsqrt(float(d_total));
+    float scale = inv_sqrt_d;
     device const float* kv_base = kv;
     device const float* qa = q_abs + tg * r;
     device const float* qr = q_rope + tg * qk_rope_dim;

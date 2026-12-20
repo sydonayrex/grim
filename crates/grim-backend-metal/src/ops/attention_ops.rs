@@ -549,6 +549,10 @@ impl AttentionOps for MetalDevice {
                             enc.setBytes_length_atIndex(mtl_bytes(val), 4, 4 + i);
                         }
                     }
+                    let inv_sqrt_d = 1.0f32 / ((kv_lora_rank + qk_rope_dim) as f32).sqrt();
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&inv_sqrt_d), 4, 7);
+                    }
                     enc.dispatchThreadgroups_threadsPerThreadgroup(
                         mtl_size(num_heads as u64, 1, 1),
                         mtl_size(256, 1, 1),
@@ -568,6 +572,156 @@ impl AttentionOps for MetalDevice {
 
         let d_total = kv_lora_rank + qk_rope_dim;
         let scale = 1.0f32 / (d_total as f32).sqrt();
+
+        let mut scores = vec![0.0f32; seq_len];
+        let mut out_acc = vec![0.0f32; num_heads * kv_lora_rank];
+
+        for h in 0..num_heads {
+            let q_abs_head = &q_abs_vec[h * kv_lora_rank..(h + 1) * kv_lora_rank];
+            let q_rope_head = &q_rope_vec[h * qk_rope_dim..(h + 1) * qk_rope_dim];
+
+            let mut max_score = f32::NEG_INFINITY;
+            for t in 0..seq_len {
+                let kv_slot = &kv_cache_vec[t * d_total..(t + 1) * d_total];
+                let k_abs = &kv_slot[..kv_lora_rank];
+                let k_rope = &kv_slot[kv_lora_rank..];
+
+                let mut dot = 0.0f32;
+                for i in 0..kv_lora_rank {
+                    dot += q_abs_head[i] * k_abs[i];
+                }
+                for i in 0..qk_rope_dim {
+                    dot += q_rope_head[i] * k_rope[i];
+                }
+                let s = dot * scale;
+                scores[t] = s;
+                if s > max_score {
+                    max_score = s;
+                }
+            }
+
+            let mut sum_exp = 0.0f32;
+            for t in 0..seq_len {
+                let p = (scores[t] - max_score).exp();
+                scores[t] = p;
+                sum_exp += p;
+            }
+            let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+
+            let out_head = &mut out_acc[h * kv_lora_rank..(h + 1) * kv_lora_rank];
+            for t in 0..seq_len {
+                let weight = scores[t] * inv_sum;
+                let v_latent = &kv_cache_vec[t * d_total..t * d_total + kv_lora_rank];
+                for i in 0..kv_lora_rank {
+                    out_head[i] += weight * v_latent[i];
+                }
+            }
+        }
+
+        let bytes: Vec<u8> = out_acc.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out_s = out
+            .as_any()
+            .downcast_ref::<MetalStorage>()
+            .ok_or_else(|| Error::Backend("mla_absorbed_decode: out is not MetalStorage".into()))?;
+        if let Some(ref buf) = out_s.buffer {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    buf.contents().as_ptr() as *mut u8,
+                    bytes.len(),
+                );
+            }
+        } else if let Some(ref data) = out_s.data {
+            let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
+            let n = bytes.len().min(guard.len());
+            guard[..n].copy_from_slice(&bytes[..n]);
+        } else {
+            return Err(Error::Backend(
+                "mla_absorbed_decode: out has no storage".into(),
+            ));
+        }
+        Ok(Box::new(grim_tensor::backend::ReadyHandle))
+    }
+
+    fn mla_absorbed_decode_scaled(
+        &self,
+        q_absorbed: &dyn BackendStorage,
+        q_rope: &dyn BackendStorage,
+        kv_cache: &dyn BackendStorage,
+        _w_uv: Option<&dyn BackendStorage>,
+        out: &dyn BackendStorage,
+        num_heads: usize,
+        kv_lora_rank: usize,
+        qk_rope_dim: usize,
+        _v_head_dim: usize,
+        seq_len: usize,
+        _w_uv_offset_words: usize,
+        _w_uv_head_stride_words: usize,
+        inv_sqrt_d: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        // GPU fast path: online-softmax latent attention, one threadgroup per
+        // head, writing straight into `out`.
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let qa = q_absorbed
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let qr = q_rope
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let kv = kv_cache
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let ob = out
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                if let (Some(qa), Some(qr), Some(kv), Some(ob)) = (qa, qr, kv, ob) {
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi(
+                            "mla_absorbed_decode: encoder failed".into(),
+                        ))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.mla_absorbed_decode);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(qa), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(qr), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(kv), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 3);
+                    }
+                    let vals = [kv_lora_rank as i32, qk_rope_dim as i32, seq_len as i32];
+                    for (i, val) in vals.iter().enumerate() {
+                        unsafe {
+                            enc.setBytes_length_atIndex(mtl_bytes(val), 4, 4 + i);
+                        }
+                    }
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&inv_sqrt_d), 4, 7);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(num_heads as u64, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok(Box::new(MetalHandle {
+                        command_buffer: cmd,
+                    }));
+                }
+            }
+        }
+
+        // CPU fallback: decode on the host and write into `out`.
+        let q_abs_vec = q_absorbed.to_cpu_vec_f32()?;
+        let q_rope_vec = q_rope.to_cpu_vec_f32()?;
+        let kv_cache_vec = kv_cache.to_cpu_vec_f32()?;
+
+        let d_total = kv_lora_rank + qk_rope_dim;
+        let scale = inv_sqrt_d;
 
         let mut scores = vec![0.0f32; seq_len];
         let mut out_acc = vec![0.0f32; num_heads * kv_lora_rank];
