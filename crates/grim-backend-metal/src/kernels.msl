@@ -6354,3 +6354,35 @@ kernel void grim_nvfp4_gemv(
     }
     c[int(col)] = acc;
 }
+
+// Nutcracker GEMV: c[col] = a . dequant(B[col, :])  (B is [N, K]).
+kernel void grim_nutfp4_gemv(
+    device const float* a [[buffer(0)]],
+    device const uchar* b_packed [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant int& n [[buffer(3)]],
+    constant int& k [[buffer(4)]],
+    uint col [[thread_position_in_grid]]
+) {
+    if (int(col) >= n) return;
+    int subs = (k + 15) / 16;
+    device const uchar* b_row = b_packed + int(col) * subs * 9;
+    float acc = 0.0f;
+    for (int ki = 0; ki < k; ++ki) {
+        device const uchar* blk = b_row + (ki / 16) * 9;
+        int sel = int(blk[0]) & 3;
+        float blk_scale = exp2(float(int(blk[0]) >> 2) - 31.0f);
+        int in_sub = ki % 16;
+        uchar cb = blk[1 + in_sub / 2];
+        int nib = (in_sub & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
+        float wv;
+        if ((nib & 7) == 0) {
+            float mag = (sel & 1) ? 2.5f : 5.0f;
+            wv = ((sel & 2) ? -mag : mag) * blk_scale;
+        } else {
+            wv = metal_mxfp4_to_float(nib, 127) * blk_scale;
+        }
+        acc += a[ki] * wv;
+    }
+    c[int(col)] = acc;
+}

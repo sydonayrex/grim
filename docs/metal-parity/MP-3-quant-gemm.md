@@ -75,3 +75,4 @@ Unimplemented for 3-bit.
 - NutFp4 backward GEMM (`grim_fused_dequant_backward_gemm_nutfp4`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
 - Cross-entropy/log-softmax VJP implemented on Metal (`grim_log_softmax_vjp`, with ignore-index rows zeroed), with a CPU-reference parity test.
 - NVFP4 GEMV (`grim_nvfp4_gemv`, c = a . dequant(B[col, :])) implemented with a CPU-reference parity test.
+- Nutcracker GEMV (`grim_nutfp4_gemv`) implemented with a CPU-reference parity test.
