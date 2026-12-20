@@ -311,6 +311,7 @@ fn storage_for(fmt: QuantFormat) -> Storage {
         QuantFormat::GsqRco3p5 => Storage::KQuant(KQuantScheme::GsqRco3p5),
         QuantFormat::Fp4 => Storage::FloatPack(FloatPackScheme::Fp4),
         QuantFormat::Nf4 => Storage::FloatPack(FloatPackScheme::Nf4),
+        QuantFormat::NvFp4 => Storage::FloatPack(FloatPackScheme::NvFp4),
         QuantFormat::Fp8 => Storage::FloatPack(FloatPackScheme::Fp8),
         QuantFormat::TreePie => Storage::FloatPack(FloatPackScheme::TreePie),
         QuantFormat::Fp8Blocked16 => Storage::FloatPack(FloatPackScheme::Fp8Blocked16),
