@@ -321,7 +321,11 @@ impl AttentionOps for MetalDevice {
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         #[cfg(target_vendor = "apple")]
         {
-            if quant_format != grim_tensor::PagedKvQuantFormat::Int8 {
+            if !matches!(
+                quant_format,
+                grim_tensor::PagedKvQuantFormat::Int8
+                    | grim_tensor::PagedKvQuantFormat::Fp8E4M3
+            ) {
                 return Err(Error::Unimplemented(
                     format!("paged_quant format {quant_format:?} is not implemented on Metal").into(),
                 ));
@@ -373,7 +377,11 @@ impl AttentionOps for MetalDevice {
                         unsafe { enc.setBytes_length_atIndex(mtl_bytes(val), 4, 7 + i); }
                     }
                     let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
-                    unsafe { enc.setBytes_length_atIndex(mtl_bytes(&inv_sqrt_d), 4, 12); }
+                    let fmt = quant_format as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&inv_sqrt_d), 4, 12);
+                        enc.setBytes_length_atIndex(mtl_bytes(&fmt), 4, 13);
+                    }
                     enc.dispatchThreadgroups_threadsPerThreadgroup(
                         mtl_size(num_heads as u64, 1, 1),
                         mtl_size(256, 1, 1),

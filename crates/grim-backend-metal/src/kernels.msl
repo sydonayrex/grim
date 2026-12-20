@@ -2620,6 +2620,7 @@ kernel void grim_qkv_attention_paged_dequant(
     constant int& kv_seq_len [[buffer(10)]],
     constant int& page_size [[buffer(11)]],
     constant float& scale [[buffer(12)]],
+    constant int& quant_format [[buffer(13)]],
     uint h [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint bdim [[threads_per_threadgroup]]
@@ -2643,7 +2644,8 @@ kernel void grim_qkv_attention_paged_dequant(
 
         float dot = 0.0f;
         for (int d = int(tid); d < head_dim; d += int(bdim)) {
-            float k_val = float(k_pages_int8[k_entry + d]) * ks;
+            char kc = k_pages_int8[k_entry + d];
+            float k_val = ((quant_format == 2) ? metal_fp8_e4m3_to_float(uchar(kc)) : float(kc)) * ks;
             dot += q_in[q_base + d] * k_val;
         }
 
@@ -2683,7 +2685,8 @@ kernel void grim_qkv_attention_paged_dequant(
             int scale_entry = (int(phys_block) * page_size + page_offset) * num_kv_heads + kv_h;
             float vs = v_scales[scale_entry];
 
-            float v_val = float(v_pages_int8[v_entry + d]) * vs;
+            char vc = v_pages_int8[v_entry + d];
+            float v_val = ((quant_format == 2) ? metal_fp8_e4m3_to_float(uchar(vc)) : float(vc)) * vs;
             acc += s_scores[j] * v_val;
         }
         out[out_base + d] = acc;
