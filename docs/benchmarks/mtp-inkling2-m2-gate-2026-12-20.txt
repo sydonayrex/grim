@@ -1,0 +1,17 @@
+
+running 1 test
+[inkling2] expert banks: gpu0 13839 MiB free, gpu1 15870 MiB free before upload
+[inkling2] Loaded folded 3-layer DFlare MTP head (3 layers) from .grim
+[inkling2 m=n] pre-alloc VRAM: gpu0 7898/16304 MiB free, gpu1 9887/16304 MiB free
+[mn-gate] seq2 last row: rows=1 rel=1.932e-1 max_abs=6.4353 nonfinite=0 argmax_bad=0
+Error: "seq2 last row: rel L2 1.932e-1 exceeds 5e-2"
+test inkling2_mn_graph_seq2_matches_eager ... FAILED
+
+failures:
+
+failures:
+    inkling2_mn_graph_seq2_matches_eager
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 8.90s
+
+EXIT=101

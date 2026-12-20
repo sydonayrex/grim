@@ -1,0 +1,4 @@
+# 4k-context MTP arm - reproduced 2026-12-20 (Lane L, /tmp/lane-L)
+# cmd: flock /tmp/grim-gpu.lock env GRIM_CONTEXT=4096 GRIM_MTP=on GRIM_MTP_DEPTH=1 grim-cli bench --mode decode -m Qwen3.8-27B-Q4_K_M.gguf --tokens 64 --prompt-file <4000-token prompt>
+# exit: 1
+Error: Tensor(Backend("GRIM_ROCM_MANAGED_FALLBACK=deny (default): allocation of 83251200 bytes on rocm:0 denied: backend error: hipMalloc failed: 2"))
