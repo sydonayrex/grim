@@ -28,7 +28,8 @@ Artifacts committed with this record:
 
 The 1.35 cap itself is supported by the long-context attention row cost
 (section 4: M3/M2 is 1.375-1.676 for every kv >= 8192), not by the ctx-512 step
-cost - at ctx 512 M3/M2 is ~1.26, below the cap, so short-context exploration
+cost - at ctx 512 the attention-row M3/M2 is 0.985 (below the cap; the depth-step
+ratios T2/T1=1.526, T3/T2=1.265 are a DIFFERENT quantity - see section 1), so short-context exploration
 still refreshes deeper estimates.
 
 ## 2. Depth sweep, re-run with 3 repeats (L1)
@@ -45,8 +46,7 @@ RDNA4. 3 repeats per arm, medians below (full per-run data in the artifact):
 | 3 | 4 | 17.994 (16.672-18.004) | 141.993 (141.751-143.875) | 2.556 |
 | 4 | 5 | 15.466 (15.233-15.484) | 180.429 (180.371-180.486) | 2.731 |
 
-Marginal step cost of the medians: **M2/M1 = 1.526, M3/M2 = 1.265,
-M4/M3 = 1.271**. Depth 1 is the best arm by both tok/s and step time. The
+Marginal step cost of the medians between consecutive DEPTHS (**T(d+1)/T(d), not verify-row M ratios**): **T2/T1 = 1.526, T3/T2 = 1.265, T4/T3 = 1.271** - in verify-row units these are M3/M2, M4/M3, M5/M4. Depth 1 is the best arm by both tok/s and step time. The
 depth-5 arm is excluded: `GRIM_MTP_DEPTH` is clamped to
 `MTP_MAX_DRAFT_DEPTH=4` (`native_mtp.rs:19`), so it re-runs depth 4 (180.457 ms,
 accepted 2.731 - identical).
