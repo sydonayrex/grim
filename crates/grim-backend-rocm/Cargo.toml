@@ -40,6 +40,9 @@ grim-hip-sys = { path = "../grim-hip-sys" }
 # `std` off and the cache module is cfg'd out.
 cubecl-runtime = { version = "0.10.0", features = ["std"], optional = true }
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+grim-hip-sys = { path = "../grim-hip-sys", features = ["dynamic"] }
+
 [build-dependencies]
 # rocm-rs = { git = "https://github.com/RustNSparks/rocm-rs", rev = "master" }
 cc = "1.0"

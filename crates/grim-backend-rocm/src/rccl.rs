@@ -44,7 +44,7 @@ pub struct CommComputeOverlapConfig {
     pub enabled: bool,
 }
 
-#[cfg(feature = "rccl")]
+#[cfg(all(feature = "rccl", not(target_vendor = "apple")))]
 #[link(name = "rccl", kind = "dylib")]
 unsafe extern "C" {
     pub fn ncclGetUniqueId(id: *mut NcclUniqueId) -> NcclResult;
@@ -105,6 +105,90 @@ unsafe extern "C" {
     // FFI for P2P copy lives in device::handles (grim-hip-sys adapter layer);
     // this block declares RCCL symbols only.
 }
+
+#[cfg(all(feature = "rccl", target_vendor = "apple"))]
+mod apple {
+    #![allow(non_snake_case)]
+    use super::{NcclComm, NcclDataType, NcclRedOp, NcclResult, NcclUniqueId};
+    use crate::apple_dl::DlLib;
+    use std::ffi::c_void;
+
+    static RCCL: DlLib = DlLib::new(&["librccl.dylib", "rccl.dylib"]);
+    const UNAVAILABLE: NcclResult = 1;
+
+    macro_rules! wrapper {
+        ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty) => {
+            pub unsafe fn $name($($arg: $ty),*) -> $ret {
+                type F = unsafe extern "C" fn($($ty),*) -> $ret;
+                let sym = unsafe {
+                    RCCL.symbol::<F>(concat!(stringify!($name), "\0").as_bytes())
+                };
+                match sym {
+                    Some(f) => unsafe { f($($arg),*) },
+                    None => UNAVAILABLE,
+                }
+            }
+        };
+    }
+
+    wrapper!(ncclGetUniqueId(id: *mut NcclUniqueId) -> NcclResult);
+    wrapper!(ncclCommInitRank(
+        comm: *mut NcclComm,
+        nranks: i32,
+        id: NcclUniqueId,
+        rank: i32,
+    ) -> NcclResult);
+    wrapper!(ncclCommInitAll(comms: *mut NcclComm, ndev: i32, devlist: *const i32) -> NcclResult);
+    wrapper!(ncclCommDestroy(comm: NcclComm) -> NcclResult);
+    wrapper!(ncclCommAbort(comm: NcclComm) -> NcclResult);
+    wrapper!(ncclAllReduce(
+        sendbuff: *const c_void,
+        recvbuff: *mut c_void,
+        count: usize,
+        datatype: NcclDataType,
+        op: NcclRedOp,
+        comm: NcclComm,
+        stream: *mut c_void,
+    ) -> NcclResult);
+    wrapper!(ncclReduceScatter(
+        sendbuff: *const c_void,
+        recvbuff: *mut c_void,
+        recvcount: usize,
+        datatype: NcclDataType,
+        op: NcclRedOp,
+        comm: NcclComm,
+        stream: *mut c_void,
+    ) -> NcclResult);
+    wrapper!(ncclAllGather(
+        sendbuff: *const c_void,
+        recvbuff: *mut c_void,
+        sendcount: usize,
+        datatype: NcclDataType,
+        comm: NcclComm,
+        stream: *mut c_void,
+    ) -> NcclResult);
+    wrapper!(ncclGroupStart() -> NcclResult);
+    wrapper!(ncclGroupEnd() -> NcclResult);
+    wrapper!(ncclSend(
+        sendbuff: *const c_void,
+        count: usize,
+        datatype: NcclDataType,
+        peer: i32,
+        comm: NcclComm,
+        stream: *mut c_void,
+    ) -> NcclResult);
+    wrapper!(ncclRecv(
+        recvbuff: *mut c_void,
+        count: usize,
+        datatype: NcclDataType,
+        peer: i32,
+        comm: NcclComm,
+        stream: *mut c_void,
+    ) -> NcclResult);
+}
+
+#[cfg(all(feature = "rccl", target_vendor = "apple"))]
+pub use apple::*;
 
 #[cfg(not(feature = "rccl"))]
 unsafe extern "C" {}

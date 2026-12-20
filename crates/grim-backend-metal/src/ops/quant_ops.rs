@@ -10,13 +10,7 @@ use grim_tensor::{ BackendStorage, CoreTensorOps, QuantOps, Shape };
 
 
 #[cfg(target_vendor = "apple")]
-use objc2::rc::Retained;
-#[cfg(target_vendor = "apple")]
-use objc2::runtime::ProtocolObject;
-#[cfg(target_vendor = "apple")]
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice, MTLSize,
-};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
 
 use crate::*;
 
@@ -66,6 +60,7 @@ impl QuantOps for MetalDevice {
                                         backup2_bpw,
                                         backup2_codes_offset,
                                         backup2_scale_offset,
+                                        ..
                                     } => (
                                         outlier_count,
                                         outlier_indices_offset,
@@ -90,7 +85,7 @@ impl QuantOps for MetalDevice {
                             let row_stride = ((k * cfg.bpw as usize).div_ceil(8) + 255) / 256 * 256;
                             let bytes = unsafe {
                                 std::slice::from_raw_parts(
-                                    b_buf.contents() as *const u8,
+                                    b_buf.contents().as_ptr() as *const u8,
                                     b_buf.length() as usize,
                                 )
                             };
@@ -144,27 +139,26 @@ impl QuantOps for MetalDevice {
                                     sign * (1.0 + mant as f32 / 1024.0) * 2.0f32.powi(exp - 25)
                                 });
                             }
-                            let make_buf = |ptr: *const std::ffi::c_void, len: usize| {
-                                ctx.device
-                                    .newBufferWithBytes_length_options(
+                            let make_buf = |ptr: std::ptr::NonNull<std::ffi::c_void>, len: usize| {
+                                unsafe {
+                                    ctx.device.newBufferWithBytes_length_options(
                                         ptr,
-                                        len as u64,
+                                        len,
                                         MTLResourceOptions::StorageModeShared,
                                     )
-                                    .ok()
-                                    .ok_or_else(|| {
+                                }
+                                .ok_or_else(|| {
                                         Error::from(MetalError::AllocationFailed(
                                             "ResidualPacked auxiliary buffer allocation failed"
                                                 .into(),
                                         ))
                                     })
                             };
-                            let scales_buf =
-                                make_buf(scales.as_ptr() as *const _, scales.len() * 4)?;
+                            let scales_buf = make_buf(mtl_bytes(scales.as_ptr()), scales.len() * 4)?;
                             let idx_buf =
-                                make_buf(indices.as_ptr() as *const _, indices.len().max(1) * 4)?;
+                                make_buf(mtl_bytes(indices.as_ptr()), indices.len().max(1) * 4)?;
                             let val_buf =
-                                make_buf(values.as_ptr() as *const _, values.len().max(1) * 4)?;
+                                make_buf(mtl_bytes(values.as_ptr()), values.len().max(1) * 4)?;
                             let out_storage = self.zeros(out_shape, DType::F32)?;
                             let out_buf = out_storage
                                 .as_any()
@@ -180,18 +174,18 @@ impl QuantOps for MetalDevice {
                                 ))
                             })?;
                             enc.setComputePipelineState(&ctx.pipelines.residualpacked_matmul);
-                            for (buf, idx) in [
+                            let bound_buffers = [
                                 Some(a_buf),
                                 Some(b_buf),
                                 Some(&scales_buf),
                                 Some(&idx_buf),
                                 Some(&val_buf),
                                 Some(out_buf),
-                            ]
-                            .iter()
-                            .enumerate()
-                            {
-                                enc.setBuffer_offset_atIndex(*buf, 0, idx as usize);
+                            ];
+                            for (idx, buf) in bound_buffers.iter().enumerate() {
+                                unsafe {
+                                    enc.setBuffer_offset_atIndex(buf.map(|v| &**v), 0, idx);
+                                }
                             }
                             let vals = [
                                 m as i32,
@@ -210,16 +204,12 @@ impl QuantOps for MetalDevice {
                             ];
                             unsafe {
                                 for (i, v) in vals.iter().enumerate() {
-                                    enc.setBytes_length_atIndex(
-                                        v as *const i32 as *const _,
-                                        4,
-                                        6 + i,
-                                    );
+                                    enc.setBytes_length_atIndex(mtl_bytes(v), 4, 6 + i);
                                 }
                             }
-                            enc.dispatchThreadgroups(
-                                MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1),
-                                MTLSize::new(16, 16, 1),
+                            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                                mtl_size((n + 15) / 16, (m + 15) / 16, 1),
+                                mtl_size(16, 16, 1),
                             );
                             enc.endEncoding();
                             return Ok((
@@ -247,34 +237,36 @@ impl QuantOps for MetalDevice {
 
                                 encoder
                                     .setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_q4k);
-                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                                unsafe {
+                                    encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                    encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                    encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                                }
 
                                 let m_val = m as i32;
                                 let n_val = n as i32;
                                 let k_val = k as i32;
                                 unsafe {
                                     encoder.setBytes_length_atIndex(
-                                        &m_val as *const i32 as *const std::ffi::c_void,
+                                        mtl_bytes(&m_val),
                                         4,
                                         3,
                                     );
                                     encoder.setBytes_length_atIndex(
-                                        &n_val as *const i32 as *const std::ffi::c_void,
+                                        mtl_bytes(&n_val),
                                         4,
                                         4,
                                     );
                                     encoder.setBytes_length_atIndex(
-                                        &k_val as *const i32 as *const std::ffi::c_void,
+                                        mtl_bytes(&k_val),
                                         4,
                                         5,
                                     );
                                 }
 
-                                let threads_per_group = MTLSize::new(16, 16, 1);
+                                let threads_per_group = mtl_size(16, 16, 1);
                                 let groups =
-                                    MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                                    mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                                 encoder.dispatchThreadgroups_threadsPerThreadgroup(
                                     groups,
                                     threads_per_group,
@@ -307,34 +299,36 @@ impl QuantOps for MetalDevice {
                             })?;
 
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_fp8);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
 
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&m_val),
                                     4,
                                     3,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&n_val),
                                     4,
                                     4,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&k_val),
                                     4,
                                     5,
                                 );
                             }
 
-                            let threads_per_group = MTLSize::new(16, 16, 1);
+                            let threads_per_group = mtl_size(16, 16, 1);
                             let groups =
-                                MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                                mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                                 groups,
                                 threads_per_group,
@@ -367,35 +361,37 @@ impl QuantOps for MetalDevice {
 
                             encoder
                                 .setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_mxfp4);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
 
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&m_val),
                                     4,
                                     4,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&n_val),
                                     4,
                                     5,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&k_val),
                                     4,
                                     6,
                                 );
                             }
 
                             // 16×16 threadgroup = 256 threads, matching CUDA block size.
-                            let threads_per_group = MTLSize::new(16, 16, 1);
+                            let threads_per_group = mtl_size(16, 16, 1);
                             let groups =
-                                MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                                mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                                 groups,
                                 threads_per_group,
@@ -419,14 +415,14 @@ impl QuantOps for MetalDevice {
                             let copy_len = b_scales.len().min(scales_len);
                             scales_f32[..copy_len].copy_from_slice(&b_scales[..copy_len]);
 
-                            let scales_buf = ctx
-                                .device
-                                .newBufferWithBytes_length_options(
-                                    scales_f32.as_ptr() as *const std::ffi::c_void,
-                                    (scales_f32.len() * 4) as u64,
+                            let scales_buf = unsafe {
+                                ctx.device.newBufferWithBytes_length_options(
+                                    mtl_bytes(scales_f32.as_ptr()),
+                                    scales_f32.len() * 4,
                                     MTLResourceOptions::StorageModeShared,
                                 )
-                                .ok_or_else(|| {
+                            }
+                            .ok_or_else(|| {
                                     Error::from(MetalError::AllocationFailed(
                                         "Failed to allocate scales buffer".into(),
                                     ))
@@ -445,36 +441,38 @@ impl QuantOps for MetalDevice {
                             })?;
 
                             encoder.setComputePipelineState(&ctx.pipelines.quantized_matmul);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(&scales_buf), 0, 2);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 3);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(&scales_buf), 0, 2);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 3);
+                            }
 
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&m_val),
                                     4,
                                     4,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&n_val),
                                     4,
                                     5,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&k_val),
                                     4,
                                     6,
                                 );
                             }
 
                             // 16×16 threadgroup = 256 threads, matching CUDA block size.
-                            let threads_per_group = MTLSize::new(16, 16, 1);
+                            let threads_per_group = mtl_size(16, 16, 1);
                             let groups =
-                                MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                                mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                                 groups,
                                 threads_per_group,
@@ -487,6 +485,8 @@ impl QuantOps for MetalDevice {
                                     command_buffer: cmd_buffer,
                                 }),
                             ));
+                        }
+
                         // IQ2/IQ3 fused dequant + GEMM fast-paths
                         if let DTypeStorage::KQuant(KQuantScheme::IQ2XXS) = b_packed.dtype().storage {
                             let out_storage = self.zeros(out_shape, DType::F32)?;
@@ -497,31 +497,33 @@ impl QuantOps for MetalDevice {
                                 Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq2xxs);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&m_val),
                                     4,
                                     3,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&n_val),
                                     4,
                                     4,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&k_val),
                                     4,
                                     5,
                                 );
                             }
-                            let threads = MTLSize::new(16, 16, 1);
-                            let groups = MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                            let threads = mtl_size(16, 16, 1);
+                            let groups = mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                             encoder.endEncoding();
                             return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd_buffer })));
@@ -536,31 +538,33 @@ impl QuantOps for MetalDevice {
                                 Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq2xs);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&m_val),
                                     4,
                                     3,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&n_val),
                                     4,
                                     4,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&k_val),
                                     4,
                                     5,
                                 );
                             }
-                            let threads = MTLSize::new(16, 16, 1);
-                            let groups = MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                            let threads = mtl_size(16, 16, 1);
+                            let groups = mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                             encoder.endEncoding();
                             return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd_buffer })));
@@ -575,31 +579,33 @@ impl QuantOps for MetalDevice {
                                 Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq2s);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&m_val),
                                     4,
                                     3,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&n_val),
                                     4,
                                     4,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&k_val),
                                     4,
                                     5,
                                 );
                             }
-                            let threads = MTLSize::new(16, 16, 1);
-                            let groups = MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                            let threads = mtl_size(16, 16, 1);
+                            let groups = mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                             encoder.endEncoding();
                             return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd_buffer })));
@@ -614,31 +620,33 @@ impl QuantOps for MetalDevice {
                                 Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq3xxs);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&m_val),
                                     4,
                                     3,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&n_val),
                                     4,
                                     4,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&k_val),
                                     4,
                                     5,
                                 );
                             }
-                            let threads = MTLSize::new(16, 16, 1);
-                            let groups = MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                            let threads = mtl_size(16, 16, 1);
+                            let groups = mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                             encoder.endEncoding();
                             return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd_buffer })));
@@ -653,31 +661,33 @@ impl QuantOps for MetalDevice {
                                 Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq3s);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&m_val),
                                     4,
                                     3,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&n_val),
                                     4,
                                     4,
                                 );
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void,
+                                    mtl_bytes(&k_val),
                                     4,
                                     5,
                                 );
                             }
-                            let threads = MTLSize::new(16, 16, 1);
-                            let groups = MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                            let threads = mtl_size(16, 16, 1);
+                            let groups = mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                             encoder.endEncoding();
                             return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd_buffer })));
@@ -694,22 +704,24 @@ impl QuantOps for MetalDevice {
                                 Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq2xxs);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void, 4, 3);
+                                    mtl_bytes(&m_val), 4, 3);
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void, 4, 4);
+                                    mtl_bytes(&n_val), 4, 4);
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void, 4, 5);
+                                    mtl_bytes(&k_val), 4, 5);
                             }
-                            let threads = MTLSize::new(16, 16, 1);
-                            let groups = MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                            let threads = mtl_size(16, 16, 1);
+                            let groups = mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                             encoder.endEncoding();
                             return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd_buffer })));
@@ -724,22 +736,24 @@ impl QuantOps for MetalDevice {
                                 Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq2xs);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void, 4, 3);
+                                    mtl_bytes(&m_val), 4, 3);
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void, 4, 4);
+                                    mtl_bytes(&n_val), 4, 4);
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void, 4, 5);
+                                    mtl_bytes(&k_val), 4, 5);
                             }
-                            let threads = MTLSize::new(16, 16, 1);
-                            let groups = MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                            let threads = mtl_size(16, 16, 1);
+                            let groups = mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                             encoder.endEncoding();
                             return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd_buffer })));
@@ -754,22 +768,24 @@ impl QuantOps for MetalDevice {
                                 Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq2s);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void, 4, 3);
+                                    mtl_bytes(&m_val), 4, 3);
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void, 4, 4);
+                                    mtl_bytes(&n_val), 4, 4);
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void, 4, 5);
+                                    mtl_bytes(&k_val), 4, 5);
                             }
-                            let threads = MTLSize::new(16, 16, 1);
-                            let groups = MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                            let threads = mtl_size(16, 16, 1);
+                            let groups = mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                             encoder.endEncoding();
                             return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd_buffer })));
@@ -784,22 +800,24 @@ impl QuantOps for MetalDevice {
                                 Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq3xxs);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void, 4, 3);
+                                    mtl_bytes(&m_val), 4, 3);
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void, 4, 4);
+                                    mtl_bytes(&n_val), 4, 4);
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void, 4, 5);
+                                    mtl_bytes(&k_val), 4, 5);
                             }
-                            let threads = MTLSize::new(16, 16, 1);
-                            let groups = MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                            let threads = mtl_size(16, 16, 1);
+                            let groups = mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                             encoder.endEncoding();
                             return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd_buffer })));
@@ -814,28 +832,27 @@ impl QuantOps for MetalDevice {
                                 Error::from(MetalError::Ffi("Failed to create compute encoder".into()))
                             })?;
                             encoder.setComputePipelineState(&ctx.pipelines.fused_dequant_gemm_iq3s);
-                            encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
-                            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-                            encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            unsafe {
+                                encoder.setBuffer_offset_atIndex(Some(a_buf), 0, 0);
+                                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                                encoder.setBuffer_offset_atIndex(Some(out_buf), 0, 2);
+                            }
                             let m_val = m as i32;
                             let n_val = n as i32;
                             let k_val = k as i32;
                             unsafe {
                                 encoder.setBytes_length_atIndex(
-                                    &m_val as *const i32 as *const std::ffi::c_void, 4, 3);
+                                    mtl_bytes(&m_val), 4, 3);
                                 encoder.setBytes_length_atIndex(
-                                    &n_val as *const i32 as *const std::ffi::c_void, 4, 4);
+                                    mtl_bytes(&n_val), 4, 4);
                                 encoder.setBytes_length_atIndex(
-                                    &k_val as *const i32 as *const std::ffi::c_void, 4, 5);
+                                    mtl_bytes(&k_val), 4, 5);
                             }
-                            let threads = MTLSize::new(16, 16, 1);
-                            let groups = MTLSize::new(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
+                            let threads = mtl_size(16, 16, 1);
+                            let groups = mtl_size(((n + 15) / 16) as u64, ((m + 15) / 16) as u64, 1);
                             encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
                             encoder.endEncoding();
                             return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd_buffer })));
-                        }
-
-
                         }
                     }
                 }
@@ -852,7 +869,7 @@ impl QuantOps for MetalDevice {
         #[cfg(target_vendor = "apple")]
         let b_bytes = if let Some(m_s) = b_packed.as_any().downcast_ref::<MetalStorage>() {
             if let Some(ref buf) = m_s.buffer {
-                let ptr = buf.contents() as *const u8;
+                let ptr = buf.contents().as_ptr() as *const u8;
                 let len = m_s.shape.elem_count();
                 unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
             } else if let Some(ref d) = m_s.data {
@@ -957,7 +974,7 @@ impl QuantOps for MetalDevice {
                 }
                 return Ok((
                     self.from_cpu(&dx, out_shape, DType::F32)?,
-                    Box::new(MetalHandle),
+                    self.make_metal_handle()?,
                 ));
             }
         }
@@ -990,18 +1007,18 @@ impl QuantOps for MetalDevice {
             let copy_len = b_scales.len().min(scale_count);
             scales[..copy_len].copy_from_slice(&b_scales[..copy_len]);
 
-            let scales_buf = ctx
-                .device
-                .newBufferWithBytes_length_options(
-                    scales.as_ptr() as *const std::ffi::c_void,
-                    (scales.len() * 4) as u64,
+            let scales_buf = unsafe {
+                ctx.device.newBufferWithBytes_length_options(
+                    mtl_bytes(scales.as_ptr()),
+                    scales.len() * 4,
                     MTLResourceOptions::StorageModeShared,
                 )
-                .ok_or_else(|| {
-                    Error::from(MetalError::Ffi(
-                        "Failed to allocate Q8_0 scale buffer".into(),
-                    ))
-                })?;
+            }
+            .ok_or_else(|| {
+                Error::from(MetalError::Ffi(
+                    "Failed to allocate Q8_0 scale buffer".into(),
+                ))
+            })?;
 
             let dx_storage = self.zeros(out_shape, DType::F32)?;
             let dx_s = dx_storage
@@ -1019,27 +1036,29 @@ impl QuantOps for MetalDevice {
             })?;
 
             encoder.setComputePipelineState(&inner.pipelines.quantized_matmul_backward);
-            encoder.setBuffer_offset_atIndex(Some(dy_buf), 0, 0);
-            encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
-            encoder.setBuffer_offset_atIndex(Some(&scales_buf), 0, 2);
-            encoder.setBuffer_offset_atIndex(Some(dx_buf), 0, 3);
+            unsafe {
+                encoder.setBuffer_offset_atIndex(Some(dy_buf), 0, 0);
+                encoder.setBuffer_offset_atIndex(Some(b_buf), 0, 1);
+                encoder.setBuffer_offset_atIndex(Some(&scales_buf), 0, 2);
+                encoder.setBuffer_offset_atIndex(Some(dx_buf), 0, 3);
+            }
 
             let m_i = m as i32;
             let n_i = n as i32;
             let k_i = k as i32;
             unsafe {
                 encoder.setBytes_length_atIndex(
-                    &m_i as *const i32 as *const std::ffi::c_void,
+                    mtl_bytes(&m_i),
                     4,
                     4,
                 );
                 encoder.setBytes_length_atIndex(
-                    &n_i as *const i32 as *const std::ffi::c_void,
+                    mtl_bytes(&n_i),
                     4,
                     5,
                 );
                 encoder.setBytes_length_atIndex(
-                    &k_i as *const i32 as *const std::ffi::c_void,
+                    mtl_bytes(&k_i),
                     4,
                     6,
                 );
@@ -1048,8 +1067,8 @@ impl QuantOps for MetalDevice {
             // Grid: (k/16) threadgroups in x, (m/16) in y, 1 in z
             // Each thread Computes dx[row, k_idx] for row < m, k_idx < k
             encoder.dispatchThreadgroups_threadsPerThreadgroup(
-                MTLSize::new(((k + 15) / 16) as u64, ((m + 15) / 16) as u64, 1),
-                MTLSize::new(16, 16, 1),
+                mtl_size(((k + 15) / 16) as u64, ((m + 15) / 16) as u64, 1),
+                mtl_size(16, 16, 1),
             );
             encoder.endEncoding();
 
@@ -1087,7 +1106,7 @@ impl QuantOps for MetalDevice {
         }
         Ok((
             self.from_cpu(&dx, out_shape, DType::F32)?,
-            Box::new(MetalHandle),
+            self.make_metal_handle()?,
         ))
     }
 }
