@@ -39,6 +39,14 @@ impl CoreTensorOps for MetalDevice {
                     )));
                 }
                 let n = rows * cols;
+                let x_s = x
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .ok_or_else(|| Error::Backend("Metal transpose_2d: x is not MetalStorage".into()))?;
+                let src_buf = x_s
+                    .buffer
+                    .as_ref()
+                    .ok_or_else(|| Error::Backend("Metal transpose_2d: x has no GPU buffer".into()))?;
                 let out_buf = ctx
                     .device
                     .newBufferWithLength_options(
@@ -46,52 +54,39 @@ impl CoreTensorOps for MetalDevice {
                         objc2_metal::MTLResourceOptions::StorageModeShared,
                     )
                     .ok_or_else(|| Error::Backend("Metal transpose_2d: alloc out failed".into()))?;
-                // Source buffer built from the raw little-endian bytes.
-                let src_bytes_buf = {
-                    let v = x.to_cpu_vec_f32()?;
-                    let mut bytes = Vec::with_capacity(v.len() * 4);
-                    for f in &v {
-                        bytes.extend_from_slice(&f.to_le_bytes());
-                    }
-                    self.new_buffer_with_bytes(&bytes, BufferUsage::Shared)?
-                };
                 let cmd_buffer = self.get_or_create_command_buffer()?;
                 let encoder = cmd_buffer
                     .computeCommandEncoder()
                     .ok_or_else(|| Error::Backend("Metal transpose_2d: encoder failed".into()))?;
                 encoder.setComputePipelineState(&ctx.pipelines.transpose_2d);
                 unsafe {
-                    encoder.setBuffer_offset_atIndex(Some(&src_bytes_buf), 0, 0);
+                    encoder.setBuffer_offset_atIndex(Some(src_buf), 0, 0);
                     encoder.setBuffer_offset_atIndex(Some(&out_buf), 0, 1);
                 }
                 let r = rows as u32;
                 let c = cols as u32;
                 unsafe {
-                    encoder.setBytes_length_atIndex(
-                        mtl_bytes(&r),
-                        4,
-                        2,
-                    );
-                    encoder.setBytes_length_atIndex(
-                        mtl_bytes(&c),
-                        4,
-                        3,
-                    );
+                    encoder.setBytes_length_atIndex(mtl_bytes(&r), 4, 2);
+                    encoder.setBytes_length_atIndex(mtl_bytes(&c), 4, 3);
                 }
                 let grid = mtl_size(((n + 255) / 256) as u64, 1, 1);
                 let threads = mtl_size(256, 1, 1);
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, threads);
                 encoder.endEncoding();
-                cmd_buffer.commit();
-                cmd_buffer.waitUntilCompleted();
 
-                let ptr = out_buf.contents().as_ptr() as *const f32;
-                let mut values = vec![0.0f32; n];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(ptr, values.as_mut_ptr(), n);
-                }
-                let storage = self.from_cpu(&values, out_shape, x.dtype())?;
-                return Ok((storage, Box::new(grim_tensor::backend::ReadyHandle)));
+                let storage = MetalStorage {
+                    buffer: Some(out_buf),
+                    data: None,
+                    shape: out_shape.clone(),
+                    dtype: x.dtype(),
+                    provenance: QuantProvenance::GrimNative,
+                };
+                return Ok((
+                    Box::new(storage),
+                    Box::new(MetalHandle {
+                        command_buffer: cmd_buffer,
+                    }),
+                ));
             }
         }
         // Fallback: trait default host path.

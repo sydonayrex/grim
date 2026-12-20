@@ -262,3 +262,76 @@ fn test_metal_moe_fused_dispatch_parity() {
         assert!((r - e).abs() < 1e-3, "moe mismatch: {} != {}", r, e);
     }
 }
+
+#[test]
+fn test_metal_transpose_2d_roundtrip() {
+    let dev = MetalDevice::new(0).unwrap();
+    let x = dev
+        .from_cpu(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &Shape::new(vec![2, 3]), DType::F32)
+        .unwrap();
+    let (out, handle) = dev
+        .transpose_2d(x.as_ref(), 2, 3, &Shape::new(vec![3, 2]))
+        .unwrap();
+    handle.synchronize().unwrap();
+    assert_eq!(
+        out.to_cpu_vec_f32().unwrap(),
+        vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+    );
+}
+
+#[test]
+fn test_metal_mla_q_kv_norm_split() {
+    use grim_tensor::AttentionOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (seq, qk_nope, qk_rope, v_dim) = (2usize, 2usize, 1usize, 2usize);
+    let q_dim = qk_nope + qk_rope;
+    let kv_dim = qk_rope + v_dim;
+    let q_data: Vec<f32> = (1..=6).map(|v| v as f32).collect();
+    let kv_data: Vec<f32> = (7..=12).map(|v| v as f32).collect();
+    let q = dev.from_cpu(&q_data, &Shape::new(vec![seq, q_dim]), DType::F32).unwrap();
+    let kv = dev.from_cpu(&kv_data, &Shape::new(vec![seq, kv_dim]), DType::F32).unwrap();
+    let qw = dev.from_cpu(&vec![1.0; q_dim], &Shape::new(vec![q_dim]), DType::F32).unwrap();
+    let kvw = dev.from_cpu(&vec![1.0; kv_dim], &Shape::new(vec![kv_dim]), DType::F32).unwrap();
+    let eps = 1e-5f32;
+
+    let (q_nope, q_rope, k_rope, v, handle) = dev
+        .mla_q_kv_norm_split(
+            q.as_ref(), kv.as_ref(), qw.as_ref(), kvw.as_ref(),
+            qk_nope, qk_rope, v_dim, eps,
+        )
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let norm = |x: &[f32], row_len: usize| -> Vec<f32> {
+        let mut out = Vec::with_capacity(x.len());
+        for r in x.chunks(row_len) {
+            let rms = (r.iter().map(|v| v * v).sum::<f32>() / row_len as f32 + eps).sqrt();
+            out.extend(r.iter().map(|v| v / rms));
+        }
+        out
+    };
+    let qn = norm(&q_data, q_dim);
+    let kvn = norm(&kv_data, kv_dim);
+
+    let mut want = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for s in 0..seq {
+        let qr = &qn[s * q_dim..(s + 1) * q_dim];
+        let kr = &kvn[s * kv_dim..(s + 1) * kv_dim];
+        want[0].extend_from_slice(&qr[..qk_nope]);
+        want[1].extend_from_slice(&qr[qk_nope..]);
+        want[2].extend_from_slice(&kr[..qk_rope]);
+        want[3].extend_from_slice(&kr[qk_rope..]);
+    }
+    let got = [
+        q_nope.to_cpu_vec_f32().unwrap(),
+        q_rope.to_cpu_vec_f32().unwrap(),
+        k_rope.to_cpu_vec_f32().unwrap(),
+        v.to_cpu_vec_f32().unwrap(),
+    ];
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert_eq!(g.len(), w.len(), "output {i} length");
+        for (j, (a, b)) in g.iter().zip(w.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-4, "output {i}[{j}]: got {a} want {b}");
+        }
+    }
+}

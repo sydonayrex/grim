@@ -9,6 +9,10 @@ use grim_tensor::error::{Error, Result};
 use grim_tensor::{AttentionOps, BackendStorage, CoreTensorOps, Shape};
 
 #[cfg(target_vendor = "apple")]
+use objc2::rc::Retained;
+#[cfg(target_vendor = "apple")]
+use objc2::runtime::ProtocolObject;
+#[cfg(target_vendor = "apple")]
 use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
 
 use crate::*;
@@ -581,6 +585,125 @@ impl AttentionOps for MetalDevice {
     )> {
         let (q_norm, h1) = self.rms_norm(q_raw, q_norm_w, eps, q_raw.shape())?;
         let (kv_norm, h2) = self.rms_norm(kv_raw, kv_norm_w, eps, kv_raw.shape())?;
+        // GPU split: the four MLA tensors are strided views of the two
+        // normalized rows, so copy them on the device instead of reading the
+        // results back to the host.
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let q_shape = q_raw.shape().dims();
+                let seq = q_shape[0];
+                let q_dim = q_shape.last().copied().unwrap_or(qk_nope_dim + qk_rope_dim);
+                let kv_shape = kv_raw.shape().dims();
+                let kv_dim = kv_shape.last().copied().unwrap_or(qk_rope_dim + v_dim);
+
+                let q_buf = q_norm
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref())
+                    .ok_or_else(|| Error::Backend("mla split: q_norm has no GPU buffer".into()))?;
+                let kv_buf = kv_norm
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref())
+                    .ok_or_else(|| Error::Backend("mla split: kv_norm has no GPU buffer".into()))?;
+
+                let q_nope_storage =
+                    self.zeros(&Shape::new(vec![seq, qk_nope_dim]), q_raw.dtype())?;
+                let q_rope_storage =
+                    self.zeros(&Shape::new(vec![seq, qk_rope_dim]), q_raw.dtype())?;
+                let k_rope_storage =
+                    self.zeros(&Shape::new(vec![seq, qk_rope_dim]), kv_raw.dtype())?;
+                let v_storage = self.zeros(&Shape::new(vec![seq, v_dim]), kv_raw.dtype())?;
+
+                let cmd = self.get_or_create_command_buffer()?;
+                let encoder = cmd.computeCommandEncoder().ok_or_else(|| {
+                    Error::from(MetalError::Ffi("mla split: encoder failed".into()))
+                })?;
+                encoder.setComputePipelineState(&inner.pipelines.copy_strided);
+
+                let dst_buf = |s: &Box<dyn BackendStorage>| {
+                    s.as_any()
+                        .downcast_ref::<MetalStorage>()
+                        .unwrap()
+                        .buffer
+                        .as_ref()
+                        .unwrap()
+                        .clone()
+                };
+                let encode = |src: &Retained<ProtocolObject<dyn MTLBuffer>>,
+                              dst: &Retained<ProtocolObject<dyn MTLBuffer>>,
+                              row_len: usize,
+                              rows: usize,
+                              stride: usize,
+                              offset: usize| {
+                    unsafe {
+                        encoder.setBuffer_offset_atIndex(Some(src), 0, 0);
+                        encoder.setBuffer_offset_atIndex(Some(dst), 0, 1);
+                    }
+                    let vals = [
+                        row_len as i32,
+                        rows as i32,
+                        stride as i32,
+                        offset as i32,
+                    ];
+                    for (i, val) in vals.iter().enumerate() {
+                        unsafe {
+                            encoder.setBytes_length_atIndex(mtl_bytes(val), 4, 2 + i);
+                        }
+                    }
+                    let total = (row_len * rows) as u64;
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(total.div_ceil(256).max(1), 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                };
+
+                encode(
+                    q_buf,
+                    &dst_buf(&q_nope_storage),
+                    qk_nope_dim.min(q_dim),
+                    seq,
+                    q_dim,
+                    0,
+                );
+                encode(
+                    q_buf,
+                    &dst_buf(&q_rope_storage),
+                    qk_rope_dim.min(q_dim.saturating_sub(qk_nope_dim)),
+                    seq,
+                    q_dim,
+                    qk_nope_dim.min(q_dim),
+                );
+                encode(
+                    kv_buf,
+                    &dst_buf(&k_rope_storage),
+                    qk_rope_dim.min(kv_dim),
+                    seq,
+                    kv_dim,
+                    0,
+                );
+                encode(
+                    kv_buf,
+                    &dst_buf(&v_storage),
+                    v_dim.min(kv_dim.saturating_sub(qk_rope_dim)),
+                    seq,
+                    kv_dim,
+                    qk_rope_dim.min(kv_dim),
+                );
+                encoder.endEncoding();
+                return Ok((
+                    q_nope_storage,
+                    q_rope_storage,
+                    k_rope_storage,
+                    v_storage,
+                    Box::new(MetalHandle {
+                        command_buffer: cmd,
+                    }),
+                ));
+            }
+        }
+
         h1.synchronize()?;
         h2.synchronize()?;
 

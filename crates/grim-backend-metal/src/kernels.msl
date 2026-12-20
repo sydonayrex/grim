@@ -3467,3 +3467,22 @@ kernel void grim_matmul_simdgroup_f32_16(
     simdgroup_store(sg_c, c + row_start * n + col_start, n);
 }
 #endif
+
+// Copy `num_rows` rows of `row_len` floats from `src` (row stride
+// `src_stride`, starting at `src_offset`) into a contiguous `dst`.
+kernel void grim_copy_strided(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant int& row_len [[buffer(2)]],
+    constant int& num_rows [[buffer(3)]],
+    constant int& src_stride [[buffer(4)]],
+    constant int& src_offset [[buffer(5)]],
+    uint id [[thread_position_in_grid]]
+) {
+    int total = row_len * num_rows;
+    if (id < uint(total)) {
+        int r = int(id) / row_len;
+        int c = int(id) % row_len;
+        dst[id] = src[r * src_stride + src_offset + c];
+    }
+}

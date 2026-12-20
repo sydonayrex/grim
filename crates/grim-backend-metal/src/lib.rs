@@ -271,6 +271,8 @@ struct MetalPipelines {
     reduce_max: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     argmax: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     transpose_2d: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Strided row copy used by the MLA norm/split path.
+    copy_strided: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_simdgroup_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_simdgroup_f32_16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     zeros_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -468,6 +470,7 @@ impl MetalContext {
                 reduce_max: get_pipeline("grim_reduce_max")?,
                 argmax: get_pipeline("grim_argmax")?,
                 transpose_2d: get_pipeline("grim_transpose_2d")?,
+                copy_strided: get_pipeline("grim_copy_strided")?,
                 matmul_simdgroup_f32: get_pipeline("grim_matmul_simdgroup_f32")?,
                 matmul_simdgroup_f32_16: get_pipeline("grim_matmul_simdgroup_f32_16")?,
                 zeros_f32: get_pipeline("grim_zeros_f32")?,
