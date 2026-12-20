@@ -73,7 +73,7 @@ Merged-tree CPU regression sweep (correctness gate): grim-constrain 46, grim-cor
 
 | Lane | Item | Correctness gate | Measured | Verdict |
 |:--|:--|:--|:--|:--|
-| A | token-byte text match (open item T2.4) | real MiniCPM5-1B CPU gate: honest run 16 hit tokens, 0 flips, max_delta 0.0000; lie mutation margin 0.2659 >= 0.05 and delta 1.8756 -> gate FAILS | opt-in `GRIM_TEXTMATCH=1`; A5 criterion amendment (seeded equality + per-block text identity) proposed, pending owner ratification | PASS with amendment pending; default OFF |
+| A | token-byte text match (open item T2.4) | real MiniCPM5-1B CPU gate: honest run 16 hit tokens, 0 flips, max_delta 0.0000; lie mutation margin 0.2659 >= 0.05 and delta 1.8756 -> gate FAILS | opt-in `GRIM_TEXTMATCH=1`; A5 criterion amendment (seeded equality + per-block text identity) **owner-ratified 2026-12-19** | PASS; default OFF |
 | B | restart-resume e2e (open item L2) | resumed turn-2 output equals the cold separate-process run exactly; `GRIM_RESUME_V2=0` -> hits 0 | 10 blocks restored, 160/241 tokens, `grim_disk_prefix_hits_total=1`; TTFT informational (cold 371.83 ms, resumed min-of-5 107.65 ms) | PASS; hybrid resume remains a documented scope limit |
 | D | host-staging dtype + FP8 guard + seed-debug + K-quant fixture | grim-format full suite, grim-nn suite, xing40 FP8 load all green; mutation proofs per fix | P2P dtype test green with `GRIM_MOVE_P2P` unset (0.05 s) and set (1.01 s) on both cards | PASS; D7 ordering fix recorded but unvalidated |
 | C | measured expert hit share (open item L3) | - | - | BLOCKED: depends on the external placement plan, which is not in this tree. NOT ACHIEVED, signed by the controller |
@@ -85,7 +85,7 @@ Merged-tree CPU regression sweep (correctness gate): grim-constrain 46, grim-cor
 
 ### Follow-ups before enabling anything
 
-- A: ratify the A5 amendment; add the seeded-vs-prefill mutation and assert the honest probe; put the real-checkpoint gate in CI with its checkpoint sha256.
+- A: add the seeded-vs-prefill mutation and assert the honest probe; put the real-checkpoint gate in CI with its checkpoint sha256.
 - D: validate the D7 stream-ordering fix (src event -> dst wait) before `GRIM_MOVE_P2P` can default on; run the D4 GPU arm.
 - C: run once the placement plan lands.
 
