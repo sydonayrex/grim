@@ -596,48 +596,8 @@ impl BackendStorage for MetalStorage {
                 let bytes = unsafe { std::slice::from_raw_parts(contents, byte_len) };
                 // Packed dtypes store raw codes, not f32: dequantize before
                 // handing values back to the host (mirrors the CPU branch).
-                match self.dtype.storage {
-                    DTypeStorage::KQuant(KQuantScheme::Q80) => {
-                        let n = (byte_len / 34) * 32;
-                        return grim_quant::dequant_q80(bytes, n);
-                    }
-                    DTypeStorage::KQuant(KQuantScheme::Q4K) => {
-                        let n = (byte_len / 144) * 256;
-                        return grim_quant::dequant_q4k(bytes, n);
-                    }
-                    DTypeStorage::FloatPack(FloatPackScheme::Fp8) => {
-                        let n = byte_len.saturating_sub(4);
-                        return grim_quant::dequant_fp8(bytes, n);
-                    }
-                    DTypeStorage::FloatPack(FloatPackScheme::MxFp4)
-                    | DTypeStorage::FloatPack(FloatPackScheme::MxFp8) => {
-                        if byte_len >= 16 {
-                            let rd_u64 = |off: usize| -> Option<usize> {
-                                bytes
-                                    .get(off..off + 8)
-                                    .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize)
-                            };
-                            if let Some(codes_len) = rd_u64(0) {
-                                if let Some(exps_len) = rd_u64(8 + codes_len) {
-                                    return if matches!(
-                                        self.dtype.storage,
-                                        DTypeStorage::FloatPack(FloatPackScheme::MxFp4)
-                                    ) {
-                                        grim_quant::dequant_mxfp4(
-                                            bytes,
-                                            (codes_len * 2).min(exps_len * 32),
-                                        )
-                                    } else {
-                                        grim_quant::dequant_mxfp8(
-                                            bytes,
-                                            codes_len.min(exps_len * 32),
-                                        )
-                                    };
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
+                if let Some(res) = dequantize_packed_bytes(&self.dtype.storage, bytes) {
+                    return res;
                 }
                 let mut out = vec![0.0f32; byte_len];
                 unsafe {
@@ -672,43 +632,70 @@ impl BackendStorage for MetalStorage {
         {
             let data_guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
             let elem_count = self.shape.elem_count();
-            match self.dtype.storage {
-                DTypeStorage::KQuant(KQuantScheme::Q80) => {
-                    let dev = MetalDevice::new(0)?;
-                    dev.dequantize_q8_0_host(&data_guard, elem_count)
-                }
-                DTypeStorage::FloatPack(FloatPackScheme::Fp8) => {
-                    let dev = MetalDevice::new(0)?;
-                    dev.dequantize_fp8_host(&data_guard, elem_count)
-                }
-                DTypeStorage::KQuant(KQuantScheme::Q4K) => {
-                    let dev = MetalDevice::new(0)?;
-                    dev.dequantize_q4k_host(&data_guard, elem_count)
-                }
-                _ => {
-                    let mut out = vec![0.0f32; elem_count];
-                    let bytes = elem_count * dtype_byte_size(&self.dtype)?;
-                    if data_guard.len() < bytes {
-                        return Err(Error::from(MetalError::DataMismatch(
-                            "CPU storage buffer size mismatch".into(),
-                        )));
-                    }
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            data_guard.as_ptr(),
-                            out.as_mut_ptr() as *mut u8,
-                            bytes,
-                        );
-                    }
-                    Ok(out)
-                }
+            // `shape` is a byte count for packed storage, so the shared helper
+            // derives the weight count from the format and payload length.
+            if let Some(res) = dequantize_packed_bytes(&self.dtype.storage, &data_guard) {
+                return res;
             }
+            let mut out = vec![0.0f32; elem_count];
+            let bytes = elem_count * dtype_byte_size(&self.dtype)?;
+            if data_guard.len() < bytes {
+                return Err(Error::from(MetalError::DataMismatch(
+                    "CPU storage buffer size mismatch".into(),
+                )));
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data_guard.as_ptr(),
+                    out.as_mut_ptr() as *mut u8,
+                    bytes,
+                );
+            }
+            Ok(out)
         }
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// Dequantize packed storage bytes back to f32 weights, deriving the weight
+/// count from the format and payload length. `None` for plain dtypes.
+fn dequantize_packed_bytes(storage: &DTypeStorage, bytes: &[u8]) -> Option<Result<Vec<f32>>> {
+    match storage {
+        DTypeStorage::KQuant(KQuantScheme::Q80) => {
+            Some(grim_quant::dequant_q80(bytes, (bytes.len() / 34) * 32))
+        }
+        DTypeStorage::KQuant(KQuantScheme::Q4K) => {
+            Some(grim_quant::dequant_q4k(bytes, (bytes.len() / 144) * 256))
+        }
+        DTypeStorage::FloatPack(FloatPackScheme::Fp8) => {
+            Some(grim_quant::dequant_fp8(bytes, bytes.len().saturating_sub(4)))
+        }
+        DTypeStorage::FloatPack(FloatPackScheme::MxFp4) => {
+            let (codes, exps) = packed_segment_lengths(bytes);
+            Some(grim_quant::dequant_mxfp4(bytes, (codes * 2).min(exps * 32)))
+        }
+        DTypeStorage::FloatPack(FloatPackScheme::MxFp8) => {
+            let (codes, exps) = packed_segment_lengths(bytes);
+            Some(grim_quant::dequant_mxfp8(bytes, codes.min(exps * 32)))
+        }
+        _ => None,
+    }
+}
+
+/// `(codes_len, exps_len)` from the length-prefixed MXFP buffer layout.
+fn packed_segment_lengths(bytes: &[u8]) -> (usize, usize) {
+    let read = |off: usize| -> usize {
+        bytes
+            .get(off..off + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize)
+            .unwrap_or(0)
+    };
+    let codes = read(0);
+    let exps = read(8 + codes);
+    (codes, exps)
 }
 
 #[cfg(target_vendor = "apple")]
