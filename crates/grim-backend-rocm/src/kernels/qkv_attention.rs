@@ -9581,6 +9581,11 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
     int qpack1[MAX_Q_PER_WAVE];
     float qd[MAX_Q_PER_WAVE];
     float acc[MAX_Q_PER_WAVE][8];
+    // Folded V offset (Q4_1 min): mv is one value per 32-element block and
+    // this lane owns 8 elements of a single block, so sum_j p_j*mv is ONE
+    // scalar per row instead of 8 per-key adds. Added into the partial at
+    // the end; algebra: V = dv*q + mv  =>  sum p*V = sum p*dv*q + sum p*mv.
+    float acc_off[MAX_Q_PER_WAVE];
     float rmax[MAX_Q_PER_WAVE];
     float rsum[MAX_Q_PER_WAVE];
     int q_hi[MAX_Q_PER_WAVE];
@@ -9600,6 +9605,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
         const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
         rmax[m] = -1e30f;
         rsum[m] = 0.0f;
+        acc_off[m] = 0.0f;
         #pragma unroll
         for (int e = 0; e < 8; ++e) acc[m][e] = 0.0f;
         if (qi < n_q) {
@@ -9627,7 +9633,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
             amax = fmaxf(amax, __shfl_xor(amax, 2));
             const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
             const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-            qd[m] = d;
+            qd[m] = d * inv_sqrt_d; // K scale fold: per-row constant, applied once here
             unsigned int p0 = 0u, p1 = 0u;
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
@@ -9685,7 +9691,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
                 float partial = (float)idot * (qd[m] * dk);
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) partial += __shfl_xor(partial, off);
-                const float sc = partial * inv_sqrt_d;
+                const float sc = partial; // inv_sqrt_d folded into qd[m]
                 scores[m] = sc;
                 if (sc - rmax[m] > -12.0f) wave_need_v = true;
             }
@@ -9699,16 +9705,15 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
                 const int sh = (sub >= 16) ? 4 : 0;
                 const unsigned int w0 = *reinterpret_cast<const unsigned int*>(vb + 4 + byte_off);
                 const unsigned int w1 = *reinterpret_cast<const unsigned int*>(vb + 8 + byte_off);
-                float vv[8];
-                vv[0] = dv * (float)((w0 >> (0 + sh)) & 0xFu) + mv;
-                vv[1] = dv * (float)((w0 >> (8 + sh)) & 0xFu) + mv;
-                vv[2] = dv * (float)((w0 >> (16 + sh)) & 0xFu) + mv;
-                vv[3] = dv * (float)((w0 >> (24 + sh)) & 0xFu) + mv;
-                vv[4] = dv * (float)((w1 >> (0 + sh)) & 0xFu) + mv;
-                vv[5] = dv * (float)((w1 >> (8 + sh)) & 0xFu) + mv;
-                vv[6] = dv * (float)((w1 >> (16 + sh)) & 0xFu) + mv;
-                vv[7] = dv * (float)((w1 >> (24 + sh)) & 0xFu) + mv;
-
+                float vq[8];
+                vq[0] = (float)((w0 >> (0 + sh)) & 0xFu);
+                vq[1] = (float)((w0 >> (8 + sh)) & 0xFu);
+                vq[2] = (float)((w0 >> (16 + sh)) & 0xFu);
+                vq[3] = (float)((w0 >> (24 + sh)) & 0xFu);
+                vq[4] = (float)((w1 >> (0 + sh)) & 0xFu);
+                vq[5] = (float)((w1 >> (8 + sh)) & 0xFu);
+                vq[6] = (float)((w1 >> (16 + sh)) & 0xFu);
+                vq[7] = (float)((w1 >> (24 + sh)) & 0xFu);
                 #pragma unroll
                 for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
                     if (cur_j < js[m] || cur_j >= je[m]) continue;
@@ -9719,8 +9724,10 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
                     const float sb = expf(sc - m_new);
                     rmax[m] = m_new;
                     rsum[m] = rsum[m] * sa + sb;
+                    const float w = sb * dv;
                     #pragma unroll
-                    for (int e = 0; e < 8; ++e) acc[m][e] = acc[m][e] * sa + sb * vv[e];
+                    for (int e = 0; e < 8; ++e) acc[m][e] = acc[m][e] * sa + w * vq[e];
+                    acc_off[m] = acc_off[m] * sa + sb * mv;
                 }
             }
         }
@@ -9740,7 +9747,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
         const int slot_idx = split_id * total_h + g_h;
         float* po = partial_out + (long long)slot_idx * HD + blk * 32 + sub;
         #pragma unroll
-        for (int e = 0; e < 8; ++e) po[e] = acc[m][e];
+        for (int e = 0; e < 8; ++e) po[e] = acc[m][e] + acc_off[m];
         if (lane == 0) {
             partial_max[slot_idx] = rmax[m];
             partial_sum[slot_idx] = rsum[m];
@@ -10698,6 +10705,11 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk_sparse(
     int qpack1[MAX_Q_PER_WAVE];
     float qd[MAX_Q_PER_WAVE];
     float acc[MAX_Q_PER_WAVE][8];
+    // Folded V offset (Q4_1 min): mv is one value per 32-element block and
+    // this lane owns 8 elements of a single block, so sum_j p_j*mv is ONE
+    // scalar per row instead of 8 per-key adds. Added into the partial at
+    // the end; algebra: V = dv*q + mv  =>  sum p*V = sum p*dv*q + sum p*mv.
+    float acc_off[MAX_Q_PER_WAVE];
     float rmax[MAX_Q_PER_WAVE];
     float rsum[MAX_Q_PER_WAVE];
     int q_hi[MAX_Q_PER_WAVE];
@@ -10707,6 +10719,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk_sparse(
         const int qi = blockIdx.z * (4 * MAX_Q_PER_WAVE) + wave + m * 4;
         rmax[m] = -1e30f;
         rsum[m] = 0.0f;
+        acc_off[m] = 0.0f;
         #pragma unroll
         for (int e = 0; e < 8; ++e) acc[m][e] = 0.0f;
         if (qi < n_q) {
@@ -10725,7 +10738,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk_sparse(
             amax = fmaxf(amax, __shfl_xor(amax, 2));
             const float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
             const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-            qd[m] = d;
+            qd[m] = d * inv_sqrt_d; // K scale fold: per-row constant, applied once here
             unsigned int p0 = 0u, p1 = 0u;
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
@@ -10797,7 +10810,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk_sparse(
                     float partial = (float)idot * (qd[m] * dk);
                     #pragma unroll
                     for (int off = 16; off > 0; off >>= 1) partial += __shfl_xor(partial, off);
-                    const float sc = partial * inv_sqrt_d;
+                    const float sc = partial; // inv_sqrt_d folded into qd[m]
                     scores_q[m] = sc;
                     if (sc - rmax[m] > -12.0f) wave_need_v = true;
                 }
@@ -10811,16 +10824,15 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk_sparse(
                     const int sh = (sub >= 16) ? 4 : 0;
                     const unsigned int w0 = *reinterpret_cast<const unsigned int*>(vb + 4 + byte_off);
                     const unsigned int w1 = *reinterpret_cast<const unsigned int*>(vb + 8 + byte_off);
-                    float vv[8];
-                    vv[0] = dv * (float)((w0 >> (0 + sh)) & 0xFu) + mv;
-                    vv[1] = dv * (float)((w0 >> (8 + sh)) & 0xFu) + mv;
-                    vv[2] = dv * (float)((w0 >> (16 + sh)) & 0xFu) + mv;
-                    vv[3] = dv * (float)((w0 >> (24 + sh)) & 0xFu) + mv;
-                    vv[4] = dv * (float)((w1 >> (0 + sh)) & 0xFu) + mv;
-                    vv[5] = dv * (float)((w1 >> (8 + sh)) & 0xFu) + mv;
-                    vv[6] = dv * (float)((w1 >> (16 + sh)) & 0xFu) + mv;
-                    vv[7] = dv * (float)((w1 >> (24 + sh)) & 0xFu) + mv;
-
+                    float vq[8];
+                    vq[0] = (float)((w0 >> (0 + sh)) & 0xFu);
+                    vq[1] = (float)((w0 >> (8 + sh)) & 0xFu);
+                    vq[2] = (float)((w0 >> (16 + sh)) & 0xFu);
+                    vq[3] = (float)((w0 >> (24 + sh)) & 0xFu);
+                    vq[4] = (float)((w1 >> (0 + sh)) & 0xFu);
+                    vq[5] = (float)((w1 >> (8 + sh)) & 0xFu);
+                    vq[6] = (float)((w1 >> (16 + sh)) & 0xFu);
+                    vq[7] = (float)((w1 >> (24 + sh)) & 0xFu);
                     #pragma unroll
                     for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
                         if (cur_j >= q_hi[m]) continue;
@@ -10831,8 +10843,10 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk_sparse(
                         const float sb = expf(sc - m_new);
                         rmax[m] = m_new;
                         rsum[m] = rsum[m] * sa + sb;
+                        const float w = sb * dv;
                         #pragma unroll
-                        for (int e = 0; e < 8; ++e) acc[m][e] = acc[m][e] * sa + sb * vv[e];
+                        for (int e = 0; e < 8; ++e) acc[m][e] = acc[m][e] * sa + w * vq[e];
+                        acc_off[m] = acc_off[m] * sa + sb * mv;
                     }
                 }
             }
@@ -10850,7 +10864,7 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk_sparse(
         const int slot_idx = split_id * total_h + g_h;
         float* po = partial_out + (long long)slot_idx * HD + blk * 32 + sub;
         #pragma unroll
-        for (int e = 0; e < 8; ++e) po[e] = acc[m][e];
+        for (int e = 0; e < 8; ++e) po[e] = acc[m][e] + acc_off[m];
         if (lane == 0) {
             partial_max[slot_idx] = rmax[m];
             partial_sum[slot_idx] = rsum[m];
