@@ -273,6 +273,8 @@ struct MetalPipelines {
     reduce_sum: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     reduce_max: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     argmax: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    sample_argmax: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    repeat_penalty: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     transpose_2d: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Strided row copy used by the MLA norm/split path.
     copy_strided: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -495,6 +497,8 @@ impl MetalContext {
                 reduce_sum: get_pipeline("grim_reduce_sum")?,
                 reduce_max: get_pipeline("grim_reduce_max")?,
                 argmax: get_pipeline("grim_argmax")?,
+                sample_argmax: get_pipeline("grim_sample_argmax")?,
+                repeat_penalty: get_pipeline("grim_repeat_penalty_apply")?,
                 transpose_2d: get_pipeline("grim_transpose_2d")?,
                 copy_strided: get_pipeline("grim_copy_strided")?,
                 mla_absorbed_decode: get_pipeline("grim_mla_absorbed_decode")?,
@@ -3289,7 +3293,7 @@ bytes.len(),
     }
 }
 
-impl SamplingOps for MetalDevice {}
+// The SamplingOps impl lives in `ops/elementwise_ops.rs`.
 
 impl FusionOps for MetalDevice {}
 

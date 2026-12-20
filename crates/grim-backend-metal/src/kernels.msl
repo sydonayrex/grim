@@ -3662,3 +3662,57 @@ kernel void grim_add_scalar(
         out[id] = x[id] + scalar;
     }
 }
+
+// Single-threadgroup argmax over the whole vocabulary (ties -> higher index).
+kernel void grim_sample_argmax(
+    device const float* in [[buffer(0)]],
+    device uint* out_idx [[buffer(1)]],
+    constant int& n [[buffer(2)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bdim [[threads_per_threadgroup]]
+) {
+    threadgroup float s_val[256];
+    threadgroup uint s_idx[256];
+    float best = -INFINITY;
+    uint bi = 0u;
+    for (int v = int(tid); v < n; v += int(bdim)) {
+        if (in[v] > best) {
+            best = in[v];
+            bi = uint(v);
+        }
+    }
+    s_val[tid] = best;
+    s_idx[tid] = bi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = bdim / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            if (s_val[tid + s] > s_val[tid] ||
+                (s_val[tid + s] == s_val[tid] && s_idx[tid + s] > s_idx[tid])) {
+                s_val[tid] = s_val[tid + s];
+                s_idx[tid] = s_idx[tid + s];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        out_idx[0] = s_idx[0];
+    }
+}
+
+// Repeat-penalty pre-pass, in place on UNIQUE history ids (the host dedups).
+kernel void grim_repeat_penalty_apply(
+    device float* logits [[buffer(0)]],
+    device const uint* hist_ids [[buffer(1)]],
+    constant int& hist_len [[buffer(2)]],
+    constant int& vocab [[buffer(3)]],
+    constant float& penalty [[buffer(4)]],
+    uint id [[thread_position_in_grid]]
+) {
+    if (id < uint(hist_len)) {
+        uint tok = hist_ids[id];
+        if (tok < uint(vocab)) {
+            float l = logits[tok];
+            logits[tok] = (l < 0.0f) ? (l * penalty) : (l / penalty);
+        }
+    }
+}

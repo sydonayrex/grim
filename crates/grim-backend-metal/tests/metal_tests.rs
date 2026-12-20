@@ -437,3 +437,33 @@ fn test_metal_add_scalar() {
     handle.synchronize().unwrap();
     assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![1.5, -1.5, 4.0]);
 }
+
+#[test]
+fn test_metal_repeat_penalty_and_greedy_sampling() {
+    use grim_tensor::SamplingOps;
+    let dev = MetalDevice::new(0).unwrap();
+
+    let logits = dev
+        .from_cpu(&[10.0, 9.0, 1.0], &Shape::new(vec![3]), DType::F32)
+        .unwrap();
+    // Token 0 appears twice in history but must be penalized once: 10/2 = 5,
+    // so token 1 wins. The logits buffer is modified in place.
+    let tok = dev
+        .sample_on_device_with_penalty(logits.as_ref(), 0.0, 1.0, 0, 42, 2.0, &[0, 0])
+        .unwrap();
+    assert_eq!(tok, 1);
+    assert_eq!(logits.to_cpu_vec_f32().unwrap(), vec![5.0, 9.0, 1.0]);
+
+    // Greedy without a penalty uses the device argmax.
+    let logits2 = dev
+        .from_cpu(&[1.0, 4.0, 2.0], &Shape::new(vec![3]), DType::F32)
+        .unwrap();
+    let tok2 = dev
+        .sample_on_device_with_penalty(logits2.as_ref(), 0.0, 1.0, 0, 1, 1.0, &[])
+        .unwrap();
+    assert_eq!(tok2, 1);
+
+    // Stochastic draws still go through the shared trait implementation.
+    let tok3 = dev.sample_on_device(logits2.as_ref(), 1.0, 1.0, 0, 7).unwrap();
+    assert!(tok3 < 3);
+}
