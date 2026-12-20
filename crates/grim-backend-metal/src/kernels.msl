@@ -1958,30 +1958,31 @@ kernel void grim_dequant_iq4nl(
     }
 }
 
+static inline float iq4xs_decode(device const uchar* blk, int in_sb) {
+    // block_iq4_xs: 136 B / 256 weights. d(f16)@0, scales_h(u16)@2,
+    // scales_l[4]@4, qs[128]@8.
+    float d = metal_fp16_to_float(*(device const ushort*)blk);
+    device const uchar* sc_l = blk + 4;
+    device const uchar* qs = blk + 8;
+    uint scales_h = uint(blk[2]) | (uint(blk[3]) << 8);
+    int ib = in_sb >> 5;
+    int j = in_sb & 31;
+    int ls = int((sc_l[ib >> 1] >> (4 * (ib & 1))) & 0x0F)
+           | (int((scales_h >> (2 * ib)) & 3) << 4);
+    float dl = d * float(ls - 32);
+    uchar qb = qs[ib * 16 + (j & 15)];
+    uchar q_code = (j < 16) ? (qb & 0x0F) : (qb >> 4);
+    return dl * IQ4NL_KVALUES[q_code];
+}
+
 kernel void grim_dequant_iq4xs(
     device const uchar* packed [[buffer(0)]],
     device float* out [[buffer(1)]],
     constant int& n_blocks [[buffer(2)]],
     uint id [[thread_position_in_grid]]
 ) {
-    // block_iq4_xs: 136 B / 256 weights. d(f16)@0, scales_h(u16)@2,
-    // scales_l[4]@4, qs[128]@8. Mirrors grim_quant::dequant_iq4xs.
     if (id < uint(n_blocks * 256)) {
-        int block_idx = id / 256;
-        int in_sb = id % 256;
-        device const uchar* blk = packed + block_idx * 136;
-        float d = metal_fp16_to_float(*(device const ushort*)blk);
-        device const uchar* sc_l = blk + 4;
-        device const uchar* qs = blk + 8;
-        uint scales_h = uint(blk[2]) | (uint(blk[3]) << 8);
-        int ib = in_sb >> 5;
-        int j = in_sb & 31;
-        int ls = int((sc_l[ib >> 1] >> (4 * (ib & 1))) & 0x0F)
-               | (int((scales_h >> (2 * ib)) & 3) << 4);
-        float dl = d * float(ls - 32);
-        uchar qb = qs[ib * 16 + (j & 15)];
-        uchar q_code = (j < 16) ? (qb & 0x0F) : (qb >> 4);
-        out[id] = dl * IQ4NL_KVALUES[q_code];
+        out[id] = iq4xs_decode(packed + (id / 256) * 136, id % 256);
     }
 }
 
@@ -5443,6 +5444,33 @@ kernel void grim_fused_dequant_gemm_iq4nl(
         int k_end = min(k_start + 32, k);
         for (int ki = k_start; ki < k_end; ++ki) {
             acc += a[row * k + ki] * iq4nl_decode(blk, ki - k_start);
+        }
+    }
+    out[row * n + col] = acc;
+}
+
+
+// C[M,N] = A[M,K] @ dequant(B[N,K]) for IQ4_XS B (256 weights / 136-byte block).
+kernel void grim_fused_dequant_gemm_iq4xs(
+    device const float* a [[buffer(0)]],
+    device const uchar* b_packed [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    int blocks_per_col = (k + 255) / 256;
+    float acc = 0.0f;
+    for (int b = 0; b < blocks_per_col; ++b) {
+        device const uchar* blk = b_packed + (col * blocks_per_col + b) * 136;
+        int k_start = b * 256;
+        int k_end = min(k_start + 256, k);
+        for (int ki = k_start; ki < k_end; ++ki) {
+            acc += a[row * k + ki] * iq4xs_decode(blk, ki - k_start);
         }
     }
     out[row * n + col] = acc;

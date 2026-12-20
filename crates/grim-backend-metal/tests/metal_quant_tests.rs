@@ -560,3 +560,41 @@ fn test_metal_fused_dequant_gemm_iq4nl() {
         assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_fused_dequant_gemm_iq4xs() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 256usize);
+    let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32) * 0.1 - 0.3).collect();
+    // One 136-byte IQ4_XS block per column (k = 256).
+    let b_bytes: Vec<u8> = (0..n * 136).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let b = dev
+        .from_cpu_bytes(
+            &b_bytes,
+            &Shape::new(vec![b_bytes.len()]),
+            DType { arith: ArithType::F32, storage: Storage::KQuant(KQuantScheme::IQ4XS) },
+        )
+        .unwrap();
+    let (out, h) = dev
+        .quantized_matmul(a.as_ref(), b.as_ref(), &[], QuantFormat::Q8_0, &Shape::new(vec![m, n]))
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let w = grim_quant::dequant_iq4xs(&b_bytes, n * k).unwrap();
+    let mut want = vec![0.0f32; m * n];
+    for i in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0f32;
+            for ki in 0..k {
+                acc += a_data[i * k + ki] * w[col * k + ki];
+            }
+            want[i * n + col] = acc;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
+    }
+}
