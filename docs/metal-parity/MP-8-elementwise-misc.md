@@ -37,3 +37,4 @@ The prerequisite is to split it: descriptors + opcode constants into a neutral
 `grim-tensor::scythe`, and the ROCm ring exec (storage-dependent) left in
 `grim-backend-rocm`. Only then can a Metal persistent-loop launcher share the contract.
 - Metal persistent ring worker implemented (`grim_scythe_persistent_dispatch` + `MetalDevice::launch_scythe_persistent_dispatch`): 64-byte descriptor slots, status lifecycle, bounded and resident modes, uniform threadgroup control flow. Ring protocol test added. Opcode arms beyond nop (RMSNorm/GEMM/MoE) remain.
+- Ring opcode arms added: col\/row GEMM (1\/2) and RMSNorm (4), plus `MetalStorage::device_ptr_u64` via `MTLResource.gpuAddress` (the CPU mapping is not the GPU address). Ring test chains norm -> GEMM against a host reference. MoE (6), attention (3), CommFuse (5) and add (7) arms remain.

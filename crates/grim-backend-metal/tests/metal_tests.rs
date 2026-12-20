@@ -2557,3 +2557,80 @@ fn test_metal_scythe_persistent_ring() {
         assert_eq!(words[t * 16 + 12].to_bits(), 2, "slot {t} not complete");
     }
 }
+
+#[test]
+fn test_metal_scythe_persistent_ops() {
+    use grim_backend_metal::MetalStorage;
+    let dev = MetalDevice::new(0).unwrap();
+    let a_data = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]; // [2,4]
+    let w_data = [1.0f32, 0.5, 1.5, 2.0];
+    let b_data: Vec<f32> = (0..4 * 3).map(|i| (i as f32) * 0.1 - 0.5).collect(); // [4,3]
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![2, 4]), DType::F32).unwrap();
+    let w = dev.from_cpu(&w_data, &Shape::new(vec![4]), DType::F32).unwrap();
+    let b = dev.from_cpu(&b_data, &Shape::new(vec![4, 3]), DType::F32).unwrap();
+    let norm_out = dev.zeros(&Shape::new(vec![2, 4]), DType::F32).unwrap();
+    let gemm_out = dev.zeros(&Shape::new(vec![2, 3]), DType::F32).unwrap();
+
+    let ptr = |s: &dyn BackendStorage| -> u64 {
+        s.as_any()
+            .downcast_ref::<MetalStorage>()
+            .unwrap()
+            .device_ptr_u64()
+            .unwrap()
+    };
+    let mut slots = vec![0u8; 2 * 64];
+    let mut put = |slot: usize, opcode: u32, m: u32, n: u32, k: u32, ip: u64, wp: u64, op: u64| {
+        let o = slot * 64;
+        slots[o..o + 4].copy_from_slice(&opcode.to_le_bytes());
+        slots[o + 4..o + 8].copy_from_slice(&m.to_le_bytes());
+        slots[o + 8..o + 12].copy_from_slice(&n.to_le_bytes());
+        slots[o + 12..o + 16].copy_from_slice(&k.to_le_bytes());
+        slots[o + 16..o + 24].copy_from_slice(&ip.to_le_bytes());
+        slots[o + 24..o + 32].copy_from_slice(&wp.to_le_bytes());
+        slots[o + 32..o + 40].copy_from_slice(&op.to_le_bytes());
+    };
+    put(0, 4, 2, 0, 4, ptr(a.as_ref()), ptr(w.as_ref()), ptr(norm_out.as_ref()));
+    put(1, 1, 2, 3, 4, ptr(norm_out.as_ref()), ptr(b.as_ref()), ptr(gemm_out.as_ref()));
+
+    let u32_dtype = DType { arith: ArithType::U32, storage: Storage::Native };
+    let slots_s = dev
+        .from_cpu_bytes(&slots, &Shape::new(vec![slots.len() / 4]), u32_dtype.clone())
+        .unwrap();
+    let head = dev
+        .from_cpu_bytes(&2u32.to_le_bytes(), &Shape::new(vec![1]), u32_dtype.clone())
+        .unwrap();
+    let tail = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    let stop = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    let handle = dev
+        .launch_scythe_persistent_dispatch(slots_s.as_ref(), 2, tail.as_ref(), head.as_ref(), stop.as_ref(), 2, 0)
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    // Host reference: RMSNorm then C = A_norm @ B.
+    let mut norm = vec![0.0f32; 8];
+    for r in 0..2 {
+        let row = &a_data[r * 4..(r + 1) * 4];
+        let rms = (row.iter().map(|v| v * v).sum::<f32>() / 4.0 + 1e-5).sqrt();
+        for c in 0..4 {
+            norm[r * 4 + c] = row[c] / rms * w_data[c];
+        }
+    }
+    let got_norm = norm_out.to_cpu_vec_f32().unwrap();
+    for (i, (g, e)) in got_norm.iter().zip(norm.iter()).enumerate() {
+        assert!((g - e).abs() < 1e-5, "norm[{i}]: got {g} want {e}");
+    }
+    let mut want = vec![0.0f32; 6];
+    for r in 0..2 {
+        for c in 0..3 {
+            let mut acc = 0.0f32;
+            for kk in 0..4 {
+                acc += norm[r * 4 + kk] * b_data[kk * 3 + c];
+            }
+            want[r * 3 + c] = acc;
+        }
+    }
+    let got = gemm_out.to_cpu_vec_f32().unwrap();
+    for (i, (g, e)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - e).abs() < 1e-5, "gemm[{i}]: got {g} want {e}");
+    }
+}

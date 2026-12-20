@@ -4670,3 +4670,11 @@ impl MetalDevice {
     }
 
 }
+
+impl MetalStorage {
+    /// GPU virtual address of the backing buffer (MTLResource.gpuAddress).
+    #[cfg(target_vendor = "apple")]
+    pub fn device_ptr_u64(&self) -> Option<u64> {
+        self.buffer.as_ref().map(|b| b.gpuAddress())
+    }
+}
