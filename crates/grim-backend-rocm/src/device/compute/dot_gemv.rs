@@ -3175,6 +3175,22 @@ impl RocmDevice {
         )
     }
 
+    /// A/B entry for the 4-row hv arm (the pre-2026-12-19 m=3..7 route).
+    pub fn launch_dot4_iq4xs_q81_gemv_rows_hv4_for_ab(
+        &self,
+        act_q81: &RocmStorage,
+        b_storage: &RocmStorage,
+        out_storage: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
+            act_q81, b_storage, out_storage, m, n, k, 4,
+            "grim_dot4_iq4xs_q81_gemv_rows_hv4",
+        )
+    }
+
     /// Prototype hv row-sharing launcher for IQ4_NL (quest Q11): `rows` in
     /// {2,4,8} selects `grim_dot4_iq4nl_q81_gemv_rows_hv{rows}`. Same grid and
     /// block as the IQ4_XS hv wrappers (16 columns x `rows` per CTA, 128 thr).
@@ -3433,7 +3449,11 @@ impl RocmDevice {
                 k,
             );
         }
-        if m >= 8 && rows_hv2 && k % 256 == 0 {
+        // A/B at N=K=4096, gfx1201 (2026-12-19): hv8 wins from m=5 (one
+        // 8-row group: 18.0-18.1 us vs hv4's 20.9-21.3, +16-18%), while at
+        // m=3..4 hv4 is still ahead (15.2/14.5 vs hv8 15.9/15.4, +5-6%).
+        // hv2 keeps m=2 (rows_r2/hv2 tie there).
+        if m >= 5 && rows_hv2 && k % 256 == 0 {
             return self.launch_dot4_iq4xs_q81_gemv_rows_hv8_for_ab(
                 act_q81,
                 b_storage,
@@ -3443,7 +3463,7 @@ impl RocmDevice {
                 k,
             );
         }
-        if m >= 3 && m < 8 && rows_hv2 && k % 256 == 0 {
+        if m >= 3 && rows_hv2 && k % 256 == 0 {
             return self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
                 act_q81,
                 b_storage,
