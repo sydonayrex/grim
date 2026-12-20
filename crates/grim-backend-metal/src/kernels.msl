@@ -5892,3 +5892,30 @@ kernel void grim_moe_wmma_down(
         }
     }
 }
+
+// dX[M,K] = dY[M,N] @ dequant(B[N,K])^T for MXFP4 B (17-byte groups of 32:
+// one E8M0 exponent + 16 E2M1 code bytes).
+kernel void grim_fused_dequant_backward_gemm_mxfp4(
+    device const float* dy [[buffer(0)]],
+    device const uchar* b_packed [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int kk = int(tid.x);
+    if (row >= m || kk >= k) return;
+    int groups = (k + 31) / 32;
+    int grp = kk / 32;
+    int ig = kk % 32;
+    float acc = 0.0f;
+    for (int col = 0; col < n; ++col) {
+        device const uchar* g = b_packed + (col * groups + grp) * 17;
+        uchar cb = g[1 + ig / 2];
+        int nib = (ig & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
+        acc += dy[row * n + col] * metal_mxfp4_to_float(nib, g[0]);
+    }
+    dx[row * k + kk] = acc;
+}
