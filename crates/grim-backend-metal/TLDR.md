@@ -120,17 +120,16 @@ clippy 0.1.100 (rustup stable); Xcode 27.3; macOS 27.2.1 arm64; Metal Toolchain
 `cargo build -p grim-cli --features metal` exits 0. The only remaining output is a
 pre-existing `windows-service` unused-dependency manifest warning.
 
-**Test status.** `cargo test -p grim-backend-metal` compiles and runs.
-- Passing targets: `metal_catchup_tests` (6/6), `metal_modern_parity_tests` (2/2),
-  `metal_modular_kernel_tests` (2/2), plus 4 unit tests in `src/lib.rs`.
-- Failing: 36 tests across 7 targets, each filed as its own follow-up issue
-  (GRIM-9–GRIM-44): `--lib` 17, `fused_add_rms_norm_tests` 1, `graph_capture_tests` 3,
-  `iq4nl_parity_tests` 2, `metal_quant_tests` 3, `metal_tests` 4,
-  `standalone_dequant_parity` 6.
-- Failure mode: `MetalDevice::new(0)` fails because the Metal shader library cannot be
-  compiled/loaded from `kernels.msl` (MSL compile errors), so every test that creates a
-  device fails. Installing the Metal Toolchain did **not** fix this; re-run the suite
-  before assuming the failures are resolved.
+**Test status (2026-12-19).** `cargo test -p grim-backend-metal --no-fail-fast` is green:
+11 targets (one runs 0 tests), 49 tests, 0 failures. This includes `--lib` (21), `fused_add_rms_norm_tests` (1),
+`graph_capture_tests` (2), `iq4nl_parity_tests` (2), `metal_catchup_tests` (6),
+`metal_modern_parity_tests` (2), `metal_modular_kernel_tests` (2), `metal_quant_tests` (3),
+`metal_tests` (4), and `standalone_dequant_parity` (6).
+- Root cause of the previous 36 failures: MSL compile errors in `kernels.msl` (now fixed:
+  atomic include and float atomics, `TileConfig`, duplicate/missing kernels, `restrict`,
+  thread-attribute width consistency, Q4_K/IQ4_NL dequant indexing) plus an uncommitted
+  command buffer in `MetalHandle::synchronize` and the `B = [N, K]` (SPEED-ROC-16)
+  matmul contract in the Metal GEMM kernels.
 - Policy established for GRIM-1: a failing Metal test gets its own follow-up issue with
   a reproduction command and log rather than blocking the rest of the board.
 
