@@ -276,6 +276,8 @@ struct MetalPipelines {
     sample_argmax: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     sample_logits_stochastic: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     repeat_penalty: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    spec_rejection_sample: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    spec_tree_verify: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     transpose_2d: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Strided row copy used by the MLA norm/split path.
     copy_strided: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -501,6 +503,8 @@ impl MetalContext {
                 sample_argmax: get_pipeline("grim_sample_argmax")?,
                 sample_logits_stochastic: get_pipeline("grim_sample_logits_stochastic")?,
                 repeat_penalty: get_pipeline("grim_repeat_penalty_apply")?,
+                spec_rejection_sample: get_pipeline("grim_speculative_rejection_sample")?,
+                spec_tree_verify: get_pipeline("grim_speculative_tree_verify")?,
                 transpose_2d: get_pipeline("grim_transpose_2d")?,
                 copy_strided: get_pipeline("grim_copy_strided")?,
                 mla_absorbed_decode: get_pipeline("grim_mla_absorbed_decode")?,

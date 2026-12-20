@@ -3885,3 +3885,120 @@ kernel void grim_sample_logits_stochastic(
     tg_max_index(s_val, s_idx, tid, bdim);
     if (tid == 0u) out_token[0] = s_idx[0];
 }
+
+// ── Speculative decoding ────────────────────────────────────────────
+// One thread per batch: sequential accept/reject with residual sampling.
+kernel void grim_speculative_rejection_sample(
+    device const float* target_probs [[buffer(0)]],  // [batch, num_draft+1, vocab]
+    device const float* draft_probs [[buffer(1)]],   // [batch, num_draft, vocab]
+    device const int* draft_tokens [[buffer(2)]],    // [batch, num_draft]
+    device const float* uniform_rands [[buffer(3)]], // [batch, num_draft+1]
+    device int* accepted_tokens [[buffer(4)]],       // [batch, num_draft+1]
+    device int* accepted_lens [[buffer(5)]],         // [batch]
+    constant int& num_draft_tokens [[buffer(6)]],
+    constant int& vocab_size [[buffer(7)]],
+    uint b [[threadgroup_position_in_grid]]
+) {
+    int accepted = 0;
+    bool rejected = false;
+    for (int k = 0; k < num_draft_tokens; ++k) {
+        const int tok = draft_tokens[b * num_draft_tokens + k];
+        if (tok < 0 || tok >= vocab_size) { rejected = true; break; }
+
+        const float p = target_probs[(b * (num_draft_tokens + 1) + k) * vocab_size + tok];
+        const float q = draft_probs[(b * num_draft_tokens + k) * vocab_size + tok];
+        const float r = uniform_rands[b * (num_draft_tokens + 1) + k];
+        const float accept_prob = (q > 0.0f) ? min(1.0f, p / q) : 1.0f;
+
+        accepted_tokens[b * (num_draft_tokens + 1) + accepted] = tok;
+
+        if (r <= accept_prob) {
+            accepted++;
+        } else {
+            // Sample from the residual distribution max(0, p - q).
+            rejected = true;
+            float sum_res = 0.0f;
+            for (int v = 0; v < vocab_size; ++v) {
+                float pv = target_probs[(b * (num_draft_tokens + 1) + k) * vocab_size + v];
+                float qv = draft_probs[(b * num_draft_tokens + k) * vocab_size + v];
+                sum_res += max(0.0f, pv - qv);
+            }
+            float sample_r = uniform_rands[b * (num_draft_tokens + 1) + num_draft_tokens]
+                             * ((sum_res > 0.0f) ? sum_res : 1.0f);
+            float cum = 0.0f;
+            int sampled = 0;
+            for (int v = 0; v < vocab_size; ++v) {
+                float pv = target_probs[(b * (num_draft_tokens + 1) + k) * vocab_size + v];
+                float qv = draft_probs[(b * num_draft_tokens + k) * vocab_size + v];
+                cum += max(0.0f, pv - qv);
+                if (cum >= sample_r) { sampled = v; break; }
+            }
+            accepted_tokens[b * (num_draft_tokens + 1) + accepted] = sampled;
+            accepted++;
+            break;
+        }
+    }
+
+    if (!rejected) {
+        // All drafts accepted: sample the bonus token from the target row.
+        float r = uniform_rands[b * (num_draft_tokens + 1) + num_draft_tokens];
+        float cum = 0.0f;
+        int bonus = 0;
+        for (int v = 0; v < vocab_size; ++v) {
+            cum += target_probs[(b * (num_draft_tokens + 1) + num_draft_tokens) * vocab_size + v];
+            if (cum >= r) { bonus = v; break; }
+        }
+        accepted_tokens[b * (num_draft_tokens + 1) + accepted] = bonus;
+        accepted++;
+    }
+
+    accepted_lens[b] = accepted;
+}
+
+// One block: each thread verifies one candidate path, then a reduction picks
+// the longest (lowest index on ties).
+kernel void grim_speculative_tree_verify(
+    device const int* candidate_paths [[buffer(0)]], // [num_paths, max_path_len]
+    device const float* target_logits [[buffer(1)]], // [max_path_len, vocab]
+    device const int* path_lens [[buffer(2)]],       // [num_paths]
+    device int* best_path_idx [[buffer(3)]],         // [1]
+    device int* best_accepted_len [[buffer(4)]],     // [1]
+    constant int& num_paths [[buffer(5)]],
+    constant int& max_path_len [[buffer(6)]],
+    constant int& vocab_size [[buffer(7)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bdim [[threads_per_threadgroup]]
+) {
+    threadgroup int s_len[256];
+    threadgroup int s_idx[256];
+    int accepted = 0;
+    if (int(tid) < num_paths) {
+        int plen = path_lens[tid];
+        for (int step = 0; step < plen && step < max_path_len; ++step) {
+            int draft_tok = candidate_paths[tid * max_path_len + step];
+            device const float* step_logits = target_logits + step * vocab_size;
+            float mval = -1e30f;
+            int marg = 0;
+            for (int v = 0; v < vocab_size; ++v) {
+                if (step_logits[v] > mval) { mval = step_logits[v]; marg = v; }
+            }
+            if (draft_tok == marg) accepted++;
+            else break;
+        }
+    }
+    s_len[tid] = accepted;
+    s_idx[tid] = (int(tid) < num_paths) ? int(tid) : 0x7fffffff;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+        if (tid < st) {
+            bool better = (s_len[tid + st] > s_len[tid])
+                || (s_len[tid + st] == s_len[tid] && s_idx[tid + st] < s_idx[tid]);
+            if (better) { s_len[tid] = s_len[tid + st]; s_idx[tid] = s_idx[tid + st]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        best_accepted_len[0] = s_len[0];
+        best_path_idx[0] = (s_idx[0] == 0x7fffffff) ? 0 : s_idx[0];
+    }
+}

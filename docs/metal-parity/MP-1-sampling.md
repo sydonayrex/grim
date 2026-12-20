@@ -1,6 +1,6 @@
 ---
 id: MP-1
-state: open
+state: resolved
 area: sampling
 ---
 

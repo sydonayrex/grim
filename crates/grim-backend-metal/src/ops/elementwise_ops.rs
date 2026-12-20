@@ -462,4 +462,119 @@ impl grim_tensor::SamplingOps for MetalDevice {
         }
         cpu_sample_logits(&cpu, temperature, top_p, top_k, seed)
     }
+
+    fn speculative_rejection_sample(
+        &self,
+        target_probs: &dyn BackendStorage,
+        draft_probs: &dyn BackendStorage,
+        draft_tokens: &dyn BackendStorage,
+        uniform_rands: &dyn BackendStorage,
+        accepted_tokens: &dyn BackendStorage,
+        accepted_lens: &dyn BackendStorage,
+        batch_size: usize,
+        num_draft_tokens: usize,
+        vocab_size: usize,
+    ) -> Result<()> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let tp = target_probs.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let dp = draft_probs.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let dt = draft_tokens.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let ur = uniform_rands.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let at = accepted_tokens.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let al = accepted_lens.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                if let (Some(tp), Some(dp), Some(dt), Some(ur), Some(at), Some(al)) =
+                    (tp, dp, dt, ur, at, al)
+                {
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("spec rejection: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.spec_rejection_sample);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(tp), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(dp), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(dt), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(ur), 0, 3);
+                        enc.setBuffer_offset_atIndex(Some(at), 0, 4);
+                        enc.setBuffer_offset_atIndex(Some(al), 0, 5);
+                    }
+                    let nd = num_draft_tokens as i32;
+                    let vs = vocab_size as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&nd), 4, 6);
+                        enc.setBytes_length_atIndex(mtl_bytes(&vs), 4, 7);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(batch_size as u64, 1, 1),
+                        mtl_size(1, 1, 1),
+                    );
+                    enc.endEncoding();
+                    cmd.commit();
+                    cmd.waitUntilCompleted();
+                    return Ok(());
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "speculative_rejection_sample not implemented for this backend".into(),
+        ))
+    }
+
+    fn speculative_tree_verify(
+        &self,
+        candidate_paths: &dyn BackendStorage,
+        target_logits: &dyn BackendStorage,
+        path_lens: &dyn BackendStorage,
+        best_path_idx: &dyn BackendStorage,
+        best_accepted_len: &dyn BackendStorage,
+        num_paths: usize,
+        max_path_len: usize,
+        vocab_size: usize,
+    ) -> Result<()> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let cp = candidate_paths.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let tl = target_logits.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let pl = path_lens.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let bp = best_path_idx.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let bl = best_accepted_len.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                if let (Some(cp), Some(tl), Some(pl), Some(bp), Some(bl)) = (cp, tl, pl, bp, bl) {
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("tree verify: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.spec_tree_verify);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(cp), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(tl), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(pl), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(bp), 0, 3);
+                        enc.setBuffer_offset_atIndex(Some(bl), 0, 4);
+                    }
+                    let np = num_paths as i32;
+                    let mpl = max_path_len as i32;
+                    let vs = vocab_size as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&np), 4, 5);
+                        enc.setBytes_length_atIndex(mtl_bytes(&mpl), 4, 6);
+                        enc.setBytes_length_atIndex(mtl_bytes(&vs), 4, 7);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(1, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    cmd.commit();
+                    cmd.waitUntilCompleted();
+                    return Ok(());
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "speculative_tree_verify not implemented for this backend".into(),
+        ))
+    }
 }

@@ -496,3 +496,93 @@ fn test_metal_stochastic_sampling() {
     }
     assert!(seen.contains(&0) && seen.contains(&1), "expected both top tokens, got {seen:?}");
 }
+
+#[test]
+fn test_metal_speculative_rejection_sample() {
+    use grim_tensor::SamplingOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let u32s = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|t| t.to_le_bytes()).collect() };
+    let read_u32 = |s: &dyn BackendStorage| -> Vec<u32> {
+        s.to_cpu_vec_f32().unwrap().iter().map(|v| v.to_bits()).collect()
+    };
+
+    // All drafts accepted -> bonus token from the last target row.
+    let target = dev
+        .from_cpu(
+            &[0.5, 0.3, 0.2, 0.1, 0.8, 0.1, 0.2, 0.3, 0.5],
+            &Shape::new(vec![1, 3, 3]),
+            DType::F32,
+        )
+        .unwrap();
+    let draft = dev
+        .from_cpu(&[0.4, 0.4, 0.2, 0.2, 0.6, 0.2], &Shape::new(vec![1, 2, 3]), DType::F32)
+        .unwrap();
+    let tokens = dev
+        .from_cpu_bytes(&u32s(&[0, 1]), &Shape::new(vec![1, 2]), DType::U32)
+        .unwrap();
+    let rands = dev
+        .from_cpu(&[0.5, 0.5, 0.0], &Shape::new(vec![1, 3]), DType::F32)
+        .unwrap();
+    let acc_tok = dev.zeros(&Shape::new(vec![1, 3]), DType::U32).unwrap();
+    let acc_len = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    dev.speculative_rejection_sample(
+        target.as_ref(), draft.as_ref(), tokens.as_ref(), rands.as_ref(),
+        acc_tok.as_ref(), acc_len.as_ref(), 1, 2, 3,
+    )
+    .unwrap();
+    assert_eq!(read_u32(acc_len.as_ref()), vec![3]);
+    assert_eq!(read_u32(acc_tok.as_ref()), vec![0, 1, 0]);
+
+    // First draft rejected (r > p/q) -> residual sample picks token 2.
+    let target = dev
+        .from_cpu(&[0.4, 0.1, 0.5, 0.0, 0.0, 1.0], &Shape::new(vec![1, 2, 3]), DType::F32)
+        .unwrap();
+    let draft = dev
+        .from_cpu(&[0.5, 0.2, 0.3], &Shape::new(vec![1, 1, 3]), DType::F32)
+        .unwrap();
+    let tokens = dev
+        .from_cpu_bytes(&u32s(&[1]), &Shape::new(vec![1, 1]), DType::U32)
+        .unwrap();
+    let rands = dev
+        .from_cpu(&[0.9, 0.5], &Shape::new(vec![1, 2]), DType::F32)
+        .unwrap();
+    let acc_tok = dev.zeros(&Shape::new(vec![1, 2]), DType::U32).unwrap();
+    let acc_len = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    dev.speculative_rejection_sample(
+        target.as_ref(), draft.as_ref(), tokens.as_ref(), rands.as_ref(),
+        acc_tok.as_ref(), acc_len.as_ref(), 1, 1, 3,
+    )
+    .unwrap();
+    assert_eq!(read_u32(acc_len.as_ref()), vec![1]);
+    assert_eq!(read_u32(acc_tok.as_ref())[0], 2);
+}
+
+#[test]
+fn test_metal_speculative_tree_verify() {
+    use grim_tensor::SamplingOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let u32s = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|t| t.to_le_bytes()).collect() };
+    let read_u32 = |s: &dyn BackendStorage| -> Vec<u32> {
+        s.to_cpu_vec_f32().unwrap().iter().map(|v| v.to_bits()).collect()
+    };
+
+    // Path 0 matches both argmax steps (1 then 0); path 1 fails at step 0.
+    let paths = dev
+        .from_cpu_bytes(&u32s(&[1, 0, 0, 0]), &Shape::new(vec![2, 2]), DType::U32)
+        .unwrap();
+    let lens = dev
+        .from_cpu_bytes(&u32s(&[2, 2]), &Shape::new(vec![2]), DType::U32)
+        .unwrap();
+    let logits = dev
+        .from_cpu(&[0.1, 0.9, 0.8, 0.2], &Shape::new(vec![2, 2]), DType::F32)
+        .unwrap();
+    let best_idx = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    let best_len = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    dev.speculative_tree_verify(
+        paths.as_ref(), logits.as_ref(), lens.as_ref(),
+        best_idx.as_ref(), best_len.as_ref(), 2, 2, 2,
+    )
+    .unwrap();
+    assert_eq!(read_u32(best_idx.as_ref()), vec![0]);
+    assert_eq!(read_u32(best_len.as_ref()), vec![2]);
+}
