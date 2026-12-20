@@ -613,3 +613,61 @@ fn test_metal_broadcast_bias_and_row_scale() {
     h.synchronize().unwrap();
     assert_eq!(rs.to_cpu_vec_f32().unwrap(), vec![2.0, 4.0, 9.0, 12.0]);
 }
+
+#[test]
+fn test_metal_rms_norm_inplace() {
+    let dev = MetalDevice::new(0).unwrap();
+    let x = dev
+        .from_cpu(&[1.0, 2.0, 3.0, 4.0], &Shape::new(vec![2, 2]), DType::F32)
+        .unwrap();
+    let w = dev
+        .from_cpu(&[1.0, 1.0], &Shape::new(vec![2]), DType::F32)
+        .unwrap();
+    let eps = 1e-5f32;
+    let handle = dev
+        .rms_norm_inplace(x.as_ref(), w.as_ref(), eps, &Shape::new(vec![2, 2]))
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    let got = x.to_cpu_vec_f32().unwrap();
+    let r0 = (2.5f32 + eps).sqrt();
+    let r1 = (12.5f32 + eps).sqrt();
+    let want = [1.0 / r0, 2.0 / r0, 3.0 / r1, 4.0 / r1];
+    for (g, w) in got.iter().zip(want.iter()) {
+        assert!((g - w).abs() < 1e-6, "got {g} want {w}");
+    }
+}
+
+#[test]
+fn test_metal_scale_bias_epilogue() {
+    use grim_tensor::FusionOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let out = dev
+        .from_cpu(&[1.0, 2.0, 3.0, 4.0], &Shape::new(vec![2, 2]), DType::F32)
+        .unwrap();
+    let a = dev
+        .from_cpu(&[2.0, 3.0], &Shape::new(vec![2]), DType::F32)
+        .unwrap();
+    let b = dev
+        .from_cpu(&[0.5, 2.0], &Shape::new(vec![2]), DType::F32)
+        .unwrap();
+    let bias = dev
+        .from_cpu(&[10.0, 20.0], &Shape::new(vec![2]), DType::F32)
+        .unwrap();
+
+    let handle = dev
+        .scale_bias_epilogue(out.as_ref(), Some(a.as_ref()), Some(b.as_ref()), Some(bias.as_ref()), 2, 2)
+        .unwrap();
+    handle.synchronize().unwrap();
+    assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![11.0, 28.0, 14.5, 44.0]);
+
+    // Optional inputs omitted: only the bias applies.
+    let out2 = dev
+        .from_cpu(&[1.0, 1.0], &Shape::new(vec![1, 2]), DType::F32)
+        .unwrap();
+    let handle = dev
+        .scale_bias_epilogue(out2.as_ref(), None, None, Some(bias.as_ref()), 1, 2)
+        .unwrap();
+    handle.synchronize().unwrap();
+    assert_eq!(out2.to_cpu_vec_f32().unwrap(), vec![11.0, 21.0]);
+}

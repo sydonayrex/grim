@@ -673,4 +673,88 @@ impl grim_tensor::FusionOps for MetalDevice {
         let out_storage = self.from_cpu(&res, out_shape, bias.dtype())?;
         Ok((out_storage, Box::new(grim_tensor::backend::ReadyHandle)))
     }
+
+    fn scale_bias_epilogue(
+        &self,
+        out: &dyn BackendStorage,
+        a_scale: Option<&dyn BackendStorage>,
+        b_scale: Option<&dyn BackendStorage>,
+        bias: Option<&dyn BackendStorage>,
+        batch: usize,
+        out_dim: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        self.scale_bias_epilogue_impl(out, a_scale, b_scale, bias, batch, out_dim)
+    }
+}
+
+impl MetalDevice {
+    /// In-place scale+bias epilogue on a `[batch, out_dim]` output.
+    pub fn scale_bias_epilogue_impl(
+        &self,
+        out: &dyn BackendStorage,
+        a_scale: Option<&dyn BackendStorage>,
+        b_scale: Option<&dyn BackendStorage>,
+        bias: Option<&dyn BackendStorage>,
+        batch: usize,
+        out_dim: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                if let Some(ob) = out
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref())
+                {
+                    let ab = a_scale
+                        .and_then(|s| s.as_any().downcast_ref::<MetalStorage>())
+                        .and_then(|s| s.buffer.as_ref());
+                    let bb = b_scale
+                        .and_then(|s| s.as_any().downcast_ref::<MetalStorage>())
+                        .and_then(|s| s.buffer.as_ref());
+                    let pb = bias
+                        .and_then(|s| s.as_any().downcast_ref::<MetalStorage>())
+                        .and_then(|s| s.buffer.as_ref());
+                    let total = batch * out_dim;
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi(
+                            "scale_bias_epilogue: encoder failed".into(),
+                        ))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.scale_bias_epilogue);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 0);
+                        // Unbound optional inputs alias `out`; their flag is 0.
+                        enc.setBuffer_offset_atIndex(Some(ab.unwrap_or(ob)), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(bb.unwrap_or(ob)), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(pb.unwrap_or(ob)), 0, 3);
+                    }
+                    let out_dim_val = out_dim as i32;
+                    let total_val = total as i32;
+                    let has_a = i32::from(ab.is_some());
+                    let has_b = i32::from(bb.is_some());
+                    let has_bias = i32::from(pb.is_some());
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&out_dim_val), 4, 4);
+                        enc.setBytes_length_atIndex(mtl_bytes(&total_val), 4, 5);
+                        enc.setBytes_length_atIndex(mtl_bytes(&has_a), 4, 6);
+                        enc.setBytes_length_atIndex(mtl_bytes(&has_b), 4, 7);
+                        enc.setBytes_length_atIndex(mtl_bytes(&has_bias), 4, 8);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(((total as u64) + 255) / 256, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok(Box::new(MetalHandle {
+                        command_buffer: cmd,
+                    }));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "scale_bias_epilogue not implemented for this backend".into(),
+        ))
+    }
 }

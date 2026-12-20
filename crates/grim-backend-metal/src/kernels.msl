@@ -4028,3 +4028,57 @@ kernel void grim_row_scale(
         out[id] = x[id] * scale[id / uint(cols)];
     }
 }
+
+// In-place RMSNorm: one threadgroup per row; the row sum is reduced in
+// threadgroup memory before any element is overwritten, so aliasing x as
+// the output is safe.
+kernel void grim_rms_norm_inplace(
+    device float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    constant int& row_len [[buffer(2)]],
+    constant float& eps [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint bdim [[threads_per_threadgroup]]
+) {
+    threadgroup float s_sum[256];
+    float local = 0.0f;
+    for (int j = int(tid); j < row_len; j += int(bdim)) {
+        float v = x[row * row_len + j];
+        local += v * v;
+    }
+    s_sum[tid] = local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+        if (tid < st) s_sum[tid] += s_sum[tid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float rms = sqrt(s_sum[0] / float(row_len) + eps);
+    for (int j = int(tid); j < row_len; j += int(bdim)) {
+        x[row * row_len + j] = x[row * row_len + j] * w[j] / rms;
+    }
+}
+
+// In-place [batch, out_dim] epilogue: out = out * a_scale[i] * b_scale[j] + bias[j].
+kernel void grim_scale_bias_epilogue(
+    device float* out [[buffer(0)]],
+    device const float* a_scale [[buffer(1)]],
+    device const float* b_scale [[buffer(2)]],
+    device const float* bias [[buffer(3)]],
+    constant int& out_dim [[buffer(4)]],
+    constant int& total [[buffer(5)]],
+    constant int& has_a [[buffer(6)]],
+    constant int& has_b [[buffer(7)]],
+    constant int& has_bias [[buffer(8)]],
+    uint id [[thread_position_in_grid]]
+) {
+    if (id < uint(total) && out_dim > 0) {
+        int j = int(id) % out_dim;
+        int i = int(id) / out_dim;
+        float v = out[id];
+        if (has_a != 0) v *= a_scale[i];
+        if (has_b != 0) v *= b_scale[j];
+        if (has_bias != 0) v += bias[j];
+        out[id] = v;
+    }
+}

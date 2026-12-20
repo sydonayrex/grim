@@ -252,6 +252,60 @@ impl CoreTensorOps for MetalDevice {
         }
     }
 
+    fn rms_norm_inplace(
+        &self,
+        x: &dyn BackendStorage,
+        weight: &dyn BackendStorage,
+        eps: f32,
+        out: &Shape,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let xb = x
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let wb = weight
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let row_len = out.dims().last().copied().unwrap_or(1);
+                let total = out.elem_count();
+                if let (Some(xb), Some(wb)) = (xb, wb) {
+                    if row_len > 0 && total % row_len == 0 {
+                        let cmd = self.get_or_create_command_buffer()?;
+                        let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                            Error::from(MetalError::Ffi(
+                                "rms_norm_inplace: encoder failed".into(),
+                            ))
+                        })?;
+                        enc.setComputePipelineState(&inner.pipelines.rms_norm_inplace);
+                        unsafe {
+                            enc.setBuffer_offset_atIndex(Some(xb), 0, 0);
+                            enc.setBuffer_offset_atIndex(Some(wb), 0, 1);
+                        }
+                        let rl = row_len as i32;
+                        unsafe {
+                            enc.setBytes_length_atIndex(mtl_bytes(&rl), 4, 2);
+                            enc.setBytes_length_atIndex(mtl_bytes(&eps), 4, 3);
+                        }
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(
+                            mtl_size((total / row_len) as u64, 1, 1),
+                            mtl_size(256, 1, 1),
+                        );
+                        enc.endEncoding();
+                        return Ok(Box::new(MetalHandle {
+                            command_buffer: cmd,
+                        }));
+                    }
+                }
+            }
+        }
+        let (_storage, handle) = self.rms_norm(x, weight, eps, out)?;
+        Ok(handle)
+    }
+
     fn rms_norm(
         &self,
         x: &dyn BackendStorage,

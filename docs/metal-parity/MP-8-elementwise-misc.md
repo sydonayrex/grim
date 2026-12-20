@@ -15,3 +15,4 @@ Evidence: kernel-name mapping in [README.md](README.md).
   lora_accumulate, gather_rows_bytes, embedding_backward, optimizer step variants,
   scythe persistent loop.
 - `broadcast_bias` and `row_scale` device kernels implemented with a parity test.
+- `rms_norm_inplace` (row-per-threadgroup, alias-safe) and `scale_bias_epilogue` implemented with parity tests.
