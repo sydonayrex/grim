@@ -32,7 +32,8 @@ fn main() {
     }
 
     // ROCm HIP and rocBLAS link directives — gated by `rocm` feature and actual presence on host
-    if std::env::var("CARGO_FEATURE_ROCM").is_ok() {
+    let apple = std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple");
+    if std::env::var("CARGO_FEATURE_ROCM").is_ok() && !apple {
         if let Some(dir) = resolve_hip_lib_dir(&workspace) {
             println!("cargo:rustc-link-search=native={}", dir.display());
             println!("cargo:rustc-link-lib=dylib=amdhip64");
@@ -57,7 +58,7 @@ fn main() {
     // A system without RCCL + feature ON compiles but prints a warning
     // (no hard link failure) and the runtime wrappers return
     // Error::Unsupported.
-    if std::env::var("CARGO_FEATURE_RCCL").is_ok() {
+    if std::env::var("CARGO_FEATURE_RCCL").is_ok() && !apple {
         match resolve_rocm_lib_dir(&workspace) {
             Some(dir) => {
                 println!("cargo:rustc-link-search=native={}", dir.display());

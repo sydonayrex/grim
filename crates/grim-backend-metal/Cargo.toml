@@ -20,8 +20,21 @@ serde_json = "1.0"
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 
-objc2 = "0.5.2"
-objc2-metal = "0.2.2"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSString"] }
+objc2-metal = { version = "0.3.2", features = [
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePass",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+] }
 
 [dev-dependencies]
 tempfile = "3"

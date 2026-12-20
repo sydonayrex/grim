@@ -8,14 +8,6 @@ use grim_tensor::dtype::{
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{BackendStorage, CoreTensorOps, ElementwiseOps, Shape};
 
-#[cfg(target_vendor = "apple")]
-use objc2::rc::Retained;
-#[cfg(target_vendor = "apple")]
-use objc2::runtime::ProtocolObject;
-#[cfg(target_vendor = "apple")]
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice, MTLSize,
-};
 
 use crate::*;
 
@@ -35,7 +27,7 @@ impl ElementwiseOps for MetalDevice {
                     x,
                     Some(scalar),
                     out_shape,
-                    Some(1),
+                    Some(2),
                     3,
                 );
             }
