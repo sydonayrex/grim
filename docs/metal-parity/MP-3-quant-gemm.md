@@ -42,3 +42,14 @@ Metal plan: same kernel with the offsets computed host-side (blocked on moving
 `gptq_segment_offsets` out of the CUDA crate), plus a CPU-reference parity test.
 - GPTQ fused dequant GEMM implemented (`grim_gptq_dequant_gemm`) with the segment-offset layout now shared in `grim_quant::gptq_segment_offsets`; routed from `quantized_matmul` for GroupInt storage (2/4/8-bit, no 3-bit) with a CPU-reference parity test.
 - AWQ fused dequant GEMM implemented (`grim_awq_dequant_gemm`), with the segment layout in `grim_quant::awq_segment_offsets`; routed from `quantized_matmul` for `Awq` storage with a CPU-reference parity test.
+
+## 3-bit GPTQ: not a usable parity target
+
+`gptq_segment_offsets` rejects `bits == 3` (`unsupported bit width 3`) in both the
+CUDA host and the shared `grim-quant` copy, even though `grim_gptq_read_code3` /
+`grim_gptq_read_zero` have 3-bit branches in the CUDA kernel. There is therefore no
+defined packed-blob layout to mirror on Metal; the CUDA path cannot dispatch 3-bit
+either. Also note the CUDA 3-bit qweight indexing (`base = (k/32)*3*N + col`, words at
+`base..base+2`) implies overlapping columns unless the loader packs `[k_group][col][3]`
+- worth confirming before anyone implements it. Metal keeps returning a clear
+Unimplemented for 3-bit.
