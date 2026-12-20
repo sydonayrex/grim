@@ -13,3 +13,30 @@ Evidence: kernel-name mapping in [README.md](README.md).
 - Fourth quant GEMM family: `grim_decode_gemm_f16` (f16 x f16 with f32 accumulation) as `MetalDevice::decode_gemm_f16`, with a parity test.
 - Fifth quant GEMM family: `grim_w8a8_fp8_gemm` (FP8 E4M3 x FP8 with per-tensor scales) with a parity test.
 - GPTQ/AWQ: blocked on the GroupInt layout logic (`gptq_segment_offsets`) living in the CUDA backend; it must move to a shared crate before Metal can route it.
+
+## GPTQ fused GEMM: extracted reference contract
+
+Storage: `DTypeStorage::GroupInt(GpuIntConfig { bits, group_size, scheme, desc_act })`;
+the packed blob is one Metal buffer with length-prefixed segments.
+
+Segment offsets (`gptq_segment_offsets(bits, group_size, k, n, blob_bytes)`):
+- `vpw = {2:16, 4:8, 8:1}[bits]`, `groups = ceil(k/group_size)`
+- `qw_len = ceil(k/vpw) * n * 4`, `qz_len = groups * ceil(n/vpw) * 4`, `sc_len = groups * n * 4`
+- `qw_off = 8`, `qz_off = 8 + qw_len + 8`, `sc_off = qz_off + qz_len + 8`, `gi_off = sc_off + sc_len + 8`
+- Optional `g_idx` (u32 per k) makes `blob_bytes` larger; 64-bit entries are rejected.
+
+Per output element `(row, col)` (CUDA `grim_gptq_dequant_gemm`):
+```
+zpw = ceil(N / vpw)
+for kk in 0..K:
+    group  = has_g_idx ? g_idx[kk] : kk / group_size
+    word   = ((u32*)(B + qw_off))[(kk / vpw) * N + col]
+    code   = (word >> ((kk % vpw) * bits)) & ((1 << bits) - 1)
+    zword  = ((u32*)(B + qz_off))[group * zpw + col / vpw]
+    zero   = (zword >> ((col % vpw) * bits)) & ((1 << bits) - 1)   // +1 for bits == 3
+    scale  = ((f32*)(B + sc_off))[group * N + col]
+    acc   += A[row * K + kk] * (code - zero) * scale
+C[row * N + col] = acc
+```
+Metal plan: same kernel with the offsets computed host-side (blocked on moving
+`gptq_segment_offsets` out of the CUDA crate), plus a CPU-reference parity test.
