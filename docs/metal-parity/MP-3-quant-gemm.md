@@ -93,3 +93,4 @@ the header (and the composition must strip it), or the GEMM takes a header
 offset. Same question applies to the other `fused_quant_gemm_*` members built by
 composition.
 - `fused_quant_gemm_fp8` implemented as a real fused kernel (per-element E4M3 round-trip in-register; no header-prefixed buffer crosses the GEMM boundary - the chosen convention), with a parity test against the quantizer readback.
+- `fused_quant_gemm_iq4nl` implemented (per-block nearest-codebook rounding with an amax/127 scale) with a CPU-reference parity test.
