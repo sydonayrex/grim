@@ -19645,6 +19645,13 @@ impl crate::inkling2_loop::Inkling2Loop {
         if !warm_dbg.is_empty() {
             let hidden = self.cfg.hidden_size;
             let rows = captured_batch * hidden;
+            // Debug-only tolerance: default 1e-3, lowered via GRIM_INKLING2_DBG_EPS
+            // to find the first app that differs bitwise between eager warmup and
+            // graph replay.
+            let dbg_eps: f32 = std::env::var("GRIM_INKLING2_DBG_EPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1e-3);
             for ord in 0..warm_dbg.len() {
                 let Some(w) = warm_dbg[ord].as_ref() else { continue };
                 let Some(r) = self.inkling2_read_dbg(ord) else { continue };
@@ -19677,7 +19684,7 @@ impl crate::inkling2_loop::Inkling2Loop {
                         if !d.is_finite() {
                             eprintln!("[mn-dbg] gpu{ord} app {a} row {row}: NON-FINITE diff");
                             app_bad = true;
-                        } else if d > 1e-3 {
+                        } else if d > dbg_eps {
                             app_bad = true;
                             if d > app_max {
                                 app_max = d;
@@ -19702,7 +19709,7 @@ impl crate::inkling2_loop::Inkling2Loop {
                     Some((a, row, d)) => eprintln!(
                         "[mn-dbg] gpu{ord}: FIRST DIVERGENT app {a} row {row}: max|warmup-replay| = {d:.3e} ({bad_apps}/{napp} apps diverge)"
                     ),
-                    None => eprintln!("[mn-dbg] gpu{ord}: all {napp} apps match (<=1e-3)"),
+                    None => eprintln!("[mn-dbg] gpu{ord}: all {napp} apps match (<={dbg_eps:e})"),
                 }
                 // Sub-stage taps of layer 0 (spare app slots napp..napp+4):
                 // 0 = attention+conv out, 1 = MoE raw out.
@@ -19720,7 +19727,7 @@ impl crate::inkling2_loop::Inkling2Loop {
                             }
                         }
                     }
-                    if worst > 1e-3 {
+                    if worst > dbg_eps {
                         let mut rowd = String::new();
                         for row in 0..captured_batch {
                             let mut d = 0.0f32;

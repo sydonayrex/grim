@@ -3688,11 +3688,14 @@ impl RocmDevice {
                 let b_is_f32 = b_s.dtype().arith == ArithType::F32
                     && matches!(b_s.dtype().storage, crate::DTypeStorage::Native);
                 if a_is_f32 && b_is_f32 && a_s.device_ptr_is_valid() && b_s.device_ptr_is_valid() {
-                    let stream = if m == 1 {
-                        self.launch_fp32_gemv(a_s, b_s, out, m, n, k)?
-                    } else {
-                        self.launch_fp32_mm_tile_for_ab(a_s, b_s, out, m, n, k)?
-                    };
+                    // Route every small-m f32 GEMM through launch_fp32_gemv so the
+                    // kernel choice is M-invariant: for m=1..8 it defaults to the
+                    // m=1 kernel with grid.y=m (each row an independent CTA of
+                    // identical code -> an M=2 row is bitwise equal to a
+                    // standalone M=1 call). Calling launch_fp32_mm_tile_for_ab
+                    // directly at m>1 skipped that and rounded differently
+                    // (measured ~1e-6 seed, amplified by the looped stack).
+                    let stream = self.launch_fp32_gemv(a_s, b_s, out, m, n, k)?;
                     return Ok(Box::new(RocmHandle::new(Some(stream))));
                 }
             }
