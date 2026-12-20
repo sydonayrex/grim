@@ -1462,6 +1462,25 @@ kernel void grim_dequant_mxfp8(
     }
 }
 
+static inline void k4_scale_min(int is, device const uchar* scales,
+                                thread uchar& sc, thread uchar& m);
+
+static inline float q4k_decode(device const uchar* blk, int in_sb) {
+    // Q4_K: 256 weights / 144 bytes; 4 groups of 64 (32 low then 32 high).
+    float d = metal_fp16_to_float(*(device const ushort*)blk);
+    float dmin = metal_fp16_to_float(*(device const ushort*)(blk + 2));
+    device const uchar* scales = blk + 4;
+    device const uchar* qs = blk + 16;
+    int group = in_sb / 64;
+    int within = in_sb % 64;
+    int is = group * 2 + (within / 32);
+    uchar sc, m;
+    k4_scale_min(is, scales, sc, m);
+    int qs_idx = group * 32 + (within % 32);
+    uchar q = (within < 32) ? (qs[qs_idx] & 0xF) : (qs[qs_idx] >> 4);
+    return d * float(sc) * float(q) - dmin * float(m);
+}
+
 kernel void grim_dequant_q4k(
     device const uchar* packed [[buffer(0)]],
     device float* out [[buffer(1)]],
@@ -1472,32 +1491,7 @@ kernel void grim_dequant_q4k(
         int block_idx = id / 256;
         int in_sb = id % 256;
         device const uchar* block_ptr = packed + block_idx * 144;
-        device const ushort* h_ptr = (device const ushort*)block_ptr;
-        float d = metal_fp16_to_float(h_ptr[0]);
-        float dmin = metal_fp16_to_float(h_ptr[1]);
-
-        device const uchar* scales = block_ptr + 4;
-        device const uchar* qs = block_ptr + 16;
-
-        // Q4_K layout: 4 groups of 64 weights; each group is 32 low-nibble
-        // weights followed by 32 high-nibble weights sharing 32 qs bytes,
-        // with two consecutive scale/min entries (is, is+1).
-        int group = in_sb / 64;            // 0..3
-        int within = in_sb % 64;           // 0..63
-        int is = group * 2 + (within / 32); // 0..7
-        uchar sc, m;
-        if (is < 4) {
-            sc = scales[is] & 63;
-            m  = scales[is + 4] & 63;
-        } else {
-            sc = (scales[is + 4] & 0xF) | ((scales[is - 4] >> 6) << 4);
-            m  = (scales[is + 4] >> 4)  | ((scales[is] >> 6) << 4);
-        }
-
-        int qs_idx = group * 32 + (within % 32);
-        uchar q = (within < 32) ? (qs[qs_idx] & 0xF) : (qs[qs_idx] >> 4);
-
-        out[id] = d * (float)sc * (float)q - dmin * (float)m;
+        out[id] = q4k_decode(block_ptr, in_sb);
     }
 }
 
@@ -5497,6 +5491,29 @@ kernel void grim_fused_dequant_backward_gemm_mxfp8(
         float blk_scale = exp2(float(int(g[0]) - 127));
         float w = metal_fp8_e4m3_to_float(g[1 + (kk % 32)]) * blk_scale;
         acc += dy[row * n + col] * w;
+    }
+    dx[row * k + kk] = acc;
+}
+
+
+// dX[M,K] = dY[M,N] @ dequant(B[N,K])^T for Q4_K B.
+kernel void grim_fused_dequant_backward_gemm_q4k(
+    device const float* dy [[buffer(0)]],
+    device const uchar* b_packed [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int kk = int(tid.x);
+    if (row >= m || kk >= k) return;
+    int blocks_per_col = (k + 255) / 256;
+    float acc = 0.0f;
+    for (int col = 0; col < n; ++col) {
+        device const uchar* blk = b_packed + (col * blocks_per_col + kk / 256) * 144;
+        acc += dy[row * n + col] * q4k_decode(blk, kk % 256);
     }
     dx[row * k + kk] = acc;
 }
