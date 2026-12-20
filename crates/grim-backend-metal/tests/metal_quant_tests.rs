@@ -307,3 +307,42 @@ fn test_metal_fused_rmsnorm_mxfp4_gemm_rope_kv() {
         }
     }
 }
+
+fn quant_roundtrip_err(dev: &MetalDevice, input: &[f32], format: QuantFormat) -> f32 {
+    let x = dev
+        .from_cpu(input, &Shape::new(vec![input.len()]), DType::F32)
+        .unwrap();
+    let (q, h) = dev.quantize_on_device(x.as_ref(), format).unwrap();
+    h.synchronize().unwrap();
+    let deq = q.to_cpu_vec_f32().unwrap();
+    input
+        .iter()
+        .zip(deq.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max)
+}
+
+#[test]
+fn test_metal_quantize_mxfp4_mxfp8_q4k_roundtrip() {
+    let dev = MetalDevice::new(0).unwrap();
+    let input: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.37).sin() * 2.0).collect();
+    let max_abs = input.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+
+    let mx4 = quant_roundtrip_err(&dev, &input, QuantFormat::Fp4Block16);
+    assert!(
+        mx4 <= max_abs * 0.30,
+        "MXFP4 roundtrip error {mx4} too large (max_abs {max_abs})"
+    );
+
+    let mx8 = quant_roundtrip_err(&dev, &input, QuantFormat::Fp8Block16);
+    assert!(
+        mx8 <= max_abs * 0.10,
+        "MXFP8 roundtrip error {mx8} too large (max_abs {max_abs})"
+    );
+
+    let q4k = quant_roundtrip_err(&dev, &input, QuantFormat::Q4K);
+    assert!(
+        q4k <= max_abs * 0.15,
+        "Q4K roundtrip error {q4k} too large (max_abs {max_abs})"
+    );
+}

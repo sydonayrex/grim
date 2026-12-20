@@ -243,9 +243,8 @@ static inline uchar float_to_mxfp4_e2m1_code(float val, uchar shared_exp) {
 
 kernel void grim_quant_mxfp4(
     device const float* x [[buffer(0)]],
-    device uchar* codes [[buffer(1)]],
-    device uchar* exps [[buffer(2)]],
-    constant int& total [[buffer(3)]],
+    device uchar* out [[buffer(1)]],
+    constant int& total [[buffer(2)]],
     uint tid [[thread_index_in_threadgroup]],
     uint group_idx [[threadgroup_position_in_grid]]
 ) {
@@ -265,30 +264,43 @@ kernel void grim_quant_mxfp4(
     float amax = s_abs[0];
     uchar shared_exp = 0;
     if (amax > 0.0f) {
-        int e = int(floor(log2(amax / 6.0f))) + 127;
+        int e = int(ceil(log2(amax / 6.0f))) + 127;
         e = clamp(e, 0, 255);
         shared_exp = uchar(e);
     }
 
+    // Length-prefixed single-buffer layout shared with grim_quant::dequant_mxfp4:
+    // [u64 codes_len][codes][u64 exps_len][exps].
+    int code_bytes = (total + 1) / 2;
+    int n_groups = (total + 31) / 32;
+    device uchar* codes = out + 8;
+    device uchar* exps = codes + code_bytes + 8;
+    if (group_idx == 0u && tid == 0u) {
+        ulong cb = ulong(code_bytes);
+        ulong eb = ulong(n_groups);
+        for (int i = 0; i < 8; ++i) {
+            out[i] = uchar((cb >> (8 * i)) & 0xFFu);
+            out[8 + code_bytes + i] = uchar((eb >> (8 * i)) & 0xFFu);
+        }
+    }
     if (tid == 0u) {
         exps[group_idx] = shared_exp;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uchar nib = float_to_mxfp4_e2m1_code(val, shared_exp);
-    uint pair_idx = (group_idx * 32u + tid) / 2u;
-    if (tid % 2u == 0u) {
-        codes[pair_idx] = (codes[pair_idx] & 0xF0u) | (nib & 0x0Fu);
-    } else {
-        codes[pair_idx] = (codes[pair_idx] & 0x0Fu) | ((nib & 0x0Fu) << 4u);
+    // One thread per pair: avoids the read-modify-write race between the two
+    // threads that used to share a byte.
+    if ((tid % 2u) == 0u && idx < uint(total)) {
+        float v1 = (idx + 1u < uint(total)) ? x[idx + 1u] : 0.0f;
+        uchar n0 = float_to_mxfp4_e2m1_code(val, shared_exp);
+        uchar n1 = float_to_mxfp4_e2m1_code(v1, shared_exp);
+        codes[idx / 2u] = n0 | (n1 << 4u);
     }
 }
 
 kernel void grim_quant_mxfp8(
     device const float* x [[buffer(0)]],
-    device uchar* codes [[buffer(1)]],
-    device uchar* exps [[buffer(2)]],
-    constant int& total [[buffer(3)]],
+    device uchar* out [[buffer(1)]],
+    constant int& total [[buffer(2)]],
     uint tid [[thread_index_in_threadgroup]],
     uint group_idx [[threadgroup_position_in_grid]]
 ) {
@@ -308,11 +320,23 @@ kernel void grim_quant_mxfp8(
     float amax = s_abs[0];
     uchar shared_exp = 0;
     if (amax > 0.0f) {
-        int e = int(floor(log2(amax / 448.0f))) + 127;
+        int e = int(ceil(log2(amax / 448.0f))) + 127;
         e = clamp(e, 0, 255);
         shared_exp = uchar(e);
     }
 
+    // [u64 codes_len][codes][u64 exps_len][exps], codes_len == total.
+    int n_groups = (total + 31) / 32;
+    device uchar* codes = out + 8;
+    device uchar* exps = codes + total + 8;
+    if (group_idx == 0u && tid == 0u) {
+        ulong cb = ulong(total);
+        ulong eb = ulong(n_groups);
+        for (int i = 0; i < 8; ++i) {
+            out[i] = uchar((cb >> (8 * i)) & 0xFFu);
+            out[8 + total + i] = uchar((eb >> (8 * i)) & 0xFFu);
+        }
+    }
     if (tid == 0u) {
         exps[group_idx] = shared_exp;
     }
@@ -334,6 +358,9 @@ kernel void grim_quant_q4k(
     device uchar* block_out = out + block_idx * 144u;
     threadgroup float s_min[8];
     threadgroup float s_max[8];
+    // Effective dequant factors per sub-block (d*sc and dmin*m as stored).
+    threadgroup float s_d[8];
+    threadgroup float s_dm[8];
 
     if (tid < 8u) {
         float sub_min = 1e30f;
@@ -357,13 +384,13 @@ kernel void grim_quant_q4k(
         for (int i = 0; i < 8; ++i) {
             float range = s_max[i] - s_min[i];
             float d_i = range / 15.0f;
-            float m_i = -s_min[i] / 15.0f;
+            float m_i = -s_min[i];
             if (d_i > max_d) max_d = d_i;
             if (m_i > max_m) max_m = m_i;
         }
 
-        half d_h = half(max_d);
-        half dmin_h = half(max_m);
+        half d_h = half(max_d / 63.0f);
+        half dmin_h = half(max_m / 63.0f);
         ushort d_bits = as_type<ushort>(d_h);
         ushort dmin_bits = as_type<ushort>(dmin_h);
 
@@ -372,23 +399,34 @@ kernel void grim_quant_q4k(
         block_out[2] = uchar(dmin_bits & 0xFFu);
         block_out[3] = uchar((dmin_bits >> 8u) & 0xFFu);
 
-        float id = (max_d > 0.0f) ? (1.0f / max_d) : 0.0f;
-        float idmin = (max_m > 0.0f) ? (1.0f / max_m) : 0.0f;
+        float d_scale = max_d / 63.0f;
+        float dmin_scale = max_m / 63.0f;
 
         uchar sc[8];
         uchar m_sc[8];
         for (int i = 0; i < 8; ++i) {
             float range = s_max[i] - s_min[i];
             float d_i = range / 15.0f;
-            float m_i = -s_min[i] / 15.0f;
-            sc[i] = uchar(clamp(int(round(d_i * id)), 0, 63));
-            m_sc[i] = uchar(clamp(int(round(m_i * idmin)), 0, 63));
+            float m_i = -s_min[i];
+            sc[i] = uchar(clamp(int(round(d_i / max(d_scale, 1e-30f))), 0, 63));
+            m_sc[i] = uchar(clamp(int(round(m_i / max(dmin_scale, 1e-30f))), 0, 63));
         }
 
         for (int i = 0; i < 4; ++i) {
-            block_out[4 + i] = sc[i] | ((sc[i + 4] & 0x03) << 6);
-            block_out[8 + i] = m_sc[i] | ((m_sc[i + 4] & 0x03) << 6);
-            block_out[12 + (i % 2) * 2 + i / 2] = ((sc[i + 4] >> 2) & 0x0F) | (((m_sc[i + 4] >> 2) & 0x0F) << 4);
+            // 6-bit scale split: low 6 bits of sc[i] in byte 4+i, its high 2
+            // bits (of sc[i+4]) in bits 6-7; sc[i+4]'s low 4 bits in byte 12+i.
+            block_out[4 + i] = sc[i] | (((sc[i + 4] >> 4) & 0x03) << 6);
+            block_out[8 + i] = m_sc[i] | (((m_sc[i + 4] >> 4) & 0x03) << 6);
+            block_out[12 + i] = (sc[i + 4] & 0x0F) | ((m_sc[i + 4] & 0x0F) << 4);
+        }
+
+        // Publish the effective factors so the quant threads use the same
+        // d/min the dequantizer will reconstruct.
+        float d_f = float(d_h);
+        float dmin_f = float(dmin_h);
+        for (int i = 0; i < 8; ++i) {
+            s_d[i] = d_f * float(sc[i]);
+            s_dm[i] = dmin_f * float(m_sc[i]);
         }
     }
 
@@ -396,16 +434,22 @@ kernel void grim_quant_q4k(
 
     device uchar* qs = block_out + 16u;
     for (uint i = tid; i < 128u; i += 32u) {
-        uint sb = i / 16u;
-        uint rel = (i % 16u);
-        uint idx0 = block_idx * 256u + sb * 32u + rel;
-        uint idx1 = idx0 + 16u;
+        // Q4_K stores 32 low-nibble weights then 32 high-nibble weights per
+        // 64-weight group: byte i holds weight (group*64 + rel) in its low
+        // nibble and (group*64 + 32 + rel) in its high nibble.
+        uint group = i / 32u;
+        uint rel = i % 32u;
+        uint idx0 = block_idx * 256u + group * 64u + rel;
+        uint idx1 = idx0 + 32u;
 
         float v0 = (idx0 < uint(total)) ? x[idx0] : 0.0f;
         float v1 = (idx1 < uint(total)) ? x[idx1] : 0.0f;
 
-        int q0 = clamp(int(round((v0 + 1.0f) * 7.5f)), 0, 15);
-        int q1 = clamp(int(round((v1 + 1.0f) * 7.5f)), 0, 15);
+        // Inverse of dequant = d*sc*q - dmin*m.
+        float deff0 = max(s_d[group * 2u], 1e-30f);
+        float deff1 = max(s_d[group * 2u + 1u], 1e-30f);
+        int q0 = clamp(int(round((v0 + s_dm[group * 2u]) / deff0)), 0, 15);
+        int q1 = clamp(int(round((v1 + s_dm[group * 2u + 1u]) / deff1)), 0, 15);
 
         qs[i] = uchar((q0 & 0x0F) | ((q1 & 0x0F) << 4));
     }

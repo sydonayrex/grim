@@ -2438,7 +2438,8 @@ bytes.len(),
                     QuantFormat::Fp4Block16 => {
                         let n_groups = (total + 31) / 32;
                         let code_bytes = (total + 1) / 2;
-                        let total_bytes = code_bytes + n_groups;
+                        // [u64 codes_len][codes][u64 exps_len][exps]
+                        let total_bytes = 16 + code_bytes + n_groups;
                         (
                             &inner.pipelines.quant_mxfp4,
                             total_bytes,
@@ -2450,7 +2451,7 @@ bytes.len(),
                     }
                     QuantFormat::Fp8Block16 => {
                         let n_groups = (total + 31) / 32;
-                        let total_bytes = total + n_groups;
+                        let total_bytes = 16 + total + n_groups;
                         (
                             &inner.pipelines.quant_mxfp8,
                             total_bytes,
