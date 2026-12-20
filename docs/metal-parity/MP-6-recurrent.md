@@ -20,3 +20,24 @@ canonical before the RWKV path can be completed. The KDA step/scan/batched and
 short-conv1d methods have no Metal implementation yet.
 - `short_conv1d_causal_step` implemented (causal depthwise conv with in-place state shift) with a parity test. KDA step/scan/batched remain.
 - `kda_gated_delta_rule_step` implemented (per-value-row delta rule with in-place state) with a parity test. Batched/scan variants remain.
+
+## KDA batched step: extracted reference semantics (from CUDA)
+
+For one token, `idx` over `num_value_heads * head_dim`, `h = idx/head_dim`,
+`j = idx % head_dim`, `key_dim = num_key_heads * head_dim`:
+
+- `q_raw = conv_out + (h % num_key_heads)*head_dim`
+- `k_raw = conv_out + key_dim + (h % num_key_heads)*head_dim`
+- `v_raw = conv_out + 2*key_dim + h*head_dim`
+- `gate = softplus(alpha[h] + dt_bias[h]) * ssm_a[h]`, `decay = exp(gate)`,
+  `beta = sigmoid(beta[h])`
+- `q`/`k` are L2-normalised; `s_row = S + (h*head_dim + j)*head_dim`
+- `pred = sum_i k_norm[i] * (decay * s_row[i])`,
+  `delta = beta * (silu(v_raw[j]) - pred)`,
+  `s_row[i] = decay*s_row[i] + k_norm[i]*delta`,
+  `acc[j] = (sum_i q_norm[i]*s_row[i]) * rsqrt(head_dim)`
+- separate `kda_head_norm_gate`: `out[j] = acc[j] * inv_rms * norm_weight[j] * g`,
+  `inv_rms = 1/sqrt(sum(acc^2)/head_dim + eps)`, `g = silu(z[j])` or 1.
+
+Assumption to confirm in the CUDA host: the exact L2-norm epsilon (`rsqrt(ss + eps)`
+vs `rsqrt(max(ss, eps))`).
