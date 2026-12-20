@@ -1349,6 +1349,11 @@ struct ContiguousIq4nlBank {
     w2_bank: Box<dyn grim_tensor::BackendStorage>,
     /// `[n_exp]` i32 stored as F32 bits: local bank slot index or `-1` if on peer GPU.
     expert_map: Box<dyn grim_tensor::BackendStorage>,
+    /// Host mirror of how many experts `expert_map` actually banks (slot >= 0).
+    /// The grouped kernels early-return on a negative slot, so a layer is only
+    /// safe on the grouped path when the union over both banks covers every
+    /// expert (see `moe_gpu`'s coverage guard).
+    covered: usize,
     /// Weight block layout inside `w13_bank` and `w2_bank`. Selects the grouped
     /// dot4 kernel at dispatch (supports mixed pairs like Q3_K w13 + IQ4_NL w2).
     w13_layout: BankLayout,
@@ -1397,6 +1402,9 @@ struct ContiguousNvFp4Bank {
     w2_bank: Box<dyn grim_tensor::BackendStorage>,
     /// `[n_exp]` i32 stored as F32 bits: local bank slot index or `-1` if on peer GPU.
     expert_map: Box<dyn grim_tensor::BackendStorage>,
+    /// Host mirror of how many experts `expert_map` actually banks (slot >= 0).
+    /// See `ContiguousIq4nlBank::covered`.
+    covered: usize,
     /// `[slots]` per-slot second-level scale (amax/2688) for the w13 plane.
     slot_scale13: Box<dyn grim_tensor::BackendStorage>,
     /// `[slots]` per-slot second-level scale for the w2 plane.
@@ -2990,6 +2998,7 @@ impl Inkling2Loop {
                         w13_bank: w13_st,
                         w2_bank: w2_st,
                         expert_map: map_st,
+                        covered: map.iter().filter(|&&v| v >= 0).count(),
                         w13_layout: l13,
                         w2_layout: l2,
                     })
@@ -3080,6 +3089,7 @@ impl Inkling2Loop {
                         w13_bank: w13_st,
                         w2_bank: w2_st,
                         expert_map: map_st,
+                        covered: map.iter().filter(|&&v| v >= 0).count(),
                         slot_scale13: s13_st,
                         slot_scale2: s2_st,
                     })
@@ -3149,6 +3159,7 @@ impl Inkling2Loop {
                         w13_bank: w13_st,
                         w2_bank: w2_st,
                         expert_map: map_st,
+                        covered: map.iter().filter(|&&v| v >= 0).count(),
                         w13_layout: BankLayout::Q80,
                         w2_layout: BankLayout::Q80,
                     })
@@ -5503,10 +5514,36 @@ impl Inkling2Loop {
             k_top,
             self.cfg.route_scale,
         )?;
+        // Coverage guard (C1): the grouped kernels early-return on a negative
+        // expert_map slot, so an expert living in neither bank (host tier)
+        // would be silently dropped from the sum. The routed ids live on the
+        // device, so the host cannot check "every ROUTED expert" without a
+        // sync; requiring the union of both maps to cover EVERY expert is the
+        // conservative form and needs no readback. Layers that fail it take
+        // the scalar/host path below (which still holds their weights).
+        let (nvfp4_cover, iq4nl_cover) = match self.expert_gpu_banks.get(layer_idx) {
+            Some(b) => {
+                let nv = b.nvfp4_gpu0.as_ref().map(|x| x.covered).unwrap_or(0)
+                    + b.nvfp4_gpu1.as_ref().map(|(_, x)| x.covered).unwrap_or(0);
+                let iq = b.iq4nl_gpu0.as_ref().map(|x| x.covered).unwrap_or(0)
+                    + b.iq4nl_gpu1.as_ref().map(|(_, x)| x.covered).unwrap_or(0);
+                (
+                    (b.nvfp4_gpu0.is_some() || b.nvfp4_gpu1.is_some()).then_some(nv),
+                    (b.iq4nl_gpu0.is_some() || b.iq4nl_gpu1.is_some()).then_some(iq),
+                )
+            }
+            None => (None, None),
+        };
+        let grouped_incomplete =
+            nvfp4_cover.is_some_and(|c| c < n_exp) || iq4nl_cover.is_some_and(|c| c < n_exp);
+        if grouped_incomplete {
+            INKLING2_GROUPED_COVERAGE_FALLBACKS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // Fast zero-host-sync grouped NVFP4 MoE GEMV path (safetensors layers 0-19:
         // 2 grouped GEMVs per token per GPU tier, no D2H router sync, no per-expert launches)
         if let Some(bank) = self.expert_gpu_banks.get(layer_idx) {
-            if bank.nvfp4_gpu0.is_some() || bank.nvfp4_gpu1.is_some() {
+            if nvfp4_cover == Some(n_exp) {
                 use grim_tensor::MemoryOps;
                 let base_ord = rocm0.ordinal();
                 let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
@@ -5601,7 +5638,7 @@ impl Inkling2Loop {
         }
         // Fast zero-host-sync grouped IQ4_NL MoE GEMV path (decode + prefill, zero D2H router sync!)
         if let Some(bank) = self.expert_gpu_banks.get(layer_idx) {
-            if bank.iq4nl_gpu0.is_some() || bank.iq4nl_gpu1.is_some() {
+            if iq4nl_cover == Some(n_exp) {
                 use grim_tensor::MemoryOps;
                 let base_ord = rocm0.ordinal();
                 let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
@@ -5715,11 +5752,15 @@ impl Inkling2Loop {
                 return Ok(out0_dev);
             }
         }
-        let any_unbanked = self
-            .expert_gpu_banks
-            .get(layer_idx)
-            .map(|b| b.experts.iter().any(|e| e.is_none()))
-            .unwrap_or(true);
+        // A grouped bank that does not cover every expert is treated exactly
+        // like an unbanked layer: the host path (`moe`) still has the weights
+        // and is the only path that can compute a host-resident expert.
+        let any_unbanked = grouped_incomplete
+            || self
+                .expert_gpu_banks
+                .get(layer_idx)
+                .map(|b| b.experts.iter().any(|e| e.is_none()))
+                .unwrap_or(true);
         if any_unbanked {
             let x_all = x_dev.to_cpu_vec_f32()?;
             let mut out = vec![0.0f32; seq * hidden];
@@ -8285,6 +8326,14 @@ impl Inkling2Loop {
 pub static INKLING2_P2P_CROSSINGS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Times a grouped expert bank was bypassed because the union of its maps did
+/// not cover every expert of the layer. The grouped MoE kernels early-return
+/// on a negative map slot, so a host-resident expert would be silently
+/// dropped; the guard routes such a layer through the scalar/host path
+/// instead. Diagnostic: the C1 gate asserts this trips for a forced host tier.
+pub static INKLING2_GROUPED_COVERAGE_FALLBACKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Ordinal used for the loop-layer segment (env override for gates:
 /// GRIM_INKLING2_PLACEMENT_ORD=0 makes placement single-segment while the
 /// loader and slot routing stay consistent).
@@ -10174,11 +10223,11 @@ mod tests {
         }
     }
 
-    /// NVFP4 scale plane with a fixed tiny E4M3 scale byte (2^-6).
-    fn raw_scale(shape: &[usize]) -> RawTensor {
+    /// NVFP4 scale plane filled with one E4M3 scale byte.
+    fn raw_scale_b(shape: &[usize], scale_byte: u8) -> RawTensor {
         let n: usize = shape.iter().product();
         RawTensor {
-            bytes: vec![0x00; n],
+            bytes: vec![scale_byte; n],
             shape: shape.to_vec(),
             dtype: TDType::U8,
             provenance: QuantProvenance::GrimNative,
@@ -10216,6 +10265,14 @@ mod tests {
     }
 
     fn build_provider(cfg: &Inkling2LoopConfig) -> MemProvider {
+        build_provider_scaled(cfg, 0x00)
+    }
+
+    /// Provider variant with a chosen E4M3 scale byte on the expert weight
+    /// planes. 0x00 (legacy) zeroes the MoE; 0x38 = 1.0 makes the experts
+    /// contribute, which the C1 coverage and C4 combine gates require to be
+    /// non-vacuous.
+    fn build_provider_scaled(cfg: &Inkling2LoopConfig, scale_byte: u8) -> MemProvider {
         let h = cfg.hidden_size;
         let mut t: HashMap<String, RawTensor> = HashMap::new();
         let mut ins = |name: String, r: RawTensor| {
@@ -10273,9 +10330,9 @@ mod tests {
             ins(format!("{base}.mlp_norm.weight"), p(28, &[h]));
             ins(format!("{base}.mlp.gate.weight"), p(29, &[e, h]));
             ins(format!("{base}.mlp.experts.w13_weight"), raw_u8(&[e, 2 * inter, h / 2], 30));
-            ins(format!("{base}.mlp.experts.w13_weight_scale"), raw_scale(&[e, 2 * inter, h / 16]));
+            ins(format!("{base}.mlp.experts.w13_weight_scale"), raw_scale_b(&[e, 2 * inter, h / 16], scale_byte));
             ins(format!("{base}.mlp.experts.w2_weight"), raw_u8(&[e, h, inter / 2], 32));
-            ins(format!("{base}.mlp.experts.w2_weight_scale"), raw_scale(&[e, h, inter / 16]));
+            ins(format!("{base}.mlp.experts.w2_weight_scale"), raw_scale_b(&[e, h, inter / 16], scale_byte));
             ins(
                 format!("{base}.mlp.experts.w13_weight_outer_scale_denominator"),
                 RawTensor {
@@ -10788,6 +10845,78 @@ mod tests {
             gmax = gmax.max(d);
         }
         assert!(gmax < 8e-3, "GPU cached decode diverged from CPU oracle: {gmax}");
+    }
+
+    /// C1: a grouped-format layer with a host-resident expert must not take the
+    /// grouped path. The grouped kernels early-return on expert_map slot < 0,
+    /// so before the guard a host-tier expert was silently dropped from the
+    /// sum. Forces a host tier by starving the GPU slot budgets, asserts the
+    /// guard trips at least once, and asserts the forward stays within the
+    /// GPU-vs-CPU oracle tolerance.
+    #[test]
+    fn gpu_host_tier_grouped_coverage_guard_parity() {
+        if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+            eprintln!("[test-skip] set GRIM_GPU_TEST=1 to run");
+            return;
+        }
+        unsafe { std::env::set_var("GRIM_KV_ARENA", "f32") };
+        // 12 (layer, expert) pairs, only 3 GPU slots: the grouped NVFP4 bank
+        // exists but cannot cover every expert, so most weights stay in host
+        // RAM and the scalar path must take over.
+        unsafe { std::env::set_var("GRIM_MOE_GPU0_EXPERTS", "2") };
+        unsafe { std::env::set_var("GRIM_MOE_SECONDARY_GPU", "1") };
+        unsafe { std::env::set_var("GRIM_MOE_GPU1_EXPERTS", "1") };
+        unsafe { std::env::set_var("GRIM_MOE_RAM_EXPERTS", "9") };
+        let cfg = small_cfg();
+        // 0x38 = E4M3 1.0: experts actually contribute, so dropping one is
+        // visible (the legacy 0x00 scale zeroes the whole MoE).
+        let provider = build_provider_scaled(&cfg, 0x38);
+        let ws = WeightSource::root(&provider, Device::Rocm(0));
+        let model = Inkling2Loop::load(Device::Rocm(0), &ws, cfg.clone()).expect("gpu load");
+        assert!(
+            model.expert_w13.iter().any(|w| !w.bytes.is_empty()),
+            "test is vacuous: no host-resident experts after load"
+        );
+
+        let cpu_ws = WeightSource::root(&provider, Device::Cpu);
+        let cpu_model = Inkling2Loop::load(Device::Cpu, &cpu_ws, cfg.clone()).expect("cpu load");
+        let ids: Vec<f32> = (3u32..9).map(|t| t as f32).collect();
+        let input = grim_backend_cpu::cpu_tensor(ids.clone(), Shape::new(vec![6]));
+        let pos = grim_backend_cpu::cpu_tensor(
+            (0u32..6).map(|p| p as f32).collect::<Vec<_>>(),
+            Shape::new(vec![6]),
+        );
+        let mut cs = cpu_model.new_session();
+        let cpu_out = cpu_model
+            .forward(cs.as_mut(), &input, &pos, &[])
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+
+        let before = INKLING2_GROUPED_COVERAGE_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut gs = model.new_session();
+        let gpu_out = model
+            .forward(gs.as_mut(), &input, &pos, &[])
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        let after = INKLING2_GROUPED_COVERAGE_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            after > before,
+            "guard did not trip: a grouped bank with a host tier was taken"
+        );
+        let max: f32 = cpu_out
+            .iter()
+            .zip(&gpu_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[c1-gate] host-tier grouped guard maxdiff={max:.3e} fallbacks={}",
+            after - before
+        );
+        // Guarded: ~4e-9 (the fallback runs the same host math as the oracle).
+        // Guard removed: 2.4e-3 (the grouped kernel drops the host expert).
+        assert!(max < 1e-5, "host-tier fallback diverged from CPU oracle: {max}");
     }
 
     /// Weight-diff probe vs the HF reference dump (env-gated): loads the real
