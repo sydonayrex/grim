@@ -3601,3 +3601,16 @@ fn test_metal_fused_quant_gemm_iq4xs() {
         assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_tanh() {
+    let dev = MetalDevice::new(0).unwrap();
+    let data = [-2.0f32, -0.5, 0.0, 0.75, 3.0];
+    let x = dev.from_cpu(&data, &Shape::new(vec![data.len()]), DType::F32).unwrap();
+    let (out, h) = dev.tanh_op(x.as_ref(), &Shape::new(vec![data.len()])).unwrap();
+    h.synchronize().unwrap();
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, v) in data.iter().enumerate() {
+        assert!((got[i] - v.tanh()).abs() < 1e-6, "out[{i}]: got {} want {}", got[i], v.tanh());
+    }
+}

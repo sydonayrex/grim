@@ -6960,3 +6960,13 @@ kernel void grim_fused_quant_gemm_iq4xs(
     }
     out[row * n + col] = acc;
 }
+
+kernel void grim_tanh(
+    device const float* x [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant int& total [[buffer(2)]],
+    uint id [[thread_position_in_grid]]
+) {
+    if (int(id) >= total) return;
+    out[id] = tanh(x[id]);
+}

@@ -1005,4 +1005,45 @@ impl MetalDevice {
             "gelu_tanh_mul not implemented for this backend".into(),
         ))
     }
+
+    /// Elementwise `tanh`.
+    pub fn tanh_op(
+        &self,
+        x: &dyn BackendStorage,
+        out_shape: &Shape,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let xb = x.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                if let Some(xb) = xb {
+                    let total = out_shape.elem_count();
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("tanh: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.tanh_kernel);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(xb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 1);
+                    }
+                    let tv = total as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&tv), 4, 2);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(((total as u64) + 255) / 256, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "tanh not implemented for this backend".into(),
+        ))
+    }
 }

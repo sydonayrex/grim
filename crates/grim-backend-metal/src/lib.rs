@@ -378,6 +378,7 @@ struct MetalPipelines {
     reshape_cache_preshuffled: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     preshuffled_paged_attention: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     gelu_tanh_mul: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    tanh_kernel: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
 
 #[cfg(target_vendor = "apple")]
@@ -677,6 +678,7 @@ impl MetalContext {
                 reshape_cache_preshuffled: get_pipeline("grim_reshape_and_cache_preshuffled")?,
                 preshuffled_paged_attention: get_pipeline("grim_preshuffled_paged_attention")?,
                 gelu_tanh_mul: get_pipeline("grim_gelu_tanh_mul")?,
+                tanh_kernel: get_pipeline("grim_tanh")?,
             });
 
             Ok(MetalContext {

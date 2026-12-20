@@ -98,3 +98,4 @@ composition.
 - `fused_quant_gemm_q6_k` implemented (per-super-block d, 6-bit per-16 scales, 6-bit codes) with a CPU-reference parity test.
 - `fused_quant_gemm_q5_k` implemented (shared d/dmin, 6-bit per-32 scale/min, 5-bit codes) with a CPU-reference parity test.
 - `fused_quant_gemm_iq4xs` implemented (super-block d, 6-bit per-32 multipliers biased by 32, IQ4_NL codebook) with a CPU-reference parity test. The fused_quant_gemm_* family is now covered.
+- `grim_tanh` implemented (`MetalDevice::tanh_op`) with a parity test. Kernel-name diff classification: every remaining CUDA-only name is either a templated variant, equivalent to a Metal kernel under another name (flash decode stages, marlin_w4a16, mrope_qk, mla_q_kv_norm_split, nutcracker/nvfp4/mxfp4 GEMM/GEMV, fused adamw/lion steps, zero_f32, sample_logits_argmax/stochastic, scythe_persistent_loop, w8a8, gather_rows_bytes, lora_accumulate, embedding_backward), or the undefined fused_quant_gemm_q8_0_packed.
