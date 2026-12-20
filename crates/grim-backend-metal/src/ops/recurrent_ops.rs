@@ -907,3 +907,56 @@ impl RecurrentOps for MetalDevice {
         }
     }
 }
+
+impl MetalDevice {
+    pub fn kda_head_norm_gate_impl(
+        &self,
+        acc: &dyn BackendStorage,
+        norm_weight: &dyn BackendStorage,
+        z: Option<&dyn BackendStorage>,
+        num_heads: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let ab = acc.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let nb = norm_weight.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let zb = z.and_then(|t| t.as_any().downcast_ref::<MetalStorage>()).and_then(|m| m.buffer.as_ref());
+                if let (Some(ab), Some(nb)) = (ab, nb) {
+                    let out_shape = Shape::new(vec![num_heads, head_dim]);
+                    let out_storage = self.zeros(&out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("kda_head_norm_gate: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.kda_head_norm_gate);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(ab), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(nb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(zb.unwrap_or(ab)), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 3);
+                    }
+                    let hd = head_dim as i32;
+                    let hz = i32::from(z.is_some());
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&hd), 4, 4);
+                        enc.setBytes_length_atIndex(mtl_bytes(&eps), 4, 5);
+                        enc.setBytes_length_atIndex(mtl_bytes(&hz), 4, 6);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(num_heads as u64, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "kda_head_norm_gate not implemented for this backend".into(),
+        ))
+    }
+}

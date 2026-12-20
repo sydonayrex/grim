@@ -6766,3 +6766,43 @@ kernel void grim_fused_quant_gemm_nutcracker(
     }
     out[row * n + col] = acc;
 }
+
+// Per-head RMS norm + norm_weight + optional silu(z) gate.
+kernel void grim_kda_head_norm_gate(
+    device const float* acc [[buffer(0)]],
+    device const float* norm_weight [[buffer(1)]],
+    device const float* z [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant int& head_dim [[buffer(4)]],
+    constant float& eps [[buffer(5)]],
+    constant int& has_z [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 bdim2 [[threads_per_threadgroup]]
+) {
+    uint h = tg.x;
+    uint tid = tid2.x;
+    uint bdim = bdim2.x;
+    threadgroup float s_ss[256];
+    float local = 0.0f;
+    for (int i = int(tid); i < head_dim; i += int(bdim)) {
+        float v = acc[int(h) * head_dim + i];
+        local += v * v;
+    }
+    s_ss[tid] = local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+        if (tid < st) s_ss[tid] += s_ss[tid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv_rms = 1.0f / sqrt(s_ss[0] / float(head_dim) + eps);
+    for (int i = int(tid); i < head_dim; i += int(bdim)) {
+        float v = acc[int(h) * head_dim + i];
+        float g = 1.0f;
+        if (has_z != 0) {
+            float zv = z[int(h) * head_dim + i];
+            g = zv / (1.0f + exp(-zv));
+        }
+        out[int(h) * head_dim + i] = v * inv_rms * norm_weight[i] * g;
+    }
+}

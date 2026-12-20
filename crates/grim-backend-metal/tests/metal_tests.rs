@@ -3403,3 +3403,42 @@ fn test_metal_fused_quant_gemm_nutcracker() {
         assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_kda_head_norm_gate() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (heads, hd) = (2usize, 4usize);
+    let acc_data = [1.0f32, -2.0, 3.0, 0.5, -1.0, 1.5, 0.0, 2.5];
+    let nw = [1.0f32, 0.5, 1.5, 2.0];
+    let z_data = [0.5f32, -1.0, 2.0, 0.0, -0.5, 1.0, -2.0, 3.0];
+    let eps = 1e-5f32;
+    let acc = dev.from_cpu(&acc_data, &Shape::new(vec![heads, hd]), DType::F32).unwrap();
+    let nw_s = dev.from_cpu(&nw, &Shape::new(vec![hd]), DType::F32).unwrap();
+    let z_s = dev.from_cpu(&z_data, &Shape::new(vec![heads, hd]), DType::F32).unwrap();
+
+    let check = |z: Option<&dyn BackendStorage>, with_z: bool| {
+        let (out, h) = dev
+            .kda_head_norm_gate_impl(acc.as_ref(), nw_s.as_ref(), z, heads, hd, eps)
+            .unwrap();
+        h.synchronize().unwrap();
+        let got = out.to_cpu_vec_f32().unwrap();
+        for hh in 0..heads {
+            let row = &acc_data[hh * hd..(hh + 1) * hd];
+            let ss: f32 = row.iter().map(|v| v * v).sum();
+            let inv = 1.0 / (ss / hd as f32 + eps).sqrt();
+            for i in 0..hd {
+                let g = if with_z {
+                    let zv = z_data[hh * hd + i];
+                    zv / (1.0 + (-zv).exp())
+                } else {
+                    1.0
+                };
+                let want = row[i] * inv * nw[i] * g;
+                let idx = hh * hd + i;
+                assert!((got[idx] - want).abs() < 1e-5, "out[{idx}]: got {} want {want}", got[idx]);
+            }
+        }
+    };
+    check(None, false);
+    check(Some(z_s.as_ref()), true);
+}
