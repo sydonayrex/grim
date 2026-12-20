@@ -917,7 +917,6 @@ bytes.len(),
 
     /// Build a compute handle with an idle Metal command buffer (or the unit
     /// handle on non-Apple targets).
-    #[allow(dead_code)]
     pub(crate) fn make_metal_handle(&self) -> Result<Box<dyn ComputeHandle>> {
         #[cfg(target_vendor = "apple")]
         {
