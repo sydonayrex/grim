@@ -2661,18 +2661,29 @@ kernel void grim_qkv_attention_paged_dequant(
         for (int d = int(tid); d < head_dim; d += int(bdim)) {
             float k_dec;
             if (quant_format == 1) {
-                // Packed signed nibbles: byte index is half the element index.
                 int e = k_entry + d;
                 uchar kb = uchar(k_pages_int8[e >> 1]);
                 int nib = (e & 1) ? (int(kb) >> 4) : (int(kb) & 0x0F);
                 if (nib >= 8) nib -= 16;
                 k_dec = float(nib);
+            } else if (quant_format == 4) {
+                int e = k_entry + d;
+                uchar kb = uchar(k_pages_int8[e >> 1]);
+                int nib = (e & 1) ? (int(kb) >> 4) : (int(kb) & 0x0F);
+                k_dec = metal_mxfp4_to_float(nib, 127);
+            } else if (quant_format == 5) {
+                int e = k_entry + d;
+                device const uchar* g = (device const uchar*)k_pages_int8 + (e / 32) * 17;
+                int ig = e % 32;
+                uchar cb = g[1 + ig / 2];
+                int nib = (ig & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
+                k_dec = metal_mxfp4_to_float(nib, g[0]);
             } else {
-                char kc = k_pages_int8[k_entry + d];
-                uchar kcu = uchar(kc);
-                k_dec = (quant_format == 2) ? metal_fp8_e4m3_to_float(kcu)
-                      : (quant_format == 3) ? metal_fp8_e5m2_to_float(kcu)
-                      : float(kc);
+                char c = k_pages_int8[k_entry + d];
+                uchar cu = uchar(c);
+                k_dec = (quant_format == 2) ? metal_fp8_e4m3_to_float(cu)
+                      : (quant_format == 3) ? metal_fp8_e5m2_to_float(cu)
+                      : float(c);
             }
             float k_val = k_dec * ks;
             dot += q_in[q_base + d] * k_val;
@@ -2717,16 +2728,28 @@ kernel void grim_qkv_attention_paged_dequant(
             float v_dec;
             if (quant_format == 1) {
                 int e = v_entry + d;
-                uchar vb = uchar(v_pages_int8[e >> 1]);
-                int nib = (e & 1) ? (int(vb) >> 4) : (int(vb) & 0x0F);
+                uchar kb = uchar(v_pages_int8[e >> 1]);
+                int nib = (e & 1) ? (int(kb) >> 4) : (int(kb) & 0x0F);
                 if (nib >= 8) nib -= 16;
                 v_dec = float(nib);
+            } else if (quant_format == 4) {
+                int e = v_entry + d;
+                uchar kb = uchar(v_pages_int8[e >> 1]);
+                int nib = (e & 1) ? (int(kb) >> 4) : (int(kb) & 0x0F);
+                v_dec = metal_mxfp4_to_float(nib, 127);
+            } else if (quant_format == 5) {
+                int e = v_entry + d;
+                device const uchar* g = (device const uchar*)v_pages_int8 + (e / 32) * 17;
+                int ig = e % 32;
+                uchar cb = g[1 + ig / 2];
+                int nib = (ig & 1) ? (int(cb) >> 4) : (int(cb) & 0x0F);
+                v_dec = metal_mxfp4_to_float(nib, g[0]);
             } else {
-                char vc = v_pages_int8[v_entry + d];
-                uchar vcu = uchar(vc);
-                v_dec = (quant_format == 2) ? metal_fp8_e4m3_to_float(vcu)
-                      : (quant_format == 3) ? metal_fp8_e5m2_to_float(vcu)
-                      : float(vc);
+                char c = v_pages_int8[v_entry + d];
+                uchar cu = uchar(c);
+                v_dec = (quant_format == 2) ? metal_fp8_e4m3_to_float(cu)
+                      : (quant_format == 3) ? metal_fp8_e5m2_to_float(cu)
+                      : float(c);
             }
             float v_val = v_dec * vs;
             acc += s_scores[j] * v_val;
