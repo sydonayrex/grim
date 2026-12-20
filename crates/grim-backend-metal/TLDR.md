@@ -59,9 +59,11 @@ by environment, so discover rather than assume.
   `grim-tensor` traits on `MetalDevice` and re-exports them. `ops` is a private module
   tree; each `ops/*.rs` adds inherent methods / trait impls for its area and is
   re-exported from `lib.rs`. Do not create a second public path for the same op.
-- **Kernel library source of truth.** `src/kernels.msl` is the compiled source, with
-  per-domain fragments under `src/kernels/` (`attention`, `gemm`, `math`, `optimizer`,
-  `quantization`, `speculative`). `build.rs` attempts `xcrun -sdk macosx metal` +
+- **Kernel library source of truth.** `src/kernels.msl` is the only compiled
+  source. The per-domain fragments under `src/kernels/` (`attention`, `gemm`, `math`,
+  `optimizer`, `quantization`, `speculative`) are modular references, not part of the
+  runtime bundle; `metal_modular_kernel_tests` compiles each one with the Metal
+  toolchain to catch drift. `build.rs` attempts `xcrun -sdk macosx metal -x metal` +
   `metallib` on macOS and sets `cfg(embed_metallib)` on success. It reruns only when
   `src/kernels.msl` changes.
 - **Runtime library resolution order** (`MetalContext::get`):

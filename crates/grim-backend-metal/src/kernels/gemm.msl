@@ -86,7 +86,7 @@ kernel void grim_matmul_split_k(
     constant TileConfig& config [[buffer(6)]],
     constant int& num_k_splits [[buffer(7)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
-    uint2 tid [[thread_position_in_threadgroup]]
+    uint3 tid [[thread_position_in_threadgroup]]
 ) {
     threadgroup float tile_a[32][32];
     threadgroup float tile_b[32][32];
@@ -218,9 +218,9 @@ kernel void grim_matmul_simdgroup_f32(
     constant int& n [[buffer(4)]],
     constant int& k [[buffer(5)]],
     uint2 tg_id [[threadgroup_position_in_grid]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]
+    uint2 tid [[thread_position_in_threadgroup]]
 ) {
+    int simd_group_id = int(tid.x) / 32;
     simdgroup_float8x8 sg_a;
     simdgroup_float8x8 sg_b;
     simdgroup_float8x8 sg_c = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -252,9 +252,9 @@ kernel void grim_matmul_simdgroup_f32_16(
     constant int& n [[buffer(4)]],
     constant int& k [[buffer(5)]],
     uint2 tg_id [[threadgroup_position_in_grid]],
-    uint simd_lane [[thread_index_in_simdgroup]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]]
+    uint2 tid [[thread_position_in_threadgroup]]
 ) {
+    int simd_group_id = int(tid.x) / 32;
     // Quadrant map: sg0=(0,0) sg1=(1,0) sg2=(0,1) sg3=(1,1) in (row, col).
     int sub_r = int(simd_group_id) & 1;
     int sub_c = int(simd_group_id) >> 1;

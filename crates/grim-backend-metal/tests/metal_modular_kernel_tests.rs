@@ -36,3 +36,33 @@ fn test_metal_unified_bundle_integrity() {
     assert!(unified.contains("grim_mla_decode"));
     assert!(unified.contains("grim_speculative_acceptor"));
 }
+
+/// The modular fragments are not part of the runtime bundle, so nothing else
+/// compiles them: a drift (mixed thread-attribute widths, bad builtins) would
+/// only surface when someone wires them in. Compile each one with the Metal
+/// toolchain when it is available; skip elsewhere (no Xcode).
+#[test]
+fn test_metal_modular_fragments_compile() {
+    let compiled = [GEMM_MSL, MATH_MSL, ATTENTION_MSL, QUANTIZATION_MSL, OPTIMIZER_MSL, SPECULATIVE_MSL];
+    let dir = std::env::temp_dir();
+    for (i, source) in compiled.iter().enumerate() {
+        let path = dir.join(format!("grim_fragment_{i}_{}.msl", std::process::id()));
+        std::fs::write(&path, source).unwrap();
+        let out = std::process::Command::new("xcrun")
+            .args(["-sdk", "macosx", "metal", "-x", "metal", "-c"])
+            .arg(&path)
+            .arg("-o")
+            .arg(dir.join(format!("grim_fragment_{i}_{}.air", std::process::id())))
+            .output();
+        let _ = std::fs::remove_file(&path);
+        match out {
+            Ok(o) => assert!(
+                o.status.success(),
+                "fragment {i} does not compile:\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            ),
+            // No Metal toolchain on this host: nothing to check.
+            Err(_) => return,
+        }
+    }
+}
