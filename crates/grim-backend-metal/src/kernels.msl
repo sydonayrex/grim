@@ -648,7 +648,8 @@ kernel void grim_matmul(
 
         if (t_row < block_k && t_col < block_n) {
             if (bk + t_row < k && col_start + t_col < n) {
-                tile_b[t_row][t_col] = b[(bk + t_row) * n + (col_start + t_col)];
+                // SPEED-ROC-16: b is the natural weight [N, K]; C = A @ B^T.
+                tile_b[t_row][t_col] = b[(col_start + t_col) * k + (bk + t_row)];
             } else {
                 tile_b[t_row][t_col] = 0.0f;
             }
@@ -707,7 +708,8 @@ kernel void grim_matmul_split_k(
         }
 
         if (bk + t_row < k_end && col_start + t_col < n) {
-            tile_b[t_row][t_col] = b[(bk + t_row) * n + (col_start + t_col)];
+            // SPEED-ROC-16: b is the natural weight [N, K]; C = A @ B^T.
+            tile_b[t_row][t_col] = b[(col_start + t_col) * k + (bk + t_row)];
         } else {
             tile_b[t_row][t_col] = 0.0f;
         }
@@ -1422,7 +1424,12 @@ kernel void grim_dequant_q4k(
         device const uchar* scales = block_ptr + 4;
         device const uchar* qs = block_ptr + 16;
 
-        int is = in_sb / 32;
+        // Q4_K layout: 4 groups of 64 weights; each group is 32 low-nibble
+        // weights followed by 32 high-nibble weights sharing 32 qs bytes,
+        // with two consecutive scale/min entries (is, is+1).
+        int group = in_sb / 64;            // 0..3
+        int within = in_sb % 64;           // 0..63
+        int is = group * 2 + (within / 32); // 0..7
         uchar sc, m;
         if (is < 4) {
             sc = scales[is] & 63;
@@ -1432,13 +1439,8 @@ kernel void grim_dequant_q4k(
             m  = (scales[is + 4] >> 4)  | ((scales[is] >> 6) << 4);
         }
 
-        int il = in_sb % 32;
-        uchar q;
-        if (il < 16) {
-            q = qs[is * 16 + il] & 0xF;
-        } else {
-            q = qs[is * 16 + il - 16] >> 4;
-        }
+        int qs_idx = group * 32 + (within % 32);
+        uchar q = (within < 32) ? (qs[qs_idx] & 0xF) : (qs[qs_idx] >> 4);
 
         out[id] = d * (float)sc * (float)q - dmin * (float)m;
     }
@@ -1732,21 +1734,29 @@ kernel void grim_fused_dequant_gemm_iq3s(
     out[row * n + col] = acc;
 }
 
+// IQ4_NL 16-entry codebook (llama.cpp kvalues_iq4nl), shared with grim-quant.
+constant float IQ4NL_KVALUES[16] = {
+    -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+    1.0f, 13.0f, 25.0f, 38.0f, 53.0f, 69.0f, 89.0f, 113.0f
+};
+
 kernel void grim_dequant_iq4nl(
     device const uchar* packed [[buffer(0)]],
     device float* out [[buffer(1)]],
     constant int& n_blocks [[buffer(2)]],
     uint id [[thread_position_in_grid]]
 ) {
-    if (id < uint(n_blocks * 256)) {
-        int block_idx = id / 256;
-        int in_sb = id % 256;
-        device const uchar* block_ptr = packed + block_idx * 170;
+    // IQ4_NL: 32 weights per 18-byte block (f16 d + 16 code bytes). Byte j
+    // holds element j in its low nibble and element j+16 in its high nibble.
+    if (id < uint(n_blocks * 32)) {
+        int block_idx = id / 32;
+        int in_block = id % 32;
+        device const uchar* block_ptr = packed + block_idx * 18;
         device const ushort* h_ptr = (device const ushort*)block_ptr;
         float d = metal_fp16_to_float(h_ptr[0]);
-        uchar q = block_ptr[2 + in_sb / 2];
-        uchar nib = (in_sb % 2 == 0) ? (q & 0x0F) : (q >> 4);
-        out[id] = d * (float)nib;
+        uchar q = block_ptr[2 + (in_block % 16)];
+        uchar nib = (in_block < 16) ? (q & 0x0F) : (q >> 4);
+        out[id] = d * IQ4NL_KVALUES[nib];
     }
 }
 
@@ -2561,7 +2571,7 @@ kernel void grim_matmul_simdgroup(
 
     for (int bk = 0; bk < k; bk += 8) {
         simdgroup_load(sg_a, a + row_start * k + bk, k);
-        simdgroup_load(sg_b, b + bk * n + col_start, n);
+        simdgroup_load(sg_b, b + col_start * k + bk, k, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(sg_c, sg_a, sg_b, sg_c);
     }
 
@@ -3365,7 +3375,7 @@ kernel void grim_matmul_simdgroup_f32(
 
     for (int bk = 0; bk < k; bk += 8) {
         simdgroup_load(sg_a, a + row_start * k + bk, k);
-        simdgroup_load(sg_b, b + bk * n + col_start, n);
+        simdgroup_load(sg_b, b + col_start * k + bk, k, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(sg_c, sg_a, sg_b, sg_c);
     }
 
@@ -3403,7 +3413,7 @@ kernel void grim_matmul_simdgroup_f32_16(
 
     for (int bk = 0; bk < k; bk += 8) {
         simdgroup_load(sg_a, a + row_start * k + bk, k);
-        simdgroup_load(sg_b, b + bk * n + col_start, n);
+        simdgroup_load(sg_b, b + col_start * k + bk, k, ulong2(0, 0), true);
         simdgroup_multiply_accumulate(sg_c, sg_a, sg_b, sg_c);
     }
 
