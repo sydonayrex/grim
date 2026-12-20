@@ -1319,6 +1319,39 @@ impl QuantOps for MetalDevice {
             }
         }
 
+        if let DTypeStorage::KQuant(KQuantScheme::IQ4NL) = b_packed.dtype().storage {
+            if let Some(ref inner) = self.inner {
+                let dy_b = dy.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                let b_b = b_packed.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
+                if let (Some(dy_b), Some(b_b)) = (dy_b, b_b) {
+                    let out_storage = self.zeros(out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("backward iq4nl: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.fused_dequant_backward_gemm_iq4nl);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(dy_b), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(b_b), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 2);
+                    }
+                    let (m_v, n_v, k_v) = (m as i32, n as i32, k as i32);
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&m_v), 4, 3);
+                        enc.setBytes_length_atIndex(mtl_bytes(&n_v), 4, 4);
+                        enc.setBytes_length_atIndex(mtl_bytes(&k_v), 4, 5);
+                    }
+                    enc.dispatchThreads_threadsPerThreadgroup(
+                        mtl_size(k as u64, m as u64, 1),
+                        mtl_size(16, 16, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+
         // Basic validation - only Q8_0 (8-bit) supported, requires k >= 32 and block-aligned
         if default_bpw != 8 || k < 32 || k % 32 != 0 {
             return Err(Error::Unimplemented(
