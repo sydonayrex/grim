@@ -338,6 +338,7 @@ struct MetalPipelines {
     nutfp4_gemv: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     qk_norm_rope: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     fused_quant_gemm_q8_0: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    fused_quant_gemm_mxfp4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     gptq_gemm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     awq_gemm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     marlin_gemm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -363,6 +364,7 @@ struct MetalPipelines {
     moe_mega_kernel: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// RWKV-4 WKV (weighted key-value) recurrence — one step per channel.
     rwkv_wkv_recurrence: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    rwkv_time_mix_seq: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// RWKV-4 channel-mix with token-shift + gating (one token step).
     rwkv_channel_mix_full: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
 }
@@ -623,6 +625,7 @@ impl MetalContext {
                 nutfp4_gemv: get_pipeline("grim_nutfp4_gemv")?,
                 qk_norm_rope: get_pipeline("grim_qk_norm_rope")?,
                 fused_quant_gemm_q8_0: get_pipeline("grim_fused_quant_gemm_q8_0")?,
+                fused_quant_gemm_mxfp4: get_pipeline("grim_fused_quant_gemm_mxfp4")?,
                 gptq_gemm: get_pipeline("grim_gptq_dequant_gemm")?,
                 awq_gemm: get_pipeline("grim_awq_dequant_gemm")?,
                 marlin_gemm: get_pipeline("grim_marlin_gemm")?,
@@ -650,6 +653,7 @@ impl MetalContext {
                 gated_delta_net_decode: get_pipeline("grim_gated_delta_net_decode")?,
                 moe_mega_kernel: get_pipeline("grim_moe_mega_kernel")?,
                 rwkv_wkv_recurrence: get_pipeline("grim_rwkv_wkv_recurrence")?,
+                rwkv_time_mix_seq: get_pipeline("grim_rwkv_time_mix_seq")?,
                 rwkv_channel_mix_full: get_pipeline("grim_rwkv_channel_mix_full")?,
             });
 

@@ -6469,3 +6469,73 @@ kernel void grim_fused_quant_gemm_q8_0(
     }
     out[row * n + col] = acc;
 }
+
+// C[M,N] = A[M,K] @ dequant_mxfp4(B[N,K])^T, quantizing B on the fly with
+// the same per-32 E8M0 scale as grim_quant_mxfp4.
+kernel void grim_fused_quant_gemm_mxfp4(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    int blocks = k / 32;
+    float acc = 0.0f;
+    for (int blk = 0; blk < blocks; ++blk) {
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            amax = max(amax, abs(b[col * k + blk * 32 + j]));
+        }
+        uchar se = 0u;
+        if (amax > 0.0f) {
+            int e = clamp(int(ceil(log2(amax / 6.0f))) + 127, 0, 255);
+            se = uchar(e);
+        }
+        for (int j = 0; j < 32; ++j) {
+            int ki = blk * 32 + j;
+            uchar code = float_to_mxfp4_e2m1_code(b[col * k + ki], se);
+            acc += a[row * k + ki] * metal_mxfp4_to_float(code, se);
+        }
+    }
+    out[row * n + col] = acc;
+}
+
+// RWKV-4 WKV time-mix over a whole sequence: one thread per (batch, channel)
+// carries the aa/bb state. Mirrors grim_rwkv_wkv_recurrence per step with a
+// zero time-first (no bonus), r = gate, time_decay = w[d].
+kernel void grim_rwkv_time_mix_seq(
+    device const float* w [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* g [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant int& batch [[buffer(5)]],
+    constant int& dim [[buffer(6)]],
+    constant int& seq_len [[buffer(7)]],
+    uint id [[thread_position_in_grid]]
+) {
+    if (int(id) >= batch * dim) return;
+    int b = int(id) / dim;
+    int d = int(id) % dim;
+    float aa = 0.0f;
+    float bb = 0.0f;
+    float et = exp(w[d]);
+    for (int t = 0; t < seq_len; ++t) {
+        int idx = (b * seq_len + t) * dim + d;
+        float kv = k[idx];
+        float vv = v[idx];
+        float rv = g[idx];
+        float num = et * aa + kv * vv;
+        float den = et * bb + kv;
+        float wkv = (abs(den) > 1e-6f) ? (num / den) : 0.0f;
+        float sig = 1.0f / (1.0f + exp(-rv));
+        out[idx] = sig * wkv;
+        aa = num;
+        bb = den;
+    }
+}

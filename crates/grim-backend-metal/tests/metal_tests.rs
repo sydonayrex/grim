@@ -3033,3 +3033,78 @@ fn test_metal_fused_quant_gemm_q8_0() {
         assert!((g - w).abs() < 1e-4 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_fused_quant_gemm_mxfp4() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 32usize);
+    let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32) * 0.1 - 0.3).collect();
+    let b_data: Vec<f32> = (0..n * k).map(|i| ((i % 11) as f32) * 0.2 - 1.0).collect();
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let b = dev.from_cpu(&b_data, &Shape::new(vec![n, k]), DType::F32).unwrap();
+
+    let (out, h) = dev
+        .fused_quant_gemm_mxfp4(a.as_ref(), b.as_ref(), &Shape::new(vec![m, n]))
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let (packed, qh) = dev.quantize_on_device(b.as_ref(), QuantFormat::Fp4Block16).unwrap();
+    qh.synchronize().unwrap();
+    let w = packed.to_cpu_vec_f32().unwrap();
+    let mut want = vec![0.0f32; m * n];
+    for i in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0f32;
+            for ki in 0..k {
+                acc += a_data[i * k + ki] * w[col * k + ki];
+            }
+            want[i * n + col] = acc;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
+    }
+}
+
+#[test]
+fn test_metal_rwkv_time_mix_device() {
+    use grim_tensor::RecurrentOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (batch, dim, seq) = (1usize, 2usize, 3usize);
+    let w_data = [0.5f32, -0.2];
+    let k_data: Vec<f32> = (0..seq * dim).map(|i| 0.5 + i as f32 * 0.1).collect();
+    let v_data: Vec<f32> = (0..seq * dim).map(|i| 1.0 - i as f32 * 0.15).collect();
+    let g_data: Vec<f32> = (0..seq * dim).map(|i| (i as f32) * 0.4 - 0.5).collect();
+    let n = seq * dim;
+    let one = |v: &[f32], len: usize| dev.from_cpu(v, &Shape::new(vec![len]), DType::F32).unwrap();
+    let w = one(&w_data, dim);
+    let k = one(&k_data, n);
+    let v = one(&v_data, n);
+    let g = one(&g_data, n);
+    let x = dev.zeros(&Shape::new(vec![batch, seq, dim]), DType::F32).unwrap();
+
+    let (out, h) = dev
+        .rwkv_time_mix(x.as_ref(), w.as_ref(), k.as_ref(), v.as_ref(), g.as_ref(), batch, dim, seq, &Shape::new(vec![batch, seq, dim]))
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let mut want = vec![0.0f32; n];
+    for d in 0..dim {
+        let (mut aa, mut bb) = (0.0f32, 0.0f32);
+        let et = w_data[d].exp();
+        for t in 0..seq {
+            let idx = t * dim + d;
+            let num = et * aa + k_data[idx] * v_data[idx];
+            let den = et * bb + k_data[idx];
+            let wkv = if den.abs() > 1e-6 { num / den } else { 0.0 };
+            want[idx] = (1.0 / (1.0 + (-g_data[idx]).exp())) * wkv;
+            aa = num;
+            bb = den;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
+    }
+}
