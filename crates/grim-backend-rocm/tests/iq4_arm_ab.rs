@@ -271,6 +271,7 @@ fn xs_v3() -> TestResult {
     let out_prod = alloc_rocm(&dev, &[N], f32ty());
     let out_v3 = alloc_rocm(&dev, &[N], f32ty());
     let out_v8 = alloc_rocm(&dev, &[N], f32ty());
+    let out_v4 = alloc_rocm(&dev, &[N], f32ty());
     let out_fast = alloc_rocm(&dev, &[N], f32ty());
     let out_plain = alloc_rocm(&dev, &[N], f32ty());
     let act = MemoryOps::from_cpu_bytes(
@@ -283,6 +284,7 @@ fn xs_v3() -> TestResult {
     dev.linear_decode_into(act.as_ref(), w_rs, &out_prod, &case.a_q81)?;
     dev.launch_dot4_iq4xs_q81_gemv_v3_for_ab(&case.a_q81, w_rs, &out_v3, 1, N, K)?;
     dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(&case.a_q81, w_rs, &out_v8, 1, N, K)?;
+    dev.launch_dot4_iq4xs_q81_gemv_v4_for_ab(&case.a_q81, w_rs, &out_v4, 1, N, K)?;
     dev.launch_dot4_iq4xs_q81_gemv_for_ab(&case.a_q81, w_rs, &out_fast, 1, N, K)?;
     dev.launch_dot4_iq4xs_q81_gemv_stock_for_ab(&case.a_q81, w_rs, &out_plain, 1, N, K)?;
     dev.synchronize();
@@ -292,6 +294,7 @@ fn xs_v3() -> TestResult {
     for (name, st) in [
         ("sub_v3", &out_v3),
         ("v8", &out_v8),
+        ("v4", &out_v4),
         ("fast", &out_fast),
         ("plain", &out_plain),
     ] {
@@ -303,7 +306,7 @@ fn xs_v3() -> TestResult {
         );
     }
 
-    let arms = ["production", "sub_v3", "v8", "fast", "plain"];
+    let arms = ["production", "sub_v3", "v8", "v4", "fast", "plain"];
     let t = time_arms(&dev, arms.len(), |a| match a {
         0 => {
             dev.linear_decode_into(act.as_ref(), w_rs, &out_prod, &case.a_q81)
@@ -322,6 +325,12 @@ fn xs_v3() -> TestResult {
                 .unwrap();
         }
         3 => {
+            dev.launch_quantize_q8_1(as_rocm(act.as_ref()).unwrap(), &case.a_q81, 1, K)
+                .unwrap();
+            dev.launch_dot4_iq4xs_q81_gemv_v4_for_ab(&case.a_q81, w_rs, &out_v4, 1, N, K)
+                .unwrap();
+        }
+        4 => {
             dev.launch_quantize_q8_1(as_rocm(act.as_ref()).unwrap(), &case.a_q81, 1, K)
                 .unwrap();
             dev.launch_dot4_iq4xs_q81_gemv_for_ab(&case.a_q81, w_rs, &out_fast, 1, N, K)
@@ -507,5 +516,25 @@ fn xs_plain() -> TestResult {
     for (name, st) in arms.iter().zip(t) {
         print_arm(&format!("IQ4XS m=1 {name}"), st, bytes);
     }
+
+    // Cache-key check: a second activation (new storage, same q81 scratch)
+    // must re-quantize instead of reusing the first one's Q8_1 bytes.
+    let act2 = MemoryOps::from_cpu_bytes(
+        &dev,
+        &f32_bytes(&vec![0.25f32; K]),
+        &Shape::new(vec![1, K]),
+        f32ty(),
+    )?;
+    let out2 = alloc_rocm(&dev, &[N], f32ty());
+    let ref2 = alloc_rocm(&dev, &[N], f32ty());
+    dev.linear_decode_into(act2.as_ref(), w_rs, &out2, &case.a_q81)?;
+    dev.launch_quantize_q8_1(as_rocm(act2.as_ref()).unwrap(), &case.a_q81, 1, K)?;
+    dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(&case.a_q81, w_rs, &ref2, 1, N, K)?;
+    dev.synchronize();
+    let (bitwise2, maxd2) = cmp_out(&read_f32(&ref2), &read_f32(&out2));
+    eprintln!(
+        "[iq4-ab] IQ4XS m=1 cache-key check (second activation): bitwise={bitwise2} max|diff|={maxd2:e}"
+    );
+    assert!(maxd2 <= 1e-5, "Q8_1 cache reused a stale activation");
     Ok(())
 }

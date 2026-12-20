@@ -84,3 +84,48 @@ in the arm table are therefore kernel-throughput figures, not DRAM bandwidth.
   shapes - about 40% of the m=3..8 production entry time.
 - The IQ4_NL production entry is ~8 us slower than fast-kernel + prequant
   measured back-to-back (21.6 vs 13.3 us); worth a look outside this task.
+
+---
+
+# Round 2 - six more arms (2026-12-19, gfx1201, N=K=4096 unless noted)
+
+Same protocol as round 1 (idle-GPU check, `flock /tmp/grim-gpu.lock`, paired
+interleaved runs, bitwise output check). `rustfmt` skipped again on
+`device/compute/dot_gemv.rs`, `device/quant/mod.rs`, `device/compute/gemm_launchers.rs`
+and `device/roc_device.rs`: the installed rustfmt wants to rewrite unrelated
+lines (1262 / n-a / 144 / 10).
+
+| # | arm | change | M=1 GB/s (IQ4_NL / IQ4_XS) | M=512 TF/s | median / min | exactness | verdict | gate |
+|-|-|-|-|-|-|-|-|-|
+| 1 | IQ4_XS M=1 route | shape gate first, then removed the `m == 1` 4row_u4 branch entirely: sub_v8 wins at both regimes | XS N=K=4096 178.2 -> 217.7; N=K=14336 544.1 -> 581.0 | n/a | 4096: 40.9 us (was 50.0); 14336: 187.9 us (was ~196) | bitwise vs 4row_u4 (paired A/B, round 1) | **KEPT** (`0d7eaf2b1`) | green: +22% at 4096, +7% at 14336 (92% HBM) |
+| 2 | Q8_1 prequant reuse | tag extended to (src uid, m, k, dest ptr); IQ4_NL / K-quant dot4 decode branches now consult it (same policy as the eager Q4K/Q5K cache) | XS 217.7 -> 364.7, NL 220.0 -> 351.1 (after arm 1); DRAM N=K=14336: XS 581.0 -> 616.1, NL 588.1 -> 623.4 | XS 25.06 (28.16 baseline best; unchanged within spread) | m=2 entry 23.7 -> 12.9 us; m=1 18.9 -> 11.5 us (kernel-only scale) | bitwise; cache-key check (second activation, same scratch) bit-exact | **KEPT** (`746e91d2c`) | green: +59-105% M=1, 98-99% of HBM at DRAM scale |
+| 3 | rows hv8 cutover | hv4 vs hv8 per m (dispatch already hv8 at m>=5) | n/a | n/a | m=3: 15.53 vs 16.34 us; m=4: 15.40 vs 15.63; m=5: 18.64 vs 21.97; m=6: 17.18 vs 19.87; m=7: 17.99 vs 20.89; m=8: 19.14 vs 22.25 | bitwise at every m | reverted (no change; m>=5 confirmed as the best cutover, m=3..4 stay hv4) | best threshold m>=5 |
+| 4 | IQ4_XS M=1 column tile | sub_v8 col4 vs sub_v4 col16 vs sub_v3 col32, same shape | XS: v8 446.1 / v4 305.0 / v3 310.3 | n/a | v8 18.8 us, v4 27.5, v3 27.0 | bitwise vs production | reverted (no change; col4 already the route) | col4 wins by 44% |
+| 5 | IQ4_XS M=512 MMQ tile | 64x128 vs 128x128 (`GRIM_IQ_MMQ_PREFILL=1`, temp tile probe) | n/a | 64x128 20.32 (21.66); 128x128 26.27 (30.08) | 64x128 845.5 us, 128x128 ~654 us | finite/non-zero (suite gate) | reverted (no change; 128x128 is already the heuristic at m>=256, n>=128) | 64x128 loses 23% |
+| 6 | IQ4_NL M=512 MMQ | `GRIM_IQ_MMQ_PREFILL=1` vs default WMMA fused-dequant | n/a | default 20.88 / 17.95 (26.60); MMQ 12.68 / 13.49 (15.45) | default 822.8 / 957.2 us; MMQ 1354.9 / 1273.1 us | finite/non-zero (suite gate) | reverted | MMQ loses ~35% |
+
+## DRAM-honest baseline after round 2
+
+Same N=K=14336, M=1 protocol; the two kept arms moved this row:
+
+| format | round-1 GB/s med (min) | after arms 1+2 GB/s med (min) | HBM ceiling |
+|-|-|-|-|
+| IQ4_NL | 588.1 (589.8) | 623.4 (627.7) | 631.4 |
+| IQ4_XS | 544.1 (544.7) | 616.1 (617.9) | 631.4 |
+
+IC-resident vs DRAM ratio at N=K=4096 after the changes: IQ4_NL
+351.1 / 623.4 = 0.56, IQ4_XS 364.7 / 616.1 = 0.59 (was 0.37 / 0.33). The
+N=K=14336 case is now at 98-99% of the measured HBM read ceiling; the N=K=4096
+case remains parallelism-bound, not bandwidth-bound.
+
+## Round-2 notes
+
+- Arm 1's original shape gate (32 MiB blob limit) was dropped after probing:
+  sub_v8 also beat 4row_u4 at N=K=14336 (581 vs 544 GB/s, reproduced twice),
+  so the whole `m == 1` 4row_u4 branch was removed instead of gated.
+- Arm 2 amortizes the prequant over repeated uses of one activation (KBC does
+  20 launches per sample; a layer's q/k/v or gate/up projections are the
+  realistic 2-3 uses). The tag contract is the pre-existing one - callers that
+  mutate an activation storage in place must set `GRIM_EAGER_Q81_CACHE=0`.
+- M=512 cells remain DVFS-noisy (spread 1.2-1.9); no M=512 arm moved the
+  result beyond noise.
