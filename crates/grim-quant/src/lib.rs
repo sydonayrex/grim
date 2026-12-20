@@ -14017,3 +14017,33 @@ pub fn gptq_segment_offsets(
     Ok((8, qz_data as i64, sc_data as i64, gi_data as i64, has_g_idx))
 }
 
+/// Segment offsets of an AWQ packed blob: `(qweight, qzeros, scales)`.
+/// Three length-prefixed segments; scales are f16.
+pub fn awq_segment_offsets(
+    bits: u8,
+    group_size: usize,
+    k: usize,
+    n: usize,
+) -> Result<(i64, i64, i64)> {
+    let vpw: usize = match bits {
+        2 => 16,
+        4 => 8,
+        8 => 1,
+        _ => {
+            return Err(Error::Backend(format!(
+                "awq gemm: unsupported bit width {bits}"
+            )));
+        }
+    };
+    if group_size == 0 {
+        return Err(Error::Backend("awq gemm: group_size must be non-zero".into()));
+    }
+    let groups = k.div_ceil(group_size);
+    let qw_len = k.div_ceil(vpw) * n * 4;
+    let qz_len = groups * n.div_ceil(vpw) * 4;
+    let qw_off = 8usize;
+    let qz_off = qw_off + qw_len + 8;
+    let sc_off = qz_off + qz_len + 8;
+    Ok((qw_off as i64, qz_off as i64, sc_off as i64))
+}
+

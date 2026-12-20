@@ -5380,3 +5380,42 @@ kernel void grim_gptq_dequant_gemm(
     }
     C[row * N + col] = acc;
 }
+
+// AWQ fused dequant GEMM: qweight/qzeros are packed u32 nibbles and the
+// scales are f16, laid out as three length-prefixed segments of one blob.
+kernel void grim_awq_dequant_gemm(
+    device const float* A [[buffer(0)]],
+    device const uchar* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant int& M [[buffer(3)]],
+    constant int& N [[buffer(4)]],
+    constant int& K [[buffer(5)]],
+    constant int& bits [[buffer(6)]],
+    constant int& group_size [[buffer(7)]],
+    constant int& vpw [[buffer(8)]],
+    constant long& qw_off [[buffer(9)]],
+    constant long& qz_off [[buffer(10)]],
+    constant long& sc_off [[buffer(11)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= M || col >= N) return;
+    device const uint* qweight = (device const uint*)(B + qw_off);
+    device const uint* qzeros = (device const uint*)(B + qz_off);
+    device const half* scales = (device const half*)(B + sc_off);
+    int groups_per_row = (K + group_size - 1) / group_size;
+    int zpw = (N + vpw - 1) / vpw;
+    uint mask = (1u << uint(bits)) - 1u;
+    float acc = 0.0f;
+    for (int kk = 0; kk < K; ++kk) {
+        int group = kk / group_size;
+        uint w_word = qweight[(kk / vpw) * N + col];
+        uint code = (w_word >> ((kk % vpw) * bits)) & mask;
+        uint z_word = qzeros[group * zpw + col / vpw];
+        float zero = float((z_word >> ((col % vpw) * bits)) & mask);
+        float scale = float(scales[col * groups_per_row + group]);
+        acc += A[row * K + kk] * (float(code) - zero) * scale;
+    }
+    C[row * N + col] = acc;
+}

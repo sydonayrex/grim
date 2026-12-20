@@ -41,3 +41,4 @@ C[row * N + col] = acc
 Metal plan: same kernel with the offsets computed host-side (blocked on moving
 `gptq_segment_offsets` out of the CUDA crate), plus a CPU-reference parity test.
 - GPTQ fused dequant GEMM implemented (`grim_gptq_dequant_gemm`) with the segment-offset layout now shared in `grim_quant::gptq_segment_offsets`; routed from `quantized_matmul` for GroupInt storage (2/4/8-bit, no 3-bit) with a CPU-reference parity test.
+- AWQ fused dequant GEMM implemented (`grim_awq_dequant_gemm`), with the segment layout in `grim_quant::awq_segment_offsets`; routed from `quantized_matmul` for `Awq` storage with a CPU-reference parity test.
