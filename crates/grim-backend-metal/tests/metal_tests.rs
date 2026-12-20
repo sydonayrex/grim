@@ -2434,3 +2434,47 @@ fn test_metal_w8a8_int8_gemm() {
         assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_log_softmax_vjp() {
+    use grim_tensor::AutogradOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (seq, vocab) = (2usize, 3usize);
+    let logits_data = [0.0f32, 1.0, 2.0, 0.5, -0.5, 0.0];
+    let targets = [2u32, 99];
+    let ignore = 99u32;
+    let dl = 1.5f32;
+    let logits = dev.from_cpu(&logits_data, &Shape::new(vec![seq, vocab]), DType::F32).unwrap();
+    let t = dev
+        .from_cpu_bytes(
+            &targets.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>(),
+            &Shape::new(vec![seq]),
+            DType { arith: ArithType::U32, storage: Storage::Native },
+        )
+        .unwrap();
+
+    let (dx, h) = dev
+        .log_softmax_vjp(logits.as_ref(), t.as_ref(), dl, ignore, vocab, seq)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let mut want = vec![0.0f32; seq * vocab];
+    for row in 0..seq {
+        if targets[row] == ignore {
+            continue;
+        }
+        let rl = &logits_data[row * vocab..(row + 1) * vocab];
+        let mx = rl.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = rl.iter().map(|l| (l - mx).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        for v in 0..vocab {
+            let p = exps[v] / sum;
+            let one = if v == targets[row] as usize { 1.0 } else { 0.0 };
+            want[row * vocab + v] = dl * (p - one);
+        }
+    }
+    let got = dx.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "dx[{i}]: got {g} want {w}");
+    }
+}

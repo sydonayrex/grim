@@ -73,3 +73,4 @@ Unimplemented for 3-bit.
 - Fused `silu_mul` + Q8_0 quantization (`grim_silu_mul_quant_q8_0`) with a CPU-reference parity test.
 - NVFP4 backward GEMM (`grim_fused_dequant_backward_gemm_nvfp4`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
 - NutFp4 backward GEMM (`grim_fused_dequant_backward_gemm_nutfp4`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
+- Cross-entropy/log-softmax VJP implemented on Metal (`grim_log_softmax_vjp`, with ignore-index rows zeroed), with a CPU-reference parity test.

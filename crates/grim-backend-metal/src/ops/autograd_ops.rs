@@ -612,6 +612,54 @@ impl AutogradOps for MetalDevice {
         Ok((dw_storage, Box::new(MetalHandle)))
     }
 
+    fn log_softmax_vjp(
+        &self,
+        logits: &dyn BackendStorage,
+        targets: &dyn BackendStorage,
+        d_loss_d_logp: f32,
+        ignore_index: u32,
+        vocab_size: usize,
+        seq_len: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let lb = logits.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                let tb = targets.as_any().downcast_ref::<MetalStorage>().and_then(|m| m.buffer.as_ref());
+                if let (Some(lb), Some(tb)) = (lb, tb) {
+                    let out_shape = Shape::new(vec![seq_len, vocab_size]);
+                    let out_storage = self.zeros(&out_shape, DType::F32)?;
+                    let ob = out_storage.as_any().downcast_ref::<MetalStorage>().unwrap().buffer.as_ref().unwrap();
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi("log_softmax_vjp: encoder failed".into()))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.log_softmax_vjp);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(lb), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(tb), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 2);
+                    }
+                    let vs = vocab_size as i32;
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&d_loss_d_logp), 4, 3);
+                        enc.setBytes_length_atIndex(mtl_bytes(&ignore_index), 4, 4);
+                        enc.setBytes_length_atIndex(mtl_bytes(&vs), 4, 5);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(seq_len as u64, 1, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "log_softmax_vjp not implemented for this backend".into(),
+        ))
+    }
+
     fn lora_accumulate(
         &self,
         base: &dyn BackendStorage,

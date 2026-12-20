@@ -6040,3 +6040,56 @@ kernel void grim_fused_dequant_backward_gemm_nutfp4(
     }
     dx[row * k + kk] = acc;
 }
+
+// VJP of the cross-entropy/log-softmax loss: per row,
+// dx[v] = d_loss * (softmax(logits)[v] - (v == target)), or 0 for ignored rows.
+kernel void grim_log_softmax_vjp(
+    device const float* logits [[buffer(0)]],
+    device const uint* targets [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant float& d_loss_d_logp [[buffer(3)]],
+    constant uint& ignore_index [[buffer(4)]],
+    constant int& vocab_size [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 bdim2 [[threads_per_threadgroup]]
+) {
+    uint row = tg.x;
+    uint tid = tid2.x;
+    uint bdim = bdim2.x;
+    threadgroup float s_val[256];
+    uint target = targets[row];
+    bool skip = (target == ignore_index) || (target >= uint(vocab_size));
+    device const float* rl = logits + row * vocab_size;
+    device float* rd = dx + row * vocab_size;
+
+    float lmax = -3.402823466e+38f;
+    for (int v = int(tid); v < vocab_size; v += int(bdim)) lmax = max(lmax, rl[v]);
+    s_val[tid] = lmax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+        if (tid < st) s_val[tid] = max(s_val[tid], s_val[tid + st]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mx = s_val[0];
+
+    float lsum = 0.0f;
+    for (int v = int(tid); v < vocab_size; v += int(bdim)) lsum += exp(rl[v] - mx);
+    s_val[tid] = lsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+        if (tid < st) s_val[tid] += s_val[tid + st];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inv = 1.0f / s_val[0];
+
+    for (int v = int(tid); v < vocab_size; v += int(bdim)) {
+        if (skip) {
+            rd[v] = 0.0f;
+        } else {
+            float p = exp(rl[v] - mx) * inv;
+            float one = (uint(v) == target) ? 1.0f : 0.0f;
+            rd[v] = d_loss_d_logp * (p - one);
+        }
+    }
+}
