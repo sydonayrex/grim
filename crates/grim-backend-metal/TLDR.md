@@ -59,13 +59,10 @@ by environment, so discover rather than assume.
   `grim-tensor` traits on `MetalDevice` and re-exports them. `ops` is a private module
   tree; each `ops/*.rs` adds inherent methods / trait impls for its area and is
   re-exported from `lib.rs`. Do not create a second public path for the same op.
-- **Kernel library source of truth.** `src/kernels.msl` is the only compiled
-  source. The per-domain fragments under `src/kernels/` (`attention`, `gemm`, `math`,
-  `optimizer`, `quantization`, `speculative`) are modular references, not part of the
-  runtime bundle; `metal_modular_kernel_tests` compiles each one with the Metal
-  toolchain to catch drift. `build.rs` attempts `xcrun -sdk macosx metal -x metal` +
-  `metallib` on macOS and sets `cfg(embed_metallib)` on success. It reruns only when
-  `src/kernels.msl` changes.
+- **Kernel library source of truth.** `src/kernels.msl` is the single MSL source of
+  truth and the only compiled source. `build.rs` attempts
+  `xcrun -sdk macosx metal -x metal` + `metallib` on macOS and sets
+  `cfg(embed_metallib)` on success. It reruns only when `src/kernels.msl` changes.
 - **Runtime library resolution order** (`MetalContext::get`):
   1. cached `$HOME/.cache/grim_metal_cache/grim_metal_<fnv1a64(kernels.msl)>.metallib`;
   2. embedded metallib bytes written into that cache when `embed_metallib` is set;
@@ -96,8 +93,8 @@ by environment, so discover rather than assume.
 - The workspace denies warnings (`-D warnings` through `[workspace.lints]`). Fix unused
   imports/variables and unnecessary `unsafe` instead of adding `#[allow]` unless the
   allow is justified and local.
-- After editing MSL, touch `src/kernels.msl` (or clean the package) so `build.rs`
-  reruns; changes under `src/kernels/*.msl` alone do not trigger it.
+- `src/kernels.msl` is the only MSL file; `build.rs` reruns when it changes (or clean
+  the package to force a rebuild).
 - When debugging stale shader behavior, delete the cached library:
   `rm -f "$HOME/.cache/grim_metal_cache"/grim_metal_*.metallib`.
 - The error text from `MetalError::Compilation` is the complete MSL compiler output;

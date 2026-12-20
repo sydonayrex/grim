@@ -10,11 +10,9 @@ implementation:
   `autograd_ops`, `collective_ops`, `core_tensor_ops`, `device_ops`,
   `elementwise_ops`, `graph_capture_ops`, `gpu_dequant`, `memory_ops`,
   `optimizer_ops`, `quant_ops`, `recurrent_ops`.
-- `kernels.msl` - the unified MSL bundle compiled at runtime.
-- `kernels/` (`attention.msl`, `gemm.msl`, `math.msl`, `optimizer.msl`,
-  `quantization.msl`, `speculative.msl`) - modular per-domain fragments, kept as
-  references and compile-checked by `metal_modular_kernel_tests`; they are not part
-  of the runtime bundle.
+- `kernels.msl` - the unified MSL bundle: the single source of truth, compiled at
+  runtime.
+- `kernels/mod.rs` - exposes `load_unified_msl()`, returning the bundle text.
 - `caps.rs` - `MetalCaps` hardware capability probe, limits, gating, and cache-key
   fingerprinting.
 - `autotune.rs` - `MetalAutotuner`, `MetalTileConfig`, `GemmOp`, `ShapeClass` for GEMM
@@ -61,8 +59,7 @@ Inherited from `../TLDR.md`, narrowed to source work:
   `grim_tensor::Error::Backend` at the boundary.
 - **No duplicate MSL definitions.** Each kernel name may be defined once within
   `kernels.msl`; a duplicate is a hard compile error that takes down every
-  device-creating test. The `kernels/*.msl` fragments are separate translation units,
-  so they may legitimately repeat names from the bundle.
+  device-creating test.
 - **Dtype contract.** Metal kernels are F32-centric; non-F32 paths must either be
   explicitly supported (quantized formats, BF16/FP16 packing where implemented) or
   return `UnsupportedDType` / fall back to CPU deliberately.
