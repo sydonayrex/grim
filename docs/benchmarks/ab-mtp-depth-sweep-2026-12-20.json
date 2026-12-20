@@ -1,0 +1,370 @@
+{
+  "schema": "mtp-depth-sweep/v1",
+  "measured_at": "2026-12-20",
+  "model": "Qwen3.8-27B-Q4_K_M.gguf (65 blocks incl. nextn; Qwen3.5/3.8 hybrid arch)",
+  "hardware": "2x RDNA4 (RX 9070 XT gfx1201 + RX 9060 XT gfx1200), ROCm 10.2.0",
+  "prompt": "The quick brown fox jumps over the lazy dog. Count to ten:",
+  "prompt_tokens": 14,
+  "ctx": 512,
+  "new_tokens": 96,
+  "repeats": 3,
+  "command": "flock /tmp/grim-gpu.lock env GRIM_CONTEXT=512 GRIM_MTP=on GRIM_MTP_DEPTH=<d> grim-cli bench --mode decode -m <model> --tokens 96 --prompt <prompt> --output <json>",
+  "notes": [
+    "GRIM_MTP_DEPTH is clamped to MTP_MAX_DRAFT_DEPTH=4 (native_mtp.rs:19): the depth-5 arm re-runs depth 4 (step p50 180.457 vs 180.429, accepted/step 2.731 both) and is excluded.",
+    "The plain arm runs GRIM_KV_ARENA=k8v4 to match the MTP arms' KV default; without it this build fails at load with hipModuleLoad(kvq_lloyd) failed: 209.",
+    "Step p50 absolute values are ~24% above the 2026-12-20 single-sample session (59.55 ms at depth 1); the depth ORDER and the marginal ratios are what this artifact supports."
+  ],
+  "arms": [
+    {
+      "depth": 0,
+      "m_rows": 1,
+      "runs": [
+        {
+          "tok_s": 15.0577,
+          "step_p50_ms": 58.5057,
+          "accepted_per_step": 0.0,
+          "accept_rate_at": [],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        },
+        {
+          "tok_s": 15.0588,
+          "step_p50_ms": 58.2042,
+          "accepted_per_step": 0.0,
+          "accept_rate_at": [],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        },
+        {
+          "tok_s": 14.8634,
+          "step_p50_ms": 58.4903,
+          "accepted_per_step": 0.0,
+          "accept_rate_at": [],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        }
+      ],
+      "median_tok_s": 15.0577,
+      "median_step_p50_ms": 58.4903,
+      "median_accepted_per_step": 0.0,
+      "accept_rate_at": []
+    },
+    {
+      "depth": 1,
+      "m_rows": 2,
+      "runs": [
+        {
+          "tok_s": 20.3298,
+          "step_p50_ms": 73.5424,
+          "accepted_per_step": 1.0,
+          "accept_rate_at": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        },
+        {
+          "tok_s": 20.3109,
+          "step_p50_ms": 73.5699,
+          "accepted_per_step": 1.0,
+          "accept_rate_at": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        },
+        {
+          "tok_s": 20.3225,
+          "step_p50_ms": 73.6299,
+          "accepted_per_step": 1.0,
+          "accept_rate_at": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        }
+      ],
+      "median_tok_s": 20.3225,
+      "median_step_p50_ms": 73.5699,
+      "median_accepted_per_step": 1.0,
+      "accept_rate_at": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "depth": 2,
+      "m_rows": 3,
+      "runs": [
+        {
+          "tok_s": 18.5431,
+          "step_p50_ms": 112.1866,
+          "accepted_per_step": 1.9394,
+          "accept_rate_at": [
+            1.0,
+            0.9394,
+            0.0,
+            0.0
+          ],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        },
+        {
+          "tok_s": 18.6159,
+          "step_p50_ms": 112.2696,
+          "accepted_per_step": 1.9394,
+          "accept_rate_at": [
+            1.0,
+            0.9394,
+            0.0,
+            0.0
+          ],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        },
+        {
+          "tok_s": 18.5947,
+          "step_p50_ms": 112.3629,
+          "accepted_per_step": 1.9394,
+          "accept_rate_at": [
+            1.0,
+            0.9394,
+            0.0,
+            0.0
+          ],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        }
+      ],
+      "median_tok_s": 18.5947,
+      "median_step_p50_ms": 112.2696,
+      "median_accepted_per_step": 1.9394,
+      "accept_rate_at": [
+        1.0,
+        0.9394,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "depth": 3,
+      "m_rows": 4,
+      "runs": [
+        {
+          "tok_s": 16.6725,
+          "step_p50_ms": 143.8752,
+          "accepted_per_step": 2.5556,
+          "accept_rate_at": [
+            1.0,
+            0.9259,
+            0.6296,
+            0.0
+          ],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        },
+        {
+          "tok_s": 17.9936,
+          "step_p50_ms": 141.7505,
+          "accepted_per_step": 2.5556,
+          "accept_rate_at": [
+            1.0,
+            0.9259,
+            0.6296,
+            0.0
+          ],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        },
+        {
+          "tok_s": 18.0039,
+          "step_p50_ms": 141.9926,
+          "accepted_per_step": 2.5556,
+          "accept_rate_at": [
+            1.0,
+            0.9259,
+            0.6296,
+            0.0
+          ],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        }
+      ],
+      "median_tok_s": 17.9936,
+      "median_step_p50_ms": 141.9926,
+      "median_accepted_per_step": 2.5556,
+      "accept_rate_at": [
+        1.0,
+        0.9259,
+        0.6296,
+        0.0
+      ]
+    },
+    {
+      "depth": 4,
+      "m_rows": 5,
+      "runs": [
+        {
+          "tok_s": 15.2332,
+          "step_p50_ms": 180.3711,
+          "accepted_per_step": 2.7308,
+          "accept_rate_at": [
+            0.9231,
+            0.9231,
+            0.5385,
+            0.3462
+          ],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        },
+        {
+          "tok_s": 15.4838,
+          "step_p50_ms": 180.4293,
+          "accepted_per_step": 2.7308,
+          "accept_rate_at": [
+            0.9231,
+            0.9231,
+            0.5385,
+            0.3462
+          ],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        },
+        {
+          "tok_s": 15.466,
+          "step_p50_ms": 180.4857,
+          "accepted_per_step": 2.7308,
+          "accept_rate_at": [
+            0.9231,
+            0.9231,
+            0.5385,
+            0.3462
+          ],
+          "output_sha256": "656264e96b00e2e27bd15f01ada37d9f7a84e3440287bb750897c03a14b86782"
+        }
+      ],
+      "median_tok_s": 15.466,
+      "median_step_p50_ms": 180.4293,
+      "median_accepted_per_step": 2.7308,
+      "accept_rate_at": [
+        0.9231,
+        0.9231,
+        0.5385,
+        0.3462
+      ]
+    }
+  ],
+  "marginal_step_cost": {
+    "M2/M1": 1.526,
+    "M3/M2": 1.2647,
+    "M4/M3": 1.2707
+  },
+  "long_context_check": {
+    "ctx": 2048,
+    "prompt_tokens": 2033,
+    "new_tokens": 96,
+    "repeats": 2,
+    "note": "One longer-context point (L6). ctx 4096 OOMs on the MTP arms (campaign record), so depth preference beyond 2k remains INFERRED.",
+    "arms": [
+      {
+        "depth": 0,
+        "m_rows": 1,
+        "runs": [
+          {
+            "tok_s": 10.8547,
+            "step_p50_ms": 85.734,
+            "accepted_per_step": 0.0
+          },
+          {
+            "tok_s": 10.8404,
+            "step_p50_ms": 85.7286,
+            "accepted_per_step": 0.0
+          }
+        ],
+        "median_tok_s": 10.8476,
+        "median_step_p50_ms": 85.7313
+      },
+      {
+        "depth": 1,
+        "m_rows": 2,
+        "runs": [
+          {
+            "tok_s": 18.4484,
+            "step_p50_ms": 74.4059,
+            "accepted_per_step": 0.7593
+          },
+          {
+            "tok_s": 18.4369,
+            "step_p50_ms": 74.4568,
+            "accepted_per_step": 0.7593
+          }
+        ],
+        "median_tok_s": 18.4427,
+        "median_step_p50_ms": 74.4314
+      },
+      {
+        "depth": 2,
+        "m_rows": 3,
+        "runs": [
+          {
+            "tok_s": 14.6735,
+            "step_p50_ms": 114.1627,
+            "accepted_per_step": 1.2045
+          },
+          {
+            "tok_s": 14.642,
+            "step_p50_ms": 114.4754,
+            "accepted_per_step": 1.2045
+          }
+        ],
+        "median_tok_s": 14.6578,
+        "median_step_p50_ms": 114.3191
+      },
+      {
+        "depth": 3,
+        "m_rows": 4,
+        "runs": [
+          {
+            "tok_s": 13.6505,
+            "step_p50_ms": 144.1308,
+            "accepted_per_step": 1.5
+          },
+          {
+            "tok_s": 13.6483,
+            "step_p50_ms": 144.2308,
+            "accepted_per_step": 1.5
+          }
+        ],
+        "median_tok_s": 13.6494,
+        "median_step_p50_ms": 144.1808
+      },
+      {
+        "depth": 4,
+        "m_rows": 5,
+        "runs": [
+          {
+            "tok_s": 11.7864,
+            "step_p50_ms": 182.3159,
+            "accepted_per_step": 1.6389
+          },
+          {
+            "tok_s": 11.7811,
+            "step_p50_ms": 182.2557,
+            "accepted_per_step": 1.6389
+          }
+        ],
+        "median_tok_s": 11.7838,
+        "median_step_p50_ms": 182.2858
+      }
+    ],
+    "marginal_step_cost": {
+      "M2/M1": 1.5359,
+      "M3/M2": 1.2612,
+      "M4/M3": 1.2643
+    }
+  },
+  "verdict": {
+    "best_depth": 1,
+    "best_depth_by_tok_s": 1,
+    "m3_over_m2_below_cap": true,
+    "m2_over_m1_above_cap": true,
+    "best_depth_at_2k": 1
+  }
+}

@@ -142,6 +142,16 @@ pub struct AdaptiveDepthConfig {
     /// already knows is expensive. `f64::INFINITY` restores unconditional
     /// probing.
     pub explore_max_marginal_cost: f64,
+    /// Re-probe a depth suppressed by the marginal-cost cap after this many
+    /// consecutive skips (default 4; 0 disables the backoff).
+    ///
+    /// A suppressed depth's `t[d]` is never refreshed while it is skipped, so
+    /// without a backoff one transient expensive sample (a competing process,
+    /// a cold clock) would lock that depth out for the controller's lifetime -
+    /// and the controller lives in `SpeculativeCausalLM`, i.e. across
+    /// requests. The forced probe pays the expensive step once, then the
+    /// refreshed estimate decides again.
+    pub probe_backoff_skips: usize,
 }
 
 impl Default for AdaptiveDepthConfig {
@@ -154,6 +164,7 @@ impl Default for AdaptiveDepthConfig {
             time_ema_alpha: 0.2,
             min_depth: 0,
             explore_max_marginal_cost: 1.35,
+            probe_backoff_skips: 4,
         }
     }
 }
@@ -164,6 +175,8 @@ pub struct AdaptiveDepthBandit {
     config: AdaptiveDepthConfig,
     step_ms: [f64; ADAPT_MAX_DEPTH + 1],
     step_n: [u32; ADAPT_MAX_DEPTH + 1],
+    /// Consecutive exploration skips caused by the marginal-cost cap, per depth.
+    cap_skips: [u32; ADAPT_MAX_DEPTH + 1],
     steps: usize,
     last_chosen: usize,
     hist: std::collections::VecDeque<(u8, u8)>,
@@ -175,6 +188,7 @@ impl AdaptiveDepthBandit {
             config,
             step_ms: [0.0; ADAPT_MAX_DEPTH + 1],
             step_n: [0; ADAPT_MAX_DEPTH + 1],
+            cap_skips: [0; ADAPT_MAX_DEPTH + 1],
             steps: 0,
             last_chosen: 0,
             hist: std::collections::VecDeque::new(),
@@ -213,6 +227,8 @@ impl AdaptiveDepthBandit {
             self.step_ms[di] = (1.0 - a) * self.step_ms[di] + a * ms;
         }
         self.step_n[di] = self.step_n[di].saturating_add(1);
+        // A fresh sample ends any marginal-cost suppression streak for this depth.
+        self.cap_skips[di] = 0;
         if di > 0 && self.config.window > 0 {
             self.hist.push_back((di as u8, accepted_clamped as u8));
             while self.hist.len() > self.config.window {
@@ -305,8 +321,21 @@ impl AdaptiveDepthBandit {
                 let next = from + 1;
                 next <= dmax && t[next] <= t[from].max(1e-9) * cap
             };
-            if self.steps % ex == ex / 2 && best + 1 <= dmax && marginal_ok(best) {
-                best += 1;
+            if self.steps % ex == ex / 2 && best + 1 <= dmax {
+                let next = best + 1;
+                if marginal_ok(best) {
+                    self.cap_skips[next] = 0;
+                    best = next;
+                } else {
+                    self.cap_skips[next] = self.cap_skips[next].saturating_add(1);
+                    let backoff = self.config.probe_backoff_skips;
+                    if backoff > 0 && self.cap_skips[next] as usize >= backoff {
+                        // One forced probe refreshes the stale estimate; the
+                        // next decision uses whatever `record` reports.
+                        self.cap_skips[next] = 0;
+                        best = next;
+                    }
+                }
             } else if self.steps % ex == 0 && best > dmin {
                 best -= 1;
             }
@@ -439,6 +468,7 @@ mod tests {
 
     /// J4: the exploration probe obeys the M3/M2 bound. With the third verify
     /// row costing 2x the second, no probe may select depth 2; at 1.1x it does.
+    /// The L2 backoff is disabled here so this isolates the cap itself.
     #[test]
     fn exploration_skips_depth_above_marginal_cost_cap() {
         let cfg = AdaptiveDepthConfig {
@@ -446,6 +476,7 @@ mod tests {
             hysteresis: 0.0,
             explore_interval: 2,
             min_depth: 0,
+            probe_backoff_skips: 0,
             ..AdaptiveDepthConfig::default()
         };
         let mut expensive = DepthController::adaptive(cfg.clone());
@@ -470,52 +501,178 @@ mod tests {
         );
     }
 
-    /// J4: the depth-1 recommendation follows from this session's MEASURED
-    /// step costs alone (ctx 512, 96-token decode, RCO 27B, single sample per
-    /// arm): M=1..5 rows at 49.60 / 59.55 / 78.89 / 95.83 / 125.20 ms. Even
-    /// with the flat acceptance prior, the measured costs select depth 1; the
-    /// M3/M2 ratio (78.89 / 59.55 = 1.325) is the only one under the 1.35
-    /// bound, and M4/M3 = 1.215, M5/M4 = 1.307 follow.
+    /// L2: one expensive sample must not lock a depth out forever. The first
+    /// T2 sample is 2x T1, so the cap suppresses depth 2 - but after
+    /// `probe_backoff_skips` consecutive suppressions the bandit forces one
+    /// probe, and a cheap fresh sample makes depth 2 selectable again.
+    /// Mutation: remove the forced probe (or the `cap_skips` reset in
+    /// `record`) -> depth 2 is never picked -> RED.
     #[test]
-    fn measured_512_ctx_step_costs_select_depth_one() {
+    fn suppressed_depth_is_reprobed_after_backoff() {
         let cfg = AdaptiveDepthConfig {
             kappa: 0.0,
             hysteresis: 0.0,
-            explore_interval: 0,
+            explore_interval: 2,
             min_depth: 0,
+            probe_backoff_skips: 3,
             ..AdaptiveDepthConfig::default()
         };
-        // Default 2% hysteresis: depth 1's measured utility (1.8637 tok /
-        // 59.55 ms) beats depth 2's (2.5038 / 78.89) by 1.4%, i.e. a near-tie
-        // that the hysteresis resolves toward the cheaper window; depths 3/4
-        // are strictly worse (2.77/95.83, 2.92/125.20).
-        let cfg = AdaptiveDepthConfig {
-            window: 4096,
-            hysteresis: AdaptiveDepthConfig::default().hysteresis,
+        let mut c = DepthController::adaptive(cfg.clone());
+        c.record(0, 0, 10.0);
+        c.record(1, 1, 10.0);
+        c.record(2, 2, 20.0); // T2/T1 = 2.0 > 1.35: depth 2 is suppressed
+        let picks: Vec<usize> = (0..12).map(|_| c.choose(2)).collect();
+        assert!(
+            picks.contains(&2),
+            "a suppressed depth must be re-probed after the backoff, got {picks:?}"
+        );
+
+        // The forced probe's fresh sample is cheap: depth 2 stays selectable.
+        c.record(2, 2, 10.0);
+        let picks: Vec<usize> = (0..12).map(|_| c.choose(2)).collect();
+        assert!(
+            picks.contains(&2),
+            "a cheap fresh sample must clear the suppression, got {picks:?}"
+        );
+
+        // Control: with the backoff disabled the same shape never probes depth 2.
+        let mut never = DepthController::adaptive(AdaptiveDepthConfig {
+            probe_backoff_skips: 0,
             ..cfg
+        });
+        never.record(0, 0, 10.0);
+        never.record(1, 1, 10.0);
+        never.record(2, 2, 20.0);
+        let picks: Vec<usize> = (0..12).map(|_| never.choose(2)).collect();
+        assert!(
+            !picks.contains(&2),
+            "with backoff disabled the cap must keep suppressing depth 2, got {picks:?}"
+        );
+    }
+
+    /// L1: the depth-1 recommendation and the marginal-cost cap are justified
+    /// by the COMMITTED 3-repeat sweep, never by constants in this file.
+    ///
+    /// `docs/benchmarks/ab-mtp-depth-sweep-2026-12-20.json` records M=1..5
+    /// (depth 0..4; depth 5 is clamped to 4) at ctx 512, 96-token decode, 3
+    /// repeats per arm. Re-generate each arm with:
+    ///   flock /tmp/grim-gpu.lock env GRIM_CONTEXT=512 GRIM_MTP=on \
+    ///     GRIM_MTP_DEPTH=<d> grim-cli bench --mode decode -m <27B MTP model> \
+    ///     --tokens 96 --prompt "The quick brown fox jumps over the lazy dog. Count to ten:"
+    ///
+    /// Mutation checks: depth 1 not the cheapest/fastest arm, a deeper row
+    /// cheaper than the previous one, M3/M2 crossing the cap at short context,
+    /// or a bandit that no longer selects depth 1 all go RED.
+    #[test]
+    fn committed_depth_sweep_selects_depth_one() {
+        let raw = include_str!("../../../docs/benchmarks/ab-mtp-depth-sweep-2026-12-20.json");
+        let doc: serde_json::Value =
+            serde_json::from_str(raw).expect("depth sweep artifact parses");
+        assert_eq!(doc["schema"], "mtp-depth-sweep/v1");
+        let arms = doc["arms"].as_array().expect("arms array");
+        let arm = |d: usize| {
+            arms.iter()
+                .find(|a| a["depth"].as_u64() == Some(d as u64))
+                .unwrap_or_else(|| panic!("artifact is missing depth {d}"))
+        };
+        let cost = |d: usize| arm(d)["median_step_p50_ms"].as_f64().expect("median cost");
+        let rate = |d: usize, p: usize| arm(d)["accept_rate_at"][p].as_f64().expect("accept rate");
+
+        // 3 repeats per arm: this is not a single-sample session.
+        for d in 1..=4 {
+            assert_eq!(
+                arm(d)["runs"].as_array().expect("runs").len(),
+                3,
+                "depth {d} needs 3 repeats"
+            );
+        }
+
+        // Depth 1 is the cheapest and the fastest arm; every extra row costs more.
+        for d in 2..=4 {
+            assert!(
+                cost(1) < cost(d),
+                "depth 1 ({}) must undercut depth {d} ({})",
+                cost(1),
+                cost(d)
+            );
+            assert!(
+                cost(d) > cost(d - 1),
+                "one more row must cost more (depth {d})"
+            );
+        }
+        let tok = |d: usize| arm(d)["median_tok_s"].as_f64().expect("median tok/s");
+        for d in 2..=4 {
+            assert!(
+                tok(1) > tok(d),
+                "depth 1 must be fastest: {} vs {d}: {}",
+                tok(1),
+                tok(d)
+            );
+        }
+
+        // At ctx 512 the M3/M2 ratio stays under the cap, so exploration may
+        // still refresh depth 2; the cap's bite is the long-context attention
+        // cost measured by `mtp_verify_row_cost` (>= 8k fails in every run).
+        assert!(
+            cost(3) / cost(2) < 1.35,
+            "M3/M2 at ctx 512 = {:.3}",
+            cost(3) / cost(2)
+        );
+
+        // Replay the measured costs and per-position acceptance through the
+        // bandit: it must select depth 1.
+        let cfg = AdaptiveDepthConfig {
+            kappa: 0.0,
+            hysteresis: AdaptiveDepthConfig::default().hysteresis,
+            explore_interval: 0,
+            min_depth: 0,
+            window: 4096,
+            ..AdaptiveDepthConfig::default()
         };
         let mut c = DepthController::adaptive(cfg);
-        c.record(0, 0, 49.60);
-        // Per-depth measured accept rate at each draft position (ctx 512,
-        // depth-2 arm): pos 0/1/2/3 survival.
-        let accept: [&[f64]; 4] = [
-            &[0.90],
-            &[0.846, 0.641],
-            &[0.886, 0.600, 0.257],
-            &[0.848, 0.667, 0.273, 0.152],
-        ];
-        for (i, rates) in accept.iter().enumerate() {
-            let depth = i + 1;
-            let ms = [59.55f64, 78.89, 95.83, 125.20][i];
+        c.record(0, 0, cost(0));
+        for d in 1..=4usize {
             for s in 0..100usize {
-                let accepted = (0..depth).filter(|&p| s < (rates[p] * 100.0) as usize).count();
-                c.record(depth, accepted, ms);
+                let accepted = (0..d)
+                    .filter(|&p| s < (rate(d, p) * 100.0) as usize)
+                    .count();
+                c.record(d, accepted, cost(d));
             }
         }
-        assert_eq!(
-            c.choose(4),
-            1,
-            "the measured ctx-512 cost/acceptance table must select depth 1"
+        assert_eq!(c.choose(4), 1, "the committed sweep must select depth 1");
+
+        // L6: one longer-context point (ctx 2048, ~2k-token prompt, 2
+        // repeats): depth 1 is still the fastest arm. Beyond 2k remains
+        // INFERRED - ctx 4096 OOMs on the MTP arms (campaign record).
+        let long = doc["long_context_check"]["arms"]
+            .as_array()
+            .expect("2k arms");
+        let larm = |d: usize| {
+            long.iter()
+                .find(|a| a["depth"].as_u64() == Some(d as u64))
+                .unwrap_or_else(|| panic!("artifact is missing the 2k depth {d} arm"))
+        };
+        let ltok = |d: usize| larm(d)["median_tok_s"].as_f64().expect("2k median tok/s");
+        for d in 2..=4 {
+            assert_eq!(larm(d)["runs"].as_array().expect("2k runs").len(), 2);
+            assert!(
+                ltok(1) > ltok(d),
+                "at 2k context depth 1 ({}) must still beat depth {d} ({})",
+                ltok(1),
+                ltok(d)
+            );
+        }
+
+        // The 2% hysteresis is NOT what decides this: depth 1's raw utility
+        // already beats depth 2's. (An earlier comment claimed the opposite
+        // from a mis-computed 2.5038 expected length.)
+        let e1 = 1.0 + rate(1, 0);
+        let e2 = 1.0 + rate(2, 0) + rate(2, 0) * rate(2, 1);
+        assert!(
+            e1 / cost(1) > e2 / cost(2),
+            "raw utility: depth 1 {:.5} vs depth 2 {:.5}",
+            e1 / cost(1),
+            e2 / cost(2)
         );
     }
 }
