@@ -28,3 +28,6 @@ plans/
 
 # ad-hoc verification harnesses (Hermes)
 .hermes-verify-*/
+
+# test/bench dump scratch (large GPU dumps - never commit)
+scratch/
