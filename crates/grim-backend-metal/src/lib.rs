@@ -327,7 +327,7 @@ impl MetalContext {
                 #[cfg(embed_metallib)]
                 {
                     if !cached_path.exists() {
-                        let _ = std::fs::write(&cached_path, METALLIB_BYTES);
+                        write_atomically(&cached_path, METALLIB_BYTES);
                     }
                 }
                 if cached_path.exists() {
@@ -354,15 +354,22 @@ impl MetalContext {
                         let msl_path = temp_dir.join("kernel.metal");
                         if std::fs::write(&msl_path, msl_source).is_ok() {
                             let status1 = std::process::Command::new("xcrun")
-                                .args(&["-sdk", "macosx", "metal", "-c", "-o", air_path.to_str().unwrap(), msl_path.to_str().unwrap()])
+                                .args(&["-sdk", "macosx", "metal", "-x", "metal", "-c", "-o", air_path.to_str().unwrap(), msl_path.to_str().unwrap()])
                                 .status();
                             if let Ok(s1) = status1 {
                                 if s1.success() {
+                                    // Build next to the cache entry and rename,
+                                    // so a concurrent reader never sees a
+                                    // partially written metallib.
+                                    let tmp_lib = temp_dir.join("kernel.metallib");
                                     let status2 = std::process::Command::new("xcrun")
-                                        .args(&["-sdk", "macosx", "metallib", "-o", cached_path.to_str().unwrap(), air_path.to_str().unwrap()])
+                                        .args(&["-sdk", "macosx", "metallib", "-o", tmp_lib.to_str().unwrap(), air_path.to_str().unwrap()])
                                         .status();
                                     if let Ok(s2) = status2 {
                                         if s2.success() {
+                                            if let Ok(bytes) = std::fs::read(&tmp_lib) {
+                                                write_atomically(&cached_path, &bytes);
+                                            }
                                             unsafe {
                                                 use objc2::runtime::AnyObject;
                                                 use objc2::{msg_send, class};
@@ -706,6 +713,16 @@ fn fnv1a_hash(s: &str) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3u64);
     }
     hash
+}
+
+/// Write `bytes` to `path` atomically (temp file in the same directory, then
+/// rename) so concurrent processes never observe a partially written file.
+#[cfg(target_vendor = "apple")]
+fn write_atomically(path: &std::path::Path, bytes: &[u8]) {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 #[cfg(target_vendor = "apple")]
