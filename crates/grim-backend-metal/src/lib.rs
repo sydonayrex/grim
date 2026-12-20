@@ -1083,10 +1083,14 @@ bytes.len(),
                     _ => return Err(Error::Backend(format!("Unknown iq kernel {kernel_name}"))),
                 };
                 let packed_buf = self.new_buffer_with_bytes(bytes, BufferUsage::Shared)?;
+                // The kernels guard on `n_blocks * block_elems`, not on the
+                // caller's elem_count, so size the buffer for the full block
+                // coverage and hand back only elem_count values.
+                let written = n_blocks * block_elems;
                 let out_buf = ctx
                     .device
                     .newBufferWithLength_options(
-                        elem_count * 4,
+                        elem_count.max(written) * 4,
                         objc2_metal::MTLResourceOptions::StorageModeShared,
                     )
                     .ok_or_else(|| {

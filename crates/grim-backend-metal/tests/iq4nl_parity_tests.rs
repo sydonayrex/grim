@@ -115,3 +115,20 @@ fn test_metal_iq4nl_kernel_and_dispatch() {
         "IQ4NL dequant requires Apple Silicon GPU (any family)"
     );
 }
+
+#[test]
+fn test_metal_iq4nl_partial_readback_is_bounded() {
+    // The kernel writes whole blocks, so asking for fewer weights than the
+    // packed blocks contain must not write past the output buffer.
+    let n_blocks = 4usize;
+    let mut bytes = Vec::with_capacity(n_blocks * BLOCK_BYTES);
+    for i in 0..(n_blocks * BLOCK_BYTES) {
+        bytes.push((i.wrapping_mul(131) % 256) as u8);
+    }
+    let dev = MetalDevice::new(0).expect("MetalDevice::new(0) should succeed");
+    let got = dev
+        .dequantize_iq4nl_host(&bytes, 20)
+        .expect("bounded readback should succeed");
+    let expected = dequant_iq4nl(&bytes, 20).expect("CPU dequant_iq4nl failed");
+    assert_eq!(got, expected);
+}
