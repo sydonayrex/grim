@@ -814,3 +814,50 @@ fn test_metal_rerope_matches_repositioned_rope() {
         assert!((g - w).abs() < 1e-4, "i={i}: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_mla_absorbed_prefill_causal() {
+    use grim_tensor::AttentionOps;
+    let dev = MetalDevice::new(0).unwrap();
+    let (q_len, heads, r, rope, kv_len, offset) = (2usize, 1usize, 4usize, 1usize, 4usize, 2usize);
+    let d_total = r + rope;
+    let kv_data: Vec<f32> = (0..kv_len * d_total).map(|i| ((i as f32) * 0.13).sin()).collect();
+    let qa_data: Vec<f32> = (0..q_len * heads * r).map(|i| (i as f32) * 0.2 - 0.6).collect();
+    let qr_data: Vec<f32> = (0..q_len * heads * rope).map(|i| 0.4 - (i as f32) * 0.1).collect();
+    let inv = 1.0f32 / (d_total as f32).sqrt();
+
+    let qa = dev.from_cpu(&qa_data, &Shape::new(vec![q_len, heads, r]), DType::F32).unwrap();
+    let qr = dev.from_cpu(&qr_data, &Shape::new(vec![q_len, heads, rope]), DType::F32).unwrap();
+    let kv = dev.from_cpu(&kv_data, &Shape::new(vec![kv_len, d_total]), DType::F32).unwrap();
+    let out = dev.zeros(&Shape::new(vec![q_len, heads, r]), DType::F32).unwrap();
+    let h = dev
+        .mla_absorbed_prefill(qa.as_ref(), qr.as_ref(), kv.as_ref(), out.as_ref(), q_len, heads, r, rope, offset, kv_len, inv)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let mut want = vec![0.0f32; q_len * heads * r];
+    for qi in 0..q_len {
+        let limit = (offset + qi + 1).min(kv_len);
+        let mut scores = Vec::new();
+        for t in 0..limit {
+            let mut dot = 0.0f32;
+            for i in 0..r {
+                dot += qa_data[(qi * heads) * r + i] * kv_data[t * d_total + i];
+            }
+            dot += qr_data[qi * heads] * kv_data[t * d_total + r];
+            scores.push(dot * inv);
+        }
+        let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        for (t, e) in exps.iter().enumerate() {
+            for i in 0..r {
+                want[qi * r + i] += (e / sum) * kv_data[t * d_total + i];
+            }
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
+    }
+}

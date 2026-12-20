@@ -4210,3 +4210,82 @@ kernel void grim_rerope(
     out[base_idx + i0] = r0 * c1 - r1 * s1;
     out[base_idx + i1] = r0 * s1 + r1 * c1;
 }
+
+// MLA absorbed prefill: like the decode kernel, but one threadgroup per
+// (head, query token) and each query is causal-limited to its own position.
+kernel void grim_mla_absorbed_prefill(
+    device const float* q_abs [[buffer(0)]],  // [q_len, heads, R]
+    device const float* q_rope [[buffer(1)]], // [q_len, heads, rope]
+    device const float* kv [[buffer(2)]],     // [kv_len, R + rope]
+    device float* out [[buffer(3)]],          // [q_len, heads, R]
+    constant int& num_heads [[buffer(4)]],
+    constant int& kv_lora_rank [[buffer(5)]],
+    constant int& qk_rope_dim [[buffer(6)]],
+    constant int& q_abs_offset [[buffer(7)]],
+    constant int& kv_len [[buffer(8)]],
+    constant float& inv_sqrt_d [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 bdim2 [[threads_per_threadgroup]]
+) {
+    uint tid = tid2.x;
+    uint bdim = bdim2.x;
+    threadgroup float s_dot[256];
+    threadgroup float s_max;
+    threadgroup float s_sum;
+    threadgroup float s_alpha;
+    threadgroup float s_w;
+
+    int h = int(tg.x);
+    int qi = int(tg.y);
+    int r = kv_lora_rank;
+    int d_total = r + qk_rope_dim;
+    int limit = min(q_abs_offset + qi + 1, kv_len);
+    device const float* qa = q_abs + (qi * num_heads + h) * r;
+    device const float* qr = q_rope + (qi * num_heads + h) * qk_rope_dim;
+    device float* dst = out + (qi * num_heads + h) * r;
+
+    if (tid == 0u) {
+        s_max = -INFINITY;
+        s_sum = 0.0f;
+    }
+    float acc = 0.0f;
+
+    for (int t = 0; t < limit; ++t) {
+        device const float* slot = kv + t * d_total;
+        float part = 0.0f;
+        for (int i = int(tid); i < r; i += int(bdim)) {
+            part += qa[i] * slot[i];
+        }
+        if (tid < uint(qk_rope_dim)) {
+            part += qr[tid] * slot[r + tid];
+        }
+        s_dot[tid] = part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint st = bdim / 2u; st > 0u; st >>= 1u) {
+            if (tid < st) s_dot[tid] += s_dot[tid + st];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0u) {
+            float score = s_dot[0] * inv_sqrt_d;
+            float m_new = max(s_max, score);
+            s_alpha = exp(s_max - m_new);
+            s_w = exp(score - m_new);
+            s_sum = s_sum * s_alpha + s_w;
+            s_max = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float alpha = s_alpha;
+        float w = s_w;
+        acc *= alpha;
+        for (int i = int(tid); i < r; i += int(bdim)) {
+            acc += w * slot[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_sum = (s_sum > 0.0f) ? (1.0f / s_sum) : 0.0f;
+    for (int i = int(tid); i < r; i += int(bdim)) {
+        dst[i] = acc * inv_sum;
+    }
+}

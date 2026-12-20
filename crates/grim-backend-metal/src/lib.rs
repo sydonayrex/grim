@@ -294,6 +294,8 @@ struct MetalPipelines {
     lora_out: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// MLA absorbed decode (online-softmax latent attention).
     mla_absorbed_decode: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// MLA absorbed prefill (causal, multi-query).
+    mla_absorbed_prefill: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_simdgroup_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     matmul_simdgroup_f32_16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     zeros_f32: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -530,6 +532,7 @@ impl MetalContext {
                 lora_h: get_pipeline("grim_lora_h")?,
                 lora_out: get_pipeline("grim_lora_out")?,
                 mla_absorbed_decode: get_pipeline("grim_mla_absorbed_decode")?,
+                mla_absorbed_prefill: get_pipeline("grim_mla_absorbed_prefill")?,
                 matmul_simdgroup_f32: get_pipeline("grim_matmul_simdgroup_f32")?,
                 matmul_simdgroup_f32_16: get_pipeline("grim_matmul_simdgroup_f32_16")?,
                 zeros_f32: get_pipeline("grim_zeros_f32")?,

@@ -932,6 +932,82 @@ impl AttentionOps for MetalDevice {
         ))
     }
 
+    fn mla_absorbed_prefill(
+        &self,
+        q_absorbed: &dyn BackendStorage,
+        q_rope: &dyn BackendStorage,
+        kv_cache: &dyn BackendStorage,
+        out: &dyn BackendStorage,
+        q_len: usize,
+        num_heads: usize,
+        kv_lora_rank: usize,
+        qk_rope_dim: usize,
+        q_abs_offset: usize,
+        kv_len: usize,
+        inv_sqrt_d: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let qa = q_absorbed
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let qr = q_rope
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let kvc = kv_cache
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                let ob = out
+                    .as_any()
+                    .downcast_ref::<MetalStorage>()
+                    .and_then(|s| s.buffer.as_ref());
+                if let (Some(qa), Some(qr), Some(kvc), Some(ob)) = (qa, qr, kvc, ob) {
+                    let cmd = self.get_or_create_command_buffer()?;
+                    let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                        Error::from(MetalError::Ffi(
+                            "mla_absorbed_prefill: encoder failed".into(),
+                        ))
+                    })?;
+                    enc.setComputePipelineState(&inner.pipelines.mla_absorbed_prefill);
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(qa), 0, 0);
+                        enc.setBuffer_offset_atIndex(Some(qr), 0, 1);
+                        enc.setBuffer_offset_atIndex(Some(kvc), 0, 2);
+                        enc.setBuffer_offset_atIndex(Some(ob), 0, 3);
+                    }
+                    let vals = [
+                        num_heads as i32,
+                        kv_lora_rank as i32,
+                        qk_rope_dim as i32,
+                        q_abs_offset as i32,
+                        kv_len as i32,
+                    ];
+                    for (i, val) in vals.iter().enumerate() {
+                        unsafe {
+                            enc.setBytes_length_atIndex(mtl_bytes(val), 4, 4 + i);
+                        }
+                    }
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(&inv_sqrt_d), 4, 9);
+                    }
+                    enc.dispatchThreadgroups_threadsPerThreadgroup(
+                        mtl_size(num_heads as u64, q_len as u64, 1),
+                        mtl_size(256, 1, 1),
+                    );
+                    enc.endEncoding();
+                    return Ok(Box::new(MetalHandle { command_buffer: cmd }));
+                }
+            }
+        }
+        Err(Error::Unimplemented(
+            "mla_absorbed_prefill not implemented for this backend".into(),
+        ))
+    }
+
     fn rope(
         &self,
         x: &dyn BackendStorage,
