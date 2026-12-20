@@ -321,7 +321,7 @@ impl Engine {
                         };
                         let env_hash = grim_memory::ModelEnvFingerprint::compute(
                             None,
-                            grim_memory::PrefixKvDtype::F16,
+                            grim_memory::PrefixKvDtype::F32,
                             0,
                             false,
                             "",
@@ -331,55 +331,25 @@ impl Engine {
                             std::hash::Hash::hash(&full_input, &mut h);
                             std::hash::Hasher::finish(&h)
                         };
-                        if let Ok(Some(loaded)) =
-                            store.load_with_env(model_fp, env_hash, tok_hash)
-                        {
-                            let mut restored_ok = false;
-                            if !loaded.kv_bytes.is_empty() {
-                                if let Some(session) = self.sessions.get_mut(&id) {
-                                    let table: Vec<usize> = session
-                                        .block_table()
-                                        .map(|t| t.iter().copied().map(|b| b as usize).collect())
-                                        .unwrap_or_default();
-                                    if !table.is_empty() {
-                                        if let Some(kv) = session.kv_mut() {
-                                            let num_layers = kv.num_layers();
-                                            let mut offset = 0usize;
-                                            let mut complete = true;
-                                            'layers: for layer in 0..num_layers {
-                                                for &b_id in &table {
-                                                    let Some((k_slice, v_slice)) =
-                                                        kv.layer_block_slice_mut(layer, b_id)
-                                                    else {
-                                                        complete = false;
-                                                        break 'layers;
-                                                    };
-                                                    let need = (k_slice.len() + v_slice.len()) * 4;
-                                                    if offset + need > loaded.kv_bytes.len() {
-                                                        complete = false;
-                                                        break 'layers;
-                                                    }
-                                                    for dst in k_slice.iter_mut().chain(v_slice.iter_mut()) {
-                                                        let bytes = [
-                                                            loaded.kv_bytes[offset],
-                                                            loaded.kv_bytes[offset + 1],
-                                                            loaded.kv_bytes[offset + 2],
-                                                            loaded.kv_bytes[offset + 3],
-                                                        ];
-                                                        *dst = f32::from_le_bytes(bytes);
-                                                        offset += 4;
-                                                    }
-                                                }
-                                            }
-                                            restored_ok = complete && offset == loaded.kv_bytes.len();
-                                        }
+                        match store.load_with_env(model_fp, env_hash, tok_hash) {
+                            Ok(Some(loaded)) => {
+                                // Hybrid-free gate: only checkpoint bytes that are
+                                // F32 KV for attention layers with no recurrent
+                                // state may be consumed (see L3 prefix-TTFT plan).
+                                match loaded.validate() {
+                                    Ok(()) => {
+                                        ckpt_hit = true;
+                                        ckpt_skip_tokens = loaded.meta.prefix_len;
                                     }
+                                    Err(reject) => log::warn!(
+                                        "[grim-engine] disk prefix checkpoint rejected for req {id}: {reject}"
+                                    ),
                                 }
                             }
-                            if restored_ok {
-                                ckpt_hit = true;
-                                ckpt_skip_tokens = loaded.meta.prefix_len;
-                            }
+                            Ok(None) => {}
+                            Err(e) => log::warn!(
+                                "[grim-engine] disk prefix load failed for req {id}: {e}"
+                            ),
                         }
                     }
                 }
@@ -692,58 +662,80 @@ impl Engine {
                     kv_block_ids,
                     grim_memory::CheckpointKind::MsgStart,
                 );
+                // The disk checkpoint format carries attention KV pages only:
+                // recurrent state (GDN matrices, short-conv rings) has no
+                // representation here, and the consume path refuses hybrid
+                // models anyway. Saving for a hybrid model would persist a
+                // checkpoint that can never be restored - skip it instead.
                 if let Some(ref store) = self.disk_prefix_store {
-                    let mut kv_bytes = Vec::new();
-                    let mut num_attn_layers = 0u32;
-                    if let Some(session) = self.sessions.get(&id) {
-                        if let (Some(kv), Some(table)) = (session.kv_cache(), session.block_table()) {
-                            num_attn_layers = kv.num_layers() as u32;
-                            for layer in 0..kv.num_layers() {
-                                for &b_id in table {
-                                    if let Some((k_slice, v_slice)) =
-                                        kv.layer_block_slice(layer, b_id as usize)
-                                    {
-                                        for &v in k_slice.iter().chain(v_slice.iter()) {
-                                            kv_bytes.extend_from_slice(&v.to_le_bytes());
+                    if self.model_uses_hybrid_kv(id) {
+                        log::debug!(
+                            "[grim-engine] disk prefix save skipped for hybrid req {id}"
+                        );
+                    } else {
+                        let mut kv_bytes = Vec::new();
+                        let mut num_attn_layers = 0u32;
+                        if let Some(session) = self.sessions.get(&id) {
+                            if let (Some(kv), Some(table)) = (session.kv_cache(), session.block_table()) {
+                                num_attn_layers = kv.num_layers() as u32;
+                                for layer in 0..kv.num_layers() {
+                                    for &b_id in table {
+                                        if let Some((k_slice, v_slice)) =
+                                            kv.layer_block_slice(layer, b_id as usize)
+                                        {
+                                            for &v in k_slice.iter().chain(v_slice.iter()) {
+                                                kv_bytes.extend_from_slice(&v.to_le_bytes());
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                    let model_fp = {
-                        let mut h = std::collections::hash_map::DefaultHasher::new();
-                        std::hash::Hash::hash(
-                            self.request_model_ids.get(&id).map(String::as_str).unwrap_or(""),
-                            &mut h,
+                        let model_fp = {
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            std::hash::Hash::hash(
+                                self.request_model_ids.get(&id).map(String::as_str).unwrap_or(""),
+                                &mut h,
+                            );
+                            std::hash::Hasher::finish(&h)
+                        };
+                        let env_hash = grim_memory::ModelEnvFingerprint::compute(
+                            None,
+                            grim_memory::PrefixKvDtype::F32,
+                            0,
+                            false,
+                            "",
                         );
-                        std::hash::Hasher::finish(&h)
-                    };
-                    let env_hash = grim_memory::ModelEnvFingerprint::compute(
-                        None,
-                        grim_memory::PrefixKvDtype::F16,
-                        0,
-                        false,
-                        "",
-                    );
-                    let tok_hash = {
-                        let mut h = std::collections::hash_map::DefaultHasher::new();
-                        std::hash::Hash::hash(&full_input, &mut h);
-                        std::hash::Hasher::finish(&h)
-                    };
-                    let ckpt = grim_memory::PrefixCheckpoint {
-                        meta: grim_memory::PrefixCheckpointMeta {
-                            model_fingerprint: model_fp,
-                            env_hash,
-                            kv_dtype: grim_memory::PrefixKvDtype::F16,
-                            prefix_len: full_input.len(),
-                            num_attn_layers,
-                            num_gdn_layers: 0,
-                        },
-                        kv_bytes,
-                        recurrent_bytes: Vec::new(),
-                    };
-                    let _ = store.save(tok_hash, &ckpt);
+                        let tok_hash = {
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            std::hash::Hash::hash(&full_input, &mut h);
+                            std::hash::Hasher::finish(&h)
+                        };
+                        // The KV pages are f32 in memory (they are serialized
+                        // element-by-element above), so the checkpoint is tagged
+                        // F32 - the tag must describe the bytes, not the arena the
+                        // model happens to decode from.
+                        let ckpt = grim_memory::PrefixCheckpoint {
+                            meta: grim_memory::PrefixCheckpointMeta {
+                                model_fingerprint: model_fp,
+                                env_hash,
+                                kv_dtype: grim_memory::PrefixKvDtype::F32,
+                                prefix_len: full_input.len(),
+                                num_attn_layers,
+                                num_gdn_layers: 0,
+                            },
+                            kv_bytes,
+                            recurrent_bytes: Vec::new(),
+                        };
+                        match ckpt.validate() {
+                            Ok(()) => {
+                                let _ = store.save(tok_hash, &ckpt);
+                            }
+                            Err(reject) => log::warn!(
+                                "[grim-engine] disk prefix save skipped for req {id}: {reject}"
+                            ),
+                        }
+                    }
                 }
             }
 
