@@ -106,7 +106,7 @@ fn try_mmq_prefill(
                     Ok("0" | "false" | "off")
                 );
             let mut tag = dev.act_q81_tag.lock().unwrap_or_else(|e| e.into_inner());
-            let want_tag = (a_storage.uid, m, k);
+            let want_tag = (a_storage.uid, m, k, act_q81.device_ptr.unwrap_or(0) as u64);
             if !cache_on || *tag != want_tag {
                 let q_stream = dev.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
                 fence_act_quant(dev, q_stream);
@@ -292,7 +292,7 @@ impl QuantOps for RocmDevice {
                                 Ok("0" | "false" | "off")
                             );
                         let mut tag = self.act_q81_tag.lock().unwrap_or_else(|e| e.into_inner());
-                        let want_tag = (a_storage.uid, m, k);
+                        let want_tag = (a_storage.uid, m, k, act_q81.device_ptr.unwrap_or(0) as u64);
                         if !cache_on || *tag != want_tag {
                             let q_stream = self.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
                             fence_act_quant(self, q_stream);
@@ -463,7 +463,7 @@ impl QuantOps for RocmDevice {
                                 Ok("0" | "false" | "off")
                             );
                         let mut tag = self.act_q81_tag.lock().unwrap_or_else(|e| e.into_inner());
-                        let want_tag = (a_storage.uid, m, k);
+                        let want_tag = (a_storage.uid, m, k, act_q81.device_ptr.unwrap_or(0) as u64);
                         if !cache_on || *tag != want_tag {
                             let q_stream = self.launch_quantize_q8_1(a_storage, act_q81, m, k)?;
                             fence_act_quant(self, q_stream);
