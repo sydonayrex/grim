@@ -7,3 +7,4 @@ area: moe
 MoE kernel depth (MP-4): align_block_size, fused grouped dispatch, WMMA gate/up/down, and backward dx/dw are CUDA-only; Metal has fused dispatch and a mega-kernel.
 
 Evidence: kernel-name mapping in [README.md](README.md).
+- `moe_align_block_size` implemented on Metal (deterministic single-thread layout, padding sentinel, end offsets in expert_token_count) with a parity test.

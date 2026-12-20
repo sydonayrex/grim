@@ -1630,3 +1630,48 @@ fn test_metal_paged_nutfp4_decode_single() {
         assert!((got - want).abs() < 1e-5, "scale {scale_byte:#x} code {code_byte:#x}: got {got} want {want}");
     }
 }
+
+#[test]
+fn test_metal_moe_align_block_size() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (num_tokens, topk, num_experts, block) = (3usize, 2usize, 2usize, 2usize);
+    let padded = 8usize;
+    let ids: [u32; 6] = [0, 1, 0, 1, 1, 0];
+    let weights: [f32; 6] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+    let u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let u32_dtype = DType { arith: ArithType::U32, storage: Storage::Native };
+
+    let topk_ids = dev.from_cpu_bytes(&u32_bytes(&ids), &Shape::new(vec![6]), u32_dtype.clone()).unwrap();
+    let topk_weights = dev.from_cpu(&weights, &Shape::new(vec![6]), DType::F32).unwrap();
+    let sorted_token_ids = dev.zeros(&Shape::new(vec![padded]), DType::U32).unwrap();
+    let sorted_expert_ids = dev.zeros(&Shape::new(vec![padded]), DType::U32).unwrap();
+    let sorted_weights = dev.zeros(&Shape::new(vec![padded]), DType::F32).unwrap();
+    let counts = dev.zeros(&Shape::new(vec![num_experts]), DType::U32).unwrap();
+    let post = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+
+    let h = dev
+        .moe_align_block_size(
+            topk_ids.as_ref(), topk_weights.as_ref(), sorted_token_ids.as_ref(),
+            sorted_expert_ids.as_ref(), sorted_weights.as_ref(), counts.as_ref(),
+            post.as_ref(), num_tokens, topk, num_experts, block,
+        )
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let read_u32 = |s: &dyn BackendStorage| -> Vec<u32> {
+        s.to_cpu_vec_f32().unwrap().iter().map(|v| v.to_bits()).collect()
+    };
+    assert_eq!(read_u32(post.as_ref()), vec![padded as u32]);
+    // Expert 0 owns pairs 0,2,5 (tokens 0,1,2); expert 1 owns 1,3,4.
+    assert_eq!(
+        read_u32(sorted_token_ids.as_ref())[..padded],
+        [0, 1, 2, num_tokens as u32, 0, 1, 2, num_tokens as u32]
+    );
+    assert_eq!(
+        read_u32(sorted_expert_ids.as_ref())[..padded],
+        [0, 0, 0, 0, 1, 1, 1, 1]
+    );
+    let w = sorted_weights.to_cpu_vec_f32().unwrap();
+    assert_eq!(&w[..3], &[0.1, 0.3, 0.6]);
+    assert_eq!(&w[4..7], &[0.2, 0.4, 0.5]);
+}

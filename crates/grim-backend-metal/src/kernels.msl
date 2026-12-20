@@ -4845,3 +4845,60 @@ kernel void grim_qkv_attention_whitecrow(
         out[q_offset + d] = acc * inv;
     }
 }
+
+// MoE token alignment: bucket (token, top-k) pairs by expert into a
+// block-aligned sorted layout. One thread does the layout so the result is
+// deterministic and there is no atomics/read race; the output arrays must be
+// sized num_experts * num_tokens. On return `expert_token_count[e]` holds the
+// end offset of expert e's block and `num_tokens_post_padded[0]` the padded
+// total. Padding slots are filled with the sentinel `num_tokens`.
+kernel void grim_moe_align_block_size(
+    device const uint* topk_ids [[buffer(0)]],
+    device const float* topk_weights [[buffer(1)]],
+    device uint* sorted_token_ids [[buffer(2)]],
+    device uint* sorted_expert_ids [[buffer(3)]],
+    device float* sorted_weights [[buffer(4)]],
+    device int* expert_token_count [[buffer(5)]],
+    device int* num_tokens_post_padded [[buffer(6)]],
+    constant int& num_tokens [[buffer(7)]],
+    constant int& topk [[buffer(8)]],
+    constant int& num_experts [[buffer(9)]],
+    constant int& block_size [[buffer(10)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid != 0u) return;
+    int n_pairs = num_tokens * topk;
+
+    for (int e = 0; e < num_experts; ++e) {
+        expert_token_count[e] = 0;
+    }
+    for (int t = 0; t < n_pairs; ++t) {
+        uint e = topk_ids[t];
+        if (int(e) < num_experts) expert_token_count[e] += 1;
+    }
+
+    // Turn counts into padded start offsets and fill the padding slots.
+    int running = 0;
+    for (int e = 0; e < num_experts; ++e) {
+        int cnt = expert_token_count[e];
+        int padded = ((cnt + block_size - 1) / block_size) * block_size;
+        for (int p = running + cnt; p < running + padded; ++p) {
+            sorted_token_ids[p] = uint(num_tokens);
+            sorted_expert_ids[p] = uint(e);
+            sorted_weights[p] = 0.0f;
+        }
+        expert_token_count[e] = running;
+        running += padded;
+    }
+    num_tokens_post_padded[0] = running;
+
+    for (int t = 0; t < n_pairs; ++t) {
+        uint e = topk_ids[t];
+        if (int(e) >= num_experts) continue;
+        int slot = expert_token_count[e];
+        expert_token_count[e] = slot + 1;
+        sorted_token_ids[slot] = uint(t) / uint(topk);
+        sorted_expert_ids[slot] = e;
+        sorted_weights[slot] = topk_weights[t];
+    }
+}

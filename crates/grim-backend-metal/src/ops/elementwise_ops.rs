@@ -644,6 +644,86 @@ impl grim_tensor::SamplingOps for MetalDevice {
     }
 }
 
+impl MetalDevice {
+    /// MoE token alignment into the block-padded expert-sorted layout.
+    /// `expert_token_count[e]` ends up holding expert e's end offset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_align_block_size(
+        &self,
+        topk_ids: &dyn BackendStorage,
+        topk_weights: &dyn BackendStorage,
+        sorted_token_ids: &dyn BackendStorage,
+        sorted_expert_ids: &dyn BackendStorage,
+        sorted_weights: &dyn BackendStorage,
+        expert_token_count: &dyn BackendStorage,
+        num_tokens_post_padded: &dyn BackendStorage,
+        num_tokens: usize,
+        topk: usize,
+        num_experts: usize,
+        block_size: usize,
+    ) -> Result<Box<dyn ComputeHandle>> {
+        #[cfg(target_vendor = "apple")]
+        {
+            if let Some(ref inner) = self.inner {
+                let args = [
+                    topk_ids,
+                    topk_weights,
+                    sorted_token_ids,
+                    sorted_expert_ids,
+                    sorted_weights,
+                    expert_token_count,
+                    num_tokens_post_padded,
+                ];
+                let mut bufs = Vec::with_capacity(args.len());
+                for s in args {
+                    bufs.push(
+                        s.as_any()
+                            .downcast_ref::<MetalStorage>()
+                            .and_then(|m| m.buffer.as_ref())
+                            .ok_or_else(|| {
+                                Error::Backend(
+                                    "moe_align_block_size: argument has no GPU buffer".into(),
+                                )
+                            })?,
+                    );
+                }
+                let cmd = self.get_or_create_command_buffer()?;
+                let enc = cmd.computeCommandEncoder().ok_or_else(|| {
+                    Error::from(MetalError::Ffi("moe_align_block_size: encoder failed".into()))
+                })?;
+                enc.setComputePipelineState(&inner.pipelines.moe_align_block_size);
+                for (i, b) in bufs.iter().enumerate() {
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(*b), 0, i);
+                    }
+                }
+                let vals = [
+                    num_tokens as i32,
+                    topk as i32,
+                    num_experts as i32,
+                    block_size as i32,
+                ];
+                for (i, v) in vals.iter().enumerate() {
+                    unsafe {
+                        enc.setBytes_length_atIndex(mtl_bytes(v), 4, 7 + i);
+                    }
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(1, 1, 1),
+                    mtl_size(1, 1, 1),
+                );
+                enc.endEncoding();
+                return Ok(Box::new(MetalHandle {
+                    command_buffer: cmd,
+                }));
+            }
+        }
+        Err(Error::Unimplemented(
+            "moe_align_block_size not implemented for this backend".into(),
+        ))
+    }
+}
+
 impl grim_tensor::FusionOps for MetalDevice {
     fn broadcast_bias(
         &self,
