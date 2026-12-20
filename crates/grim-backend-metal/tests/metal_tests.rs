@@ -2768,3 +2768,95 @@ fn test_metal_scythe_persistent_attention_arm() {
         assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_scythe_persistent_moe_arm() {
+    use grim_backend_metal::MetalStorage;
+    let dev = MetalDevice::new(0).unwrap();
+    let (hidden, inter, experts, num_tokens, top_k) = (2usize, 2usize, 2usize, 2usize, 1usize);
+    let rsf = 0.5f32;
+    let x_data = [1.0f32, 2.0, 3.0, 4.0];
+    let gate: Vec<f32> = (0..experts * inter * hidden).map(|i| 0.1 + i as f32 * 0.01).collect();
+    let up: Vec<f32> = (0..experts * inter * hidden).map(|i| 0.2 + i as f32 * 0.02).collect();
+    let down: Vec<f32> = (0..experts * hidden * inter).map(|i| 0.3 + i as f32 * 0.03).collect();
+    let tok_ids = [0u32, 1];
+    let exp_ids = [1u32, 0];
+    let wts = [1.0f32, 1.0];
+
+    let sh = |n: usize| Shape::new(vec![n]);
+    let x = dev.from_cpu(&x_data, &sh(4), DType::F32).unwrap();
+    let gw = dev.from_cpu(&gate, &sh(gate.len()), DType::F32).unwrap();
+    let uw = dev.from_cpu(&up, &sh(up.len()), DType::F32).unwrap();
+    let dw = dev.from_cpu(&down, &sh(down.len()), DType::F32).unwrap();
+    let u32_dtype = DType { arith: ArithType::U32, storage: Storage::Native };
+    let tok_s = dev.from_cpu_bytes(&tok_ids.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>(), &sh(2), u32_dtype.clone()).unwrap();
+    let exp_s = dev.from_cpu_bytes(&exp_ids.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>(), &sh(2), u32_dtype.clone()).unwrap();
+    let wts_s = dev.from_cpu(&wts, &sh(2), DType::F32).unwrap();
+    let out = dev.zeros(&Shape::new(vec![num_tokens, hidden]), DType::F32).unwrap();
+
+    let ptr = |s: &dyn BackendStorage| -> u64 {
+        s.as_any().downcast_ref::<MetalStorage>().unwrap().device_ptr_u64().unwrap()
+    };
+    // MoETaskDescriptor: 96 bytes (u32 fields, then u64 pointers).
+    let mut md = vec![0u8; 96];
+    let put_u32 = |md: &mut Vec<u8>, off: usize, v: u32| md[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    let put_u64 = |md: &mut Vec<u8>, off: usize, v: u64| md[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    put_u32(&mut md, 0, hidden as u32);
+    put_u32(&mut md, 4, inter as u32);
+    put_u32(&mut md, 8, num_tokens as u32);
+    put_u32(&mut md, 12, 1);
+    put_u32(&mut md, 16, experts as u32);
+    put_u32(&mut md, 20, top_k as u32);
+    put_u32(&mut md, 24, 0); // FP32
+    md[28..32].copy_from_slice(&rsf.to_le_bytes());
+    put_u64(&mut md, 32, ptr(gw.as_ref()));
+    put_u64(&mut md, 40, ptr(uw.as_ref()));
+    put_u64(&mut md, 48, ptr(dw.as_ref()));
+    put_u64(&mut md, 56, ptr(tok_s.as_ref()));
+    put_u64(&mut md, 64, ptr(exp_s.as_ref()));
+    put_u64(&mut md, 72, ptr(wts_s.as_ref()));
+    let md_s = dev.from_cpu_bytes(&md, &sh(96 / 4), u32_dtype.clone()).unwrap();
+
+    let mut slots = vec![0u8; 64];
+    slots[0..4].copy_from_slice(&6u32.to_le_bytes());
+    slots[16..24].copy_from_slice(&ptr(x.as_ref()).to_le_bytes());
+    slots[24..32].copy_from_slice(&ptr(md_s.as_ref()).to_le_bytes());
+    slots[32..40].copy_from_slice(&ptr(out.as_ref()).to_le_bytes());
+    let slots_s = dev.from_cpu_bytes(&slots, &sh(16), u32_dtype.clone()).unwrap();
+    let head = dev.from_cpu_bytes(&1u32.to_le_bytes(), &sh(1), u32_dtype.clone()).unwrap();
+    let tail = dev.zeros(&sh(1), DType::U32).unwrap();
+    let stop = dev.zeros(&sh(1), DType::U32).unwrap();
+    let handle = dev
+        .launch_scythe_persistent_dispatch(slots_s.as_ref(), 1, tail.as_ref(), head.as_ref(), stop.as_ref(), 1, 0)
+        .unwrap();
+    handle.synchronize().unwrap();
+
+    // Host reference (same math as the fused dispatch).
+    let mut want = vec![0.0f32; num_tokens * hidden];
+    for tok in 0..num_tokens {
+        for p in 0..num_tokens * top_k {
+            if tok_ids[p] as usize != tok { continue; }
+            let ex = exp_ids[p] as usize;
+            let w = rsf * wts[p];
+            for hh in 0..hidden {
+                let mut dn = 0.0f32;
+                for i in 0..inter {
+                    let mut g = 0.0f32;
+                    let mut u = 0.0f32;
+                    for j in 0..hidden {
+                        let xv = x_data[tok * hidden + j];
+                        g += gate[ex * inter * hidden + i * hidden + j] * xv;
+                        u += up[ex * inter * hidden + i * hidden + j] * xv;
+                    }
+                    let aa = (g / (1.0 + (-g).exp())) * u;
+                    dn += down[ex * hidden * inter + hh * inter + i] * aa;
+                }
+                want[tok * hidden + hh] += w * dn;
+            }
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
+    }
+}

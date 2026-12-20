@@ -41,3 +41,4 @@ The prerequisite is to split it: descriptors + opcode constants into a neutral
 - Ring ADD arm (opcode 7, elementwise sum of [m,n] buffers) implemented with a ring test. MoE (6), attention (3) and CommFuse (5) arms remain.
 - Ring CommFuse arm (opcode 5, copy to peer and local outputs) implemented with a ring test. MoE (6) and attention (3) arms remain.
 - Ring attention arm (opcode 3, causal multi-head online softmax) implemented with a ring parity test. Only the MoE (6) arm remains.
+- Ring MoE arm (opcode 6) implemented for the FP32 path: parses MoETaskDescriptor from device memory and runs the routed expert gate/up/down MLP. Ring parity test added. The Metal ring now covers every upstream opcode (nop, GEMM, attention, norm, CommFuse, MoE, add).

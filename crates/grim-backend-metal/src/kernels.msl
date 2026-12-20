@@ -6201,6 +6201,52 @@ kernel void grim_scythe_persistent_dispatch(
                 if (peer_dst != nullptr) peer_dst[idx] = val;
                 if (local_out != nullptr) local_out[idx] = val;
             }
+        } else if (opcode == 6u) {
+            // MoE: weight_ptr addresses a MoETaskDescriptor (FP32 path only).
+            device const uchar* md = (device const uchar*)(*(device ulong*)(base + 24u));
+            uint hidden = *(device uint*)(md + 0u);
+            uint inter = *(device uint*)(md + 4u);
+            uint num_tokens = *(device uint*)(md + 8u);
+            uint top_k = *(device uint*)(md + 20u);
+            uint quant_mode = *(device uint*)(md + 24u);
+            float rsf = *(device float*)(md + 28u);
+            device const float* gw = (device const float*)(*(device ulong*)(md + 32u));
+            device const float* uw = (device const float*)(*(device ulong*)(md + 40u));
+            device const float* dw = (device const float*)(*(device ulong*)(md + 48u));
+            device const uint* tok_ids = (device const uint*)(*(device ulong*)(md + 56u));
+            device const uint* exp_ids = (device const uint*)(*(device ulong*)(md + 64u));
+            device const float* wts = (device const float*)(*(device ulong*)(md + 72u));
+            device const float* xin = (device const float*)(*(device ulong*)(base + 16u));
+            device float* out = (device float*)(*(device ulong*)(base + 32u));
+            uint num_pairs = num_tokens * top_k;
+            if (quant_mode == 0u) {
+                for (uint idx = tid; idx < num_tokens * hidden; idx += bdim) {
+                    uint tok = idx / hidden;
+                    uint hh = idx % hidden;
+                    float acc = 0.0f;
+                    for (uint p = 0; p < num_pairs; ++p) {
+                        if (tok_ids[p] != tok) continue;
+                        uint ex = exp_ids[p];
+                        float w = rsf * wts[p];
+                        uint gb = ex * inter * hidden;
+                        uint db = ex * hidden * inter;
+                        float down = 0.0f;
+                        for (uint i = 0; i < inter; ++i) {
+                            float g = 0.0f;
+                            float u = 0.0f;
+                            for (uint j = 0; j < hidden; ++j) {
+                                float xv = xin[tok * hidden + j];
+                                g += gw[gb + i * hidden + j] * xv;
+                                u += uw[gb + i * hidden + j] * xv;
+                            }
+                            float aa = g / (1.0f + exp(-g)) * u;
+                            down += dw[db + hh * inter + i] * aa;
+                        }
+                        acc += w * down;
+                    }
+                    out[idx] = acc;
+                }
+            }
         } else if (opcode == 3u) {
             // Causal multi-head attention: q/k/v/scores are [seq, heads, dim].
             uint seq_len = *(device uint*)(base + 4u);
