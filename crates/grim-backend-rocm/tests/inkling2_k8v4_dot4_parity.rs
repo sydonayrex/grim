@@ -43,6 +43,20 @@ impl Lcg {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
         (self.0 >> 33) as u8
     }
+    fn u16(&mut self) -> u16 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (self.0 >> 33) as u16
+    }
+}
+
+/// A finite f16 bit pattern with the biased exponent in `[exp_lo, exp_hi]`, so
+/// the block scales/offsets vary like real Q8_1/Q4_1 headers instead of being
+/// all-ones (with unit scales the dot arm's scale mapping is never exercised).
+fn f16_bits(rng: &mut Lcg, exp_lo: u16, exp_hi: u16, signed: bool) -> u16 {
+    let exp = exp_lo + (rng.u16() % (exp_hi - exp_lo + 1));
+    let man = rng.u16() & 0x3FF;
+    let sign = if signed && (rng.u16() & 1) == 1 { 0x8000 } else { 0 };
+    sign | (exp << 10) | man
 }
 
 /// Build a K8V4 K arena (Q8_1 blocks: [f16 d][f16 0][32 int8]) and a Q4_1 V
@@ -58,28 +72,31 @@ fn build_arenas(
     let v_row = nkv * nblk * 20;
     let mut k_bytes = vec![0u8; rows * k_row];
     let mut v_bytes = vec![0u8; rows * v_row];
-    let one = 1.0f32.to_bits() as u16; // f16 1.0 = 0x3C00
-    let one_bytes = 0x3C00u16.to_le_bytes();
-    let zero_bytes = 0u16.to_le_bytes();
     for r in 0..rows {
         for kh in 0..nkv {
             for blk in 0..nblk {
                 let kb = r * k_row + kh * nblk * 36 + blk * 36;
-                k_bytes[kb..kb + 2].copy_from_slice(&one_bytes);
-                k_bytes[kb + 2..kb + 4].copy_from_slice(&zero_bytes);
+                // Q8_1 header: a varying positive f16 scale, zero offset.
+                // Exponents 5..11 => d ~ 2^-10 .. 2^-4, the real range.
+                let kd = f16_bits(rng, 5, 11, false).to_le_bytes();
+                k_bytes[kb..kb + 2].copy_from_slice(&kd);
+                k_bytes[kb + 2..kb + 4].fill(0);
                 for e in 0..32 {
                     k_bytes[kb + 4 + e] = rng.u8();
                 }
                 let vb = r * v_row + kh * nblk * 20 + blk * 20;
-                v_bytes[vb..vb + 2].copy_from_slice(&one_bytes);
-                v_bytes[vb + 2..vb + 4].copy_from_slice(&zero_bytes);
+                // Q4_1 header: varying positive f16 scale and a signed f16
+                // min (exponents 10..14 => |m| ~ 2^-5 .. 2^-1).
+                let vd = f16_bits(rng, 5, 11, false).to_le_bytes();
+                let vm = f16_bits(rng, 10, 14, true).to_le_bytes();
+                v_bytes[vb..vb + 2].copy_from_slice(&vd);
+                v_bytes[vb + 2..vb + 4].copy_from_slice(&vm);
                 for e in 0..16 {
                     v_bytes[vb + 4 + e] = rng.u8();
                 }
             }
         }
     }
-    let _ = one;
     (k_bytes, v_bytes)
 }
 
