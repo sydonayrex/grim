@@ -69,3 +69,4 @@ Unimplemented for 3-bit.
 - AWQ backward GEMM (`grim_fused_dequant_backward_gemm_awq`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
 - Marlin W4A16 backward GEMM (`grim_fused_dequant_backward_gemm_marlin`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
 - MXFP4 backward GEMM (`grim_fused_dequant_backward_gemm_mxfp4`) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
+- W8A8 int8 GEMM (`grim_w8a8_int8_gemm`, signed int8 operands with per-tensor scales) with a parity test.

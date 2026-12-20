@@ -2400,3 +2400,37 @@ fn test_metal_moe_wmma_gate_up_down_matches_fused() {
         assert!((r - g).abs() < 1e-4, "out[{i}]: fused {r} wmma {g}");
     }
 }
+
+#[test]
+fn test_metal_w8a8_int8_gemm() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 4usize);
+    let a_codes: [i8; 8] = [1, -2, 3, 4, -5, 6, -7, 8];
+    let b_codes: [i8; 8] = [-1, 2, -3, 4, 5, -6, 7, -8];
+    let (a_scale, b_scale) = (0.5f32, 2.0f32);
+    let au: Vec<u8> = a_codes.iter().map(|&c| c as u8).collect();
+    let bu: Vec<u8> = b_codes.iter().map(|&c| c as u8).collect();
+    let u8_dtype = DType { arith: ArithType::U8, storage: Storage::Native };
+    let a = dev.from_cpu_bytes(&au, &Shape::new(vec![m, k]), u8_dtype.clone()).unwrap();
+    let b = dev.from_cpu_bytes(&bu, &Shape::new(vec![n, k]), u8_dtype).unwrap();
+
+    let (out, h) = dev
+        .w8a8_int8_gemm(a.as_ref(), b.as_ref(), &Shape::new(vec![m, n]), a_scale, b_scale)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let mut want = vec![0.0f32; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                acc += (a_codes[i * k + kk] as f32) * (b_codes[j * k + kk] as f32);
+            }
+            want[i * n + j] = acc * a_scale * b_scale;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-5, "out[{i}]: got {g} want {w}");
+    }
+}
