@@ -6718,3 +6718,51 @@ kernel void grim_fused_quant_gemm_iq4nl(
     }
     out[row * n + col] = acc;
 }
+
+// C[M,N] = A[M,K] @ dequant_nutfp4(B[N,K])^T. Per 16-value sub-block the
+// exponent is chosen from amax (ceil(log2(amax/6))+31) and each value is
+// rounded to the nearest E2M1 magnitude; zero maps to the smallest non-zero
+// code because the format's zero code is reserved for special values.
+kernel void grim_fused_quant_gemm_nutcracker(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    int subs = k / 16;
+    float acc = 0.0f;
+    for (int sub = 0; sub < subs; ++sub) {
+        float amax = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            amax = max(amax, abs(b[col * k + sub * 16 + j]));
+        }
+        int exp6 = 0;
+        if (amax > 0.0f) {
+            exp6 = clamp(int(ceil(log2(amax / 6.0f))) + 31, 0, 63);
+        }
+        float bs = exp2(float(exp6) - 31.0f);
+        for (int j = 0; j < 16; ++j) {
+            float bv = b[col * k + sub * 16 + j];
+            float av = abs(bv) / max(bs, 1e-30f);
+            int best = 1;
+            float best_err = 1e30f;
+            for (int c = 1; c < 8; ++c) {
+                float mag = metal_mxfp4_to_float(c, 127);
+                float err = abs(av - mag);
+                if (err < best_err) {
+                    best_err = err;
+                    best = c;
+                }
+            }
+            int code = best | ((bv < 0.0f) ? 8 : 0);
+            acc += a[row * k + sub * 16 + j] * metal_mxfp4_to_float(code, 127) * bs;
+        }
+    }
+    out[row * n + col] = acc;
+}
