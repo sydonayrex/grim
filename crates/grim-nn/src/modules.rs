@@ -7,7 +7,7 @@ use grim_backend_cpu::CpuDevice;
 use grim_backend_metal::MetalDevice;
 #[cfg(feature = "vulkan-mem")]
 use grim_backend_vulkan::VulkanDevice;
-use grim_tensor::dtype::{BlockDtype, Storage};
+use grim_tensor::dtype::{ArithType, BlockDtype, Storage};
 use grim_tensor::error::{Error, Result};
 use grim_tensor::shape::Shape;
 use grim_tensor::{
@@ -396,6 +396,7 @@ pub fn is_kernel_unimplemented(e: &Error) -> bool {
 
 /// WI-SB4a: stage an activation onto `target` for contiguous layer-pipeline execution.
 /// Same-device calls are free clones; cross-device moves stage through host memory (`from_cpu`) so no backend-specific.
+#[track_caller]
 pub fn move_to_device(x: &Tensor, target: &Device) -> Result<Tensor> {
     if x.device() == target {
         return Ok(x.clone());
@@ -410,25 +411,123 @@ pub fn move_to_device(x: &Tensor, target: &Device) -> Result<Tensor> {
         // state; the async-copy-vs-consumer-sync ordering is the suspect
         // class (see the concurrent DeviceGuard edits in roc_device.rs).
         if std::env::var("GRIM_MOVE_P2P").as_deref() == Ok("1") {
-            if let Ok(t) = try_move_rocm_p2p(x, *src_ord, *dst_ord) {
-                return Ok(t);
+            match try_move_rocm_p2p(x, *src_ord, *dst_ord) {
+                Ok(Some(t)) => return Ok(t),
+                // No peer link is a CAPABILITY answer, not a copy failure:
+                // the host-staging path below is the correct fallback and
+                // says so out loud.
+                Ok(None) => {
+                    eprintln!(
+                        "[move_to_device] peer access unsupported Rocm({src_ord}) -> \
+                         Rocm({dst_ord}); staging through host"
+                    );
+                }
+                // The pair WAS peered and the copy failed: a real error. A
+                // silent second attempt on another path would hide it.
+                Err(e) => return Err(e),
             }
         }
     }
     let dev = pick_device_for_storage_device(target);
-    let out_storage = dev.from_cpu(&x.to_vec_f32()?, x.shape(), DType::F32)?;
+    stage_host_fallback(x, dev.as_ref(), target)
+}
+
+/// Host-staging leg of a cross-device move: pull `x` to the host, then upload
+/// it to `target` through `dev`.
+///
+/// `from_cpu` takes an f32 host slice on every backend, but only CPU and ROCm
+/// CONVERT it to the requested arithmetic dtype; CUDA and Metal copy
+/// `storage.bytes` straight from the slice, and Vulkan's f32 writes would run
+/// past a 2-byte-per-element mapping. F16/BF16 therefore survive only on the
+/// converting backends; elsewhere - and for packed/integer dtypes, which
+/// `to_vec_f32` dequantises or converts - the result is F32, warned about with
+/// the backend and the caller named.
+#[track_caller]
+fn stage_host_fallback(x: &Tensor, dev: &dyn BackendDevice, target: &Device) -> Result<Tensor> {
+    let host = x.to_vec_f32()?;
+    let (out_dtype, warning) = host_staging_dtype(target, &x.dtype());
+    if let Some(w) = warning {
+        eprintln!(
+            "[move_to_device] {} -> {target}: {w}; caller {}",
+            x.device(),
+            std::panic::Location::caller(),
+        );
+    }
+    let out_storage = dev.from_cpu(&host, x.shape(), out_dtype.clone())?;
     Ok(Tensor::new(
         Arc::from(out_storage),
         x.shape().clone(),
-        DType::F32,
+        out_dtype,
         x.provenance().clone(),
         target.clone(),
     ))
 }
 
+/// Short backend name for a warning; the `Device` display form carries the
+/// ordinal.
+fn backend_label(d: &Device) -> &'static str {
+    match d {
+        Device::Cpu => "CPU",
+        Device::Rocm(_) => "ROCm",
+        Device::Cuda(_) => "CUDA",
+        Device::Metal(_) => "Metal",
+        Device::Vulkan => "Vulkan",
+    }
+}
+
+/// Does this backend's `from_cpu` CONVERT an f32 host slice into the requested
+/// arithmetic dtype?
+///
+/// CPU stores the f32 values under the requested dtype, and ROCm converts on
+/// upload (`copy_from_host` builds f16/bf16 host buffers). CUDA
+/// (`cudaMemcpy` of `storage.bytes` from the slice), Metal (raw byte copy) and
+/// Vulkan (f32 writes into a dtype-sized mapping) do not.
+fn from_cpu_converts_host_slice(d: &Device) -> bool {
+    matches!(d, Device::Cpu | Device::Rocm(_))
+}
+
+/// Decide the host-staging output dtype and, when it differs from the source
+/// dtype, the reason to warn about.
+fn host_staging_dtype(target: &Device, src: &DType) -> (DType, Option<String>) {
+    if !matches!(src.storage, Storage::Native) {
+        return (
+            DType::F32,
+            Some(format!(
+                "packed dtype {src:?} dequantised to F32 during host staging"
+            )),
+        );
+    }
+    if !src.arith.is_float() {
+        return (
+            DType::F32,
+            Some(format!(
+                "integer dtype {src:?} converted to F32 during host staging"
+            )),
+        );
+    }
+    // F32 is the host slice's own type; F16/BF16 need a backend that converts.
+    if src.arith == ArithType::F32 || from_cpu_converts_host_slice(target) {
+        return (src.clone(), None);
+    }
+    (
+        DType::F32,
+        Some(format!(
+            "{src:?} is not converted by {} from_cpu (raw byte copy); staged as F32",
+            backend_label(target)
+        )),
+    )
+}
+
 #[cfg(feature = "rocm-mem")]
-fn try_move_rocm_p2p(x: &Tensor, src_ord: usize, dst_ord: usize) -> Result<Tensor> {
-    let _ = grim_backend_rocm::peer_access::enable_peer_access(src_ord as i32, dst_ord as i32);
+fn try_move_rocm_p2p(x: &Tensor, src_ord: usize, dst_ord: usize) -> Result<Option<Tensor>> {
+    // Peer access is a CAPABILITY question: `Ok(None)` means exactly "no peer
+    // link, use host staging" - no other outcome maps onto it. A HIP error
+    // from the enable is a real failure and propagates.
+    match grim_backend_rocm::peer_access::enable_peer_access(src_ord as i32, dst_ord as i32) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(e) => return Err(e),
+    }
     let src_rocm = grim_backend_rocm::as_rocm(x.storage().as_ref())?;
     let src_ptr = src_rocm
         .device_ptr_u64()
@@ -450,13 +549,13 @@ fn try_move_rocm_p2p(x: &Tensor, src_ord: usize, dst_ord: usize) -> Result<Tenso
         bytes,
         dst_dev.active_stream(),
     )?;
-    Ok(Tensor::new(
+    Ok(Some(Tensor::new(
         Arc::from(dst_storage),
         x.shape().clone(),
         x.dtype(),
         x.provenance().clone(),
         Device::Rocm(dst_ord),
-    ))
+    )))
 }
 
 /// Configures attention logit softcapping on the underlying device (e.g. CPU or ROCm) if supported.
@@ -4139,5 +4238,146 @@ mod mla_cache_tests {
         assert_eq!(moved.device(), &Device::Rocm(1));
         assert_eq!(moved.dtype(), DType::F16);
         assert_eq!(moved.to_vec_f32().unwrap(), vals);
+    }
+}
+
+#[cfg(test)]
+mod move_to_device_tests {
+    use super::*;
+    use grim_backend_cpu::cpu_tensor;
+    use grim_tensor::MemoryOps;
+    use grim_tensor::dtype::FloatPackScheme;
+
+    /// The host-staging leg must not silently drop the source dtype: F16 and
+    /// BF16 tensors move as themselves (the current fallback hardcoded F32).
+    /// Mutation: restore the F32 hardcode -> the F16/BF16 arms go red.
+    #[test]
+    fn host_staging_preserves_f32_f16_bf16_dtype_and_values() {
+        let dev = CpuDevice::new();
+        let vals = [1.0_f32, 2.0, 3.0, 4.0];
+        let shape = Shape::new(vec![4]);
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let storage = dev.from_cpu(&vals, &shape, dtype.clone()).unwrap();
+            let t = Tensor::new(
+                Arc::from(storage),
+                shape.clone(),
+                dtype.clone(),
+                Default::default(),
+                Device::Cpu,
+            );
+            let out = stage_host_fallback(&t, &dev, &Device::Cpu).unwrap();
+            assert_eq!(out.dtype(), dtype, "host staging must preserve {dtype:?}");
+            assert_eq!(out.to_vec_f32().unwrap(), vals);
+        }
+    }
+
+    /// Packed storage has no faithful f32 host representation: the fallback
+    /// dequantises it, so it must LABEL the result F32 (never hand back packed
+    /// bytes under the original dtype) and produce the dequantised values.
+    #[test]
+    fn host_staging_dequantises_packed_storage_to_labelled_f32() {
+        let dev = CpuDevice::new();
+        // FP8 plane = 4-byte f32 global scale header + E4M3 codes
+        // (1.0, 1.5, -2.0, 0.0).
+        let mut payload = 1.0f32.to_le_bytes().to_vec();
+        payload.extend_from_slice(&[0x38, 0x3C, 0xC0, 0x00]);
+        let shape = Shape::new(vec![4]);
+        let packed_dtype = DType {
+            arith: grim_tensor::ArithType::U8,
+            storage: Storage::FloatPack(FloatPackScheme::Fp8),
+        };
+        let storage = dev
+            .from_cpu_bytes(&payload, &shape, packed_dtype.clone())
+            .unwrap();
+        let t = Tensor::new(
+            Arc::from(storage),
+            shape,
+            packed_dtype,
+            Default::default(),
+            Device::Cpu,
+        );
+        let out = stage_host_fallback(&t, &dev, &Device::Cpu).unwrap();
+        assert_eq!(
+            out.dtype(),
+            DType::F32,
+            "a dequantising move must advertise F32, not the packed dtype"
+        );
+        assert_eq!(out.to_vec_f32().unwrap(), vec![1.0, 1.5, -2.0, 0.0]);
+    }
+
+    /// Same-device moves stay free clones for every dtype - packed included -
+    /// so the packed arms above only ever run on a real cross-device move.
+    #[test]
+    fn same_device_move_is_a_clone_for_packed_storage() {
+        let dev = CpuDevice::new();
+        let codes: [u8; 4] = [0x38, 0x3C, 0xC0, 0x00];
+        let shape = Shape::new(vec![4]);
+        let packed_dtype = DType {
+            arith: grim_tensor::ArithType::U8,
+            storage: Storage::FloatPack(FloatPackScheme::Fp8),
+        };
+        let storage = dev.from_cpu_bytes(&codes, &shape, packed_dtype.clone()).unwrap();
+        let t = Tensor::new(Arc::from(storage), shape, packed_dtype.clone(), Default::default(), Device::Cpu);
+        let out = move_to_device(&t, &Device::Cpu).unwrap();
+        assert_eq!(out.dtype(), packed_dtype);
+        assert!(Arc::ptr_eq(out.storage(), t.storage()));
+    }
+
+    /// A CPU activation move is the common case: same device, identity clone.
+    #[test]
+    fn cpu_activation_move_is_identity() {
+        let t = cpu_tensor(vec![1.0f32, 2.0], Shape::new(vec![2]));
+        let out = move_to_device(&t, &Device::Cpu).unwrap();
+        assert_eq!(out.to_vec_f32().unwrap(), vec![1.0, 2.0]);
+    }
+
+    /// `from_cpu` converts an f32 host slice to the requested dtype only on
+    /// CPU and ROCm; CUDA/Metal copy raw bytes and Vulkan would overrun a
+    /// 2-byte mapping. The staging decision must follow the backend, not the
+    /// dtype alone.
+    #[test]
+    fn host_staging_dtype_decision_is_per_backend() {
+        for dev in [Device::Cpu, Device::Rocm(0)] {
+            assert_eq!(
+                host_staging_dtype(&dev, &DType::F16),
+                (DType::F16, None),
+                "{dev} converts f32 host data on upload"
+            );
+            assert_eq!(host_staging_dtype(&dev, &DType::BF16), (DType::BF16, None));
+        }
+        for dev in [Device::Cuda(0), Device::Metal(0), Device::Vulkan] {
+            let (dt, warn) = host_staging_dtype(&dev, &DType::F16);
+            assert_eq!(dt, DType::F32, "{dev} copies raw bytes: F16 must not be labelled");
+            let warn = warn.expect("a dtype-changing move must warn");
+            assert!(
+                warn.contains(backend_label(&dev)),
+                "the warning must name the backend: {warn}"
+            );
+        }
+        // F32 is the host slice's own type: preserved everywhere, no warning.
+        for dev in [
+            Device::Cpu,
+            Device::Rocm(0),
+            Device::Cuda(0),
+            Device::Metal(0),
+            Device::Vulkan,
+        ] {
+            assert_eq!(host_staging_dtype(&dev, &DType::F32), (DType::F32, None));
+        }
+        // Packed and integer dtypes are never preserved: packed is
+        // dequantised, integer is converted.
+        let packed = DType {
+            arith: grim_tensor::ArithType::U8,
+            storage: Storage::FloatPack(FloatPackScheme::Fp8),
+        };
+        let (dt, warn) = host_staging_dtype(&Device::Cpu, &packed);
+        assert_eq!(dt, DType::F32);
+        assert!(warn.unwrap().contains("dequantised"));
+        let (dt, warn) = host_staging_dtype(&Device::Cpu, &DType::U8);
+        assert_eq!(dt, DType::F32);
+        assert!(
+            warn.unwrap().contains("converted"),
+            "integer dtypes are converted, not dequantised"
+        );
     }
 }

@@ -2835,12 +2835,12 @@ impl DecodeGraphBuffers {
                         )
                     })?;
                 }
-                eprintln!(
-                    "[seed-debug] layer {layer_idx}: copied K {n_bytes} B / V {n_bytes_v} B ({n_rows} rows), tail K {} B zeroed. total_k_arena={total_k_bytes}",
-                    total_k_bytes.saturating_sub(n_bytes)
-                );
                 // BYTE-COMPARE CHECK (only if debug copy enabled)
                 if std::env::var("GRIM_DEBUG_COPY").is_ok() {
+                    eprintln!(
+                        "[seed-debug] layer {layer_idx}: copied K {n_bytes} B / V {n_bytes_v} B ({n_rows} rows), tail K {} B zeroed. total_k_arena={total_k_bytes}",
+                        total_k_bytes.saturating_sub(n_bytes)
+                    );
                     crate::check_hip("seed_kv_arena hipStreamSynchronize", unsafe {
                         crate::device::handles::hipStreamSynchronize(stream)
                     })?;

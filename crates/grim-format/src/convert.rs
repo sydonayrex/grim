@@ -2203,7 +2203,12 @@ mod tests {
             }
         }
 
-        let dim = 64;
+        // 256 (not 64) so the K-quant ladder is actually exercised: a row
+        // width that is not a multiple of 256 takes the 32-element IQ4_NL
+        // fallback inside pack_tensors, and the Q4_K assertions below would
+        // then decode a different block format that happens to be the same
+        // byte size (144 B / 256 w == 18 B / 32 w).
+        let dim = 256;
         let count_sq = dim * dim;
         let mut initial_sq_floats = Vec::with_capacity(count_sq);
         for i in 0..count_sq {
