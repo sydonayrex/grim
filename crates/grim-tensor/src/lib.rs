@@ -8,8 +8,6 @@
 pub mod backend;
 pub mod dtype;
 pub mod error;
-/// GQ form word: the self-describing weight-form descriptor.
-pub mod form;
 pub mod provider;
 pub mod shape;
 pub mod softmax_merge;
