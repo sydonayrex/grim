@@ -384,6 +384,25 @@ impl TensorProvider for GgufProvider {
         Some(&self.path)
     }
 
+    /// Zero-copy mmap slice for a tensor's stored payload. The bytes are the
+    /// kernel's native layout for every format except MxFp4 (which
+    /// `reframe_bytes` rewrites), so the loader can upload straight from the
+    /// mmap and skip the `read_region` owned-Vec copy.
+    fn mmap_slice(&self, name: &str) -> Option<&[u8]> {
+        let info = self.tensors.get(name)?;
+        let dtype = effective_dtype(info, &self.overrides);
+        if matches!(
+            dtype.storage,
+            grim_tensor::dtype::Storage::FloatPack(grim_tensor::dtype::FloatPackScheme::MxFp4)
+        ) {
+            return None;
+        }
+        let start = self.data_start.checked_add(info.offset)? as usize;
+        let len = effective_size_bytes(info, &self.overrides);
+        let end = start.checked_add(len)?;
+        self.mmap.get(start..end)
+    }
+
     fn get_range(&self, name: &str, start: u64, len: u64) -> Result<Vec<u8>> {
         let info = self
             .tensors

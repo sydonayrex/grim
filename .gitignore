@@ -38,3 +38,7 @@ scratch/
 .jit_fresh/
 .jitcache/
 .rocm-nightly/
+
+# GPU crash dumps (can be multi-GB; never commit)
+gpucore.*.gpu
+*.gpu
