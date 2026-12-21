@@ -26,10 +26,14 @@ pub struct WidthConfig {
 
 impl Default for WidthConfig {
     fn default() -> Self {
+        // Calibrated to measured RDNA4 Qwen3.8 27B MTP timings:
+        // verify_base ~46 ms (M=1), ~4.5 ms/extra packed row (shared-weight dot4),
+        // draft ~4.3 ms/step. Prior 0.5/0.1/0.3 ratio (draft/base = 0.60) over-clamped
+        // profitable depth=3..4 windows down to k=1.
         Self {
-            verify_base_ms: 0.5,
-            verify_slope_ms: 0.1,
-            draft_cost_ms: 0.3,
+            verify_base_ms: 46.0,
+            verify_slope_ms: 4.5,
+            draft_cost_ms: 4.3,
             default_confidence: 0.75,
             min_k: 1,
             max_k: 8,
