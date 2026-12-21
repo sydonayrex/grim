@@ -178,6 +178,7 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_MOE_CHARON` | on unless `== "0"` (per-expert loop reference when off) | on | grim-models |
 | `GRIM_MOE_HEAT_PROFILE` | path to a `HeatProfile` v1 JSON artifact; consumed only with `GRIM_MOE_TIER_PLAN=1`; missing, invalid or dimension-mismatched profiles keep the slot-count placement | unset | grim-models |
 | `GRIM_MOE_TIER_PLAN` | `== "1"` enables the usage-weighted, size-aware expert tier plan from `GRIM_MOE_HEAT_PROFILE` (ignored under capture placement) | off | grim-models |
+| `GRIM_MTP_VOCAB_TIERS` | `1` / `true` / `on` enables adaptive draft-vocab tiering (explicit `GRIM_MTP_DRAFT_VOCAB` always wins) | off | grim-speculative, grim-models |
 | `GRIM_MXFP4_PARITY_DEBUG` | `set` enables the plain-F32 harness-isolation leg | off | grim-models |
 | `GRIM_RMSNORM_ROPE` | on unless `== "0"` | on | grim-models |
 | `GRIM_ROPE_DEV_BASE` | on unless `== "0"` (device-side RoPE base table) | on | grim-models |
