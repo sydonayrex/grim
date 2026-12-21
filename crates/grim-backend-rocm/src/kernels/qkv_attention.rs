@@ -12204,6 +12204,8 @@ extern "C" __global__ void grim_inkling2_offset_scalars(
         const int co = base_scalars[1] + row_off;
         out_scalars[0] = co + 1;
         out_scalars[1] = co;
+        const int real_seq = base_scalars[2];
+        out_scalars[2] = (real_seq <= 0 || row_off < real_seq) ? 1 : 0;
     }
 }
 
@@ -12503,7 +12505,8 @@ extern "C" __global__ void grim_inkling2_sconv_static(
     const float* __restrict__ w_static,
     float* __restrict__ state,
     float* __restrict__ out,
-    int seq, int dim, int k, int prev_len
+    int seq, int dim, int k, int prev_len,
+    const int* __restrict__ scalars
 ) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= dim) return;
@@ -12532,15 +12535,16 @@ extern "C" __global__ void grim_inkling2_sconv_static(
         }
         out[(long long)s * dim + c] = acc * norm;
     }
-    // Update ring state to last min(prev_len + seq, hist) rows
-    const int new_len = (prev_len + seq < hist) ? (prev_len + seq) : hist;
+    // Update ring state to last min(prev_len + eff_seq, hist) rows
+    const int eff_seq = (scalars != nullptr && scalars[2] >= 0 && scalars[2] < seq) ? scalars[2] : seq;
+    const int new_len = (prev_len + eff_seq < hist) ? (prev_len + eff_seq) : hist;
     for (int i = 0; i < new_len; ++i) {
-        const int age = new_len - 1 - i; // 0 = most recent (s = seq-1)
+        const int age = new_len - 1 - i; // 0 = most recent (s = eff_seq-1)
         float val = 0.0f;
-        if (age < seq) {
-            val = x[(long long)(seq - 1 - age) * dim + c];
+        if (age < eff_seq) {
+            val = x[(long long)(eff_seq - 1 - age) * dim + c];
         } else {
-            const int back = age - seq + 1;
+            const int back = age - eff_seq + 1;
             if (back <= prev_len) val = ring[prev_len - back];
         }
         state[(long long)i * dim + c] = val;
@@ -12554,7 +12558,8 @@ extern "C" __global__ void grim_inkling2_sconv_dynamic(
     const float* __restrict__ w_static,
     float* __restrict__ state,
     float* __restrict__ out,
-    int seq, int heads, int head_dim, int k, int prev_len
+    int seq, int heads, int head_dim, int k, int prev_len,
+    const int* __restrict__ scalars
 ) {
     const int dim = heads * head_dim;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -12586,14 +12591,15 @@ extern "C" __global__ void grim_inkling2_sconv_dynamic(
         }
         out[(long long)s * dim + c] = acc * norm;
     }
-    const int new_len = (prev_len + seq < hist) ? (prev_len + seq) : hist;
+    const int eff_seq = (scalars != nullptr && scalars[2] >= 0 && scalars[2] < seq) ? scalars[2] : seq;
+    const int new_len = (prev_len + eff_seq < hist) ? (prev_len + eff_seq) : hist;
     for (int i = 0; i < new_len; ++i) {
         const int age = new_len - 1 - i;
         float val = 0.0f;
-        if (age < seq) {
-            val = x[(long long)(seq - 1 - age) * dim + c];
+        if (age < eff_seq) {
+            val = x[(long long)(eff_seq - 1 - age) * dim + c];
         } else {
-            const int back = age - seq + 1;
+            const int back = age - eff_seq + 1;
             if (back <= prev_len) val = ring[prev_len - back];
         }
         state[(long long)i * dim + c] = val;

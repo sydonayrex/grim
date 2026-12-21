@@ -3553,7 +3553,7 @@ impl RocmDevice {
         row_off: usize,
     ) -> Result<(Box<dyn BackendStorage>, u64)> {
         use grim_tensor::CoreTensorOps;
-        let out_buf = self.zeros(&Shape::new(vec![2]), DType::F32)?;
+        let out_buf = self.zeros(&Shape::new(vec![3]), DType::F32)?;
         let out_s = asr!(self, out_buf.as_ref())?;
         let mut bptr = base_scalars_ptr;
         let mut optr = out_s.device_ptr.ok_or_else(|| Error::Backend("offset_scalars: out ptr".into()))?;
@@ -4137,6 +4137,21 @@ impl RocmDevice {
         k: usize,
         prev_len: usize,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.inkling2_sconv_static_devseq(x, w_static, state, seq, dim, k, prev_len, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_sconv_static_devseq(
+        &self,
+        x: &dyn BackendStorage,
+        w_static: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        seq: usize,
+        dim: usize,
+        k: usize,
+        prev_len: usize,
+        scalars_ptr: u64,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         let x_s = asr!(self, x)?;
         let w_s = asr!(self, w_static)?;
         let st_s = asr!(self, state)?;
@@ -4150,12 +4165,13 @@ impl RocmDevice {
         let mut dm = dim as i32;
         let mut kk = k as i32;
         let mut pl = prev_len as i32;
+        let mut scptr = scalars_ptr;
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let stream = self.launch_compute_kernel(
             "grim_inkling2_sconv_static",
             crate::HipDim3::new(dim.div_ceil(256) as u32, 1, 1),
             crate::HipDim3::new(256, 1, 1),
-            &mut [arg(&mut xptr), arg(&mut wptr), arg(&mut sptr), arg(&mut optr), arg(&mut sl), arg(&mut dm), arg(&mut kk), arg(&mut pl)],
+            &mut [arg(&mut xptr), arg(&mut wptr), arg(&mut sptr), arg(&mut optr), arg(&mut sl), arg(&mut dm), arg(&mut kk), arg(&mut pl), arg(&mut scptr)],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
@@ -4174,6 +4190,23 @@ impl RocmDevice {
         k: usize,
         prev_len: usize,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.inkling2_sconv_dynamic_devseq(x, taps, w_static, state, seq, heads, head_dim, k, prev_len, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_sconv_dynamic_devseq(
+        &self,
+        x: &dyn BackendStorage,
+        taps: &dyn BackendStorage,
+        w_static: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        seq: usize,
+        heads: usize,
+        head_dim: usize,
+        k: usize,
+        prev_len: usize,
+        scalars_ptr: u64,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         let x_s = asr!(self, x)?;
         let t_s = asr!(self, taps)?;
         let w_s = asr!(self, w_static)?;
@@ -4191,12 +4224,13 @@ impl RocmDevice {
         let mut hd = head_dim as i32;
         let mut kk = k as i32;
         let mut pl = prev_len as i32;
+        let mut scptr = scalars_ptr;
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let stream = self.launch_compute_kernel(
             "grim_inkling2_sconv_dynamic",
             crate::HipDim3::new(dim.div_ceil(256) as u32, 1, 1),
             crate::HipDim3::new(256, 1, 1),
-            &mut [arg(&mut xptr), arg(&mut tptr), arg(&mut wptr), arg(&mut sptr), arg(&mut optr), arg(&mut sl), arg(&mut nh), arg(&mut hd), arg(&mut kk), arg(&mut pl)],
+            &mut [arg(&mut xptr), arg(&mut tptr), arg(&mut wptr), arg(&mut sptr), arg(&mut optr), arg(&mut sl), arg(&mut nh), arg(&mut hd), arg(&mut kk), arg(&mut pl), arg(&mut scptr)],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
