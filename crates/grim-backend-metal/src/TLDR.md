@@ -9,15 +9,17 @@ implementation:
 - `ops/` - per-area implementations on `MetalDevice`: `attention_ops`,
   `autograd_ops`, `collective_ops`, `core_tensor_ops`, `device_ops`,
   `elementwise_ops`, `graph_capture_ops`, `gpu_dequant`, `memory_ops`,
-  `optimizer_ops`, `quant_ops`, `recurrent_ops`.
-- `kernels.msl` - the unified MSL bundle: the single source of truth, compiled at
-  runtime.
-- `kernels/mod.rs` - exposes `load_unified_msl()`, returning the bundle text.
+  `optimizer_ops`, `quant_ops`, `recurrent_ops` (see `ops/TLDR.md`).
+- `kernels.msl` / `kernels/mod.rs` - the unified MSL bundle (single source of truth,
+  compiled at runtime) and its `load_unified_msl()` accessor (see `kernels/TLDR.md`).
 - `caps.rs` - `MetalCaps` hardware capability probe, limits, gating, and cache-key
   fingerprinting.
 - `autotune.rs` - `MetalAutotuner`, `MetalTileConfig`, `GemmOp`, `ShapeClass` for GEMM
   tile selection.
 - `matmul_lm_head_shim.rs` - LM-head matmul shim.
+
+Every file above is covered by this document; `ops/` and `kernels/` have their own
+child TLDRs.
 
 # Ownership
 
@@ -28,20 +30,18 @@ Same as the crate: maintained by the grim development team (Multica squad `Dev T
 
 Inherited from `../TLDR.md`, narrowed to source work:
 
-- Metal / GPU kernel work
-  - Source: `metal-kernel`
-  - Trigger: any MSL or Metal FFI change in this subtree.
-- grim kernel conventions
-  - Source: `grim-kernel`
-  - Trigger: quantization formats, dispatch, backend plumbing.
+- Metal / MSL kernel work
+  - Source: `metal-kernel`, `grim-kernel`
+  - Trigger: any MSL or Metal FFI change, dispatch, or quantization format here.
 - Rust systems code
-  - Source: `rust-patterns`, `memory-safety-patterns`
+  - Source: `rust-patterns`, `rust-unsafe`
   - Trigger: any Rust change here, especially `unsafe`.
 - Kernel measurement
-  - Source: `kernel-microbenchmark`, `benchmarking`
+  - Source: `benchmarking`
   - Trigger: performance claims.
 - Baseline (always)
   - Source: `verification-before-completion`, `honesty`, `requirements-clarity`
+  - Trigger: every task.
 
 # Local Contracts
 
@@ -83,9 +83,8 @@ Inherited from `../TLDR.md`, narrowed to source work:
 - Clear the shader cache after MSL changes:
   `rm -f "$HOME/.cache/grim_metal_cache"/grim_metal_*.metallib`.
 - Keep `unsafe` minimal: do not wrap an existing unsafe block in a second one (the
-  workspace denies `unused_unsafe`).
-- Library code returns `Result`; `unwrap`/`expect` are acceptable only in tests or after
-  an invariant that is documented inline.
+  workspace denies `unused_unsafe`). Library code returns `Result`; `unwrap`/`expect`
+  are acceptable only in tests or after a documented invariant.
 
 # Verification
 
@@ -94,11 +93,17 @@ Inherited from `../TLDR.md`, narrowed to source work:
 - `cargo test -p grim-backend-metal --no-fail-fast`
 - Per target, e.g. `cargo test -p grim-backend-metal --test metal_tests`.
 
-Current status (2026-12-19): build is green and the full Metal backend suite passes
-(11 targets, 49 tests, 0 failures) on Apple Silicon with the Metal Toolchain installed.
-See `../TLDR.md` for the status detail; keep this section consistent with it when the
-suite changes.
+Recorded status (2026-12-19, Apple Silicon with the Metal Toolchain): the full suite
+passes - 11 targets, 49 tests, 0 failures. See `../TLDR.md` for the evidence detail;
+keep this section consistent with it when the suite changes. No status is re-claimed
+by this TLDR pass.
 
 # Child TLDR Index
 
-No child TLDRs. Every file under `src/` is covered by this document and `../TLDR.md`.
+kernels/
+    Purpose: `load_unified_msl()` accessor over the MSL bundle at `../kernels.msl`
+    TLDR: kernels/TLDR.md
+
+ops/
+    Purpose: Per-area MetalDevice trait impls (attention, quant, recurrent, ...)
+    TLDR: ops/TLDR.md
