@@ -2371,6 +2371,8 @@ impl QuantOps for MetalDevice {
         }
 
         }
+        #[cfg(target_vendor = "apple")]
+        {
         if let DTypeStorage::GroupInt(cfg) = b_packed.dtype().storage {
             if let Some(ref inner) = self.inner {
                 let dy_b = dy.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
@@ -2424,6 +2426,8 @@ impl QuantOps for MetalDevice {
                     return Ok((out_storage, Box::new(MetalHandle { command_buffer: cmd })));
                 }
             }
+        }
+
         }
 
         // Basic validation - only Q8_0 (8-bit) supported, requires k >= 32 and block-aligned
@@ -2648,6 +2652,7 @@ impl MetalDevice {
     }
 }
 
+#[cfg(target_vendor = "apple")]
 fn b_buf_len(buf: &objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>) -> usize {
     buf.length()
 }
