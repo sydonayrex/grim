@@ -49,9 +49,9 @@ See `docs/benchmarks/ab-k8v4-fold-2026-12-20.md` for full L4 data and `plans/Gri
 
 Single VRAM → chunk ladder: floor `512`, `gfx12` ceiling `32768`, headroom `512 MiB`.
 
-| GPU Class | Free VRAM Bucket | Cap (tokens) | TTFT Sweep | Status |
+| GPU Class | Free VRAM Bucket | Cap (tokens) | TTFT Sweep (Qwen4, 1704 tok) | Status |
 |---|---|---|---|---|
-| gfx1201 (16 GB) | >= 2560 MiB | 32768 (CLI caps at 4096 pre-KV) | NOT MEASURED (live sweep pending) | CPU-pinned in `prefill_chunk_cap.rs` |
-| gfx1200 (16 GB) | 1200–2559 MiB | 2048 | NOT MEASURED | CPU-pinned |
-| gfx12xx low | 640–1199 MiB | 1024 | NOT MEASURED | CPU-pinned |
-| any critical | < 640 MiB | 512 (floor) | NOT MEASURED | CPU-pinned |
+| gfx1201 (16 GB) | >= 2560 MiB | 32768 (CLI caps at 4096 pre-KV) | `4096`: **5580.31 ms** (-21.2% vs 512, decode 75.84 ms/tok) | Live measured (`task-510`) |
+| gfx1200 (16 GB) | 1200–2559 MiB | 2048 | `2048`: **5772.22 ms** (-18.5% vs 512, decode 78.94 ms/tok) | Live measured (`task-510`) |
+| gfx12xx low | 640–1199 MiB | 1024 | `1024`: **6232.89 ms** (-12.0% vs 512, decode 77.80 ms/tok) | Live measured (`task-510`) |
+| any critical | < 640 MiB | 512 (floor) | `512`: **7078.85 ms** (baseline, decode 83.92 ms/tok) | Live measured (`task-510`) |
