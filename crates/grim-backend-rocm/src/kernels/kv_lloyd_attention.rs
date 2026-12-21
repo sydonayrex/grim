@@ -298,6 +298,12 @@ pub fn launch_kvq_lloyd_flash_decode_rocm(
     rows: u32,
     stream: *mut std::ffi::c_void,
 ) -> grim_tensor::Result<()> {
+    // Hold the device across the JIT lookup, module load and launch. The code
+    // object is per-arch (gfx1201 vs gfx1200) and `jit_compile_or_cache` drops
+    // its own guard before returning, so without this the module is loaded
+    // against whatever GPU is ambient in a multi-device process and
+    // `hipModuleLoad` fails with 209 (hipErrorNoBinaryForGpu).
+    let _dg = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
     let (hsaco_path, lowered) = dev.jit_compile_or_cache(
         KERNEL_SOURCE,
         "grim_kvq_lloyd_flash_decode",
