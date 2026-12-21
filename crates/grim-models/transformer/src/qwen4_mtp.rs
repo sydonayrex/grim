@@ -215,6 +215,16 @@ impl Qwen4MtpHead {
 /// not advance can be dropped before the next one runs. Without it the slot's
 /// KV/QSA history grows monotonically and rejected rows condition later drafts.
 #[derive(Debug, Clone, Default)]
+pub struct DraftStepMark {
+    pub qsa_len: usize,
+    pub k_len: usize,
+    pub v_len: usize,
+    pub dev_len: Option<usize>,
+    pub pool_appended: Option<usize>,
+    pub cache: Option<crate::qwen4exp_gdn::Qwen38GdnCache>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct DraftSlotMark {
     /// Position the marked draft ran at (`current_pos - 1` at draft time).
     pub pos: u32,
@@ -227,6 +237,9 @@ pub struct DraftSlotMark {
     pub pool_appended: Option<usize>,
     /// Recurrent (conv + delta-rule) state before the draft.
     pub cache: Option<crate::qwen4exp_gdn::Qwen38GdnCache>,
+    /// Post-step marks after each draft step `0..steps` so partial accepts
+    /// (`1 <= advanced < depth`) restore the exact committed draft-slot state.
+    pub steps: Vec<DraftStepMark>,
 }
 
 /// `MtpDepthProvider` adapter over [`Qwen4MtpHead`] for the speculative path.
@@ -597,9 +610,42 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                     eprintln!("[qwen4-mtp-trunc] pos={pos} dropped an uncommitted draft row");
                 }
             } else if advanced < self.depth {
-                // Multi-step draft partially accepted: keep only the `advanced` committed
-                // rows in the device KV arena and drop the rejected tail.
-                if let Some(arena) = state.dev_kv.get_mut(slot).and_then(|a| a.as_mut()) {
+                // Multi-step draft partially accepted: restore the exact draft-slot
+                // state right after the `advanced` committed rows.
+                if let Some(sm) = mark.steps.get(advanced - 1) {
+                    state.qsa_keys[slot].truncate(sm.qsa_len);
+                    state.kv_k[slot].truncate(sm.k_len);
+                    state.kv_v[slot].truncate(sm.v_len);
+                    if let Some(c) = sm.cache.clone() {
+                        state.caches[slot] = c;
+                    }
+                    if let Some(arena) = state.dev_kv.get_mut(slot).and_then(|a| a.as_mut()) {
+                        if let Some(target_len) = sm.dev_len {
+                            if target_len < arena.len {
+                                arena.len = target_len;
+                                if let (Some(ord), Some(len_r)) = (
+                                    arena.len_dev.device().ordinal(),
+                                    arena
+                                        .len_dev
+                                        .storage()
+                                        .as_any()
+                                        .downcast_ref::<grim_backend_rocm::RocmStorage>(),
+                                ) {
+                                    if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                                        let _ = rocm.write_i32_scalar(len_r, target_len as i32);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(target_app) = sm.pool_appended {
+                            if let Some(pool) = arena.idx_pool.as_mut() {
+                                if target_app < pool.appended {
+                                    pool.appended = target_app;
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(arena) = state.dev_kv.get_mut(slot).and_then(|a| a.as_mut()) {
                     if let Some(base_len) = mark.dev_len {
                         let target_len = (base_len + advanced).min(arena.len);
                         if target_len < arena.len {
@@ -627,7 +673,7 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                 }
             }
         }
-        let mark = DraftSlotMark {
+        let mut mark = DraftSlotMark {
             pos,
             qsa_len: state.qsa_keys[slot].len(),
             k_len: state.kv_k[slot].len(),
@@ -640,6 +686,7 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                 .and_then(|a| a.idx_pool.as_ref())
                 .map(|p| p.appended),
             cache: Some(state.caches[slot].clone()),
+            steps: Vec::new(),
         };
 
         let steps = self.depth.max(1);
@@ -700,6 +747,19 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                 }
             };
             drafts.push(draft_id);
+            mark.steps.push(DraftStepMark {
+                qsa_len: state.qsa_keys[slot].len(),
+                k_len: state.kv_k[slot].len(),
+                v_len: state.kv_v[slot].len(),
+                dev_len: state.dev_kv.get(slot).and_then(|a| a.as_ref()).map(|a| a.len),
+                pool_appended: state
+                    .dev_kv
+                    .get(slot)
+                    .and_then(|a| a.as_ref())
+                    .and_then(|a| a.idx_pool.as_ref())
+                    .map(|p| p.appended),
+                cache: Some(state.caches[slot].clone()),
+            });
             cur_tok = draft_id;
             cur_wide = multi;
         }
