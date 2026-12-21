@@ -16594,9 +16594,9 @@ struct K8v4QuestState {
 }
 
 fn k8v4_quest_registry(
-) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, u64), K8v4QuestState>> {
+) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, u64, u64), K8v4QuestState>> {
     static REG: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(usize, u64), K8v4QuestState>>,
+        std::sync::Mutex<std::collections::HashMap<(usize, u64, u64), K8v4QuestState>>,
     > = std::sync::OnceLock::new();
     REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -16620,7 +16620,8 @@ fn get_or_alloc_k8v4_quest_ptrs(
     let ord = dev.ordinal();
     let max_blocks = ((max_ctx as usize) + 31) / 32;
     let mut map = k8v4_quest_registry().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map.entry((ord, k_ptr));
+    // E3: key by (device, k_ptr, stream) so concurrent streams never alias Quest metadata.
+    let entry = map.entry((ord, k_ptr, dev.active_stream() as u64));
     let st = match entry {
         std::collections::hash_map::Entry::Occupied(o) if o.get().max_blocks >= max_blocks => {
             o.into_mut()
