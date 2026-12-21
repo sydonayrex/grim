@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""E1 identity gate: compare plain decode vs speculative decode across 23 greedy prompts.
+
+Runs temperature=0:
+  1. Repeatability: spec-off run A vs spec-off run B (must be identical).
+  2. Identity: spec-on vs spec-off run A.
+Near-tie rule (plan section 14):
+  - At the first differing position, inspect plain decode's (top1 - top2) logit gap.
+  - Gap < 0.02 -> near tie.
+  - Gap >= 0.02 -> hard divergence (fails gate).
+  - Pass iff <= 3 of 23 prompts differ AND 0 hard divergences.
+
+Modes:
+  --self-test   Synthetic check: flips 1 token in a copy and verifies failure at exact pos.
+  --prompts     Optional JSON file of prompts (default: built-in 23 prompts incl. ~1500-tok).
+  --model PATH  Model path for live run.
+  --bin PATH    grim-cli binary path.
+  --max-tokens  Tokens to generate per prompt (default: 64).
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+NEAR_TIE_EPS = 0.02
+MAX_DIFF_PROMPTS = 3
+
+
+def default_prompts() -> list[dict]:
+    base = [
+        ("p01_capital", "The capital of France is"),
+        ("p02_math", "If 3x + 7 = 22, then x equals"),
+        ("p03_code_py", "def fibonacci(n):\n    if n <= 1:\n        return n\n"),
+        ("p04_code_rs", "pub fn binary_search<T: Ord>(arr: &[T], target: &T) -> Option<usize> {\n"),
+        ("p05_json", '{"name": "grim", "version": 1, "features": ['),
+        ("p06_list", "List the planets of the solar system in order from the Sun:\n1."),
+        ("p07_explain", "Explain briefly how virtual memory page tables work:"),
+        ("p08_sql", "SELECT u.id, COUNT(o.id) FROM users u LEFT JOIN orders o ON"),
+        ("p09_regex", "Write a regular expression that matches an IPv4 address:"),
+        ("p10_git", "To interactively rebase the last 5 commits onto main, run:"),
+        ("p11_http", "HTTP/1.1 404 Not Found means"),
+        ("p12_algo", "The time complexity of mergesort in the worst case is"),
+        ("p13_rust_err", "In Rust, the difference between Option and Result is"),
+        ("p14_diff", "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,3 +1,3 @@\n-fn add(a: i32, b: i32) -> i32 { a - b }\n+"),
+        ("p15_shell", "Find all files larger than 100MB in /var/log using find:"),
+        ("p16_quote", "In computer science, premature optimization is"),
+        ("p17_gpu", "On AMD RDNA4 GPUs, the native wavefront size is"),
+        ("p18_kv", "In transformer inference, the KV cache stores"),
+        ("p19_yaml", "services:\n  api:\n    image: nginx:latest\n    ports:\n      - "),
+        ("p20_csv", "id,name,role\n1,Alice,admin\n2,Bob,user\n3,"),
+        ("p21_logic", "All mammals are warm-blooded. Whales are mammals. Therefore,"),
+        ("p22_short", "Hello"),
+    ]
+    # Prompt 23: ~1500 tokens of structured code/prose repetition + question
+    para = (
+        "Module router handles request admission, chunk sizing, and prefix reuse "
+        "across dual GPU workers. Each worker tracks free VRAM bytes, active KV "
+        "blocks, and pending prefill tokens before accepting the next chunk. "
+    )
+    long_prompt = (para * 42) + "\nSummarize the three responsibilities of module router:"
+    prompts = [{"id": pid, "prompt": text} for pid, text in base]
+    prompts.append({"id": "p23_long_1500tok", "prompt": long_prompt})
+    assert len(prompts) == 23
+    return prompts
+
+
+def first_diff(a: list[int], b: list[int]) -> int | None:
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return i
+    if len(a) != len(b):
+        return min(len(a), len(b))
+    return None
+
+
+def compare_runs(
+    ref_runs: list[dict],
+    cand_runs: list[dict],
+    eps: float = NEAR_TIE_EPS,
+    max_diffs: int = MAX_DIFF_PROMPTS,
+) -> tuple[bool, dict]:
+    assert len(ref_runs) == len(cand_runs), "prompt count mismatch"
+    diffs = []
+    hard = 0
+    near = 0
+    for ref, cand in zip(ref_runs, cand_runs):
+        pos = first_diff(ref["tokens"], cand["tokens"])
+        if pos is None:
+            continue
+        margins = ref.get("margins", [])
+        gap = margins[pos] if pos < len(margins) else None
+        if gap is not None and gap < eps:
+            cls = "near_tie"
+            near += 1
+        else:
+            cls = "hard"
+            hard += 1
+        diffs.append({
+            "id": ref["id"],
+            "pos": pos,
+            "ref_tok": ref["tokens"][pos] if pos < len(ref["tokens"]) else None,
+            "cand_tok": cand["tokens"][pos] if pos < len(cand["tokens"]) else None,
+            "top2_gap": gap,
+            "class": cls,
+        })
+    passed = hard == 0 and len(diffs) <= max_diffs
+    return passed, {
+        "total": len(ref_runs),
+        "diff_count": len(diffs),
+        "near_tie": near,
+        "hard": hard,
+        "passed": passed,
+        "diffs": diffs,
+    }
+
+
+def run_self_test() -> int:
+    prompts = default_prompts()
+    assert len(prompts) == 23, f"expected 23 prompts, got {len(prompts)}"
+    assert len(prompts[-1]["prompt"].split()) > 1000, "p23 must be ~1500 tokens"
+
+    # 1. Identical off-vs-off passes
+    ref = [{"id": p["id"], "tokens": [1, 2, 3, 4, 5], "margins": [0.5, 0.4, 0.3, 0.2, 0.1]} for p in prompts]
+    ok, report = compare_runs(ref, ref)
+    assert ok and report["diff_count"] == 0, f"expected clean pass: {report}"
+
+    # 2. Single token flipped at pos 3 with gap >= 0.02 must FAIL at pos 3
+    bad = [dict(r, tokens=list(r["tokens"])) for r in ref]
+    bad[5]["tokens"][3] = 999
+    ok, report = compare_runs(ref, bad)
+    assert not ok, "flipped token with gap 0.2 must fail"
+    assert report["hard"] == 1 and report["diffs"][0]["pos"] == 3, f"wrong diff: {report}"
+    assert report["diffs"][0]["id"] == prompts[5]["id"]
+
+    # 3. Near tie (< 0.02) on <= 3 prompts passes
+    nt = [dict(r, tokens=list(r["tokens"]), margins=[0.01] * 5) for r in ref]
+    nt_cand = [dict(r, tokens=list(r["tokens"])) for r in nt]
+    for idx in (0, 1, 2):
+        nt_cand[idx]["tokens"][2] = 777
+    ok, report = compare_runs(nt, nt_cand)
+    assert ok and report["near_tie"] == 3 and report["hard"] == 0, f"expected near-tie pass: {report}"
+
+    # 4. Near tie on 4 prompts fails (> 3/23 rule)
+    nt_cand[3]["tokens"][2] = 777
+    ok, report = compare_runs(nt, nt_cand)
+    assert not ok and report["near_tie"] == 4, f"expected >3 near-tie fail: {report}"
+
+    print("SELF-TEST PASS: 23 prompts, exact-pos flip caught, near-tie <=3 pass / >3 fail")
+    return 0
+
+
+def run_prompt_cli(bin_path: str, model: str, prompt: str, max_tokens: int, extra_env: dict, out_dir: Path, tag: str) -> dict:
+    tok_file = out_dir / f"{tag}.tokens.json"
+    env = os.environ.copy()
+    env.update(extra_env)
+    env["GRIM_DUMP_GEN_TOKENS"] = str(tok_file)
+    cmd = [
+        "flock", "/tmp/grim-gpu.lock",
+        bin_path, "run", model, prompt,
+        "--temperature", "0", "--max-tokens", str(max_tokens), "--seed", "0", "--raw",
+    ]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+    if res.returncode != 0:
+        raise RuntimeError(f"command failed ({res.returncode}): {res.stderr[-500:]}")
+    if tok_file.exists():
+        data = json.loads(tok_file.read_text())
+        tokens = data if isinstance(data, list) else data.get("tokens", [])
+        margins = data.get("margins", []) if isinstance(data, dict) else []
+    else:
+        # Fallback: hash/encode raw stdout bytes when token dump hook is unavailable
+        tokens = list(res.stdout.encode("utf-8"))
+        margins = []
+    return {"tokens": tokens, "margins": margins}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--bin", default="/drive/bigfast/grim/target/release/grim-cli")
+    ap.add_argument("--model", default="")
+    ap.add_argument("--prompts", default="")
+    ap.add_argument("--max-tokens", type=int, default=64)
+    ap.add_argument("--out", default="scratch/identity_report.json")
+    ap.add_argument("--spec-on-env", default="GRIM_MTP=on")
+    ap.add_argument("--spec-off-env", default="GRIM_MTP=off")
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if not args.model:
+        ap.error("--model required unless --self-test")
+
+    prompts = json.loads(Path(args.prompts).read_text()) if args.prompts else default_prompts()
+
+    def parse_env(s: str) -> dict:
+        d = {}
+        for item in s.split():
+            if "=" in item:
+                k, v = item.split("=", 1)
+                d[k] = v
+        return d
+
+    off_env = parse_env(args.spec_off_env)
+    on_env = parse_env(args.spec_on_env)
+
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="grim_id_", dir=str(Path(args.out).parent)) as tmp:
+        td = Path(tmp)
+        off_a, off_b, on_r = [], [], []
+        for p in prompts:
+            ra = run_prompt_cli(args.bin, args.model, p["prompt"], args.max_tokens, off_env, td, f"{p['id']}_offA")
+            rb = run_prompt_cli(args.bin, args.model, p["prompt"], args.max_tokens, off_env, td, f"{p['id']}_offB")
+            rc = run_prompt_cli(args.bin, args.model, p["prompt"], args.max_tokens, on_env, td, f"{p['id']}_on")
+            off_a.append({"id": p["id"], **ra})
+            off_b.append({"id": p["id"], **rb})
+            on_r.append({"id": p["id"], **rc})
+
+    rep_ok, rep_report = compare_runs(off_a, off_b, max_diffs=0)
+    id_ok, id_report = compare_runs(off_a, on_r)
+    summary = {
+        "model": args.model,
+        "repeatability": rep_report,
+        "spec_vs_plain": id_report,
+        "overall_pass": rep_ok and id_ok,
+    }
+    Path(args.out).write_text(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2))
+    return 0 if (rep_ok and id_ok) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

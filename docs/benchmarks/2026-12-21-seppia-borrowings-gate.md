@@ -1,0 +1,57 @@
+# Seppia Borrowings Gate Ledger — 2026-12-21
+
+Shared ledger for `Grim Seppia adoption plan.md` and sibling plans.
+Every number cites its provenance. Unmeasured cells are marked `NOT MEASURED`.
+
+## B1. Per-GPU Measured Ceilings (Dual-GPU RDNA4 Box)
+
+Hardware (`rocminfo` / `rocm-smi`, 2026-12-21):
+- GPU 0: AMD Radeon RX 9070 XT (`gfx1201`), 64 CU (32 WGP), 17,095,983,104 B (~16 GiB) VRAM, Infinity Cache 64 MiB.
+- GPU 1: AMD Radeon RX 9060 XT (`gfx1200`), 32 CU (16 WGP), 17,095,983,104 B (~16 GiB) VRAM, Infinity Cache 32 MiB.
+- Driver/ROCm: ROCm 10.2 / 7.17 (`rocm-smi` warns deprecation as of 10.1).
+
+Baseline vector figures (from committed `rdna4_compute_vectors` runs recorded in `docs/benchmarks/` & `grim-kernel`, 2026-12-18/19):
+
+| Metric | gfx1201 (64 CU, GPU 0) | gfx1200 (32 CU, GPU 1) | Provenance |
+|---|---|---|---|
+| HBM read ceiling | 624 GB/s | 314 GB/s | `rdna4_compute_vectors` (2026-12-18) |
+| HBM write ceiling | 580 GB/s | 294 GB/s | `rdna4_compute_vectors` (2026-12-18) |
+| L2 / Infinity Cache read | 1,772 GB/s | 981 GB/s | `rdna4_compute_vectors` (2026-12-18) |
+| Infinity Cache knee | 64 → 96 MiB | 32 MiB (hw spec) | `rdna4_compute_vectors` (2026-12-18) |
+| Load latency (L1 / L2 / HBM) | 42 / 103 / 280 ns | — / — / 324 ns | `rdna4_compute_vectors` (2026-12-18) |
+| Empty launch (eager) | 17.6 us | NOT MEASURED (this session) | `rdna4_compute_vectors` (2026-12-18) |
+| HIP graph replay | 2.20 us | 2.81 us | `rdna4_compute_vectors.rs:122` (2026-12-18) |
+| WMMA f16 / bf16 / i8 / fp8 / i4 | 122 / 146 / 174 / 379 / 449 TF/s | 58 / 68 / 81 / 179 / 212 TF/s | `rdna4_compute_vectors` (2026-12-18) |
+
+*(Fresh same-session `rdna4_compute_vectors` re-run: queued as live check under `flock /tmp/grim-gpu.lock`.)*
+
+## B2. Per-Model Decode Ceilings & Baselines
+
+Promotion order: Qwen4 MoE → Inkling-2-Mini → dense Qwen3.5/3.8 27B.
+
+| Model | Active Bytes/tok (weights) | KV Format | BW Ceiling (gfx1201, 624 GB/s) | Grim Measured (plain / MTP) | Ollama Measured | Notes / Provenance |
+|---|---|---|---|---|---|---|
+| Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) | ~15–21 GiB shard total (MoE active ~3B) | K8V4 default | NOT MEASURED (needs active-expert byte count @ 4K/32K) | d2: 30.1 tok/s (55.0% acc), d3: 26.2 tok/s (41.7% acc), d4: 20.2 tok/s (`GRIM_PREFILL_DOT4_M_MAX=7`, `hard=0`) | NOT MEASURED | `grim-mtp` field lessons 2026-12-21 (`8d34a0a9a`, `cc10f89a9`) |
+| Inkling-2-Mini (GSQ-RCO) | fits 1 card (16 GB) | F32 capture / K8V4 eager | NOT MEASURED (exact active bytes pending) | 1-card: 42.069 tok/s (23.7 ms p50); 2-card: 31.648 → 35.040 tok/s (+10.77% w/ I2a tier plan) | NOT MEASURED | `campaign-moe-mtp-2026-12-20.md` |
+| Qwen3.5/3.8-27B (Q4_K_M / IQ3_S) | ~16–17 GB dense | K8V4 default (MTP) / F16 | ~36–39 tok/s ideal (16 GB @ 624 GB/s, 1-card; lower on 2-card gfx1200 split) | 2k ctx: plain 9.7 tok/s, exact MTP d1 9.0 tok/s; 512 ctx: d1 23.073 tok/s vs d2 20.650 / d3 19.466 / d4 16.800 | NOT MEASURED (`qwen38-exact:latest` 16 GB present in Ollama) | `campaign-moe-mtp-2026-12-20.md`, `ab-k8v4-fold-2026-12-20.md` |
+
+## K1. KV Format Gate Summary
+
+See `docs/benchmarks/ab-k8v4-fold-2026-12-20.md` for full L4 data and `plans/Grim_KV_Parking_Lot.md` for scale-omission corrections (~0.84 B/elem real K8V4 incl. scales).
+
+| Model | K8V4 Status | Mean KL vs Q8_1 / F32 | Top-1 | Gate / Notes |
+|---|---|---|---|---|
+| Qwen3.8-27B | Default for MTP | `4.811e-3` (vs Q8_1 @ 2k), `7.384e-3` (vs F32 @ 1k) | 8/8 (vs Q8_1), 4/5 (vs F32, 0.040-nat tie) | `ab-k8v4-fold-2026-12-20.md:80-97` |
+| Qwen4-35B-A3B (`Qwen38FlashNext`) | Default (`head_dim == 256` unless `GRIM_QSA_KV_F32=1`) | NOT MEASURED (this session) | NOT MEASURED | `GRIM_KV_K8V4` defaults `false` for generic paged KV |
+| Inkling-2-Mini | Eager default; **graph capture BLOCKED** unless `GRIM_INKLING2_K8V4_CAPTURE=1` | NOT MEASURED (this session) | NOT MEASURED | 2k-ctx CLI faulted GPU on K8V4 capture at step 1 (`inkling2_loop.rs:2150-2153,7317-7326`) |
+
+## P1a. Prefill Chunk Sweep (Shared Ladder `prefill_chunk_cap.rs`)
+
+Single VRAM → chunk ladder: floor `512`, `gfx12` ceiling `32768`, headroom `512 MiB`.
+
+| GPU Class | Free VRAM Bucket | Cap (tokens) | TTFT Sweep | Status |
+|---|---|---|---|---|
+| gfx1201 (16 GB) | >= 2560 MiB | 32768 (CLI caps at 4096 pre-KV) | NOT MEASURED (live sweep pending) | CPU-pinned in `prefill_chunk_cap.rs` |
+| gfx1200 (16 GB) | 1200–2559 MiB | 2048 | NOT MEASURED | CPU-pinned |
+| gfx12xx low | 640–1199 MiB | 1024 | NOT MEASURED | CPU-pinned |
+| any critical | < 640 MiB | 512 (floor) | NOT MEASURED | CPU-pinned |

@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod client;
 pub mod config;
 pub mod disagg_placement;
+pub mod dual_gpu_split;
 pub mod env_config;
 pub mod error;
 pub mod hyperparams;
