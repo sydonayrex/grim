@@ -266,3 +266,52 @@ pub trait ScytheRingOps {
         resident: u32,
     ) -> crate::error::Result<Box<dyn crate::backend::ComputeHandle>>;
 }
+
+/// Backend-neutral handle to one Scythe ring: descriptor slots plus the
+/// head/tail/stop words, driven through whichever backend's ring ops the
+/// caller has. The engine can hold this without naming ROCm types.
+pub struct ScytheRingWorker<'a> {
+    launcher: &'a dyn ScytheRingOps,
+    slots: Box<dyn crate::BackendStorage>,
+    head: Box<dyn crate::BackendStorage>,
+    tail: Box<dyn crate::BackendStorage>,
+    stop: Box<dyn crate::BackendStorage>,
+    capacity: u32,
+}
+
+impl<'a> ScytheRingWorker<'a> {
+    pub fn new(
+        launcher: &'a dyn ScytheRingOps,
+        slots: Box<dyn crate::BackendStorage>,
+        capacity: u32,
+        head: Box<dyn crate::BackendStorage>,
+        tail: Box<dyn crate::BackendStorage>,
+        stop: Box<dyn crate::BackendStorage>,
+    ) -> Self {
+        Self { launcher, slots, head, tail, stop, capacity }
+    }
+
+    /// Drain at most `max_tasks` published descriptors.
+    pub fn launch_bounded(
+        &self,
+        max_tasks: u32,
+    ) -> crate::error::Result<Box<dyn crate::backend::ComputeHandle>> {
+        self.launcher.launch_scythe_persistent_dispatch(
+            self.slots.as_ref(), self.capacity, self.tail.as_ref(),
+            self.head.as_ref(), self.stop.as_ref(), max_tasks, 0,
+        )
+    }
+
+    /// Park a resident worker until `stop` is set.
+    pub fn launch_resident(
+        &self,
+    ) -> crate::error::Result<Box<dyn crate::backend::ComputeHandle>> {
+        self.launcher.launch_scythe_persistent_dispatch(
+            self.slots.as_ref(), self.capacity, self.tail.as_ref(),
+            self.head.as_ref(), self.stop.as_ref(), u32::MAX, 1,
+        )
+    }
+
+    pub fn tail(&self) -> &dyn crate::BackendStorage { self.tail.as_ref() }
+    pub fn slots(&self) -> &dyn crate::BackendStorage { self.slots.as_ref() }
+}

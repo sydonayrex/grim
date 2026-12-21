@@ -3651,3 +3651,23 @@ fn test_metal_fused_quant_gemm_q8_0_packed() {
         }
     }
 }
+
+#[test]
+fn test_metal_neutral_scythe_worker() {
+    use grim_tensor::scythe::ScytheRingWorker;
+    let dev = MetalDevice::new(0).unwrap();
+    let u32_dtype = DType { arith: ArithType::U32, storage: Storage::Native };
+    // Four 64-byte descriptor slots, all nop/pending.
+    let slots = dev.zeros(&Shape::new(vec![64]), DType::U32).unwrap();
+    let head = dev
+        .from_cpu_bytes(&1u32.to_le_bytes(), &Shape::new(vec![1]), u32_dtype.clone())
+        .unwrap();
+    let tail = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    let stop = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+
+    let worker = ScytheRingWorker::new(&dev, slots, 4, head, tail, stop);
+    let handle = worker.launch_bounded(1).unwrap();
+    handle.synchronize().unwrap();
+
+    assert_eq!(worker.tail().to_cpu_vec_f32().unwrap()[0].to_bits(), 1);
+}
