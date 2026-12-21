@@ -120,3 +120,5 @@ separately and requires CI access or Linux/CUDA hardware.
 ## Open end: parallel Metal test flake
 
 `test_metal_gptq_backward_gemm` passes alone and with `--test-threads=1` (whole suite green, 162 tests) but intermittently reads a zero output in the fully parallel run, with the command buffer reporting success. The Metal backend commands run concurrently on the shared `MTLCommandQueue`; `MetalHandle::synchronize` now surfaces command-buffer errors, but this case completes without one. Needs a dedicated investigation (likely shared-context contention in tests).
+
+Bisection notes (parallel flake): it reproduces at a varying rate only when the whole quant target runs in parallel, always in `test_metal_gptq_backward_gemm` (zero output, command buffer reports success). It disappears when run alone or with `--test-threads=1`, and no 6-run subset bisection separated a culprit test - the rate is too noisy. Next step would be an instrumented run (log the bound buffer addresses in the kernel) rather than more subset runs.
