@@ -27,6 +27,11 @@ jobs:
       - name: Cargo test CPU crates
         run: cargo test -p grim-core -p grim-tensor -p grim-format -p grim-quant -p grim-scheduler -p grim-backend-cpu -p grim-server
 
+      # The Metal backend also builds on Linux as a CPU fallback; this is the
+      # real non-Apple toolchain check for it.
+      - name: Cargo check Metal backend (non-Apple path)
+        run: cargo check -p grim-backend-metal
+
       - name: Install cargo-deny
         uses: taiki-e/install-action@cargo-deny
 
