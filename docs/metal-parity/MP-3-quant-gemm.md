@@ -100,3 +100,18 @@ composition.
 - `fused_quant_gemm_iq4xs` implemented (super-block d, 6-bit per-32 multipliers biased by 32, IQ4_NL codebook) with a CPU-reference parity test. The fused_quant_gemm_* family is now covered.
 - `grim_tanh` implemented (`MetalDevice::tanh_op`) with a parity test. Kernel-name diff classification: every remaining CUDA-only name is either a templated variant, equivalent to a Metal kernel under another name (flash decode stages, marlin_w4a16, mrope_qk, mla_q_kv_norm_split, nutcracker/nvfp4/mxfp4 GEMM/GEMV, fused adamw/lion steps, zero_f32, sample_logits_argmax/stochastic, scythe_persistent_loop, w8a8, gather_rows_bytes, lora_accumulate, embedding_backward), or the undefined fused_quant_gemm_q8_0_packed.
 - `fused_quant_gemm_q8_0_packed` implemented (standard 34-byte Q8_0 blocks, `row_groups` kept for contract compatibility) with a parity test. Every CUDA-only kernel name is now implemented or classified as an equivalent.
+
+## Closure (final kernel-name diff)
+
+Every CUDA-only name now has a Metal implementation, either under the same
+name or an equivalent: the `fused_quant_gemm_*` family (q8_0, q8_0_packed,
+q4_k, q5_k, q6_k, fp8, iq4nl, iq4xs, mxfp4, mxfp8, nutcracker, nvfp4),
+`fused_dequant_*` forward/backward for every routed weight format, the
+`qkv_attention_*` variants (i8/i4/i2v4, paged_quant for all nine formats,
+whitecrow, alibi), FlashDecode split-K + merge (wired through
+`MetalDevice::flash_decode`), `mrope`, MLA decode/prefill, the W8A8 FP8/int8
+GEMMs, the f16 decode GEMM, and the elementwise/fusion helpers. Any new
+CUDA kernel added upstream is a new ticket.
+
+Real-toolchain verification (running the Linux/CUDA build) is tracked
+separately and requires CI access or Linux/CUDA hardware.
