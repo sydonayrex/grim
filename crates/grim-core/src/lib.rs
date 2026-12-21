@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod client;
 pub mod config;
 pub mod disagg_placement;
+pub mod dual_gpu_split;
 pub mod env_config;
 pub mod error;
 pub mod hyperparams;
@@ -46,4 +47,7 @@ pub use paths::{grim_config_dir, grim_log_dir, grim_models_dir, grim_plugins_dir
 pub use sampler::Sampler;
 pub use session::{DeterminismMode, GraphBuilder, Session};
 pub use spec_stats::SpecStats;
-pub use telemetry::{FallbackEvent, FallbackReason, emit_fallback, fallback_enabled};
+pub use telemetry::{
+    FallbackEvent, FallbackReason, FastPathCollector, FastPathEntry, FastPathStatus,
+    emit_fallback, fallback_enabled, strict_fastpath_enabled,
+};

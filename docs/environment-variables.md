@@ -113,6 +113,7 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_CPU_SAMPLER` | CLI: `set` forces the CPU sampler; server: `1` / `true` forces it | off (GPU sampler eligible) | grim-cli, grim-server |
 | `GRIM_CTX_TOKENS` | integer prompt-pad target for the long-context harness | unset | grim-cli |
 | `GRIM_DEBUG_LOGITS_PATH` | path; final-step logits dumped as raw f32 bytes | unset | grim-cli |
+| `GRIM_DUMP_TOP2` | path; per-step emitted tokens + top1/top2 logits (`sN:tok,top1,top2;...`) for E1 near-tie forensics | unset | grim-cli |
 | `GRIM_DEFAULT_MODEL` | model name string | `default` | grim-cli |
 | `GRIM_DOCTOR_METRICS_URL` | URL for the `/metrics` GPU-verdict probe | `http://127.0.0.1:11434/metrics` | grim-cli |
 | `GRIM_EVAL_MAX_WINDOWS` | integer deterministic prefix cap (recorded in metrics JSON) | unset (uncapped) | grim-cli |
@@ -133,6 +134,8 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_CONFIG_DIR` | config directory override | `~/.grim` or `/etc/grim` | grim-core |
 | `GRIM_CONTEXT` | integer context tokens | model default | grim-core |
 | `GRIM_FALLBACK_LOG` | `1` / `json` / `true` emits one machine-readable JSON line per fallback to stderr | off | grim-core |
+| `GRIM_FASTPATH_LOG` | on unless `== "0"`; emits one `[fastpath]` summary line per request at completion | on | grim-engine |
+| `GRIM_STRICT_FASTPATH` | `1` / `true` / `on` returns an error when any fast path reports `OFF(reason)` | off | grim-core, grim-engine |
 | `GRIM_HOST` | bind IP | `127.0.0.1` | grim-cli, grim-core |
 | `GRIM_INSECURE_TLS` | `1` / `true`; debug builds only (release always verifies) | off | grim-core |
 | `GRIM_KERNEL_TIMEOUT` | integer seconds | `300` | grim-core |
@@ -176,6 +179,8 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_MOE_CHARON` | on unless `== "0"` (per-expert loop reference when off) | on | grim-models |
 | `GRIM_MOE_HEAT_PROFILE` | path to a `HeatProfile` v1 JSON artifact; consumed only with `GRIM_MOE_TIER_PLAN=1`; missing, invalid or dimension-mismatched profiles keep the slot-count placement | unset | grim-models |
 | `GRIM_MOE_TIER_PLAN` | `== "1"` enables the usage-weighted, size-aware expert tier plan from `GRIM_MOE_HEAT_PROFILE` (ignored under capture placement) | off | grim-models |
+| `GRIM_MTP_VOCAB_TIERS` | `1` / `true` / `on` enables adaptive draft-vocab tiering (explicit `GRIM_MTP_DRAFT_VOCAB` always wins) | off | grim-speculative, grim-models |
+| `GRIM_WIDE_SUFFIX_VERIFY` | `1` / `true` / `on` enables bucketed wide suffix verify with AIMD length control | off | grim-speculative |
 | `GRIM_MXFP4_PARITY_DEBUG` | `set` enables the plain-F32 harness-isolation leg | off | grim-models |
 | `GRIM_RMSNORM_ROPE` | on unless `== "0"` | on | grim-models |
 | `GRIM_ROPE_DEV_BASE` | on unless `== "0"` (device-side RoPE base table) | on | grim-models |

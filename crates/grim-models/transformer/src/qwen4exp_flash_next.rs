@@ -1431,8 +1431,24 @@ impl Qwen38MoeBlock {
                 Device::Rocm(_ord) => {
                     #[cfg(target_os = "linux")]
                     {
-                        let (free, _) = grim_backend_rocm::vram_info(_ord);
-                        free >= est_bank_bytes.saturating_add(VRAM_RESERVE_BYTES)
+                        // Snapshot initial free VRAM once per device ordinal and
+                        // deduct each planned bank deterministically instead of
+                        // re-probing live vram_info() per layer (which races
+                        // desktop VRAM fluctuations around VRAM_RESERVE_BYTES).
+                        use std::collections::HashMap;
+                        use std::sync::{Mutex, OnceLock};
+                        static PLANNED_FREE: OnceLock<Mutex<HashMap<usize, u64>>> =
+                            OnceLock::new();
+                        let map = PLANNED_FREE.get_or_init(|| Mutex::new(HashMap::new()));
+                        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+                        let free = *guard
+                            .entry(_ord)
+                            .or_insert_with(|| grim_backend_rocm::vram_info(_ord).0);
+                        let fits = free >= est_bank_bytes.saturating_add(VRAM_RESERVE_BYTES);
+                        if fits {
+                            guard.insert(_ord, free.saturating_sub(est_bank_bytes));
+                        }
+                        fits
                     }
                     #[cfg(not(target_os = "linux"))]
                     {
@@ -6742,6 +6758,12 @@ impl Qwen38FlashNext {
         } else {
             Ok(grim_nn::modules::move_to_device(&emb, &self.device)?)
         }
+    }
+
+    /// Shared reference to the trunk's `lm_head` (`output`) projection so
+    /// `Qwen4MtpProvider` can call `draft_head::draft_head_logits` directly (C0b).
+    pub fn output_head(&self) -> &Linear {
+        &self.output
     }
 
     /// Project a normalized hidden state `[rows, hidden]` through the trunk's `output` (`lm_head`)

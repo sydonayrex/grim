@@ -9285,7 +9285,8 @@ extern "C" __global__ void grim_qkv_attention_wmma_k8v4_v2(
     const int* __restrict__ block_ids, // nullptr => dense, else [n_q_tiles, num_kv_heads, k_keep]
     float* __restrict__ out,
     int num_heads, int num_kv_heads, int head_dim, int seq_len, int kv_seq_len,
-    int cache_offset, float inv_sqrt_d, int k_keep
+    int cache_offset, float inv_sqrt_d, int k_keep,
+    const float* __restrict__ v_sink0 // optional pinned F32 V[0] ([num_kv_heads, head_dim])
 ) {
     constexpr int BR = 16;
     constexpr int BC = 32;
@@ -9429,12 +9430,16 @@ extern "C" __global__ void grim_qkv_attention_wmma_k8v4_v2(
             const int vj = j0 + c;
             _Float16 val = (_Float16)0.0f;
             if (vj < hi) {
-                const unsigned char* bp = v_arena + (long long)vj * v_row_bytes + (long long)kv_head * v_head_bytes + blk * 20;
-                const float d_scale = __half2float(*reinterpret_cast<const __half*>(bp));
-                const float m_off = __half2float(*reinterpret_cast<const __half*>(bp + 2));
-                const unsigned char packed = bp[4 + (lane & 15)];
-                const int nib = (lane < 16) ? (packed & 0x0F) : ((packed >> 4) & 0x0F);
-                val = (_Float16)(d_scale * (float)nib + m_off);
+                if (vj == 0 && v_sink0 != nullptr) {
+                    val = (_Float16)v_sink0[(long long)kv_head * head_dim + blk * 32 + lane];
+                } else {
+                    const unsigned char* bp = v_arena + (long long)vj * v_row_bytes + (long long)kv_head * v_head_bytes + blk * 20;
+                    const float d_scale = __half2float(*reinterpret_cast<const __half*>(bp));
+                    const float m_off = __half2float(*reinterpret_cast<const __half*>(bp + 2));
+                    const unsigned char packed = bp[4 + (lane & 15)];
+                    const int nib = (lane < 16) ? (packed & 0x0F) : ((packed >> 4) & 0x0F);
+                    val = (_Float16)(d_scale * (float)nib + m_off);
+                }
             }
             sKV.vt[blk * 32 + lane][c] = val;
         }
@@ -19675,10 +19680,8 @@ mod kv_kernel_source_structure_tests {
 }
 
 static SPLITK_SCRATCH_POOL: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<usize, (u64, u64, u64, usize)>>,
+    std::sync::Mutex<std::collections::HashMap<(usize, u64), (u64, u64, u64, usize)>>,
 > = std::sync::OnceLock::new();
-static SPLITK_CAPTURE_SKIP_WARNED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 /// Bytes of split-KV scratch deliberately retained (never freed) because a
 /// captured graph may still reference the old pointers. Visibility only -
@@ -19718,25 +19721,25 @@ fn get_or_alloc_splitk_scratch(
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap();
     let dev_idx = dev.ordinal();
-    if let Some(&(po, pm, ps, cap)) = guard.get(&dev_idx) {
+    // E3: key by (device, stream) matching TOT_DEV_POOL/Q81_TOT_DEV_POOL so
+    // concurrent streams on the same device never alias split-KV partials.
+    let skey = (dev_idx, dev.active_stream() as u64);
+    if let Some(&(po, pm, ps, cap)) = guard.get(&skey) {
         if cap >= need_out_bytes {
             return Ok(Some((po, pm, ps)));
         }
     }
-    if dev.is_capturing() {
-        if !SPLITK_CAPTURE_SKIP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!(
-                "[grim] WARNING: split-KV skipped during stream capture on dev{dev_idx} (scratch not pre-warmed)"
-            );
-        }
-        return Ok(None);
-    }
+    // Capture runs in RELAXED mode (hipStreamBeginCapture mode 2), which
+    // explicitly permits hipMalloc; the pool entry is keyed by the capture
+    // stream and is never freed, so a captured graph can safely keep the
+    // pointer. Failing the launch here aborted the whole graph capture and
+    // left the decode step corrupted (token-0 loop from the capture step on).
     let _g = crate::device::util::DeviceGuard::set(dev_idx as i32);
     let po_new = alloc_dev(need_out_bytes)?;
     let pm_new = alloc_dev(need_ms_bytes)?;
     let ps_new = alloc_dev(need_ms_bytes)?;
     // Do not hipFree old pointers: a previously captured graph may still reference them.
-    if let Some(&(_, _, _, old_cap)) = guard.get(&dev_idx) {
+    if let Some(&(_, _, _, old_cap)) = guard.get(&skey) {
         let hd = (head_dim as usize).max(1);
         let leaked = old_cap + 2 * (old_cap / hd); // out + max + sum
         let total = SPLITK_SCRATCH_RETAINED
@@ -19751,7 +19754,7 @@ fn get_or_alloc_splitk_scratch(
             );
         }
     }
-    guard.insert(dev_idx, (po_new, pm_new, ps_new, need_out_bytes));
+    guard.insert(skey, (po_new, pm_new, ps_new, need_out_bytes));
     Ok(Some((po_new, pm_new, ps_new)))
 }
 
@@ -19783,7 +19786,8 @@ pub fn prewarm_splitk_scratch_ordinal(
     let map = SPLITK_SCRATCH_POOL
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap();
-    if let Some(&(_, _, _, cap)) = guard.get(&dev_idx) {
+    let skey = (dev_idx, crate::RocmDevice::shared(dev_idx).active_stream() as u64);
+    if let Some(&(_, _, _, cap)) = guard.get(&skey) {
         if cap >= need_out_bytes {
             return Ok(());
         }
@@ -19802,7 +19806,7 @@ pub fn prewarm_splitk_scratch_ordinal(
     let po_new = alloc_dev(need_out_bytes)?;
     let pm_new = alloc_dev(need_ms_bytes)?;
     let ps_new = alloc_dev(need_ms_bytes)?;
-    guard.insert(dev_idx, (po_new, pm_new, ps_new, need_out_bytes));
+    guard.insert(skey, (po_new, pm_new, ps_new, need_out_bytes));
     Ok(())
 }
 

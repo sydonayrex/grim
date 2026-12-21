@@ -194,6 +194,10 @@ pub struct Qwen35LayerCache {
     pub k_scales_device: Option<Box<dyn grim_tensor::BackendStorage>>,
     #[doc(hidden)]
     pub v_scales_device: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// Pinned unquantized F32 V[0] row ([num_kv_heads * head_dim]) for K8V4
+    /// attention so token 0 (attention sink) is not corrupted by Q4_1 quant.
+    #[doc(hidden)]
+    pub v_sink0_device: Option<Box<dyn grim_tensor::BackendStorage>>,
     /// Quantized paged KV cache, used when `GRIM_KV_QUANT` selects a packed
     /// format. `k_pages`/`v_pages` hold packed sub-blocks; `block_table` maps
     /// logical page index -> physical page id for the paged attention kernel.
@@ -309,6 +313,7 @@ impl Clone for Qwen35LayerCache {
             v_device: None,
             k_scales_device: None,
             v_scales_device: None,
+            v_sink0_device: None,
             k_pages: None,
             v_pages: None,
             block_table: None,
@@ -354,6 +359,7 @@ impl Qwen35LayerCache {
             v_device: None,
             k_scales_device: None,
             v_scales_device: None,
+            v_sink0_device: None,
             k_pages: None,
             v_pages: None,
             block_table: None,
@@ -2940,86 +2946,9 @@ impl Qwen35Nextn {
         let positions = [position];
         let block_out = self.block.forward(&x, &positions, cache)?;
         let normed = self.shared_head_norm.forward(&block_out)?;
-        let draft_vocab_n: usize = {
-            static DRAFT_VOCAB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *DRAFT_VOCAB.get_or_init(|| {
-                std::env::var("GRIM_MTP_DRAFT_VOCAB")
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0)
-            })
-        };
         let logits = 'head: {
-            if draft_vocab_n > 0 {
-                let w_dims = output_head.weight.shape().dims();
-                if w_dims.len() == 2 && draft_vocab_n < w_dims[0] && w_dims[1] % 256 == 0 {
-                    let k = w_dims[1];
-                    if let (Ok(x_r), Ok(w_r)) = (
-                        grim_backend_rocm::as_rocm(normed.storage().as_ref()),
-                        grim_backend_rocm::as_rocm(output_head.weight.storage().as_ref()),
-                    ) {
-                        let is_q6k = matches!(
-                            output_head.weight.dtype().storage,
-                            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q6K)
-                        );
-                        let is_iq4xs = matches!(
-                            output_head.weight.dtype().storage,
-                            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ4XS)
-                        );
-                        if (is_q6k || is_iq4xs) && x_r.device_ordinal() == w_r.device_ordinal()
-                        {
-                            let ord = w_r.device_ordinal();
-                            let dev = grim_backend_rocm::RocmDevice::shared(ord);
-                            let q8_bytes = (k / 32) * 36;
-                            if let (Ok(act_q81), Ok(out_r)) = (
-                                grim_backend_rocm::RocmStorage::alloc_gpu(
-                                    &grim_tensor::Shape::new(vec![q8_bytes]),
-                                    grim_tensor::DType::U8,
-                                    &dev.allocator_handle(),
-                                    ord,
-                                ),
-                                grim_backend_rocm::RocmStorage::alloc_gpu(
-                                    &grim_tensor::Shape::new(vec![1, draft_vocab_n]),
-                                    grim_tensor::DType::F32,
-                                    &dev.allocator_handle(),
-                                    ord,
-                                ),
-                            ) {
-                                let launched = dev.launch_quantize_q8_1(x_r, &act_q81, 1, k).is_ok()
-                                    && if is_q6k {
-                                        dev.launch_dot4_q6k_q81_gemv_sub_v4(
-                                            &act_q81,
-                                            w_r,
-                                            &out_r,
-                                            1,
-                                            draft_vocab_n,
-                                            k,
-                                        )
-                                        .is_ok()
-                                    } else {
-                                        dev.launch_dot4_iq4xs_q81_gemv_for_ab(
-                                            &act_q81,
-                                            w_r,
-                                            &out_r,
-                                            1,
-                                            draft_vocab_n,
-                                            k,
-                                        )
-                                        .is_ok()
-                                    };
-                                if launched {
-                                    break 'head Tensor::new(
-                                        std::sync::Arc::new(out_r),
-                                        grim_tensor::Shape::new(vec![1, draft_vocab_n]),
-                                        grim_tensor::DType::F32,
-                                        normed.provenance().clone(),
-                                        output_head.weight.device().clone(),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Some(out) = crate::draft_head::draft_head_logits(&normed, output_head) {
+                break 'head out;
             }
             // WI-2: the LM head at m=2 uses the `_r2` f32act kernel while M=1
             // decode uses the single-row kernel; the two differ by ~4e-3 per
@@ -8472,6 +8401,18 @@ fn attention_layer_d2d(
         for (r, count, src_off) in
             ring_append_runs(|a| evict.arena_row(a), cache.current_pos, seq_len)
         {
+            if r == 0 && count > 0 && kv_arena_format_qwen(&device) == grim_backend_rocm::KvArenaFormat::K8V4 {
+                let row_elems = blk.num_kv_heads * blk.head_dim;
+                let sink = dev.alloc_storage(&Shape::new(vec![row_elems]), DType::F32)?;
+                dev.copy_slice_range(
+                    sink.as_ref(),
+                    0,
+                    v_dev_t.storage().as_ref(),
+                    src_off * row_elems,
+                    row_elems,
+                )?;
+                cache.v_sink0_device = Some(sink);
+            }
             arena_append_kv_rows(
                 &dev,
                 &device,
@@ -8555,6 +8496,18 @@ fn attention_layer_d2d(
         for (r, count, src_off) in
             ring_append_runs(|a| evict.arena_row(a), cache.current_pos, seq_len)
         {
+            if r == 0 && count > 0 && kv_arena_format_qwen(&device) == grim_backend_rocm::KvArenaFormat::K8V4 {
+                let row_elems = blk.num_kv_heads * blk.head_dim;
+                let sink = dev.alloc_storage(&Shape::new(vec![row_elems]), DType::F32)?;
+                dev.copy_slice_range(
+                    sink.as_ref(),
+                    0,
+                    v_dev_t.storage().as_ref(),
+                    src_off * row_elems,
+                    row_elems,
+                )?;
+                cache.v_sink0_device = Some(sink);
+            }
             arena_append_kv_rows(
                 &dev,
                 &device,
@@ -8755,7 +8708,7 @@ fn attention_layer_d2d(
         // arm must beat the `_` f32 fallthrough or the byte arena would be
         // read as raw floats.
         _ if format == grim_backend_rocm::KvArenaFormat::K8V4 => {
-            crate::shared_attention::fused_or_scalar_attention_k8v4_arena_device(
+            crate::shared_attention::fused_or_scalar_attention_k8v4_arena_device_with_sink0(
                 q_rope.storage().as_ref(),
                 k_arena.as_ref(),
                 v_arena.as_ref(),
@@ -8765,6 +8718,7 @@ fn attention_layer_d2d(
                 blk.head_dim,
                 seq_len,
                 &device,
+                cache.v_sink0_device.as_deref(),
             )?
         }
         _ if format == grim_backend_rocm::KvArenaFormat::K6V4 => {

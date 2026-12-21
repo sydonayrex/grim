@@ -200,4 +200,133 @@ pub trait NativeMtp: grim_core::CausalLm {
     ) -> Result<()> {
         Ok(())
     }
+
+    /// E2: Adopt existing drafter state only if its covered token sequence
+    /// matches `context_tokens`; otherwise reset. Returns `true` if reused.
+    fn adopt_state_if_matching(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        _context_tokens: &[u32],
+    ) -> Result<bool> {
+        self.reset_for_new_session(graph_slot)?;
+        Ok(false)
+    }
+
+    /// E2: Terminal-round commit (EOS, max_tokens, cancel): record accepted
+    /// tokens into drafter state without proposing new drafts.
+    fn commit_terminal_round(
+        &self,
+        _graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        _accepted_tokens: &[u32],
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// E2: Fingerprint + covered token history for MTP drafter state reuse.
+/// Ensures back-to-back requests with a shared prefix reuse state only when
+/// every covered token matches verbatim (preventing first-window flips).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrafterStateRecord {
+    covered_tokens: Vec<u32>,
+    fingerprint: u64,
+    terminal_commits: u64,
+}
+
+impl DrafterStateRecord {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Deterministic FNV-1a 64-bit hash over `tokens`.
+    pub fn fingerprint_tokens(tokens: &[u32]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &t in tokens {
+            for b in t.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h
+    }
+
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    pub fn covered_tokens(&self) -> &[u32] {
+        &self.covered_tokens
+    }
+
+    pub fn terminal_commits(&self) -> u64 {
+        self.terminal_commits
+    }
+
+    /// Adopt existing drafter state iff `self.covered_tokens` is non-empty and
+    /// matches `context_tokens` exactly (both fingerprint and token sequence).
+    /// On mismatch, clears state and returns `false`.
+    pub fn adopt_if_matching(&mut self, context_tokens: &[u32]) -> bool {
+        if !self.covered_tokens.is_empty()
+            && self.covered_tokens.len() == context_tokens.len()
+            && self.fingerprint == Self::fingerprint_tokens(context_tokens)
+            && self.covered_tokens.as_slice() == context_tokens
+        {
+            return true;
+        }
+        self.reset();
+        false
+    }
+
+    /// Record accepted tokens on a normal or terminal round (EOS/max_tokens/cancel)
+    /// without proposing new drafts.
+    pub fn commit_terminal(&mut self, accepted_tokens: &[u32]) {
+        self.covered_tokens.extend_from_slice(accepted_tokens);
+        self.fingerprint = Self::fingerprint_tokens(&self.covered_tokens);
+        self.terminal_commits += 1;
+    }
+
+    /// Explicitly clear covered history and fingerprint.
+    pub fn reset(&mut self) {
+        self.covered_tokens.clear();
+        self.fingerprint = Self::fingerprint_tokens(&[]);
+    }
+}
+
+#[cfg(test)]
+mod e2_tests {
+    use super::*;
+
+    #[test]
+    fn adopt_reuses_exact_match_and_resets_on_mismatch() {
+        let mut rec = DrafterStateRecord::new();
+        let prefix = [10u32, 20, 30, 40];
+        // Fresh state cannot adopt.
+        assert!(!rec.adopt_if_matching(&prefix));
+
+        rec.commit_terminal(&prefix);
+        assert_eq!(rec.terminal_commits(), 1);
+        assert_eq!(rec.covered_tokens(), &prefix);
+
+        // Identical shared prefix adopts cleanly (matches fresh-process run).
+        assert!(rec.adopt_if_matching(&prefix));
+        assert_eq!(rec.covered_tokens(), &prefix);
+
+        // Single-token divergence must reject and clear (no stale cross-request state).
+        let diverged = [10u32, 20, 99, 40];
+        assert!(!rec.adopt_if_matching(&diverged));
+        assert!(rec.covered_tokens().is_empty());
+    }
+
+    #[test]
+    fn terminal_commit_extends_without_proposing() {
+        let mut rec = DrafterStateRecord::new();
+        rec.commit_terminal(&[1, 2, 3]);
+        rec.commit_terminal(&[4, 5]);
+        assert_eq!(rec.covered_tokens(), &[1, 2, 3, 4, 5]);
+        assert_eq!(rec.terminal_commits(), 2);
+        assert_eq!(
+            rec.fingerprint(),
+            DrafterStateRecord::fingerprint_tokens(&[1, 2, 3, 4, 5])
+        );
+    }
 }
