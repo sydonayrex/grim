@@ -1,6 +1,6 @@
-# Seppia Borrowings Gate Ledger — 2026-12-21
+# Chunking & MTP Gate Ledger — 2026-12-21
 
-Shared ledger for `Grim Seppia adoption plan.md` and sibling plans.
+Shared ledger for the chunking/MTP adoption plan and sibling plans.
 Every number cites its provenance. Unmeasured cells are marked `NOT MEASURED`.
 
 ## B1. Per-GPU Measured Ceilings (Dual-GPU RDNA4 Box)
