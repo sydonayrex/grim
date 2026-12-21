@@ -117,7 +117,8 @@ Common commands (workspace root):
 - `cargo build --release` / `cargo test --workspace`
 - `cargo build -p <crate>` / `cargo test -p <crate> --no-fail-fast`
 - `cargo fmt --all -- --check` / `cargo clippy ... -- -D warnings`
-- Run the binary: `cargo run -p grim-cli -- serve` (or `target/release/grim-cli`).
+- Run the binary: `cargo run -p grim-cli -- serve` (or the release build,
+  `grim-cli` in the Cargo target directory).
 
 Only run the targets a change touches; autotune only kernels that are new or affected.
 
@@ -161,7 +162,6 @@ data/
     Purpose: Dataset manifests for eval corpora
     TLDR: data/TLDR.md
 
-Not part of the TLDR graph (no durable contract): `old/` (external reference
-checkouts), `models/` (local weights), `plans/` (working plan archive - consult, do not
-treat as contract), `scratch/`, `verify/` (evidence ledger, covered here), `.worktrees/`,
-`target/`, caches, and other gitignored artifacts. `.github/` is covered by Verification.
+`verify/` is the verification ledger and `.github/` is covered by Verification; every
+other top-level directory is either indexed above or a local-only artifact that is not
+part of the repository.

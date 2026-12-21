@@ -30,7 +30,8 @@ Inherit the root chain (`../TLDR.md`).
 - **Loopback by default.** `GRIM_HOST=127.0.0.1`, `GRIM_PORT=11434` (SSRF-safe
   posture); exposing the server means editing `/etc/grim/environment` and running
   `systemctl restart grim`.
-- **Binary acquisition order**: `GRIM_BINARY_PATH`, `target/release/grim`, `./grim`,
+- **Binary acquisition order**: `GRIM_BINARY_PATH`, the release build output
+  (`grim` in the Cargo target directory), `./grim`,
   a local release tarball in `dist/` (its `.sha256` is verified when present), and
   otherwise `cargo build --release`. `install.sh` also defines
   `download_and_verify_release` (fetch `grim-<version>-linux-x86_64-rocm.tar.gz` from

@@ -38,8 +38,8 @@ Inherit the crate chain (`../../TLDR.md`); nothing here adds a new category.
   a stream.
 - **JIT cache.** `compile_and_load_kernel(src, ordinal)` caches `CUmodule`s by
   `(seahash(source), ordinal)` - a module belongs to the `CUcontext` it was loaded in -
-  and publishes PTX atomically under `target/grim_cuda_cache` (`$CARGO_TARGET_DIR` when
-  set) as `<hash>.<sm_XY>.ptx`.
+  and publishes PTX atomically under `grim_cuda_cache` in the Cargo target directory
+  (`$CARGO_TARGET_DIR` when set) as `<hash>.<sm_XY>.ptx`.
 - **Kernel names.** Launches resolve a `KernelId` from `kernels/registry.rs`; raw
   `"grim_*"` kernel-name literals in this directory are rejected by a registry test.
 - **Storage and shape checks.** Ops downcast to `CudaStorage` and resolve pointers via

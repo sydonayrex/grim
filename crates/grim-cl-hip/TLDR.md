@@ -8,8 +8,8 @@ kernel compilation through the `cubecl-cpp` HIP dialect.
 
 It is a fork, not a verbatim vendor copy: grim fixes and optimizations land here on top
 of the crates.io 0.10.0 source. `PROVENANCE.md` is the divergence record; the upstream
-0.12.0-pre.2 tree under `old/repo/cubecl-main/` is reference only and is not vendored (it
-would need ~10 workspace crates and an MSRV bump to 1.95).
+0.12.0-pre.2 tree in the external cubecl reference checkout is reference only and is not
+vendored (it would need ~10 workspace crates and an MSRV bump to 1.95).
 
 # Ownership
 

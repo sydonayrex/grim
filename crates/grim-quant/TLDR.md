@@ -83,11 +83,11 @@ Inherit the root chain; narrow it as follows.
   `cargo test -p grim-quant --test <target>`; everything:
   `cargo test -p grim-quant --no-fail-fast`.
 - The `iq1_vs_llama_cpp_oracle`, `iq2s_vs_llama_cpp_oracle`, and
-  `iq_all_vs_llama_cpp_oracle` gates need oracle binaries compiled from
-  `old/repo/llama.cpp-master` (generators in `tools/*.py`). They fail loudly when the
-  binaries are absent; do not weaken the gate.
-- When changing a layout, compare against the llama.cpp/ggml source in `old/repo` and add a
-  hand-built golden test.
+  `iq_all_vs_llama_cpp_oracle` gates need oracle binaries compiled from the llama.cpp
+  reference checkout (external, not part of this repository; generators in
+  `tools/*.py`). They fail loudly when the binaries are absent; do not weaken the gate.
+- When changing a layout, compare against the llama.cpp/ggml reference source (external
+  checkout) and add a hand-built golden test.
 
 # Verification
 

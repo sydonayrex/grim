@@ -56,9 +56,9 @@ lints deny warnings, shared quant formats, verification before completion.
 - **Pooled device, one stream.** `CudaDevice::new` pools one device per ordinal; launches,
   cuBLAS calls, and captured copies share that device's single blocking stream.
 - **JIT requires nvcc.** Kernel source is compiled at runtime by nvcc to PTX and cached
-  under `target/grim_cuda_cache`, keyed by source hash and `sm_XY` architecture. The
-  optional `nccl` feature adds dynamic NCCL bindings via `libloading`; without it
-  collective paths report unavailable.
+  under `grim_cuda_cache` in the Cargo target directory, keyed by source hash and `sm_XY`
+  architecture. The optional `nccl` feature adds dynamic NCCL bindings via `libloading`;
+  without it collective paths report unavailable.
 
 # Work Guidance
 

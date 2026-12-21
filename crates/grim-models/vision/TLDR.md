@@ -60,7 +60,7 @@ Inherit the root chain (`../../../TLDR.md`); keep the baseline.
 - Build: `cargo build -p grim-models-vision`.
 - Test: `cargo test -p grim-models-vision --no-fail-fast`; narrow with
   `--test qwen3vl_clip_forward`, `--test qwen3vl_clip_load`, `--test qwen3vl_mrope`.
-- Real checkpoint (927 MB `models/qwen38-27b/mmproj-F16.gguf`, minutes-slow CPU forward):
+- Real checkpoint (927 MB F16 mmproj GGUF supplied locally, minutes-slow CPU forward):
   `cargo test -p grim-models-vision --release --test qwen3vl_clip_real_forward -- --ignored --nocapture`.
 - llama.cpp parity (needs an oracle dump and a probe image):
   `GRIM_QWEN3VL_ORACLE=<oracle.bin> GRIM_QWEN3VL_IMAGE=<probe.png> cargo test -p grim-models-vision --test qwen3vl_parity -- --ignored --nocapture`.
@@ -73,8 +73,8 @@ Inherit the root chain (`../../../TLDR.md`); keep the baseline.
   is green - 86 passed, 0 failed, 5 ignored. The ignored tests are all
   checkpoint/oracle-gated: 1 in `qwen3vl_clip_load`, 2 in `qwen3vl_clip_real_forward`,
   2 in `qwen3vl_parity`.
-- Those 5 ignored tests were not run in this session; they require
-  `models/qwen38-27b/mmproj-F16.gguf` and a llama.cpp oracle dump respectively.
+- Those 5 ignored tests were not run in this session; they require a local 927 MB F16
+  mmproj checkpoint and a llama.cpp oracle dump respectively.
 
 # Child TLDR Index
 

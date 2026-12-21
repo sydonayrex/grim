@@ -82,7 +82,8 @@ Inherit the root chain (`../TLDR.md`).
   [--tensors]`; `gen_needle_prompt.py needle|synth --tokens N --out <file>` (run with
   `python3 -I`); `extract_probe_model.py <src.gguf> <dst.gguf> [keep_blocks]`;
   `qwen3vl_geometry.py [mmproj.gguf]`; `qwen3vl-oracle.sh <out-dir>` (builds
-  llama.cpp out-of-tree from read-only `old/repo/` and emits reference embeddings plus
+  llama.cpp out-of-tree from an external read-only reference checkout and emits
+  reference embeddings plus
   the deterministic `probe.png` from `qwen3vl-test-image.py`); `qwen4_tiny_oracle.py >
   <out.json>`; `inkling2_dump_diff.py <multi_dir> <chain_dir>`.
 - Serving helpers: `grim-serve-sandbox.sh --socket-dir ... --ro-bind ... --rw-bind ...

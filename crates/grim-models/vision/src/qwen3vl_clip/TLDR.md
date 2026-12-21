@@ -4,9 +4,9 @@
 beside the text model: geometry parsed from checkpoint metadata (`config`), weight loading
 with a degeneracy gate (`weights`), vision M-RoPE (`mrope`), and a scalar-f32 CPU reference
 forward (`forward`). It is the parity oracle for the device path and for differential
-tests against llama.cpp; the spec is
-`old/repo/llama.cpp-master/tools/mtmd/models/qwen3vl.cpp`, and each module cites the lines
-it implements.
+tests against llama.cpp; the spec is llama.cpp's
+`tools/mtmd/models/qwen3vl.cpp` (external reference source, not part of this
+repository), and each module cites the lines it implements.
 
 # Ownership
 
@@ -76,7 +76,7 @@ Inherit the vision chain (`../TLDR.md`) and the root; keep the baseline.
 - Module tests: `cargo test -p grim-models-vision --test qwen3vl_clip_forward`,
   `--test qwen3vl_clip_load`, `--test qwen3vl_mrope`; `config`/`forward` unit tests run
   under `cargo test -p grim-models-vision --lib`.
-- Real tower (requires `models/qwen38-27b/mmproj-F16.gguf`; release build,
+- Real tower (requires a local 927 MB F16 mmproj checkpoint; release build,
   `--test-threads=1`, minutes):
   `cargo test -p grim-models-vision --release --test qwen3vl_clip_real_forward -- --ignored --nocapture`.
 - Differential parity (requires `GRIM_QWEN3VL_ORACLE` and `GRIM_QWEN3VL_IMAGE`):

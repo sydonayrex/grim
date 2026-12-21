@@ -66,7 +66,7 @@ Inherit the root Skill chain (`../../TLDR.md`). Narrow it here to:
   `~/.grim/grim.toml`) is read first, `GRIM_*` env overrides second, defaults last;
   `RuntimeEnv` records the source per key. `resolve_bind` defaults to `127.0.0.1:11434`.
 - **small-M layering.** `resolve_layered`: family seed < `grim.toml [small_m]` <
-  `.autotune_cache/*.small_m.json` sidecar < `GRIM_*` env.
+  the on-disk autotune sidecar (`*.small_m.json`) < `GRIM_*` env.
 - **Admission math is a contract.** `MemoryCertificate::certify` with `BoundaryVector`
   is what the engine's admission gate calls. Host allowance is the minimum of cgroup
   v2 hard room (when limited) and `/proc/meminfo` `MemAvailable`, and the authority
