@@ -690,7 +690,7 @@ impl RecurrentOps for MetalDevice {
         }
         #[cfg(not(target_vendor = "apple"))]
         {
-            let _ = (q, k, v, beta, state, d_k, d_v, num_heads, out_shape);
+            let _ = (q, k, v, beta, state, d_k, d_v, num_heads);
             Err(Error::Unimplemented(
                 "delta_rule_decode requires a Metal device".into(),
             ))

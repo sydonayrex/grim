@@ -1220,6 +1220,8 @@ impl QuantOps for MetalDevice {
         out_shape: &Shape,
         residuals: Option<&grim_tensor::QuantizedMatmulBackwardResiduals>,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+#[cfg(target_vendor = "apple")]
+        {
         if let DTypeStorage::FloatPack(FloatPackScheme::MxFp8) = b_packed.dtype().storage {
             if let Some(ref inner) = self.inner {
                 let dy_b = dy.as_any().downcast_ref::<MetalStorage>().and_then(|s| s.buffer.as_ref());
@@ -2373,6 +2375,7 @@ impl QuantOps for MetalDevice {
             }
         }
 
+        }
         // Basic validation - only Q8_0 (8-bit) supported, requires k >= 32 and block-aligned
         if default_bpw != 8 || k < 32 || k % 32 != 0 {
             return Err(Error::Unimplemented(

@@ -319,6 +319,11 @@ impl AttentionOps for MetalDevice {
         k_scale: f32,
         v_scale: f32,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        // The whole implementation is Apple-only; keep the parameters "used"
+        // on other targets where the body compiles away.
+        let _ = (&q, &block_tables, &k_pages, &v_pages, &num_kv_heads, &max_blocks,
+                 &page_size, &kv_seq_len, &cache_offset, &out_shape, &quant_format,
+                 &k_scale, &v_scale);
         #[cfg(target_vendor = "apple")]
         {
             if !matches!(
@@ -417,6 +422,8 @@ impl AttentionOps for MetalDevice {
         window: Option<usize>,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let _ = (&q, &block_tables, &k_pages, &v_pages, &num_kv_heads, &max_blocks,
+                 &page_size, &kv_seq_len, &cache_offset, &window, &out_shape);
         // The Metal `grim_qkv_attention_paged` kernel accepts a `window_lo` + `has_window` argument pair; SWA layers compute the lower bound host-side and the kernel masks below it.
         // No host fallback needed.
 
@@ -923,28 +930,11 @@ impl AttentionOps for MetalDevice {
             }
         }
 
-        let bytes: Vec<u8> = out_acc.iter().flat_map(|v| v.to_le_bytes()).collect();
         let out_s = out
             .as_any()
             .downcast_ref::<MetalStorage>()
             .ok_or_else(|| Error::Backend("mla_absorbed_decode: out is not MetalStorage".into()))?;
-        if let Some(ref buf) = out_s.buffer {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    buf.contents().as_ptr() as *mut u8,
-                    bytes.len(),
-                );
-            }
-        } else if let Some(ref data) = out_s.data {
-            let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
-            let n = bytes.len().min(guard.len());
-            guard[..n].copy_from_slice(&bytes[..n]);
-        } else {
-            return Err(Error::Backend(
-                "mla_absorbed_decode: out has no storage".into(),
-            ));
-        }
+        out_s.write_f32_host(&out_acc)?;
         Ok(Box::new(grim_tensor::backend::ReadyHandle))
     }
 
@@ -1147,6 +1137,7 @@ impl AttentionOps for MetalDevice {
         cfg: &grim_tensor::RopeConfig,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let _ = &k;
         #[cfg(target_vendor = "apple")]
         {
             if let Some(ref inner) = self.inner {

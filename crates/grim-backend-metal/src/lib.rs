@@ -1,3 +1,7 @@
+// On non-Apple targets the device is a CPU fallback, so many GPU-only
+// parameters and locals compile away; silence that whole class.
+#![cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
+
 pub mod autotune;
 pub mod caps;
 pub mod kernels;
