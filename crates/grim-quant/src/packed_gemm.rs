@@ -606,17 +606,25 @@ pub(crate) mod neon {
                     for _blk in 0..blocks_per_row {
                         let scale = crate::f16_to_f32(b_row[b_pos], b_row[b_pos + 1]);
 
-                        let qs8 = vreinterpretq_s8_u8(vld1q_u8(b_row.as_ptr().add(b_pos + 2)));
-                        let halves = [vmovl_s8(vget_low_s8(qs8)), vmovl_s8(vget_high_s8(qs8))];
                         let mut acc = vdupq_n_f32(0.0);
-                        for (half, q16) in halves.iter().enumerate() {
-                            let quarters = [
-                                vmovl_s16(vget_low_s16(*q16)),
-                                vmovl_s16(vget_high_s16(*q16)),
-                            ];
-                            for (quarter, q32) in quarters.iter().enumerate() {
-                                let av = vld1q_f32(a.as_ptr().add(a_pos + half * 16 + quarter * 4));
-                                acc = vmlaq_f32(acc, av, vcvtq_f32_s32(*q32));
+                        // A block holds 32 codes: vld1q_u8 reads 16 at a time,
+                        // so process both halves of the block.
+                        for v16 in 0..2usize {
+                            let qs8 =
+                                vreinterpretq_s8_u8(vld1q_u8(b_row.as_ptr().add(b_pos + 2 + v16 * 16)));
+                            let halves = [vmovl_s8(vget_low_s8(qs8)), vmovl_s8(vget_high_s8(qs8))];
+                            for (half, q16) in halves.iter().enumerate() {
+                                let quarters = [
+                                    vmovl_s16(vget_low_s16(*q16)),
+                                    vmovl_s16(vget_high_s16(*q16)),
+                                ];
+                                for (quarter, q32) in quarters.iter().enumerate() {
+                                    // Codes are contiguous, so are the
+                                    // activations they multiply.
+                                    let off = v16 * 16 + half * 8 + quarter * 4;
+                                    let av = vld1q_f32(a.as_ptr().add(a_pos + off));
+                                    acc = vmlaq_f32(acc, av, vcvtq_f32_s32(*q32));
+                                }
                             }
                         }
 
