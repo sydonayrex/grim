@@ -1249,8 +1249,20 @@ pub fn read_normals_decompressing<R: Read + Seek>(
     }
     match compression {
         crate::spec::PayloadCompression::Raw => Ok(raw),
-        crate::spec::PayloadCompression::Zstd => zstd::decode_all(raw.as_slice())
-            .map_err(|e| Error::Backend(format!("zstd decompress failed: {e}"))),
+        crate::spec::PayloadCompression::Zstd => {
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                zstd::decode_all(raw.as_slice())
+                    .map_err(|e| Error::Backend(format!("zstd decompress failed: {e}")))
+            }
+            #[cfg(target_vendor = "apple")]
+            {
+                let _ = raw;
+                Err(Error::Backend(
+                    "zstd-compressed payloads are not supported on macOS builds".into(),
+                ))
+            }
+        }
     }
 }
 
@@ -1881,6 +1893,7 @@ mod tests {
 
     /// Phase 6 (D13): when compression == Zstd, the decompressing reader
     /// returns the original payload bytes after zstd round-trip.
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn read_normals_decompressing_zstd_round_trips() {
         use crate::spec::PayloadCompression;
