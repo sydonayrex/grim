@@ -19682,8 +19682,6 @@ mod kv_kernel_source_structure_tests {
 static SPLITK_SCRATCH_POOL: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(usize, u64), (u64, u64, u64, usize)>>,
 > = std::sync::OnceLock::new();
-static SPLITK_CAPTURE_SKIP_WARNED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 /// Bytes of split-KV scratch deliberately retained (never freed) because a
 /// captured graph may still reference the old pointers. Visibility only -
@@ -19731,14 +19729,11 @@ fn get_or_alloc_splitk_scratch(
             return Ok(Some((po, pm, ps)));
         }
     }
-    if dev.is_capturing() {
-        if !SPLITK_CAPTURE_SKIP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!(
-                "[grim] WARNING: split-KV skipped during stream capture on dev{dev_idx} (scratch not pre-warmed)"
-            );
-        }
-        return Ok(None);
-    }
+    // Capture runs in RELAXED mode (hipStreamBeginCapture mode 2), which
+    // explicitly permits hipMalloc; the pool entry is keyed by the capture
+    // stream and is never freed, so a captured graph can safely keep the
+    // pointer. Failing the launch here aborted the whole graph capture and
+    // left the decode step corrupted (token-0 loop from the capture step on).
     let _g = crate::device::util::DeviceGuard::set(dev_idx as i32);
     let po_new = alloc_dev(need_out_bytes)?;
     let pm_new = alloc_dev(need_ms_bytes)?;
