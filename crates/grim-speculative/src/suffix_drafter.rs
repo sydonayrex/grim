@@ -320,3 +320,166 @@ fn make_block(tokens: Vec<u32>) -> DraftBlock {
         confidence,
     }
 }
+
+// ── W1/W2: Wide suffix verify with AIMD controller and bucketed caps ────────
+
+/// True when `GRIM_WIDE_SUFFIX_VERIFY=1` (or `true`/`on`). Default OFF.
+pub fn wide_suffix_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_WIDE_SUFFIX_VERIFY").as_deref(),
+        Ok("1") | Ok("true") | Ok("on") | Ok("TRUE") | Ok("ON")
+    )
+}
+
+/// Bucketed verify widths supported by wide suffix verify, ordered ascending.
+pub const WIDE_SUFFIX_BUCKETS: [usize; 3] = [16, 32, 64];
+
+/// Round `len` down to the largest bucket `<= min(len, tier_cap)`, or `0` if
+/// `len` is below the minimum bucket.
+pub fn bucket_wide_len(len: usize, tier_cap: usize) -> usize {
+    let capped = len.min(tier_cap);
+    for &b in WIDE_SUFFIX_BUCKETS.iter().rev() {
+        if capped >= b {
+            return b;
+        }
+    }
+    0
+}
+
+/// Additive-increase, multiplicative-decrease (AIMD) controller for wide
+/// suffix verify length. Shrinks to 0 on non-repeating prompts (no regression).
+#[derive(Debug, Clone)]
+pub struct WideSuffixAimd {
+    current_len: usize,
+    tier_cap: usize,
+    add_step: usize,
+    /// Optional telemetry: unique experts touched per verify width (MoE, W2).
+    pub unique_experts_by_width: HashMap<usize, usize>,
+}
+
+impl WideSuffixAimd {
+    pub fn new(tier_cap: usize) -> Self {
+        Self {
+            current_len: 0,
+            tier_cap: tier_cap.min(MAX_TRIE_DEPTH),
+            add_step: 16,
+            unique_experts_by_width: HashMap::new(),
+        }
+    }
+
+    pub fn current_len(&self) -> usize {
+        self.current_len
+    }
+
+    pub fn tier_cap(&self) -> usize {
+        self.tier_cap
+    }
+
+    /// Observe one verify round's `(accepted, proposed)`.
+    /// - High acceptance (`accepted * 2 >= proposed` and `proposed > 0`):
+    ///   additive increase up to `tier_cap`.
+    /// - Low acceptance or zero match: multiplicative decrease (`/= 2`),
+    ///   collapsing cleanly to `0` once below `add_step`.
+    pub fn observe(&mut self, accepted: usize, proposed: usize) {
+        if proposed > 0 && accepted * 2 >= proposed {
+            let next = self.current_len.saturating_add(self.add_step);
+            self.current_len = next.min(self.tier_cap);
+        } else {
+            let halved = self.current_len / 2;
+            self.current_len = if halved < self.add_step / 2 { 0 } else { halved };
+        }
+    }
+
+    /// Record unique MoE experts touched at verify width `width` (W2).
+    pub fn record_unique_experts(&mut self, width: usize, unique_experts: usize) {
+        self.unique_experts_by_width.insert(width, unique_experts);
+    }
+
+    /// Reset to 0 (e.g. new request).
+    pub fn reset(&mut self) {
+        self.current_len = 0;
+        self.unique_experts_by_width.clear();
+    }
+}
+
+impl SuffixDrafter {
+    /// W1: Propose a bucketed wide suffix match capped by `tier_cap` and the
+    /// AIMD controller's current length budget. Optional `mtp_first_token`
+    /// cascades one MTP draft token ahead of the suffix tail.
+    pub fn draft_wide_bucketed(
+        &self,
+        min_match: usize,
+        controller: &WideSuffixAimd,
+        mtp_first_token: Option<u32>,
+    ) -> DraftBlock {
+        let budget = controller.current_len().min(controller.tier_cap());
+        if budget == 0 {
+            return make_block(Vec::new());
+        }
+        let raw_tokens = {
+            let t = self.draft_tokens_trie(min_match, budget);
+            if t.is_empty() {
+                self.draft_tokens(min_match, budget)
+            } else {
+                t
+            }
+        };
+        if raw_tokens.is_empty() {
+            return make_block(Vec::new());
+        }
+        let mut combined = Vec::with_capacity(raw_tokens.len() + usize::from(mtp_first_token.is_some()));
+        if let Some(first) = mtp_first_token {
+            combined.push(first);
+        }
+        combined.extend(raw_tokens);
+        let bucket = bucket_wide_len(combined.len(), controller.tier_cap());
+        if bucket == 0 {
+            return make_block(Vec::new());
+        }
+        combined.truncate(bucket);
+        make_block(combined)
+    }
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::*;
+
+    #[test]
+    fn bucket_wide_len_respects_buckets_and_tier_cap() {
+        assert_eq!(bucket_wide_len(0, 64), 0);
+        assert_eq!(bucket_wide_len(15, 64), 0);
+        assert_eq!(bucket_wide_len(16, 64), 16);
+        assert_eq!(bucket_wide_len(31, 64), 16);
+        assert_eq!(bucket_wide_len(48, 32), 32); // capped by 16 GB tier cap (32)
+        assert_eq!(bucket_wide_len(64, 64), 64);
+    }
+
+    #[test]
+    fn aimd_grows_on_hits_and_shrinks_to_zero_on_misses() {
+        let mut c = WideSuffixAimd::new(32);
+        assert_eq!(c.current_len(), 0);
+        c.observe(12, 16); // >= 50% hit
+        assert_eq!(c.current_len(), 16);
+        c.observe(16, 16);
+        assert_eq!(c.current_len(), 32);
+        c.observe(32, 32); // clamped at tier cap
+        assert_eq!(c.current_len(), 32);
+        // Repeated misses shrink to 0 (no regression on non-repeating prompts).
+        c.observe(0, 32);
+        assert_eq!(c.current_len(), 16);
+        c.observe(0, 16);
+        assert_eq!(c.current_len(), 8);
+        c.observe(0, 8);
+        assert_eq!(c.current_len(), 0);
+    }
+
+    #[test]
+    fn wide_suffix_records_moe_unique_experts() {
+        let mut c = WideSuffixAimd::new(64);
+        c.record_unique_experts(16, 22);
+        c.record_unique_experts(32, 39);
+        assert_eq!(c.unique_experts_by_width.get(&16), Some(&22));
+        assert_eq!(c.unique_experts_by_width.get(&32), Some(&39));
+    }
+}
