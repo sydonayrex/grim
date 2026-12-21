@@ -12,8 +12,7 @@ oracle; this crate is where the real hardware execution lives.
 
 # Ownership
 
-- Maintained by the grim development team (Multica squad `Dev Team`; `Senior Dev`
-  currently acts as reviewer and Git maintainer).
+- Maintained by the grim development team.
 - Repository: `sydonayrex/grim`, default branch `main`; work lands via pull requests.
 - ROCm toolchain and host specifics belong to whoever operates the ROCm box. GPU work
   is verified locally because there is no GPU CI runner.

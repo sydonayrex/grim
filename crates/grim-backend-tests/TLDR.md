@@ -9,8 +9,7 @@ hardware dependency is optional behind a feature.
 
 # Ownership
 
-Default: grim development team (Multica squad `Dev Team`; `Senior Dev` reviewer / Git
-maintainer) in `sydonayrex/grim`. No narrower owner is declared.
+Default: grim development team in `sydonayrex/grim`. No narrower owner is declared.
 
 # Skills
 

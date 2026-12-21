@@ -23,8 +23,7 @@ child TLDRs.
 
 # Ownership
 
-Same as the crate: maintained by the grim development team (Multica squad `Dev Team`;
-`Senior Dev` currently reviewer / Git maintainer) in `sydonayrex/grim`.
+Same as the crate: maintained by the grim development team in `sydonayrex/grim`.
 
 # Skills
 

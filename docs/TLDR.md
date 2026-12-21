@@ -7,8 +7,7 @@ lives in each crate's `README.md` and binding per-crate contracts in its `TLDR.m
 
 # Ownership
 
-Same as the root: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviewer / Git maintainer) in `sydonayrex/grim`. No narrower owner.
+Same as the root: grim development team in `sydonayrex/grim`. No narrower owner.
 
 # Skills
 

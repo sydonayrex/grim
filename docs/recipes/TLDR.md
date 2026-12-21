@@ -8,8 +8,7 @@ contains `lora-lfm25.yaml` (`recipe_version: 1`): LoRA SFT on LFM2.5-350M-Q8_0 w
 
 # Ownership
 
-Same as `../TLDR.md`: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviewer / Git maintainer) in `sydonayrex/grim`.
+Same as `../TLDR.md`: grim development team in `sydonayrex/grim`.
 
 # Skills
 

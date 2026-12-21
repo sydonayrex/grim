@@ -13,8 +13,7 @@ the `dynamic` feature is on).
 
 # Ownership
 
-Same as the crate: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviewer / Git maintainer) in `sydonayrex/grim`. The declarations are upstream HIP
+Same as the crate: grim development team in `sydonayrex/grim`. The declarations are upstream HIP
 headers rendered by bindgen - regenerate, do not hand-edit.
 
 # Skills

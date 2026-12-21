@@ -12,8 +12,7 @@ argument marshalling and cache plumbing; the numerical work lives in the HIP str
 
 # Ownership
 
-- Default for this subtree: grim development team (Multica squad `Dev Team`; `Senior Dev`
-  reviewer and Git maintainer) in `sydonayrex/grim`, default branch `main`, work via pull
+- Default for this subtree: grim development team in `sydonayrex/grim`, default branch `main`, work via pull
   requests. No narrower owner is declared here.
 
 # Skills

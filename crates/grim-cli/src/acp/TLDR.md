@@ -8,8 +8,7 @@ joins the protocol to the `grim-agent` runtime.
 
 # Ownership
 
-Same as the root: grim development team (Multica squad `Dev Team`; `Senior Dev` reviewer /
-Git maintainer) in `sydonayrex/grim`. No narrower owner is declared for this subtree.
+Same as the root: grim development team in `sydonayrex/grim`. No narrower owner is declared for this subtree.
 
 # Skills
 

@@ -20,8 +20,7 @@ Two linkage arms:
 
 # Ownership
 
-Default: grim development team (Multica squad `Dev Team`; `Senior Dev` reviewer / Git
-maintainer) in `sydonayrex/grim`. The bindings are upstream-generated code - grim owns
+Default: grim development team in `sydonayrex/grim`. The bindings are upstream-generated code - grim owns
 the adaptation and build glue, not the generated surface.
 
 # Skills

@@ -11,8 +11,7 @@ reference.
 
 # Ownership
 
-Same as `../TLDR.md`: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviewer / Git maintainer) in `sydonayrex/grim`.
+Same as `../TLDR.md`: grim development team in `sydonayrex/grim`.
 
 # Skills
 

@@ -10,8 +10,7 @@ route counters, W4A4 arch gates, WhiteRaven launcher and purity). It is declared
 
 # Ownership
 
-- Default for this subtree: grim development team (Multica squad `Dev Team`; `Senior Dev`
-  reviewer and Git maintainer) in `sydonayrex/grim`. No narrower owner is declared here.
+- Default for this subtree: grim development team in `sydonayrex/grim`. No narrower owner is declared here.
 
 # Skills
 

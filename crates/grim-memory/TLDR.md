@@ -13,8 +13,7 @@ It does not run attention or compute kernels (backends), schedule requests
 
 # Ownership
 
-- Maintained by the grim development team (Multica squad `Dev Team`; `Senior Dev`
-  currently acts as reviewer and Git maintainer).
+- Maintained by the grim development team.
 - Repository: `sydonayrex/grim` on GitHub. Default branch `main`; all work lands via
   pull requests.
 

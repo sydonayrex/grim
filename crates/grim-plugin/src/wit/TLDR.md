@@ -9,8 +9,7 @@ against them. The three files are embedded into the loader at build time via
 
 # Ownership
 
-- Same as the crate (`../../TLDR.md`): grim development team (Multica squad `Dev Team`;
-  `Senior Dev` reviewer / Git maintainer) in `sydonayrex/grim`.
+- Same as the crate (`../../TLDR.md`): grim development team in `sydonayrex/grim`.
 - No narrower owner is declared for this subtree.
 
 # Skills

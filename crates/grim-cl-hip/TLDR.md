@@ -13,8 +13,7 @@ would need ~10 workspace crates and an MSRV bump to 1.95).
 
 # Ownership
 
-Default: grim development team (Multica squad `Dev Team`; `Senior Dev` reviewer / Git
-maintainer) in `sydonayrex/grim`. Upstream code is owned by tracel-ai/cubecl; grim owns
+Default: grim development team in `sydonayrex/grim`. Upstream code is owned by tracel-ai/cubecl; grim owns
 the fork's changes.
 
 # Skills

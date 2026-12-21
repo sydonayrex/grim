@@ -8,8 +8,7 @@ implements the handlers and the request/response types for one endpoint family.
 
 # Ownership
 
-- Same as the crate (`../../TLDR.md`): grim development team (Multica squad `Dev Team`;
-  `Senior Dev` reviewer / Git maintainer) in `sydonayrex/grim`.
+- Same as the crate (`../../TLDR.md`): grim development team in `sydonayrex/grim`.
 - No narrower owner is declared for this subtree.
 
 # Skills

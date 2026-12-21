@@ -13,8 +13,7 @@ allocation - those belong to the backends, `grim-format`, `grim-scheduler` and
 
 # Ownership
 
-Same as the root: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviewer / Git maintainer) in `sydonayrex/grim`. No narrower owner is declared for this
+Same as the root: grim development team in `sydonayrex/grim`. No narrower owner is declared for this
 crate.
 
 # Skills

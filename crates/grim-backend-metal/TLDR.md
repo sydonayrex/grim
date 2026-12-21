@@ -12,8 +12,7 @@ Read the chain down to the target directory before editing.
 
 # Ownership
 
-- Maintained by the grim development team (Multica squad `Dev Team`; `Senior Dev`
-  currently acts as reviewer and Git maintainer) in `sydonayrex/grim` (`main`, via PRs).
+- Maintained by the grim development team in `sydonayrex/grim` (`main`, via PRs).
 - Apple-host specifics (Xcode, Metal Toolchain) belong to whoever operates the macOS
   host. There is no macOS/Metal CI job (tracked by GRIM-2).
 

@@ -17,8 +17,7 @@ its authority from this document.
 
 - Repository: `sydonayrex/grim` (origin: `https://github.com/sydonayrex/grim.git`),
   default branch `main`; work lands via pull requests.
-- Maintained by the grim development team (Multica squad `Dev Team`; `Senior Dev`
-  currently acts as reviewer and Git maintainer).
+- Maintained by the grim development team.
 - A subtree's owning TLDR is the nearest `TLDR.md` above the file; ownership details that
   differ from this default are stated there.
 

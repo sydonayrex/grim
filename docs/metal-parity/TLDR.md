@@ -10,8 +10,7 @@ multi-GPU, elementwise/misc, and standalone dequant.
 
 # Ownership
 
-Same as `../TLDR.md`: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviewer / Git maintainer) in `sydonayrex/grim`. The binding backend contract is
+Same as `../TLDR.md`: grim development team in `sydonayrex/grim`. The binding backend contract is
 `crates/grim-backend-metal/TLDR.md`.
 
 # Skills

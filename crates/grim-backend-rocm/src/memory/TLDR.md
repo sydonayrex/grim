@@ -10,8 +10,7 @@ slab backend), `budget.rs` (managed-memory policy), `ledger.rs`/`fault.rs`/`faul
 
 # Ownership
 
-- Default for this subtree: grim development team (Multica squad `Dev Team`; `Senior Dev`
-  reviewer and Git maintainer) in `sydonayrex/grim`. No narrower owner is declared here.
+- Default for this subtree: grim development team in `sydonayrex/grim`. No narrower owner is declared here.
 
 # Skills
 

@@ -8,8 +8,7 @@ Muse-Glimmer temporal-patch ViT (`GlimmerVision`), the Qwen3-VL clip/`mmproj` to
 
 # Ownership
 
-- Maintained by the grim development team (Multica squad `Dev Team`; `Senior Dev`
-  currently acts as reviewer and Git maintainer).
+- Maintained by the grim development team.
 - Repository: `sydonayrex/grim`, default branch `main`; work lands via pull requests.
 - No narrower owner is declared in this subtree.
 

@@ -10,8 +10,7 @@ under this directory.
 
 # Ownership
 
-Same as the crate: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviewer / Git maintainer) in `sydonayrex/grim`. Hardware-specific behavior belongs to
+Same as the crate: grim development team in `sydonayrex/grim`. Hardware-specific behavior belongs to
 whoever operates the ROCm host.
 
 # Skills

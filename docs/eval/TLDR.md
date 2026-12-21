@@ -9,8 +9,7 @@ training recipes (`dataset.registry_id: wikitext2-sample`), and KV retrieval tes
 
 # Ownership
 
-Same as `../TLDR.md`: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviewer / Git maintainer) in `sydonayrex/grim`.
+Same as `../TLDR.md`: grim development team in `sydonayrex/grim`.
 
 # Skills
 

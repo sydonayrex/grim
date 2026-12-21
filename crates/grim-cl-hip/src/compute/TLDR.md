@@ -21,8 +21,7 @@ launches, and fences, and the storage backends for device and pinned host memory
 
 # Ownership
 
-Same as the crate: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviewer / Git maintainer) in `sydonayrex/grim`.
+Same as the crate: grim development team in `sydonayrex/grim`.
 
 # Skills
 

@@ -7,8 +7,7 @@ implementations that back the `grim-tensor` backend traits. `lib.rs` declares it
 
 # Ownership
 
-Default for this subtree: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviews and maintains Git) in `sydonayrex/grim`. No narrower owner is stated.
+Default for this subtree: grim development team in `sydonayrex/grim`. No narrower owner is stated.
 
 # Skills
 

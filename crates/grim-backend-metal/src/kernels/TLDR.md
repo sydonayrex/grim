@@ -16,8 +16,7 @@ the file directly, and so the bundle has one documented access path.
 
 # Ownership
 
-Same as the crate: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviewer / Git maintainer) in `sydonayrex/grim`.
+Same as the crate: grim development team in `sydonayrex/grim`.
 
 # Skills
 

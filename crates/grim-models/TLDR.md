@@ -7,8 +7,7 @@ contract for those crates.
 
 # Ownership
 
-Same as the root: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviewer / Git maintainer) in `sydonayrex/grim`. Each model crate may declare a narrower
+Same as the root: grim development team in `sydonayrex/grim`. Each model crate may declare a narrower
 owner in its own TLDR.
 
 # Skills

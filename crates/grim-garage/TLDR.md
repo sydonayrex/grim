@@ -9,8 +9,7 @@ backends. The binary is `grim-garage` (`src/main.rs`), default bind `127.0.0.1:8
 
 # Ownership
 
-Default: grim development team (Multica squad `Dev Team`; `Senior Dev` reviewer/Git
-maintainer) in `sydonayrex/grim`.
+Default: grim development team in `sydonayrex/grim`.
 
 # Skills
 

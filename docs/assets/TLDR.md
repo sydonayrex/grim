@@ -6,8 +6,7 @@ Vendored media for documentation: three 1400x900 PNG screenshots -
 
 # Ownership
 
-Same as `../TLDR.md`: grim development team (Multica squad `Dev Team`; `Senior Dev`
-reviewer / Git maintainer) in `sydonayrex/grim`.
+Same as `../TLDR.md`: grim development team in `sydonayrex/grim`.
 
 # Skills
 
