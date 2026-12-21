@@ -1,7 +1,7 @@
 # E3 Split-KV Determinism Audit & Review Rules
 
 Date: 2026-12-21
-Branch: `grim_seppia_adoption`
+Branch: `grim_chunkingmtp_adoption`
 
 ## Kernel Audit Findings
 
