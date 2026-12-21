@@ -779,13 +779,13 @@ pub const SIZE_MAX: i32 = -1;
 pub const WINT_MIN: u32 = 0;
 pub const WINT_MAX: u32 = 4294967295;
 pub const HIP_VERSION_MAJOR: u32 = 7;
-pub const HIP_VERSION_MINOR: u32 = 16;
-pub const HIP_VERSION_PATCH: u32 = 26385;
+pub const HIP_VERSION_MINOR: u32 = 19;
+pub const HIP_VERSION_PATCH: u32 = 26494;
 pub const HIP_VERSION_GITHASH: &[u8; 8] = b"0000000\0";
 pub const HIP_VERSION_BUILD_ID: u32 = 0;
 pub const HIP_VERSION_BUILD_NAME: &[u8; 1] = b"\0";
-pub const HIP_VERSION: u32 = 71626385;
-pub const __HIP_HAS_GET_PCH: u32 = 1;
+pub const HIP_VERSION: u32 = 71926494;
+pub const __HIP_HAS_GET_PCH: u32 = 0;
 #[doc = " Default flag. Equivalent to HIP_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM if compiled with\n  -fgpu-default-stream=per-thread flag or HIP_API_PER_THREAD_DEFAULT_STREAM macro is\n defined."]
 pub const HIP_GET_PROC_ADDRESS_DEFAULT: u32 = 0;
 #[doc = " Search for all symbols except the corresponding per-thread versions."]
@@ -868,6 +868,7 @@ pub const hipHostAllocWriteCombined: u32 = 4;
 pub const hipHostMallocWriteCombined: u32 = 4;
 #[doc = " Host memory will be forcedly allocated on extended fine grained system memory\n pool which is with MTYPE_UC.\n @note  This allocation flag is applicable on AMD devices, except for Navi4X, in Linux only."]
 pub const hipHostMallocUncached: u32 = 268435456;
+#[doc = "< Alias of #hipHostMallocUncached."]
 pub const hipHostAllocUncached: u32 = 268435456;
 #[doc = " Host memory allocation will follow numa policy set by user.\n @note  This numa allocation flag is applicable on Linux, under development on Windows."]
 pub const hipHostMallocNumaUser: u32 = 536870912;
@@ -881,6 +882,7 @@ pub const hipMemAttachGlobal: u32 = 1;
 pub const hipMemAttachHost: u32 = 2;
 #[doc = " Memory can only be accessed by a single stream on the associated device."]
 pub const hipMemAttachSingle: u32 = 4;
+#[doc = "< Default device memory allocation flag."]
 pub const hipDeviceMallocDefault: u32 = 0;
 #[doc = " Memory is allocated in fine grained region of device."]
 pub const hipDeviceMallocFinegrained: u32 = 1;
@@ -910,9 +912,12 @@ pub const hipDeviceScheduleAuto: u32 = 0;
 pub const hipDeviceScheduleSpin: u32 = 1;
 #[doc = " Yield the CPU to the operating system when waiting. May increase latency, but lowers power\n and is friendlier to other threads in the system."]
 pub const hipDeviceScheduleYield: u32 = 2;
+#[doc = "< Use blocking synchronization when waiting on the device."]
 pub const hipDeviceScheduleBlockingSync: u32 = 4;
 pub const hipDeviceScheduleMask: u32 = 7;
+#[doc = "< Support mapping host memory into the device address space."]
 pub const hipDeviceMapHost: u32 = 8;
+#[doc = "< Resize the per-thread local memory to the maximum size."]
 pub const hipDeviceLmemResizeToMax: u32 = 16;
 #[doc = " Indicates that the deviceFlags passed to hipInitDevice() are valid and should be applied."]
 pub const hipInitDeviceFlagsAreValid: u32 = 1;
@@ -928,9 +933,13 @@ pub const hipCooperativeLaunchMultiDeviceNoPreSync: u32 = 1;
 pub const hipCooperativeLaunchMultiDeviceNoPostSync: u32 = 2;
 #[doc = " AnyOrderLaunch of kernels."]
 pub const hipExtAnyOrderLaunch: u32 = 1;
+#[doc = "< Wait until *ptr & mask >= value."]
 pub const hipStreamWaitValueGte: u32 = 0;
+#[doc = "< Wait until *ptr & mask == value."]
 pub const hipStreamWaitValueEq: u32 = 1;
+#[doc = "< Wait until ((*ptr & mask) & value) != 0."]
 pub const hipStreamWaitValueAnd: u32 = 2;
+#[doc = "< Wait until ~((*ptr & mask) | (value & mask)) != 0."]
 pub const hipStreamWaitValueNor: u32 = 3;
 pub const hipStreamWriteValueDefault: u32 = 0;
 pub const hipExtStreamWriteValueIncrement: u32 = 4096;
@@ -944,109 +953,111 @@ pub const hipGraphKernelNodePortDefault: u32 = 0;
 pub const hipGraphKernelNodePortLaunchCompletion: u32 = 2;
 #[doc = " This port activates when all blocks of the kernel have performed\n hipTriggerProgrammaticLaunchCompletion() or have terminated.\n It must be used with edge type hipGraphDependencyTypeProgrammatic."]
 pub const hipGraphKernelNodePortProgrammatic: u32 = 1;
+#[doc = " Indicates that the layered sparse HIP array or HIP mipmapped array has a single mip tail region\n for all layers."]
+pub const hipArraySparsePropertiesSingleMipTail: u32 = 1;
 #[doc = "< CUDA Only Maximum registers may be used in a thread,\n< passed to compiler"]
-pub const hipJitOption_hipJitOptionMaxRegisters: hipJitOption = 0;
+pub const hipJitOptionMaxRegisters: hipJitOption = 0;
 #[doc = "< CUDA Only Number of thread per block"]
-pub const hipJitOption_hipJitOptionThreadsPerBlock: hipJitOption = 1;
+pub const hipJitOptionThreadsPerBlock: hipJitOption = 1;
 #[doc = "< CUDA Only Value for total wall clock time"]
-pub const hipJitOption_hipJitOptionWallTime: hipJitOption = 2;
+pub const hipJitOptionWallTime: hipJitOption = 2;
 #[doc = "< CUDA Only Pointer to the buffer with logged information"]
-pub const hipJitOption_hipJitOptionInfoLogBuffer: hipJitOption = 3;
+pub const hipJitOptionInfoLogBuffer: hipJitOption = 3;
 #[doc = "< CUDA Only Size of the buffer in bytes for logged info"]
-pub const hipJitOption_hipJitOptionInfoLogBufferSizeBytes: hipJitOption = 4;
+pub const hipJitOptionInfoLogBufferSizeBytes: hipJitOption = 4;
 #[doc = "< CUDA Only Pointer to the buffer with logged error(s)"]
-pub const hipJitOption_hipJitOptionErrorLogBuffer: hipJitOption = 5;
+pub const hipJitOptionErrorLogBuffer: hipJitOption = 5;
 #[doc = "< CUDA Only Size of the buffer in bytes for logged\n< error(s)"]
-pub const hipJitOption_hipJitOptionErrorLogBufferSizeBytes: hipJitOption = 6;
+pub const hipJitOptionErrorLogBufferSizeBytes: hipJitOption = 6;
 #[doc = "< Value of optimization level for generated codes, acceptable\n< options -O0, -O1, -O2, -O3"]
-pub const hipJitOption_hipJitOptionOptimizationLevel: hipJitOption = 7;
+pub const hipJitOptionOptimizationLevel: hipJitOption = 7;
 #[doc = "< CUDA Only The target context, which is the default"]
-pub const hipJitOption_hipJitOptionTargetFromContext: hipJitOption = 8;
+pub const hipJitOptionTargetFromContext: hipJitOption = 8;
 #[doc = "< CUDA Only JIT target"]
-pub const hipJitOption_hipJitOptionTarget: hipJitOption = 9;
+pub const hipJitOptionTarget: hipJitOption = 9;
 #[doc = "< CUDA Only Fallback strategy"]
-pub const hipJitOption_hipJitOptionFallbackStrategy: hipJitOption = 10;
+pub const hipJitOptionFallbackStrategy: hipJitOption = 10;
 #[doc = "< CUDA Only Generate debug information"]
-pub const hipJitOption_hipJitOptionGenerateDebugInfo: hipJitOption = 11;
+pub const hipJitOptionGenerateDebugInfo: hipJitOption = 11;
 #[doc = "< CUDA Only Generate log verbose"]
-pub const hipJitOption_hipJitOptionLogVerbose: hipJitOption = 12;
+pub const hipJitOptionLogVerbose: hipJitOption = 12;
 #[doc = "< CUDA Only Generate line number information"]
-pub const hipJitOption_hipJitOptionGenerateLineInfo: hipJitOption = 13;
+pub const hipJitOptionGenerateLineInfo: hipJitOption = 13;
 #[doc = "< CUDA Only Set cache mode"]
-pub const hipJitOption_hipJitOptionCacheMode: hipJitOption = 14;
+pub const hipJitOptionCacheMode: hipJitOption = 14;
 #[doc = "< @deprecated CUDA Only New SM3X option."]
-pub const hipJitOption_hipJitOptionSm3xOpt: hipJitOption = 15;
+pub const hipJitOptionSm3xOpt: hipJitOption = 15;
 #[doc = "< CUDA Only Set fast compile"]
-pub const hipJitOption_hipJitOptionFastCompile: hipJitOption = 16;
+pub const hipJitOptionFastCompile: hipJitOption = 16;
 #[doc = "< CUDA Only Array of device symbol names to be relocated to the\n< host"]
-pub const hipJitOption_hipJitOptionGlobalSymbolNames: hipJitOption = 17;
+pub const hipJitOptionGlobalSymbolNames: hipJitOption = 17;
 #[doc = "< CUDA Only Array of host addresses to be relocated to the\n< device"]
-pub const hipJitOption_hipJitOptionGlobalSymbolAddresses: hipJitOption = 18;
+pub const hipJitOptionGlobalSymbolAddresses: hipJitOption = 18;
 #[doc = "< CUDA Only Number of symbol count."]
-pub const hipJitOption_hipJitOptionGlobalSymbolCount: hipJitOption = 19;
+pub const hipJitOptionGlobalSymbolCount: hipJitOption = 19;
 #[doc = "< @deprecated CUDA Only Enable link-time optimization for device code"]
-pub const hipJitOption_hipJitOptionLto: hipJitOption = 20;
+pub const hipJitOptionLto: hipJitOption = 20;
 #[doc = "< @deprecated CUDA Only Set single-precision denormals."]
-pub const hipJitOption_hipJitOptionFtz: hipJitOption = 21;
+pub const hipJitOptionFtz: hipJitOption = 21;
 #[doc = "< @deprecated CUDA Only Set single-precision floating-point division\n< and reciprocals"]
-pub const hipJitOption_hipJitOptionPrecDiv: hipJitOption = 22;
+pub const hipJitOptionPrecDiv: hipJitOption = 22;
 #[doc = "< @deprecated CUDA Only Set single-precision floating-point square root"]
-pub const hipJitOption_hipJitOptionPrecSqrt: hipJitOption = 23;
+pub const hipJitOptionPrecSqrt: hipJitOption = 23;
 #[doc = "< @deprecated CUDA Only Enable floating-point multiplies and\n< adds/subtracts operations"]
-pub const hipJitOption_hipJitOptionFma: hipJitOption = 24;
+pub const hipJitOptionFma: hipJitOption = 24;
 #[doc = "< CUDA Only Generates Position Independent code"]
-pub const hipJitOption_hipJitOptionPositionIndependentCode: hipJitOption = 25;
+pub const hipJitOptionPositionIndependentCode: hipJitOption = 25;
 #[doc = "< CUDA Only Hints to JIT compiler the minimum number of CTAs frin\n< kernel's grid to be mapped to SM"]
-pub const hipJitOption_hipJitOptionMinCTAPerSM: hipJitOption = 26;
+pub const hipJitOptionMinCTAPerSM: hipJitOption = 26;
 #[doc = "< CUDA only Maximum number of threads in a thread block"]
-pub const hipJitOption_hipJitOptionMaxThreadsPerBlock: hipJitOption = 27;
+pub const hipJitOptionMaxThreadsPerBlock: hipJitOption = 27;
 #[doc = "< Cuda only Override Directive values"]
-pub const hipJitOption_hipJitOptionOverrideDirectiveValues: hipJitOption = 28;
+pub const hipJitOptionOverrideDirectiveValues: hipJitOption = 28;
 #[doc = "< Number of options"]
-pub const hipJitOption_hipJitOptionNumOptions: hipJitOption = 29;
+pub const hipJitOptionNumOptions: hipJitOption = 29;
 #[doc = "< Hip Only Linker options to be passed on to compiler"]
-pub const hipJitOption_hipJitOptionIRtoISAOptExt: hipJitOption = 10000;
+pub const hipJitOptionIRtoISAOptExt: hipJitOption = 10000;
 #[doc = "< Hip Only Count of linker options to be passed on to compiler"]
-pub const hipJitOption_hipJitOptionIRtoISAOptCountExt: hipJitOption = 10001;
+pub const hipJitOptionIRtoISAOptCountExt: hipJitOption = 10001;
 #[doc = " hipJitOption"]
 pub type hipJitOption = ::std::os::raw::c_uint;
 #[doc = "< Cuda only Input cubin"]
-pub const hipJitInputType_hipJitInputCubin: hipJitInputType = 0;
+pub const hipJitInputCubin: hipJitInputType = 0;
 #[doc = "< Cuda only Input PTX"]
-pub const hipJitInputType_hipJitInputPtx: hipJitInputType = 1;
+pub const hipJitInputPtx: hipJitInputType = 1;
 #[doc = "< Cuda Only Input FAT Binary"]
-pub const hipJitInputType_hipJitInputFatBinary: hipJitInputType = 2;
+pub const hipJitInputFatBinary: hipJitInputType = 2;
 #[doc = "< Cuda Only Host Object with embedded device code"]
-pub const hipJitInputType_hipJitInputObject: hipJitInputType = 3;
+pub const hipJitInputObject: hipJitInputType = 3;
 #[doc = "< Cuda Only Archive of Host Objects with embedded\n< device code"]
-pub const hipJitInputType_hipJitInputLibrary: hipJitInputType = 4;
+pub const hipJitInputLibrary: hipJitInputType = 4;
 #[doc = "< @deprecated Cuda only High Level intermediate\n< code for LTO"]
-pub const hipJitInputType_hipJitInputNvvm: hipJitInputType = 5;
+pub const hipJitInputNvvm: hipJitInputType = 5;
 #[doc = "< Count of Legacy Input Types"]
-pub const hipJitInputType_hipJitNumLegacyInputTypes: hipJitInputType = 6;
+pub const hipJitNumLegacyInputTypes: hipJitInputType = 6;
 #[doc = "< HIP Only LLVM Bitcode or IR assembly"]
-pub const hipJitInputType_hipJitInputLLVMBitcode: hipJitInputType = 100;
+pub const hipJitInputLLVMBitcode: hipJitInputType = 100;
 #[doc = "< HIP Only LLVM Clang Bundled Code"]
-pub const hipJitInputType_hipJitInputLLVMBundledBitcode: hipJitInputType = 101;
+pub const hipJitInputLLVMBundledBitcode: hipJitInputType = 101;
 #[doc = "< HIP Only LLVM Archive of Bundled Bitcode"]
-pub const hipJitInputType_hipJitInputLLVMArchivesOfBundledBitcode: hipJitInputType = 102;
+pub const hipJitInputLLVMArchivesOfBundledBitcode: hipJitInputType = 102;
 #[doc = "< HIP Only SPIRV Code Object"]
-pub const hipJitInputType_hipJitInputSpirv: hipJitInputType = 103;
+pub const hipJitInputSpirv: hipJitInputType = 103;
 #[doc = "< Count of Input Types"]
-pub const hipJitInputType_hipJitNumInputTypes: hipJitInputType = 10;
+pub const hipJitNumInputTypes: hipJitInputType = 10;
 #[doc = " hipJitInputType"]
 pub type hipJitInputType = ::std::os::raw::c_uint;
-pub const hipJitCacheMode_hipJitCacheOptionNone: hipJitCacheMode = 0;
-pub const hipJitCacheMode_hipJitCacheOptionCG: hipJitCacheMode = 1;
-pub const hipJitCacheMode_hipJitCacheOptionCA: hipJitCacheMode = 2;
+pub const hipJitCacheOptionNone: hipJitCacheMode = 0;
+pub const hipJitCacheOptionCG: hipJitCacheMode = 1;
+pub const hipJitCacheOptionCA: hipJitCacheMode = 2;
 #[doc = " hipJitCacheMode"]
 pub type hipJitCacheMode = ::std::os::raw::c_uint;
-pub const hipJitFallback_hipJitPreferPTX: hipJitFallback = 0;
-pub const hipJitFallback_hipJitPreferBinary: hipJitFallback = 1;
+pub const hipJitPreferPTX: hipJitFallback = 0;
+pub const hipJitPreferBinary: hipJitFallback = 1;
 #[doc = " hipJitFallback"]
 pub type hipJitFallback = ::std::os::raw::c_uint;
-pub const hipLibraryOption_e_hipLibraryHostUniversalFunctionAndDataTable: hipLibraryOption_e = 0;
-pub const hipLibraryOption_e_hipLibraryBinaryIsPreserved: hipLibraryOption_e = 1;
+pub const hipLibraryHostUniversalFunctionAndDataTable: hipLibraryOption_e = 0;
+pub const hipLibraryBinaryIsPreserved: hipLibraryOption_e = 1;
 pub type hipLibraryOption_e = ::std::os::raw::c_uint;
 pub use self::hipLibraryOption_e as hipLibraryOption;
 pub type wchar_t = ::std::os::raw::c_int;
@@ -1875,31 +1886,31 @@ unsafe extern "C" {
         -> ::std::os::raw::c_int;
 }
 #[doc = "< Success"]
-pub const hiprtcResult_HIPRTC_SUCCESS: hiprtcResult = 0;
+pub const HIPRTC_SUCCESS: hiprtcResult = 0;
 #[doc = "< Out of memory"]
-pub const hiprtcResult_HIPRTC_ERROR_OUT_OF_MEMORY: hiprtcResult = 1;
+pub const HIPRTC_ERROR_OUT_OF_MEMORY: hiprtcResult = 1;
 #[doc = "< Failed to create program"]
-pub const hiprtcResult_HIPRTC_ERROR_PROGRAM_CREATION_FAILURE: hiprtcResult = 2;
+pub const HIPRTC_ERROR_PROGRAM_CREATION_FAILURE: hiprtcResult = 2;
 #[doc = "< Invalid input"]
-pub const hiprtcResult_HIPRTC_ERROR_INVALID_INPUT: hiprtcResult = 3;
+pub const HIPRTC_ERROR_INVALID_INPUT: hiprtcResult = 3;
 #[doc = "< Invalid program"]
-pub const hiprtcResult_HIPRTC_ERROR_INVALID_PROGRAM: hiprtcResult = 4;
+pub const HIPRTC_ERROR_INVALID_PROGRAM: hiprtcResult = 4;
 #[doc = "< Invalid option"]
-pub const hiprtcResult_HIPRTC_ERROR_INVALID_OPTION: hiprtcResult = 5;
+pub const HIPRTC_ERROR_INVALID_OPTION: hiprtcResult = 5;
 #[doc = "< Compilation error"]
-pub const hiprtcResult_HIPRTC_ERROR_COMPILATION: hiprtcResult = 6;
+pub const HIPRTC_ERROR_COMPILATION: hiprtcResult = 6;
 #[doc = "< Failed in builtin operation"]
-pub const hiprtcResult_HIPRTC_ERROR_BUILTIN_OPERATION_FAILURE: hiprtcResult = 7;
+pub const HIPRTC_ERROR_BUILTIN_OPERATION_FAILURE: hiprtcResult = 7;
 #[doc = "< No name expression after compilation"]
-pub const hiprtcResult_HIPRTC_ERROR_NO_NAME_EXPRESSIONS_AFTER_COMPILATION: hiprtcResult = 8;
+pub const HIPRTC_ERROR_NO_NAME_EXPRESSIONS_AFTER_COMPILATION: hiprtcResult = 8;
 #[doc = "< No lowered names before compilation"]
-pub const hiprtcResult_HIPRTC_ERROR_NO_LOWERED_NAMES_BEFORE_COMPILATION: hiprtcResult = 9;
+pub const HIPRTC_ERROR_NO_LOWERED_NAMES_BEFORE_COMPILATION: hiprtcResult = 9;
 #[doc = "< Invalid name expression"]
-pub const hiprtcResult_HIPRTC_ERROR_NAME_EXPRESSION_NOT_VALID: hiprtcResult = 10;
+pub const HIPRTC_ERROR_NAME_EXPRESSION_NOT_VALID: hiprtcResult = 10;
 #[doc = "< Internal error"]
-pub const hiprtcResult_HIPRTC_ERROR_INTERNAL_ERROR: hiprtcResult = 11;
+pub const HIPRTC_ERROR_INTERNAL_ERROR: hiprtcResult = 11;
 #[doc = "< Error in linking"]
-pub const hiprtcResult_HIPRTC_ERROR_LINKING: hiprtcResult = 100;
+pub const HIPRTC_ERROR_LINKING: hiprtcResult = 100;
 #[doc = " @addtogroup GlobalDefs\n @{\n\n/\n/**\n hiprtc error code"]
 pub type hiprtcResult = ::std::os::raw::c_uint;
 #[repr(C)]
@@ -2773,10 +2784,161 @@ pub struct hipUUID_t {
     pub bytes: [::std::os::raw::c_char; 16usize],
 }
 pub type hipUUID = hipUUID_t;
+#[doc = "< Successful completion."]
+pub const hipSuccess: hipError_t = 0;
+#[doc = "< One or more of the parameters passed to the API call is NULL\n< or not in an acceptable range."]
+pub const hipErrorInvalidValue: hipError_t = 1;
+#[doc = "< out of memory range."]
+pub const hipErrorOutOfMemory: hipError_t = 2;
+#[doc = "< Memory allocation error."]
+pub const hipErrorMemoryAllocation: hipError_t = 2;
+#[doc = "< Invalid not initialized"]
+pub const hipErrorNotInitialized: hipError_t = 3;
+pub const hipErrorInitializationError: hipError_t = 3;
+#[doc = "< Deinitialized"]
+pub const hipErrorDeinitialized: hipError_t = 4;
+pub const hipErrorProfilerDisabled: hipError_t = 5;
+pub const hipErrorProfilerNotInitialized: hipError_t = 6;
+pub const hipErrorProfilerAlreadyStarted: hipError_t = 7;
+pub const hipErrorProfilerAlreadyStopped: hipError_t = 8;
+#[doc = "< Invalide configuration"]
+pub const hipErrorInvalidConfiguration: hipError_t = 9;
+#[doc = "< Invalid pitch value"]
+pub const hipErrorInvalidPitchValue: hipError_t = 12;
+#[doc = "< Invalid symbol"]
+pub const hipErrorInvalidSymbol: hipError_t = 13;
+#[doc = "< Invalid Device Pointer"]
+pub const hipErrorInvalidDevicePointer: hipError_t = 17;
+#[doc = "< Invalid memory copy direction"]
+pub const hipErrorInvalidMemcpyDirection: hipError_t = 21;
+pub const hipErrorInsufficientDriver: hipError_t = 35;
+#[doc = "< Produced when a kernel launch configuration is missing."]
+pub const hipErrorMissingConfiguration: hipError_t = 52;
+pub const hipErrorPriorLaunchFailure: hipError_t = 53;
+#[doc = "< Invalid device function"]
+pub const hipErrorInvalidDeviceFunction: hipError_t = 98;
+#[doc = "< Call to hipGetDeviceCount returned 0 devices"]
+pub const hipErrorNoDevice: hipError_t = 100;
+#[doc = "< DeviceID must be in range from 0 to compute-devices."]
+pub const hipErrorInvalidDevice: hipError_t = 101;
+#[doc = "< Invalid image"]
+pub const hipErrorInvalidImage: hipError_t = 200;
+#[doc = "< Produced when input context is invalid."]
+pub const hipErrorInvalidContext: hipError_t = 201;
+pub const hipErrorContextAlreadyCurrent: hipError_t = 202;
+#[doc = "< Produced when a memory mapping operation failed."]
+pub const hipErrorMapFailed: hipError_t = 205;
+#[doc = "< Produced when the IPC memory attach failed from ROCr."]
+pub const hipErrorMapBufferObjectFailed: hipError_t = 205;
+pub const hipErrorUnmapFailed: hipError_t = 206;
+pub const hipErrorArrayIsMapped: hipError_t = 207;
+pub const hipErrorAlreadyMapped: hipError_t = 208;
+pub const hipErrorNoBinaryForGpu: hipError_t = 209;
+pub const hipErrorAlreadyAcquired: hipError_t = 210;
+pub const hipErrorNotMapped: hipError_t = 211;
+pub const hipErrorNotMappedAsArray: hipError_t = 212;
+pub const hipErrorNotMappedAsPointer: hipError_t = 213;
+pub const hipErrorECCNotCorrectable: hipError_t = 214;
+#[doc = "< Unsupported limit"]
+pub const hipErrorUnsupportedLimit: hipError_t = 215;
+#[doc = "< The context is already in use"]
+pub const hipErrorContextAlreadyInUse: hipError_t = 216;
+pub const hipErrorPeerAccessUnsupported: hipError_t = 217;
+#[doc = "< In CUDA DRV, it is CUDA_ERROR_INVALID_PTX"]
+pub const hipErrorInvalidKernelFile: hipError_t = 218;
+pub const hipErrorInvalidGraphicsContext: hipError_t = 219;
+#[doc = "< Invalid source."]
+pub const hipErrorInvalidSource: hipError_t = 300;
+#[doc = "< the file is not found."]
+pub const hipErrorFileNotFound: hipError_t = 301;
+pub const hipErrorSharedObjectSymbolNotFound: hipError_t = 302;
+#[doc = "< Failed to initialize shared object."]
+pub const hipErrorSharedObjectInitFailed: hipError_t = 303;
+#[doc = "< Not the correct operating system"]
+pub const hipErrorOperatingSystem: hipError_t = 304;
+#[doc = "< Invalide handle"]
+pub const hipErrorInvalidHandle: hipError_t = 400;
+#[doc = "< Resource handle (hipEvent_t or hipStream_t) invalid."]
+pub const hipErrorInvalidResourceHandle: hipError_t = 400;
+#[doc = "< Resource required is not in a valid state to perform operation."]
+pub const hipErrorIllegalState: hipError_t = 401;
+#[doc = "< Not found"]
+pub const hipErrorNotFound: hipError_t = 500;
+#[doc = "< Indicates that asynchronous operations enqueued earlier are not\n< ready.  This is not actually an error, but is used to distinguish\n< from hipSuccess (which indicates completion).  APIs that return\n< this error include hipEventQuery and hipStreamQuery."]
+pub const hipErrorNotReady: hipError_t = 600;
+pub const hipErrorIllegalAddress: hipError_t = 700;
+#[doc = "< Out of resources error."]
+pub const hipErrorLaunchOutOfResources: hipError_t = 701;
+#[doc = "< Timeout for the launch."]
+pub const hipErrorLaunchTimeOut: hipError_t = 702;
+#[doc = "< Peer access was already enabled from the current\n< device."]
+pub const hipErrorPeerAccessAlreadyEnabled: hipError_t = 704;
+#[doc = "< Peer access was never enabled from the current device."]
+pub const hipErrorPeerAccessNotEnabled: hipError_t = 705;
+#[doc = "< The process is active."]
+pub const hipErrorSetOnActiveProcess: hipError_t = 708;
+#[doc = "< The context is already destroyed"]
+pub const hipErrorContextIsDestroyed: hipError_t = 709;
+#[doc = "< Produced when the kernel calls assert."]
+pub const hipErrorAssert: hipError_t = 710;
+#[doc = "< Produced when trying to lock a page-locked\n< memory."]
+pub const hipErrorHostMemoryAlreadyRegistered: hipError_t = 712;
+#[doc = "< Produced when trying to unlock a non-page-locked\n< memory."]
+pub const hipErrorHostMemoryNotRegistered: hipError_t = 713;
+#[doc = "< An exception occurred on the device while executing a kernel."]
+pub const hipErrorLaunchFailure: hipError_t = 719;
+#[doc = "< This error indicates that the number of blocks\n< launched per grid for a kernel that was launched\n< via cooperative launch APIs exceeds the maximum\n< number of allowed blocks for the current device."]
+pub const hipErrorCooperativeLaunchTooLarge: hipError_t = 720;
+#[doc = "< The attempted operation is not permitted, typically because the\n< resource is owned by another object that is responsible for\n< releasing it."]
+pub const hipErrorNotPermitted: hipError_t = 800;
+#[doc = "< Produced when the hip API is not supported/implemented"]
+pub const hipErrorNotSupported: hipError_t = 801;
+#[doc = "< The operation is not permitted when the stream\n< is capturing."]
+pub const hipErrorStreamCaptureUnsupported: hipError_t = 900;
+#[doc = "< The current capture sequence on the stream\n< has been invalidated due to a previous error."]
+pub const hipErrorStreamCaptureInvalidated: hipError_t = 901;
+#[doc = "< The operation would have resulted in a merge of\n< two independent capture sequences."]
+pub const hipErrorStreamCaptureMerge: hipError_t = 902;
+#[doc = "< The capture was not initiated in this stream."]
+pub const hipErrorStreamCaptureUnmatched: hipError_t = 903;
+#[doc = "< The capture sequence contains a fork that was not\n< joined to the primary stream."]
+pub const hipErrorStreamCaptureUnjoined: hipError_t = 904;
+#[doc = "< A dependency would have been created which crosses\n< the capture sequence boundary. Only implicit\n< in-stream ordering dependencies  are allowed\n< to cross the boundary"]
+pub const hipErrorStreamCaptureIsolation: hipError_t = 905;
+#[doc = "< The operation would have resulted in a disallowed\n< implicit dependency on a current capture sequence\n< from hipStreamLegacy."]
+pub const hipErrorStreamCaptureImplicit: hipError_t = 906;
+#[doc = "< The operation is not permitted on an event which was last\n< recorded in a capturing stream."]
+pub const hipErrorCapturedEvent: hipError_t = 907;
+#[doc = "< A stream capture sequence not initiated with\n< the hipStreamCaptureModeRelaxed argument to\n< hipStreamBeginCapture was passed to\n< hipStreamEndCapture in a different thread."]
+pub const hipErrorStreamCaptureWrongThread: hipError_t = 908;
+#[doc = "< This error indicates that the graph update\n< not performed because it included changes which\n< violated constraintsspecific to instantiated graph\n< update."]
+pub const hipErrorGraphExecUpdateFailure: hipError_t = 910;
+#[doc = "< Invalid channel descriptor."]
+pub const hipErrorInvalidChannelDescriptor: hipError_t = 911;
+#[doc = "< Invalid texture."]
+pub const hipErrorInvalidTexture: hipError_t = 912;
+#[doc = "< Resource type is not valid for the operation."]
+pub const hipErrorInvalidResourceType: hipError_t = 914;
+#[doc = "< Resource configuration is not valid for\n< the operation."]
+pub const hipErrorInvalidResourceConfiguration: hipError_t = 915;
+#[doc = "< The stream is detached."]
+pub const hipErrorStreamDetached: hipError_t = 916;
+#[doc = "< Unknown error."]
+pub const hipErrorUnknown: hipError_t = 999;
+#[doc = "< HSA runtime memory call returned error.  Typically not seen\n< in production systems."]
+pub const hipErrorRuntimeMemory: hipError_t = 1052;
+#[doc = "< HSA runtime call other than memory returned error.  Typically\n< not seen in production systems."]
+pub const hipErrorRuntimeOther: hipError_t = 1053;
+#[doc = "< The specified cluster size is invalid, for instance\n< when passing launch configurations to occupancy\n< calculations"]
+pub const hipErrorInvalidClusterSize: hipError_t = 1054;
+#[doc = "< Marker that more error codes are needed."]
+pub const hipErrorTbd: hipError_t = 1055;
+#[doc = " HIP error type\n"]
+pub type hipError_t = ::std::os::raw::c_uint;
 #[doc = " hipDeviceProp\n"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct hipDeviceProp_tR0600 {
+pub struct hipDeviceProp_t {
     #[doc = "< Device name."]
     pub name: [::std::os::raw::c_char; 256usize],
     #[doc = "< UUID of a device"]
@@ -2889,7 +3051,7 @@ pub struct hipDeviceProp_tR0600 {
     pub memoryBusWidth: ::std::os::raw::c_int,
     #[doc = "< L2 cache size."]
     pub l2CacheSize: ::std::os::raw::c_int,
-    #[doc = "< Device's max L2 persisting lines in bytes"]
+    #[doc = "< Maximum L2 cache size in bytes available for persisting\n< accesses. 0 when the device does not support L2 persistence.\n< Applications should check this value before calling\n< hipDeviceSetLimit with hipLimitPersistingL2CacheSize."]
     pub persistingL2CacheMaxSize: ::std::os::raw::c_int,
     #[doc = "< Maximum resident threads per multi-processor."]
     pub maxThreadsPerMultiProcessor: ::std::os::raw::c_int,
@@ -2992,18 +3154,20 @@ pub struct hipDeviceProp_tR0600 {
     #[doc = "< Revision of the GPU in this device"]
     pub asicRevision: ::std::os::raw::c_int,
 }
+#[doc = " hipDeviceProp\n"]
+pub type hipDeviceProp_tR0600 = hipDeviceProp_t;
 #[doc = "< Unregistered memory"]
-pub const hipMemoryType_hipMemoryTypeUnregistered: hipMemoryType = 0;
+pub const hipMemoryTypeUnregistered: hipMemoryType = 0;
 #[doc = "< Memory is physically located on host"]
-pub const hipMemoryType_hipMemoryTypeHost: hipMemoryType = 1;
+pub const hipMemoryTypeHost: hipMemoryType = 1;
 #[doc = "< Memory is physically located on device. (see deviceId for\n< specific device)"]
-pub const hipMemoryType_hipMemoryTypeDevice: hipMemoryType = 2;
+pub const hipMemoryTypeDevice: hipMemoryType = 2;
 #[doc = "< Managed memory, automaticallly managed by the unified\n< memory system\n< place holder for new values."]
-pub const hipMemoryType_hipMemoryTypeManaged: hipMemoryType = 3;
+pub const hipMemoryTypeManaged: hipMemoryType = 3;
 #[doc = "< Array memory, physically located on device. (see deviceId for\n< specific device)"]
-pub const hipMemoryType_hipMemoryTypeArray: hipMemoryType = 10;
+pub const hipMemoryTypeArray: hipMemoryType = 10;
 #[doc = "< unified address space"]
-pub const hipMemoryType_hipMemoryTypeUnified: hipMemoryType = 11;
+pub const hipMemoryTypeUnified: hipMemoryType = 11;
 #[doc = " hipMemoryType (for pointer attributes)\n\n @note hipMemoryType enum values are combination of cudaMemoryType and cuMemoryType and AMD\n specific enum values.\n"]
 pub type hipMemoryType = ::std::os::raw::c_uint;
 #[doc = " Pointer attributes"]
@@ -3017,464 +3181,307 @@ pub struct hipPointerAttribute_t {
     pub isManaged: ::std::os::raw::c_int,
     pub allocationFlags: ::std::os::raw::c_uint,
 }
-#[doc = "< Successful completion."]
-pub const hipError_t_hipSuccess: hipError_t = 0;
-#[doc = "< One or more of the parameters passed to the API call is NULL\n< or not in an acceptable range."]
-pub const hipError_t_hipErrorInvalidValue: hipError_t = 1;
-#[doc = "< out of memory range."]
-pub const hipError_t_hipErrorOutOfMemory: hipError_t = 2;
-#[doc = "< Memory allocation error."]
-pub const hipError_t_hipErrorMemoryAllocation: hipError_t = 2;
-#[doc = "< Invalid not initialized"]
-pub const hipError_t_hipErrorNotInitialized: hipError_t = 3;
-pub const hipError_t_hipErrorInitializationError: hipError_t = 3;
-#[doc = "< Deinitialized"]
-pub const hipError_t_hipErrorDeinitialized: hipError_t = 4;
-pub const hipError_t_hipErrorProfilerDisabled: hipError_t = 5;
-pub const hipError_t_hipErrorProfilerNotInitialized: hipError_t = 6;
-pub const hipError_t_hipErrorProfilerAlreadyStarted: hipError_t = 7;
-pub const hipError_t_hipErrorProfilerAlreadyStopped: hipError_t = 8;
-#[doc = "< Invalide configuration"]
-pub const hipError_t_hipErrorInvalidConfiguration: hipError_t = 9;
-#[doc = "< Invalid pitch value"]
-pub const hipError_t_hipErrorInvalidPitchValue: hipError_t = 12;
-#[doc = "< Invalid symbol"]
-pub const hipError_t_hipErrorInvalidSymbol: hipError_t = 13;
-#[doc = "< Invalid Device Pointer"]
-pub const hipError_t_hipErrorInvalidDevicePointer: hipError_t = 17;
-#[doc = "< Invalid memory copy direction"]
-pub const hipError_t_hipErrorInvalidMemcpyDirection: hipError_t = 21;
-pub const hipError_t_hipErrorInsufficientDriver: hipError_t = 35;
-pub const hipError_t_hipErrorMissingConfiguration: hipError_t = 52;
-pub const hipError_t_hipErrorPriorLaunchFailure: hipError_t = 53;
-#[doc = "< Invalid device function"]
-pub const hipError_t_hipErrorInvalidDeviceFunction: hipError_t = 98;
-#[doc = "< Call to hipGetDeviceCount returned 0 devices"]
-pub const hipError_t_hipErrorNoDevice: hipError_t = 100;
-#[doc = "< DeviceID must be in range from 0 to compute-devices."]
-pub const hipError_t_hipErrorInvalidDevice: hipError_t = 101;
-#[doc = "< Invalid image"]
-pub const hipError_t_hipErrorInvalidImage: hipError_t = 200;
-#[doc = "< Produced when input context is invalid."]
-pub const hipError_t_hipErrorInvalidContext: hipError_t = 201;
-pub const hipError_t_hipErrorContextAlreadyCurrent: hipError_t = 202;
-pub const hipError_t_hipErrorMapFailed: hipError_t = 205;
-#[doc = "< Produced when the IPC memory attach failed from ROCr."]
-pub const hipError_t_hipErrorMapBufferObjectFailed: hipError_t = 205;
-pub const hipError_t_hipErrorUnmapFailed: hipError_t = 206;
-pub const hipError_t_hipErrorArrayIsMapped: hipError_t = 207;
-pub const hipError_t_hipErrorAlreadyMapped: hipError_t = 208;
-pub const hipError_t_hipErrorNoBinaryForGpu: hipError_t = 209;
-pub const hipError_t_hipErrorAlreadyAcquired: hipError_t = 210;
-pub const hipError_t_hipErrorNotMapped: hipError_t = 211;
-pub const hipError_t_hipErrorNotMappedAsArray: hipError_t = 212;
-pub const hipError_t_hipErrorNotMappedAsPointer: hipError_t = 213;
-pub const hipError_t_hipErrorECCNotCorrectable: hipError_t = 214;
-#[doc = "< Unsupported limit"]
-pub const hipError_t_hipErrorUnsupportedLimit: hipError_t = 215;
-#[doc = "< The context is already in use"]
-pub const hipError_t_hipErrorContextAlreadyInUse: hipError_t = 216;
-pub const hipError_t_hipErrorPeerAccessUnsupported: hipError_t = 217;
-#[doc = "< In CUDA DRV, it is CUDA_ERROR_INVALID_PTX"]
-pub const hipError_t_hipErrorInvalidKernelFile: hipError_t = 218;
-pub const hipError_t_hipErrorInvalidGraphicsContext: hipError_t = 219;
-#[doc = "< Invalid source."]
-pub const hipError_t_hipErrorInvalidSource: hipError_t = 300;
-#[doc = "< the file is not found."]
-pub const hipError_t_hipErrorFileNotFound: hipError_t = 301;
-pub const hipError_t_hipErrorSharedObjectSymbolNotFound: hipError_t = 302;
-#[doc = "< Failed to initialize shared object."]
-pub const hipError_t_hipErrorSharedObjectInitFailed: hipError_t = 303;
-#[doc = "< Not the correct operating system"]
-pub const hipError_t_hipErrorOperatingSystem: hipError_t = 304;
-#[doc = "< Invalide handle"]
-pub const hipError_t_hipErrorInvalidHandle: hipError_t = 400;
-#[doc = "< Resource handle (hipEvent_t or hipStream_t) invalid."]
-pub const hipError_t_hipErrorInvalidResourceHandle: hipError_t = 400;
-#[doc = "< Resource required is not in a valid state to perform operation."]
-pub const hipError_t_hipErrorIllegalState: hipError_t = 401;
-#[doc = "< Not found"]
-pub const hipError_t_hipErrorNotFound: hipError_t = 500;
-#[doc = "< Indicates that asynchronous operations enqueued earlier are not\n< ready.  This is not actually an error, but is used to distinguish\n< from hipSuccess (which indicates completion).  APIs that return\n< this error include hipEventQuery and hipStreamQuery."]
-pub const hipError_t_hipErrorNotReady: hipError_t = 600;
-pub const hipError_t_hipErrorIllegalAddress: hipError_t = 700;
-#[doc = "< Out of resources error."]
-pub const hipError_t_hipErrorLaunchOutOfResources: hipError_t = 701;
-#[doc = "< Timeout for the launch."]
-pub const hipError_t_hipErrorLaunchTimeOut: hipError_t = 702;
-#[doc = "< Peer access was already enabled from the current\n< device."]
-pub const hipError_t_hipErrorPeerAccessAlreadyEnabled: hipError_t = 704;
-#[doc = "< Peer access was never enabled from the current device."]
-pub const hipError_t_hipErrorPeerAccessNotEnabled: hipError_t = 705;
-#[doc = "< The process is active."]
-pub const hipError_t_hipErrorSetOnActiveProcess: hipError_t = 708;
-#[doc = "< The context is already destroyed"]
-pub const hipError_t_hipErrorContextIsDestroyed: hipError_t = 709;
-#[doc = "< Produced when the kernel calls assert."]
-pub const hipError_t_hipErrorAssert: hipError_t = 710;
-#[doc = "< Produced when trying to lock a page-locked\n< memory."]
-pub const hipError_t_hipErrorHostMemoryAlreadyRegistered: hipError_t = 712;
-#[doc = "< Produced when trying to unlock a non-page-locked\n< memory."]
-pub const hipError_t_hipErrorHostMemoryNotRegistered: hipError_t = 713;
-#[doc = "< An exception occurred on the device while executing a kernel."]
-pub const hipError_t_hipErrorLaunchFailure: hipError_t = 719;
-#[doc = "< This error indicates that the number of blocks\n< launched per grid for a kernel that was launched\n< via cooperative launch APIs exceeds the maximum\n< number of allowed blocks for the current device."]
-pub const hipError_t_hipErrorCooperativeLaunchTooLarge: hipError_t = 720;
-#[doc = "< Produced when the hip API is not supported/implemented"]
-pub const hipError_t_hipErrorNotSupported: hipError_t = 801;
-#[doc = "< The operation is not permitted when the stream\n< is capturing."]
-pub const hipError_t_hipErrorStreamCaptureUnsupported: hipError_t = 900;
-#[doc = "< The current capture sequence on the stream\n< has been invalidated due to a previous error."]
-pub const hipError_t_hipErrorStreamCaptureInvalidated: hipError_t = 901;
-#[doc = "< The operation would have resulted in a merge of\n< two independent capture sequences."]
-pub const hipError_t_hipErrorStreamCaptureMerge: hipError_t = 902;
-#[doc = "< The capture was not initiated in this stream."]
-pub const hipError_t_hipErrorStreamCaptureUnmatched: hipError_t = 903;
-#[doc = "< The capture sequence contains a fork that was not\n< joined to the primary stream."]
-pub const hipError_t_hipErrorStreamCaptureUnjoined: hipError_t = 904;
-#[doc = "< A dependency would have been created which crosses\n< the capture sequence boundary. Only implicit\n< in-stream ordering dependencies  are allowed\n< to cross the boundary"]
-pub const hipError_t_hipErrorStreamCaptureIsolation: hipError_t = 905;
-#[doc = "< The operation would have resulted in a disallowed\n< implicit dependency on a current capture sequence\n< from hipStreamLegacy."]
-pub const hipError_t_hipErrorStreamCaptureImplicit: hipError_t = 906;
-#[doc = "< The operation is not permitted on an event which was last\n< recorded in a capturing stream."]
-pub const hipError_t_hipErrorCapturedEvent: hipError_t = 907;
-#[doc = "< A stream capture sequence not initiated with\n< the hipStreamCaptureModeRelaxed argument to\n< hipStreamBeginCapture was passed to\n< hipStreamEndCapture in a different thread."]
-pub const hipError_t_hipErrorStreamCaptureWrongThread: hipError_t = 908;
-#[doc = "< This error indicates that the graph update\n< not performed because it included changes which\n< violated constraintsspecific to instantiated graph\n< update."]
-pub const hipError_t_hipErrorGraphExecUpdateFailure: hipError_t = 910;
-#[doc = "< Invalid channel descriptor."]
-pub const hipError_t_hipErrorInvalidChannelDescriptor: hipError_t = 911;
-#[doc = "< Invalid texture."]
-pub const hipError_t_hipErrorInvalidTexture: hipError_t = 912;
-#[doc = "< Resource type is not valid for the operation."]
-pub const hipError_t_hipErrorInvalidResourceType: hipError_t = 914;
-#[doc = "< Resource configuration is not valid for\n< the operation."]
-pub const hipError_t_hipErrorInvalidResourceConfiguration: hipError_t = 915;
-#[doc = "< The stream is detached."]
-pub const hipError_t_hipErrorStreamDetached: hipError_t = 916;
-#[doc = "< Unknown error."]
-pub const hipError_t_hipErrorUnknown: hipError_t = 999;
-#[doc = "< HSA runtime memory call returned error.  Typically not seen\n< in production systems."]
-pub const hipError_t_hipErrorRuntimeMemory: hipError_t = 1052;
-#[doc = "< HSA runtime call other than memory returned error.  Typically\n< not seen in production systems."]
-pub const hipError_t_hipErrorRuntimeOther: hipError_t = 1053;
-#[doc = "< The specified cluster size is invalid, for instance\n< when passing launch configurations to occupancy\n< calculations"]
-pub const hipError_t_hipErrorInvalidClusterSize: hipError_t = 1054;
-#[doc = "< Marker that more error codes are needed."]
-pub const hipError_t_hipErrorTbd: hipError_t = 1055;
-#[doc = " HIP error type\n"]
-pub type hipError_t = ::std::os::raw::c_uint;
-pub const hipDeviceAttribute_t_hipDeviceAttributeCudaCompatibleBegin: hipDeviceAttribute_t = 0;
-pub const hipDeviceAttribute_t_hipDeviceAttributeEccEnabled: hipDeviceAttribute_t = 0;
+pub const hipDeviceAttributeCudaCompatibleBegin: hipDeviceAttribute_t = 0;
+pub const hipDeviceAttributeEccEnabled: hipDeviceAttribute_t = 0;
 #[doc = "< Cuda only. The maximum size of the window\n< policy in bytes."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeAccessPolicyMaxWindowSize: hipDeviceAttribute_t =
-    1;
+pub const hipDeviceAttributeAccessPolicyMaxWindowSize: hipDeviceAttribute_t = 1;
 #[doc = "< Asynchronous engines number."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeAsyncEngineCount: hipDeviceAttribute_t = 2;
+pub const hipDeviceAttributeAsyncEngineCount: hipDeviceAttribute_t = 2;
 #[doc = "< Whether host memory can be mapped into device address\n< space"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeCanMapHostMemory: hipDeviceAttribute_t = 3;
+pub const hipDeviceAttributeCanMapHostMemory: hipDeviceAttribute_t = 3;
 #[doc = "< Device can access host registered\n< memory at the same virtual address as\n< the CPU"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeCanUseHostPointerForRegisteredMem:
-    hipDeviceAttribute_t = 4;
+pub const hipDeviceAttributeCanUseHostPointerForRegisteredMem: hipDeviceAttribute_t = 4;
 #[doc = "< Peak clock frequency in kilohertz."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeClockRate: hipDeviceAttribute_t = 5;
+pub const hipDeviceAttributeClockRate: hipDeviceAttribute_t = 5;
 #[doc = "< Compute mode that device is currently in."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeComputeMode: hipDeviceAttribute_t = 6;
+pub const hipDeviceAttributeComputeMode: hipDeviceAttribute_t = 6;
 #[doc = "< Device supports Compute Preemption."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeComputePreemptionSupported: hipDeviceAttribute_t =
-    7;
+pub const hipDeviceAttributeComputePreemptionSupported: hipDeviceAttribute_t = 7;
 #[doc = "< Device can possibly execute multiple kernels\n< concurrently."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeConcurrentKernels: hipDeviceAttribute_t = 8;
+pub const hipDeviceAttributeConcurrentKernels: hipDeviceAttribute_t = 8;
 #[doc = "< Device can coherently access managed memory\n< concurrently with the CPU"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeConcurrentManagedAccess: hipDeviceAttribute_t = 9;
+pub const hipDeviceAttributeConcurrentManagedAccess: hipDeviceAttribute_t = 9;
 #[doc = "< Support cooperative launch"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeCooperativeLaunch: hipDeviceAttribute_t = 10;
+pub const hipDeviceAttributeCooperativeLaunch: hipDeviceAttribute_t = 10;
 #[doc = "< Support cooperative launch on multiple\n< devices"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeCooperativeMultiDeviceLaunch:
-    hipDeviceAttribute_t = 11;
+pub const hipDeviceAttributeCooperativeMultiDeviceLaunch: hipDeviceAttribute_t = 11;
 #[doc = "< Device can concurrently copy memory and execute a kernel.\n< Deprecated. Use instead asyncEngineCount."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeDeviceOverlap: hipDeviceAttribute_t = 12;
+pub const hipDeviceAttributeDeviceOverlap: hipDeviceAttribute_t = 12;
 #[doc = "< Host can directly access managed memory on\n< the device without migration"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeDirectManagedMemAccessFromHost:
-    hipDeviceAttribute_t = 13;
+pub const hipDeviceAttributeDirectManagedMemAccessFromHost: hipDeviceAttribute_t = 13;
 #[doc = "< Device supports caching globals in L1"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeGlobalL1CacheSupported: hipDeviceAttribute_t = 14;
+pub const hipDeviceAttributeGlobalL1CacheSupported: hipDeviceAttribute_t = 14;
 #[doc = "< Link between the device and the host supports\n< native atomic operations"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeHostNativeAtomicSupported: hipDeviceAttribute_t =
-    15;
+pub const hipDeviceAttributeHostNativeAtomicSupported: hipDeviceAttribute_t = 15;
 #[doc = "< Device is integrated GPU"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeIntegrated: hipDeviceAttribute_t = 16;
+pub const hipDeviceAttributeIntegrated: hipDeviceAttribute_t = 16;
 #[doc = "< Multiple GPU devices."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeIsMultiGpuBoard: hipDeviceAttribute_t = 17;
+pub const hipDeviceAttributeIsMultiGpuBoard: hipDeviceAttribute_t = 17;
 #[doc = "< Run time limit for kernels executed on the device"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeKernelExecTimeout: hipDeviceAttribute_t = 18;
+pub const hipDeviceAttributeKernelExecTimeout: hipDeviceAttribute_t = 18;
 #[doc = "< Size of L2 cache in bytes. 0 if the device doesn't have L2\n< cache."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeL2CacheSize: hipDeviceAttribute_t = 19;
+pub const hipDeviceAttributeL2CacheSize: hipDeviceAttribute_t = 19;
 #[doc = "< caching locals in L1 is supported"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeLocalL1CacheSupported: hipDeviceAttribute_t = 20;
+pub const hipDeviceAttributeLocalL1CacheSupported: hipDeviceAttribute_t = 20;
 #[doc = "< 8-byte locally unique identifier in 8 bytes. Undefined on TCC and\n< non-Windows platforms"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeLuid: hipDeviceAttribute_t = 21;
+pub const hipDeviceAttributeLuid: hipDeviceAttribute_t = 21;
 #[doc = "< Luid device node mask. Undefined on TCC and\n< non-Windows platforms"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeLuidDeviceNodeMask: hipDeviceAttribute_t = 22;
+pub const hipDeviceAttributeLuidDeviceNodeMask: hipDeviceAttribute_t = 22;
 #[doc = "< Major compute capability version number."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeComputeCapabilityMajor: hipDeviceAttribute_t = 23;
+pub const hipDeviceAttributeComputeCapabilityMajor: hipDeviceAttribute_t = 23;
 #[doc = "< Device supports allocating managed memory on this system"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeManagedMemory: hipDeviceAttribute_t = 24;
+pub const hipDeviceAttributeManagedMemory: hipDeviceAttribute_t = 24;
 #[doc = "< Max block size per multiprocessor"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxBlocksPerMultiProcessor: hipDeviceAttribute_t =
-    25;
+pub const hipDeviceAttributeMaxBlocksPerMultiProcessor: hipDeviceAttribute_t = 25;
 #[doc = "< Max block size in width."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxBlockDimX: hipDeviceAttribute_t = 26;
+pub const hipDeviceAttributeMaxBlockDimX: hipDeviceAttribute_t = 26;
 #[doc = "< Max block size in height."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxBlockDimY: hipDeviceAttribute_t = 27;
+pub const hipDeviceAttributeMaxBlockDimY: hipDeviceAttribute_t = 27;
 #[doc = "< Max block size in depth."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxBlockDimZ: hipDeviceAttribute_t = 28;
+pub const hipDeviceAttributeMaxBlockDimZ: hipDeviceAttribute_t = 28;
 #[doc = "< Max grid size  in width."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxGridDimX: hipDeviceAttribute_t = 29;
+pub const hipDeviceAttributeMaxGridDimX: hipDeviceAttribute_t = 29;
 #[doc = "< Max grid size  in height."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxGridDimY: hipDeviceAttribute_t = 30;
+pub const hipDeviceAttributeMaxGridDimY: hipDeviceAttribute_t = 30;
 #[doc = "< Max grid size  in depth."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxGridDimZ: hipDeviceAttribute_t = 31;
+pub const hipDeviceAttributeMaxGridDimZ: hipDeviceAttribute_t = 31;
 #[doc = "< Maximum size of 1D surface."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxSurface1D: hipDeviceAttribute_t = 32;
+pub const hipDeviceAttributeMaxSurface1D: hipDeviceAttribute_t = 32;
 #[doc = "< Cuda only. Maximum dimensions of 1D layered surface."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxSurface1DLayered: hipDeviceAttribute_t = 33;
+pub const hipDeviceAttributeMaxSurface1DLayered: hipDeviceAttribute_t = 33;
 #[doc = "< Maximum dimension (width, height) of 2D surface."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxSurface2D: hipDeviceAttribute_t = 34;
+pub const hipDeviceAttributeMaxSurface2D: hipDeviceAttribute_t = 34;
 #[doc = "< Cuda only. Maximum dimensions of 2D layered surface."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxSurface2DLayered: hipDeviceAttribute_t = 35;
+pub const hipDeviceAttributeMaxSurface2DLayered: hipDeviceAttribute_t = 35;
 #[doc = "< Maximum dimension (width, height, depth) of 3D surface."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxSurface3D: hipDeviceAttribute_t = 36;
+pub const hipDeviceAttributeMaxSurface3D: hipDeviceAttribute_t = 36;
 #[doc = "< Cuda only. Maximum dimensions of Cubemap surface."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxSurfaceCubemap: hipDeviceAttribute_t = 37;
+pub const hipDeviceAttributeMaxSurfaceCubemap: hipDeviceAttribute_t = 37;
 #[doc = "< Cuda only. Maximum dimension of Cubemap layered\n< surface."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxSurfaceCubemapLayered: hipDeviceAttribute_t =
-    38;
+pub const hipDeviceAttributeMaxSurfaceCubemapLayered: hipDeviceAttribute_t = 38;
 #[doc = "< Maximum size of 1D texture."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture1DWidth: hipDeviceAttribute_t = 39;
+pub const hipDeviceAttributeMaxTexture1DWidth: hipDeviceAttribute_t = 39;
 #[doc = "< Maximum dimensions of 1D layered texture."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture1DLayered: hipDeviceAttribute_t = 40;
+pub const hipDeviceAttributeMaxTexture1DLayered: hipDeviceAttribute_t = 40;
 #[doc = "< Maximum number of elements allocatable in a 1D linear\n< texture. Use cudaDeviceGetTexture1DLinearMaxWidth()\n< instead on Cuda."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture1DLinear: hipDeviceAttribute_t = 41;
+pub const hipDeviceAttributeMaxTexture1DLinear: hipDeviceAttribute_t = 41;
 #[doc = "< Maximum size of 1D mipmapped texture."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture1DMipmap: hipDeviceAttribute_t = 42;
+pub const hipDeviceAttributeMaxTexture1DMipmap: hipDeviceAttribute_t = 42;
 #[doc = "< Maximum dimension width of 2D texture."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture2DWidth: hipDeviceAttribute_t = 43;
+pub const hipDeviceAttributeMaxTexture2DWidth: hipDeviceAttribute_t = 43;
 #[doc = "< Maximum dimension hight of 2D texture."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture2DHeight: hipDeviceAttribute_t = 44;
+pub const hipDeviceAttributeMaxTexture2DHeight: hipDeviceAttribute_t = 44;
 #[doc = "< Maximum dimensions of 2D texture if gather operations\n< performed."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture2DGather: hipDeviceAttribute_t = 45;
+pub const hipDeviceAttributeMaxTexture2DGather: hipDeviceAttribute_t = 45;
 #[doc = "< Maximum dimensions of 2D layered texture."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture2DLayered: hipDeviceAttribute_t = 46;
+pub const hipDeviceAttributeMaxTexture2DLayered: hipDeviceAttribute_t = 46;
 #[doc = "< Maximum dimensions (width, height, pitch) of 2D\n< textures bound to pitched memory."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture2DLinear: hipDeviceAttribute_t = 47;
+pub const hipDeviceAttributeMaxTexture2DLinear: hipDeviceAttribute_t = 47;
 #[doc = "< Maximum dimensions of 2D mipmapped texture."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture2DMipmap: hipDeviceAttribute_t = 48;
+pub const hipDeviceAttributeMaxTexture2DMipmap: hipDeviceAttribute_t = 48;
 #[doc = "< Maximum dimension width of 3D texture."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture3DWidth: hipDeviceAttribute_t = 49;
+pub const hipDeviceAttributeMaxTexture3DWidth: hipDeviceAttribute_t = 49;
 #[doc = "< Maximum dimension height of 3D texture."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture3DHeight: hipDeviceAttribute_t = 50;
+pub const hipDeviceAttributeMaxTexture3DHeight: hipDeviceAttribute_t = 50;
 #[doc = "< Maximum dimension depth of 3D texture."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture3DDepth: hipDeviceAttribute_t = 51;
+pub const hipDeviceAttributeMaxTexture3DDepth: hipDeviceAttribute_t = 51;
 #[doc = "< Maximum dimensions of alternate 3D texture."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTexture3DAlt: hipDeviceAttribute_t = 52;
+pub const hipDeviceAttributeMaxTexture3DAlt: hipDeviceAttribute_t = 52;
 #[doc = "< Maximum dimensions of Cubemap texture"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTextureCubemap: hipDeviceAttribute_t = 53;
+pub const hipDeviceAttributeMaxTextureCubemap: hipDeviceAttribute_t = 53;
 #[doc = "< Maximum dimensions of Cubemap layered texture."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxTextureCubemapLayered: hipDeviceAttribute_t =
-    54;
+pub const hipDeviceAttributeMaxTextureCubemapLayered: hipDeviceAttribute_t = 54;
 #[doc = "< Maximum dimension of a block"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxThreadsDim: hipDeviceAttribute_t = 55;
+pub const hipDeviceAttributeMaxThreadsDim: hipDeviceAttribute_t = 55;
 #[doc = "< Maximum number of threads per block."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxThreadsPerBlock: hipDeviceAttribute_t = 56;
+pub const hipDeviceAttributeMaxThreadsPerBlock: hipDeviceAttribute_t = 56;
 #[doc = "< Maximum resident threads per multiprocessor."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxThreadsPerMultiProcessor: hipDeviceAttribute_t =
-    57;
+pub const hipDeviceAttributeMaxThreadsPerMultiProcessor: hipDeviceAttribute_t = 57;
 #[doc = "< Maximum pitch in bytes allowed by memory copies"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxPitch: hipDeviceAttribute_t = 58;
+pub const hipDeviceAttributeMaxPitch: hipDeviceAttribute_t = 58;
 #[doc = "< Global memory bus width in bits."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMemoryBusWidth: hipDeviceAttribute_t = 59;
+pub const hipDeviceAttributeMemoryBusWidth: hipDeviceAttribute_t = 59;
 #[doc = "< Peak memory clock frequency in kilohertz."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMemoryClockRate: hipDeviceAttribute_t = 60;
+pub const hipDeviceAttributeMemoryClockRate: hipDeviceAttribute_t = 60;
 #[doc = "< Minor compute capability version number."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeComputeCapabilityMinor: hipDeviceAttribute_t = 61;
+pub const hipDeviceAttributeComputeCapabilityMinor: hipDeviceAttribute_t = 61;
 #[doc = "< Unique ID of device group on the same multi-GPU\n< board"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMultiGpuBoardGroupID: hipDeviceAttribute_t = 62;
+pub const hipDeviceAttributeMultiGpuBoardGroupID: hipDeviceAttribute_t = 62;
 #[doc = "< Number of multi-processors. When the GPU works in Compute\n< Unit (CU) mode, this value equals the number of CUs;\n< when in Workgroup Processor (WGP) mode, this value equels\n< half of CUs, because a single WGP contains two CUs."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMultiprocessorCount: hipDeviceAttribute_t = 63;
+pub const hipDeviceAttributeMultiprocessorCount: hipDeviceAttribute_t = 63;
 #[doc = "< Previously hipDeviceAttributeName"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeUnused1: hipDeviceAttribute_t = 64;
+pub const hipDeviceAttributeUnused1: hipDeviceAttribute_t = 64;
 #[doc = "< Device supports coherently accessing pageable memory\n< without calling hipHostRegister on it"]
-pub const hipDeviceAttribute_t_hipDeviceAttributePageableMemoryAccess: hipDeviceAttribute_t = 65;
+pub const hipDeviceAttributePageableMemoryAccess: hipDeviceAttribute_t = 65;
 #[doc = "< Device accesses pageable memory\n< via the host's page tables"]
-pub const hipDeviceAttribute_t_hipDeviceAttributePageableMemoryAccessUsesHostPageTables:
-    hipDeviceAttribute_t = 66;
+pub const hipDeviceAttributePageableMemoryAccessUsesHostPageTables: hipDeviceAttribute_t = 66;
 #[doc = "< PCI Bus ID."]
-pub const hipDeviceAttribute_t_hipDeviceAttributePciBusId: hipDeviceAttribute_t = 67;
+pub const hipDeviceAttributePciBusId: hipDeviceAttribute_t = 67;
 #[doc = "< PCI Device ID. Returns pcie slot id"]
-pub const hipDeviceAttribute_t_hipDeviceAttributePciDeviceId: hipDeviceAttribute_t = 68;
+pub const hipDeviceAttributePciDeviceId: hipDeviceAttribute_t = 68;
 #[doc = "< PCI Domain Id."]
-pub const hipDeviceAttribute_t_hipDeviceAttributePciDomainId: hipDeviceAttribute_t = 69;
-pub const hipDeviceAttribute_t_hipDeviceAttributePciDomainID: hipDeviceAttribute_t = 69;
+pub const hipDeviceAttributePciDomainId: hipDeviceAttribute_t = 69;
+pub const hipDeviceAttributePciDomainID: hipDeviceAttribute_t = 69;
 #[doc = "< Maximum l2 persisting lines capacity in bytes"]
-pub const hipDeviceAttribute_t_hipDeviceAttributePersistingL2CacheMaxSize: hipDeviceAttribute_t =
-    70;
+pub const hipDeviceAttributePersistingL2CacheMaxSize: hipDeviceAttribute_t = 70;
 #[doc = "< 32-bit registers available to a thread block. This\n< number is shared by all thread blocks simultaneously\n< resident on a multiprocessor."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxRegistersPerBlock: hipDeviceAttribute_t = 71;
+pub const hipDeviceAttributeMaxRegistersPerBlock: hipDeviceAttribute_t = 71;
 #[doc = "< 32-bit registers available per block."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxRegistersPerMultiprocessor:
-    hipDeviceAttribute_t = 72;
+pub const hipDeviceAttributeMaxRegistersPerMultiprocessor: hipDeviceAttribute_t = 72;
 #[doc = "< Shared memory reserved by CUDA driver per\n< block."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeReservedSharedMemPerBlock: hipDeviceAttribute_t =
-    73;
+pub const hipDeviceAttributeReservedSharedMemPerBlock: hipDeviceAttribute_t = 73;
 #[doc = "< Maximum shared memory available per block in\n< bytes."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxSharedMemoryPerBlock: hipDeviceAttribute_t = 74;
+pub const hipDeviceAttributeMaxSharedMemoryPerBlock: hipDeviceAttribute_t = 74;
 #[doc = "< Maximum shared memory per block usable by special\n< opt in."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeSharedMemPerBlockOptin: hipDeviceAttribute_t = 75;
+pub const hipDeviceAttributeSharedMemPerBlockOptin: hipDeviceAttribute_t = 75;
 #[doc = "< Shared memory available per multiprocessor."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeSharedMemPerMultiprocessor: hipDeviceAttribute_t =
-    76;
+pub const hipDeviceAttributeSharedMemPerMultiprocessor: hipDeviceAttribute_t = 76;
 #[doc = "< Cuda only. Performance ratio of single\n< precision to double precision."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeSingleToDoublePrecisionPerfRatio:
-    hipDeviceAttribute_t = 77;
+pub const hipDeviceAttributeSingleToDoublePrecisionPerfRatio: hipDeviceAttribute_t = 77;
 #[doc = "< Whether to support stream priorities."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeStreamPrioritiesSupported: hipDeviceAttribute_t =
-    78;
+pub const hipDeviceAttributeStreamPrioritiesSupported: hipDeviceAttribute_t = 78;
 #[doc = "< Alignment requirement for surfaces"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeSurfaceAlignment: hipDeviceAttribute_t = 79;
+pub const hipDeviceAttributeSurfaceAlignment: hipDeviceAttribute_t = 79;
 #[doc = "< Cuda only. Whether device is a Tesla device using TCC driver"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeTccDriver: hipDeviceAttribute_t = 80;
+pub const hipDeviceAttributeTccDriver: hipDeviceAttribute_t = 80;
 #[doc = "< Alignment requirement for textures"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeTextureAlignment: hipDeviceAttribute_t = 81;
+pub const hipDeviceAttributeTextureAlignment: hipDeviceAttribute_t = 81;
 #[doc = "< Pitch alignment requirement for 2D texture\n< references bound to pitched memory;"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeTexturePitchAlignment: hipDeviceAttribute_t = 82;
+pub const hipDeviceAttributeTexturePitchAlignment: hipDeviceAttribute_t = 82;
 #[doc = "< Constant memory size in bytes."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeTotalConstantMemory: hipDeviceAttribute_t = 83;
+pub const hipDeviceAttributeTotalConstantMemory: hipDeviceAttribute_t = 83;
 #[doc = "< Global memory available on devicice."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeTotalGlobalMem: hipDeviceAttribute_t = 84;
+pub const hipDeviceAttributeTotalGlobalMem: hipDeviceAttribute_t = 84;
 #[doc = "< Cuda only. An unified address space shared with the\n< host."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeUnifiedAddressing: hipDeviceAttribute_t = 85;
+pub const hipDeviceAttributeUnifiedAddressing: hipDeviceAttribute_t = 85;
 #[doc = "< Previously hipDeviceAttributeUuid"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeUnused2: hipDeviceAttribute_t = 86;
+pub const hipDeviceAttributeUnused2: hipDeviceAttribute_t = 86;
 #[doc = "< Warp size in threads."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeWarpSize: hipDeviceAttribute_t = 87;
+pub const hipDeviceAttributeWarpSize: hipDeviceAttribute_t = 87;
 #[doc = "< Device supports HIP Stream Ordered Memory Allocator"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMemoryPoolsSupported: hipDeviceAttribute_t = 88;
+pub const hipDeviceAttributeMemoryPoolsSupported: hipDeviceAttribute_t = 88;
 #[doc = "< Device supports HIP virtual memory\n< management"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeVirtualMemoryManagementSupported:
-    hipDeviceAttribute_t = 89;
+pub const hipDeviceAttributeVirtualMemoryManagementSupported: hipDeviceAttribute_t = 89;
 #[doc = "< Can device support host memory registration via\n< hipHostRegister"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeHostRegisterSupported: hipDeviceAttribute_t = 90;
+pub const hipDeviceAttributeHostRegisterSupported: hipDeviceAttribute_t = 90;
 #[doc = "< Supported handle mask for HIP Stream\n< Ordered Memory Allocator"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMemoryPoolSupportedHandleTypes:
-    hipDeviceAttribute_t = 91;
+pub const hipDeviceAttributeMemoryPoolSupportedHandleTypes: hipDeviceAttribute_t = 91;
 #[doc = "< NUMA ID of the cpu node closest to the device,\n< or -1 when NUMA isn't supported"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeHostNumaId: hipDeviceAttribute_t = 92;
+pub const hipDeviceAttributeHostNumaId: hipDeviceAttribute_t = 92;
 #[doc = "< Device supports DMABuf buffer sharing"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeDmaBufSupported: hipDeviceAttribute_t = 93;
+pub const hipDeviceAttributeDmaBufSupported: hipDeviceAttribute_t = 93;
 #[doc = "< GPU Direct RDMA with HIP VMM is supported\n< (requires DMA-Buf and HIP virtual memory\n< management)"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeGPUDirectRDMAWithHipVMMSupported:
-    hipDeviceAttribute_t = 94;
+pub const hipDeviceAttributeGPUDirectRDMAWithHipVMMSupported: hipDeviceAttribute_t = 94;
 #[doc = "< Device supports exporting memory to a fabric handle"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeHandleTypeFabricSupported: hipDeviceAttribute_t =
-    95;
+pub const hipDeviceAttributeHandleTypeFabricSupported: hipDeviceAttribute_t = 95;
 #[doc = "< Device supports host-allocated DMABuf buffer sharing"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeHostAllocDmaBufSupported: hipDeviceAttribute_t =
-    96;
-pub const hipDeviceAttribute_t_hipDeviceAttributeCudaCompatibleEnd: hipDeviceAttribute_t = 9999;
-pub const hipDeviceAttribute_t_hipDeviceAttributeAmdSpecificBegin: hipDeviceAttribute_t = 10000;
-pub const hipDeviceAttribute_t_hipDeviceAttributeClockInstructionRate: hipDeviceAttribute_t = 10000;
+pub const hipDeviceAttributeHostAllocDmaBufSupported: hipDeviceAttribute_t = 96;
+#[doc = "< Device supports GPUDirect RDMA APIs. When set,\n< the device also reports native write ordering\n< or at least one flush option"]
+pub const hipDeviceAttributeGPUDirectRDMASupported: hipDeviceAttribute_t = 97;
+#[doc = "< Bitmask of\n< hipFlushGPUDirectRDMAWritesOptions\n< describing the flush paths the device\n< supports"]
+pub const hipDeviceAttributeGPUDirectRDMAFlushWritesOptions: hipDeviceAttribute_t = 98;
+#[doc = "< A hipGPUDirectRDMAWritesOrdering value\n< giving the scope at which GPUDirect RDMA\n< writes are naturally ordered, i.e. visible\n< without an explicit flush"]
+pub const hipDeviceAttributeGPUDirectRDMAWritesOrdering: hipDeviceAttribute_t = 99;
+pub const hipDeviceAttributeCudaCompatibleEnd: hipDeviceAttribute_t = 9999;
+pub const hipDeviceAttributeAmdSpecificBegin: hipDeviceAttribute_t = 10000;
+pub const hipDeviceAttributeClockInstructionRate: hipDeviceAttribute_t = 10000;
 #[doc = "< Previously hipDeviceAttributeArch"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeUnused3: hipDeviceAttribute_t = 10001;
+pub const hipDeviceAttributeUnused3: hipDeviceAttribute_t = 10001;
 #[doc = "< Maximum Shared Memory PerMultiprocessor."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxSharedMemoryPerMultiprocessor:
-    hipDeviceAttribute_t = 10002;
+pub const hipDeviceAttributeMaxSharedMemoryPerMultiprocessor: hipDeviceAttribute_t = 10002;
 #[doc = "< Previously hipDeviceAttributeGcnArch"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeUnused4: hipDeviceAttribute_t = 10003;
+pub const hipDeviceAttributeUnused4: hipDeviceAttribute_t = 10003;
 #[doc = "< Previously hipDeviceAttributeGcnArchName"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeUnused5: hipDeviceAttribute_t = 10004;
+pub const hipDeviceAttributeUnused5: hipDeviceAttribute_t = 10004;
 #[doc = "< Address of the HDP_MEM_COHERENCY_FLUSH_CNTL register"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeHdpMemFlushCntl: hipDeviceAttribute_t = 10005;
+pub const hipDeviceAttributeHdpMemFlushCntl: hipDeviceAttribute_t = 10005;
 #[doc = "< Address of the HDP_REG_COHERENCY_FLUSH_CNTL register"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeHdpRegFlushCntl: hipDeviceAttribute_t = 10006;
+pub const hipDeviceAttributeHdpRegFlushCntl: hipDeviceAttribute_t = 10006;
 #[doc = "< Supports cooperative launch on\n< multiple devices with unmatched\n< functions"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeCooperativeMultiDeviceUnmatchedFunc:
-    hipDeviceAttribute_t = 10007;
+pub const hipDeviceAttributeCooperativeMultiDeviceUnmatchedFunc: hipDeviceAttribute_t = 10007;
 #[doc = "< Supports cooperative launch on\n< multiple devices with unmatched\n< grid dimensions"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeCooperativeMultiDeviceUnmatchedGridDim:
-    hipDeviceAttribute_t = 10008;
+pub const hipDeviceAttributeCooperativeMultiDeviceUnmatchedGridDim: hipDeviceAttribute_t = 10008;
 #[doc = "< Supports cooperative launch on\n< multiple devices with unmatched\n< block dimensions"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeCooperativeMultiDeviceUnmatchedBlockDim:
-    hipDeviceAttribute_t = 10009;
+pub const hipDeviceAttributeCooperativeMultiDeviceUnmatchedBlockDim: hipDeviceAttribute_t = 10009;
 #[doc = "< Supports cooperative launch on\n< multiple devices with unmatched\n< shared memories"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeCooperativeMultiDeviceUnmatchedSharedMem:
-    hipDeviceAttribute_t = 10010;
+pub const hipDeviceAttributeCooperativeMultiDeviceUnmatchedSharedMem: hipDeviceAttribute_t = 10010;
 #[doc = "< Whether it is LargeBar"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeIsLargeBar: hipDeviceAttribute_t = 10011;
+pub const hipDeviceAttributeIsLargeBar: hipDeviceAttribute_t = 10011;
 #[doc = "< Revision of the GPU in this device"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeAsicRevision: hipDeviceAttribute_t = 10012;
+pub const hipDeviceAttributeAsicRevision: hipDeviceAttribute_t = 10012;
 #[doc = "< '1' if Device supports hipStreamWaitValue32() and\n< hipStreamWaitValue64(), '0' otherwise."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeCanUseStreamWaitValue: hipDeviceAttribute_t =
-    10013;
+pub const hipDeviceAttributeCanUseStreamWaitValue: hipDeviceAttribute_t = 10013;
 #[doc = "< '1' if Device supports image, '0' otherwise."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeImageSupport: hipDeviceAttribute_t = 10014;
+pub const hipDeviceAttributeImageSupport: hipDeviceAttribute_t = 10014;
 #[doc = "< All available physical compute\n< units for the device"]
-pub const hipDeviceAttribute_t_hipDeviceAttributePhysicalMultiProcessorCount: hipDeviceAttribute_t =
-    10015;
+pub const hipDeviceAttributePhysicalMultiProcessorCount: hipDeviceAttribute_t = 10015;
 #[doc = "< '1' if Device supports fine grain, '0' otherwise"]
-pub const hipDeviceAttribute_t_hipDeviceAttributeFineGrainSupport: hipDeviceAttribute_t = 10016;
+pub const hipDeviceAttributeFineGrainSupport: hipDeviceAttribute_t = 10016;
 #[doc = "< Constant frequency of wall clock in kilohertz."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeWallClockRate: hipDeviceAttribute_t = 10017;
+pub const hipDeviceAttributeWallClockRate: hipDeviceAttribute_t = 10017;
 #[doc = "< Number of XCC(s) in the device’s current\n< compute partition(XCP).\n< An XCC is AMD’s fundamental GPU compute tile.\n< Devices like MI300X include multiple XCCs\n< per package. Value varies by boot‑time\n< partition mode(compute or memory).\n< Partition modes can be set using amd‑smi."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeNumberOfXccs: hipDeviceAttribute_t = 10018;
+pub const hipDeviceAttributeNumberOfXccs: hipDeviceAttribute_t = 10018;
 #[doc = "< Max number of available (directly or\n< indirectly addressable) VGPRs per thread in\n< DWORDs."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxAvailableVgprsPerThread: hipDeviceAttribute_t =
-    10019;
+pub const hipDeviceAttributeMaxAvailableVgprsPerThread: hipDeviceAttribute_t = 10019;
 #[doc = "< GPU Manufacturer device id"]
-pub const hipDeviceAttribute_t_hipDeviceAttributePciChipId: hipDeviceAttribute_t = 10020;
+pub const hipDeviceAttributePciChipId: hipDeviceAttribute_t = 10020;
 #[doc = "< '1' if Device supports expert scheduling mode,\n< '0' otherwise."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeExpertSchedMode: hipDeviceAttribute_t = 10021;
+pub const hipDeviceAttributeExpertSchedMode: hipDeviceAttribute_t = 10021;
 #[doc = "< Maximum number of dynamic data prefetch regions\n< per kernel launch (0 if unsupported)."]
-pub const hipDeviceAttribute_t_hipDeviceAttributeMaxDynDataPrefetchRegions: hipDeviceAttribute_t =
-    10022;
-pub const hipDeviceAttribute_t_hipDeviceAttributeAmdSpecificEnd: hipDeviceAttribute_t = 19999;
-pub const hipDeviceAttribute_t_hipDeviceAttributeVendorSpecificBegin: hipDeviceAttribute_t = 20000;
+pub const hipDeviceAttributeMaxDynDataPrefetchRegions: hipDeviceAttribute_t = 10022;
+pub const hipDeviceAttributeAmdSpecificEnd: hipDeviceAttribute_t = 19999;
+pub const hipDeviceAttributeVendorSpecificBegin: hipDeviceAttribute_t = 20000;
 #[doc = " hipDeviceAttribute_t\n hipDeviceAttributeUnused number: 5"]
 pub type hipDeviceAttribute_t = ::std::os::raw::c_uint;
-pub const hipDriverProcAddressQueryResult_HIP_GET_PROC_ADDRESS_SUCCESS:
-    hipDriverProcAddressQueryResult = 0;
-pub const hipDriverProcAddressQueryResult_HIP_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND:
-    hipDriverProcAddressQueryResult = 1;
-pub const hipDriverProcAddressQueryResult_HIP_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT:
-    hipDriverProcAddressQueryResult = 2;
+#[doc = "< Compute-unit count affinity (== CU_EXEC_AFFINITY_TYPE_SM_COUNT); always supported"]
+pub const hipExecAffinityTypeCUCount: hipExecAffinityType = 0;
+#[doc = "< Sentinel (== CU_EXEC_AFFINITY_TYPE_MAX)"]
+pub const hipExecAffinityTypeMax: hipExecAffinityType = 1;
+#[doc = "< Per-CU CU-mask granularity. Valid only on Rocm device."]
+pub const hipExtExecAffinityTypeGranularityCU: hipExecAffinityType = 4096;
+#[doc = "< Per-WGP CU-mask granularity. Valid only on Rocm device."]
+pub const hipExtExecAffinityTypeGranularityWGP: hipExecAffinityType = 4097;
+#[doc = " @brief Execution affinity types, mirroring CUDA's CUexecAffinityType."]
+pub type hipExecAffinityType = ::std::os::raw::c_uint;
+pub const HIP_GET_PROC_ADDRESS_SUCCESS: hipDriverProcAddressQueryResult = 0;
+pub const HIP_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND: hipDriverProcAddressQueryResult = 1;
+pub const HIP_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT: hipDriverProcAddressQueryResult = 2;
 pub type hipDriverProcAddressQueryResult = ::std::os::raw::c_uint;
-pub const hipComputeMode_hipComputeModeDefault: hipComputeMode = 0;
-pub const hipComputeMode_hipComputeModeExclusive: hipComputeMode = 1;
-pub const hipComputeMode_hipComputeModeProhibited: hipComputeMode = 2;
-pub const hipComputeMode_hipComputeModeExclusiveProcess: hipComputeMode = 3;
+pub const hipComputeModeDefault: hipComputeMode = 0;
+pub const hipComputeModeExclusive: hipComputeMode = 1;
+pub const hipComputeModeProhibited: hipComputeMode = 2;
+pub const hipComputeModeExclusiveProcess: hipComputeMode = 3;
 pub type hipComputeMode = ::std::os::raw::c_uint;
-pub const hipFlushGPUDirectRDMAWritesOptions_hipFlushGPUDirectRDMAWritesOptionHost:
-    hipFlushGPUDirectRDMAWritesOptions = 1;
-pub const hipFlushGPUDirectRDMAWritesOptions_hipFlushGPUDirectRDMAWritesOptionMemOps:
-    hipFlushGPUDirectRDMAWritesOptions = 2;
+#[doc = "< hipDeviceFlushGPUDirectRDMAWrites() is\n< supported"]
+pub const hipFlushGPUDirectRDMAWritesOptionHost: hipFlushGPUDirectRDMAWritesOptions = 1;
+#[doc = "< The memory operations API supports\n< remote write ordering"]
+pub const hipFlushGPUDirectRDMAWritesOptionMemOps: hipFlushGPUDirectRDMAWritesOptions = 2;
+#[doc = " The ways a device supports flushing of outstanding GPUDirect RDMA writes.\n\n The supported options are reported as a bitmask by\n hipDeviceAttributeGPUDirectRDMAFlushWritesOptions."]
 pub type hipFlushGPUDirectRDMAWritesOptions = ::std::os::raw::c_uint;
-pub const hipGPUDirectRDMAWritesOrdering_hipGPUDirectRDMAWritesOrderingNone:
-    hipGPUDirectRDMAWritesOrdering = 0;
-pub const hipGPUDirectRDMAWritesOrdering_hipGPUDirectRDMAWritesOrderingOwner:
-    hipGPUDirectRDMAWritesOrdering = 100;
-pub const hipGPUDirectRDMAWritesOrdering_hipGPUDirectRDMAWritesOrderingAllDevices:
-    hipGPUDirectRDMAWritesOrdering = 200;
+pub const hipGPUDirectRDMAWritesOrderingNone: hipGPUDirectRDMAWritesOrdering = 0;
+pub const hipGPUDirectRDMAWritesOrderingOwner: hipGPUDirectRDMAWritesOrdering = 100;
+pub const hipGPUDirectRDMAWritesOrderingAllDevices: hipGPUDirectRDMAWritesOrdering = 200;
 pub type hipGPUDirectRDMAWritesOrdering = ::std::os::raw::c_uint;
+#[doc = "< Memory of the current HIP device"]
+pub const hipFlushGPUDirectRDMAWritesTargetCurrentDevice: hipFlushGPUDirectRDMAWritesTarget = 0;
+#[doc = " The target of a hipDeviceFlushGPUDirectRDMAWrites operation."]
+pub type hipFlushGPUDirectRDMAWritesTarget = ::std::os::raw::c_uint;
+#[doc = "< Visible to the device owning the memory"]
+pub const hipFlushGPUDirectRDMAWritesToOwner: hipFlushGPUDirectRDMAWritesScope = 100;
+#[doc = "< Visible to all HIP devices"]
+pub const hipFlushGPUDirectRDMAWritesToAllDevices: hipFlushGPUDirectRDMAWritesScope = 200;
+#[doc = " The scope at which hipDeviceFlushGPUDirectRDMAWrites makes pending remote writes visible.\n\n The enumerator values match hipGPUDirectRDMAWritesOrdering, so a device whose\n hipDeviceAttributeGPUDirectRDMAWritesOrdering is greater than or equal to the requested\n scope already orders those writes and needs no explicit flush."]
+pub type hipFlushGPUDirectRDMAWritesScope = ::std::os::raw::c_uint;
 #[doc = "  @defgroup DriverTypes Driver Types\n  @{\n  This section describes the driver data types.\n"]
 pub type hipDeviceptr_t = *mut ::std::os::raw::c_void;
 #[doc = "< Signed channel format"]
-pub const hipChannelFormatKind_hipChannelFormatKindSigned: hipChannelFormatKind = 0;
+pub const hipChannelFormatKindSigned: hipChannelFormatKind = 0;
 #[doc = "< Unsigned channel format"]
-pub const hipChannelFormatKind_hipChannelFormatKindUnsigned: hipChannelFormatKind = 1;
+pub const hipChannelFormatKindUnsigned: hipChannelFormatKind = 1;
 #[doc = "< Float channel format"]
-pub const hipChannelFormatKind_hipChannelFormatKindFloat: hipChannelFormatKind = 2;
+pub const hipChannelFormatKindFloat: hipChannelFormatKind = 2;
 #[doc = "< No channel format"]
-pub const hipChannelFormatKind_hipChannelFormatKindNone: hipChannelFormatKind = 3;
+pub const hipChannelFormatKindNone: hipChannelFormatKind = 3;
 #[doc = " HIP channel format kinds"]
 pub type hipChannelFormatKind = ::std::os::raw::c_uint;
 #[doc = " HIP channel format descriptor"]
@@ -3496,21 +3503,21 @@ pub struct hipArray {
 pub type hipArray_t = *mut hipArray;
 pub type hipArray_const_t = *const hipArray;
 #[doc = "< Unsigned 8-bit array format"]
-pub const hipArray_Format_HIP_AD_FORMAT_UNSIGNED_INT8: hipArray_Format = 1;
+pub const HIP_AD_FORMAT_UNSIGNED_INT8: hipArray_Format = 1;
 #[doc = "< Unsigned 16-bit array format"]
-pub const hipArray_Format_HIP_AD_FORMAT_UNSIGNED_INT16: hipArray_Format = 2;
+pub const HIP_AD_FORMAT_UNSIGNED_INT16: hipArray_Format = 2;
 #[doc = "< Unsigned 32-bit array format"]
-pub const hipArray_Format_HIP_AD_FORMAT_UNSIGNED_INT32: hipArray_Format = 3;
+pub const HIP_AD_FORMAT_UNSIGNED_INT32: hipArray_Format = 3;
 #[doc = "< Signed 8-bit array format"]
-pub const hipArray_Format_HIP_AD_FORMAT_SIGNED_INT8: hipArray_Format = 8;
+pub const HIP_AD_FORMAT_SIGNED_INT8: hipArray_Format = 8;
 #[doc = "< Signed 16-bit array format"]
-pub const hipArray_Format_HIP_AD_FORMAT_SIGNED_INT16: hipArray_Format = 9;
+pub const HIP_AD_FORMAT_SIGNED_INT16: hipArray_Format = 9;
 #[doc = "< Signed 32-bit array format"]
-pub const hipArray_Format_HIP_AD_FORMAT_SIGNED_INT32: hipArray_Format = 10;
+pub const HIP_AD_FORMAT_SIGNED_INT32: hipArray_Format = 10;
 #[doc = "< Half array format"]
-pub const hipArray_Format_HIP_AD_FORMAT_HALF: hipArray_Format = 16;
+pub const HIP_AD_FORMAT_HALF: hipArray_Format = 16;
 #[doc = "< Float array format"]
-pub const hipArray_Format_HIP_AD_FORMAT_FLOAT: hipArray_Format = 32;
+pub const HIP_AD_FORMAT_FLOAT: hipArray_Format = 32;
 #[doc = " HIP array format"]
 pub type hipArray_Format = ::std::os::raw::c_uint;
 #[doc = " HIP array descriptor"]
@@ -3612,42 +3619,42 @@ pub type hipMipmappedArray_t = *mut hipMipmappedArray;
 pub type hipmipmappedArray = hipMipmappedArray_t;
 pub type hipMipmappedArray_const_t = *const hipMipmappedArray;
 #[doc = "< Array resource"]
-pub const hipResourceType_hipResourceTypeArray: hipResourceType = 0;
+pub const hipResourceTypeArray: hipResourceType = 0;
 #[doc = "< Mipmapped array resource"]
-pub const hipResourceType_hipResourceTypeMipmappedArray: hipResourceType = 1;
+pub const hipResourceTypeMipmappedArray: hipResourceType = 1;
 #[doc = "< Linear resource"]
-pub const hipResourceType_hipResourceTypeLinear: hipResourceType = 2;
+pub const hipResourceTypeLinear: hipResourceType = 2;
 #[doc = "< Pitch 2D resource"]
-pub const hipResourceType_hipResourceTypePitch2D: hipResourceType = 3;
+pub const hipResourceTypePitch2D: hipResourceType = 3;
 #[doc = " HIP resource types"]
 pub type hipResourceType = ::std::os::raw::c_uint;
 #[doc = "< Array resource"]
-pub const HIPresourcetype_enum_HIP_RESOURCE_TYPE_ARRAY: HIPresourcetype_enum = 0;
+pub const HIP_RESOURCE_TYPE_ARRAY: HIPresourcetype_enum = 0;
 #[doc = "< Mipmapped array resource"]
-pub const HIPresourcetype_enum_HIP_RESOURCE_TYPE_MIPMAPPED_ARRAY: HIPresourcetype_enum = 1;
+pub const HIP_RESOURCE_TYPE_MIPMAPPED_ARRAY: HIPresourcetype_enum = 1;
 #[doc = "< Linear resource"]
-pub const HIPresourcetype_enum_HIP_RESOURCE_TYPE_LINEAR: HIPresourcetype_enum = 2;
+pub const HIP_RESOURCE_TYPE_LINEAR: HIPresourcetype_enum = 2;
 #[doc = "< Pitch 2D resource"]
-pub const HIPresourcetype_enum_HIP_RESOURCE_TYPE_PITCH2D: HIPresourcetype_enum = 3;
+pub const HIP_RESOURCE_TYPE_PITCH2D: HIPresourcetype_enum = 3;
 pub type HIPresourcetype_enum = ::std::os::raw::c_uint;
 pub use self::HIPresourcetype_enum as HIPresourcetype;
 pub use self::HIPresourcetype_enum as hipResourcetype;
 #[doc = "< Wrap address mode"]
-pub const HIPaddress_mode_enum_HIP_TR_ADDRESS_MODE_WRAP: HIPaddress_mode_enum = 0;
+pub const HIP_TR_ADDRESS_MODE_WRAP: HIPaddress_mode_enum = 0;
 #[doc = "< Clamp address mode"]
-pub const HIPaddress_mode_enum_HIP_TR_ADDRESS_MODE_CLAMP: HIPaddress_mode_enum = 1;
+pub const HIP_TR_ADDRESS_MODE_CLAMP: HIPaddress_mode_enum = 1;
 #[doc = "< Mirror address mode"]
-pub const HIPaddress_mode_enum_HIP_TR_ADDRESS_MODE_MIRROR: HIPaddress_mode_enum = 2;
+pub const HIP_TR_ADDRESS_MODE_MIRROR: HIPaddress_mode_enum = 2;
 #[doc = "< Border address mode"]
-pub const HIPaddress_mode_enum_HIP_TR_ADDRESS_MODE_BORDER: HIPaddress_mode_enum = 3;
+pub const HIP_TR_ADDRESS_MODE_BORDER: HIPaddress_mode_enum = 3;
 #[doc = " HIP texture address modes"]
 pub type HIPaddress_mode_enum = ::std::os::raw::c_uint;
 #[doc = " HIP texture address modes"]
 pub use self::HIPaddress_mode_enum as HIPaddress_mode;
 #[doc = "< Filter mode point"]
-pub const HIPfilter_mode_enum_HIP_TR_FILTER_MODE_POINT: HIPfilter_mode_enum = 0;
+pub const HIP_TR_FILTER_MODE_POINT: HIPfilter_mode_enum = 0;
 #[doc = "< Filter mode linear"]
-pub const HIPfilter_mode_enum_HIP_TR_FILTER_MODE_LINEAR: HIPfilter_mode_enum = 1;
+pub const HIP_TR_FILTER_MODE_LINEAR: HIPfilter_mode_enum = 1;
 #[doc = " HIP filter modes"]
 pub type HIPfilter_mode_enum = ::std::os::raw::c_uint;
 #[doc = " HIP filter modes"]
@@ -3679,170 +3686,147 @@ pub struct HIP_TEXTURE_DESC_st {
 #[doc = " HIP texture descriptor"]
 pub type HIP_TEXTURE_DESC = HIP_TEXTURE_DESC_st;
 #[doc = "< No resource view format (use underlying resource format)"]
-pub const hipResourceViewFormat_hipResViewFormatNone: hipResourceViewFormat = 0;
+pub const hipResViewFormatNone: hipResourceViewFormat = 0;
 #[doc = "< 1 channel, unsigned 8-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedChar1: hipResourceViewFormat = 1;
+pub const hipResViewFormatUnsignedChar1: hipResourceViewFormat = 1;
 #[doc = "< 2 channels, unsigned 8-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedChar2: hipResourceViewFormat = 2;
+pub const hipResViewFormatUnsignedChar2: hipResourceViewFormat = 2;
 #[doc = "< 4 channels, unsigned 8-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedChar4: hipResourceViewFormat = 3;
+pub const hipResViewFormatUnsignedChar4: hipResourceViewFormat = 3;
 #[doc = "< 1 channel, signed 8-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatSignedChar1: hipResourceViewFormat = 4;
+pub const hipResViewFormatSignedChar1: hipResourceViewFormat = 4;
 #[doc = "< 2 channels, signed 8-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatSignedChar2: hipResourceViewFormat = 5;
+pub const hipResViewFormatSignedChar2: hipResourceViewFormat = 5;
 #[doc = "< 4 channels, signed 8-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatSignedChar4: hipResourceViewFormat = 6;
+pub const hipResViewFormatSignedChar4: hipResourceViewFormat = 6;
 #[doc = "< 1 channel, unsigned 16-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedShort1: hipResourceViewFormat = 7;
+pub const hipResViewFormatUnsignedShort1: hipResourceViewFormat = 7;
 #[doc = "< 2 channels, unsigned 16-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedShort2: hipResourceViewFormat = 8;
+pub const hipResViewFormatUnsignedShort2: hipResourceViewFormat = 8;
 #[doc = "< 4 channels, unsigned 16-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedShort4: hipResourceViewFormat = 9;
+pub const hipResViewFormatUnsignedShort4: hipResourceViewFormat = 9;
 #[doc = "< 1 channel, signed 16-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatSignedShort1: hipResourceViewFormat = 10;
+pub const hipResViewFormatSignedShort1: hipResourceViewFormat = 10;
 #[doc = "< 2 channels, signed 16-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatSignedShort2: hipResourceViewFormat = 11;
+pub const hipResViewFormatSignedShort2: hipResourceViewFormat = 11;
 #[doc = "< 4 channels, signed 16-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatSignedShort4: hipResourceViewFormat = 12;
+pub const hipResViewFormatSignedShort4: hipResourceViewFormat = 12;
 #[doc = "< 1 channel, unsigned 32-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedInt1: hipResourceViewFormat = 13;
+pub const hipResViewFormatUnsignedInt1: hipResourceViewFormat = 13;
 #[doc = "< 2 channels, unsigned 32-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedInt2: hipResourceViewFormat = 14;
+pub const hipResViewFormatUnsignedInt2: hipResourceViewFormat = 14;
 #[doc = "< 4 channels, unsigned 32-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedInt4: hipResourceViewFormat = 15;
+pub const hipResViewFormatUnsignedInt4: hipResourceViewFormat = 15;
 #[doc = "< 1 channel, signed 32-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatSignedInt1: hipResourceViewFormat = 16;
+pub const hipResViewFormatSignedInt1: hipResourceViewFormat = 16;
 #[doc = "< 2 channels, signed 32-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatSignedInt2: hipResourceViewFormat = 17;
+pub const hipResViewFormatSignedInt2: hipResourceViewFormat = 17;
 #[doc = "< 4 channels, signed 32-bit integers"]
-pub const hipResourceViewFormat_hipResViewFormatSignedInt4: hipResourceViewFormat = 18;
+pub const hipResViewFormatSignedInt4: hipResourceViewFormat = 18;
 #[doc = "< 1 channel, 16-bit floating point"]
-pub const hipResourceViewFormat_hipResViewFormatHalf1: hipResourceViewFormat = 19;
+pub const hipResViewFormatHalf1: hipResourceViewFormat = 19;
 #[doc = "< 2 channels, 16-bit floating point"]
-pub const hipResourceViewFormat_hipResViewFormatHalf2: hipResourceViewFormat = 20;
+pub const hipResViewFormatHalf2: hipResourceViewFormat = 20;
 #[doc = "< 4 channels, 16-bit floating point"]
-pub const hipResourceViewFormat_hipResViewFormatHalf4: hipResourceViewFormat = 21;
+pub const hipResViewFormatHalf4: hipResourceViewFormat = 21;
 #[doc = "< 1 channel, 32-bit floating point"]
-pub const hipResourceViewFormat_hipResViewFormatFloat1: hipResourceViewFormat = 22;
+pub const hipResViewFormatFloat1: hipResourceViewFormat = 22;
 #[doc = "< 2 channels, 32-bit floating point"]
-pub const hipResourceViewFormat_hipResViewFormatFloat2: hipResourceViewFormat = 23;
+pub const hipResViewFormatFloat2: hipResourceViewFormat = 23;
 #[doc = "< 4 channels, 32-bit floating point"]
-pub const hipResourceViewFormat_hipResViewFormatFloat4: hipResourceViewFormat = 24;
+pub const hipResViewFormatFloat4: hipResourceViewFormat = 24;
 #[doc = "< Block-compressed 1"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedBlockCompressed1: hipResourceViewFormat =
-    25;
+pub const hipResViewFormatUnsignedBlockCompressed1: hipResourceViewFormat = 25;
 #[doc = "< Block-compressed 2"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedBlockCompressed2: hipResourceViewFormat =
-    26;
+pub const hipResViewFormatUnsignedBlockCompressed2: hipResourceViewFormat = 26;
 #[doc = "< Block-compressed 3"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedBlockCompressed3: hipResourceViewFormat =
-    27;
+pub const hipResViewFormatUnsignedBlockCompressed3: hipResourceViewFormat = 27;
 #[doc = "< Block-compressed 4 unsigned"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedBlockCompressed4: hipResourceViewFormat =
-    28;
+pub const hipResViewFormatUnsignedBlockCompressed4: hipResourceViewFormat = 28;
 #[doc = "< Block-compressed 4 signed"]
-pub const hipResourceViewFormat_hipResViewFormatSignedBlockCompressed4: hipResourceViewFormat = 29;
+pub const hipResViewFormatSignedBlockCompressed4: hipResourceViewFormat = 29;
 #[doc = "< Block-compressed 5 unsigned"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedBlockCompressed5: hipResourceViewFormat =
-    30;
+pub const hipResViewFormatUnsignedBlockCompressed5: hipResourceViewFormat = 30;
 #[doc = "< Block-compressed 5 signed"]
-pub const hipResourceViewFormat_hipResViewFormatSignedBlockCompressed5: hipResourceViewFormat = 31;
+pub const hipResViewFormatSignedBlockCompressed5: hipResourceViewFormat = 31;
 #[doc = "< Block-compressed 6 unsigned half-float"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedBlockCompressed6H: hipResourceViewFormat =
-    32;
+pub const hipResViewFormatUnsignedBlockCompressed6H: hipResourceViewFormat = 32;
 #[doc = "< Block-compressed 6 signed half-float"]
-pub const hipResourceViewFormat_hipResViewFormatSignedBlockCompressed6H: hipResourceViewFormat = 33;
+pub const hipResViewFormatSignedBlockCompressed6H: hipResourceViewFormat = 33;
 #[doc = "< Block-compressed 7"]
-pub const hipResourceViewFormat_hipResViewFormatUnsignedBlockCompressed7: hipResourceViewFormat =
-    34;
+pub const hipResViewFormatUnsignedBlockCompressed7: hipResourceViewFormat = 34;
 #[doc = " HIP texture resource view formats"]
 pub type hipResourceViewFormat = ::std::os::raw::c_uint;
 #[doc = "< No resource view format (use underlying resource format)"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_NONE: HIPresourceViewFormat_enum = 0;
+pub const HIP_RES_VIEW_FORMAT_NONE: HIPresourceViewFormat_enum = 0;
 #[doc = "< 1 channel, unsigned 8-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UINT_1X8: HIPresourceViewFormat_enum = 1;
+pub const HIP_RES_VIEW_FORMAT_UINT_1X8: HIPresourceViewFormat_enum = 1;
 #[doc = "< 2 channels, unsigned 8-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UINT_2X8: HIPresourceViewFormat_enum = 2;
+pub const HIP_RES_VIEW_FORMAT_UINT_2X8: HIPresourceViewFormat_enum = 2;
 #[doc = "< 4 channels, unsigned 8-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UINT_4X8: HIPresourceViewFormat_enum = 3;
+pub const HIP_RES_VIEW_FORMAT_UINT_4X8: HIPresourceViewFormat_enum = 3;
 #[doc = "< 1 channel, signed 8-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_SINT_1X8: HIPresourceViewFormat_enum = 4;
+pub const HIP_RES_VIEW_FORMAT_SINT_1X8: HIPresourceViewFormat_enum = 4;
 #[doc = "< 2 channels, signed 8-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_SINT_2X8: HIPresourceViewFormat_enum = 5;
+pub const HIP_RES_VIEW_FORMAT_SINT_2X8: HIPresourceViewFormat_enum = 5;
 #[doc = "< 4 channels, signed 8-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_SINT_4X8: HIPresourceViewFormat_enum = 6;
+pub const HIP_RES_VIEW_FORMAT_SINT_4X8: HIPresourceViewFormat_enum = 6;
 #[doc = "< 1 channel, unsigned 16-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UINT_1X16: HIPresourceViewFormat_enum = 7;
+pub const HIP_RES_VIEW_FORMAT_UINT_1X16: HIPresourceViewFormat_enum = 7;
 #[doc = "< 2 channels, unsigned 16-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UINT_2X16: HIPresourceViewFormat_enum = 8;
+pub const HIP_RES_VIEW_FORMAT_UINT_2X16: HIPresourceViewFormat_enum = 8;
 #[doc = "< 4 channels, unsigned 16-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UINT_4X16: HIPresourceViewFormat_enum = 9;
+pub const HIP_RES_VIEW_FORMAT_UINT_4X16: HIPresourceViewFormat_enum = 9;
 #[doc = "< 1 channel, signed 16-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_SINT_1X16: HIPresourceViewFormat_enum = 10;
+pub const HIP_RES_VIEW_FORMAT_SINT_1X16: HIPresourceViewFormat_enum = 10;
 #[doc = "< 2 channels, signed 16-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_SINT_2X16: HIPresourceViewFormat_enum = 11;
+pub const HIP_RES_VIEW_FORMAT_SINT_2X16: HIPresourceViewFormat_enum = 11;
 #[doc = "< 4 channels, signed 16-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_SINT_4X16: HIPresourceViewFormat_enum = 12;
+pub const HIP_RES_VIEW_FORMAT_SINT_4X16: HIPresourceViewFormat_enum = 12;
 #[doc = "< 1 channel, unsigned 32-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UINT_1X32: HIPresourceViewFormat_enum = 13;
+pub const HIP_RES_VIEW_FORMAT_UINT_1X32: HIPresourceViewFormat_enum = 13;
 #[doc = "< 2 channels, unsigned 32-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UINT_2X32: HIPresourceViewFormat_enum = 14;
+pub const HIP_RES_VIEW_FORMAT_UINT_2X32: HIPresourceViewFormat_enum = 14;
 #[doc = "< 4 channels, unsigned 32-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UINT_4X32: HIPresourceViewFormat_enum = 15;
+pub const HIP_RES_VIEW_FORMAT_UINT_4X32: HIPresourceViewFormat_enum = 15;
 #[doc = "< 1 channel, signed 32-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_SINT_1X32: HIPresourceViewFormat_enum = 16;
+pub const HIP_RES_VIEW_FORMAT_SINT_1X32: HIPresourceViewFormat_enum = 16;
 #[doc = "< 2 channels, signed 32-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_SINT_2X32: HIPresourceViewFormat_enum = 17;
+pub const HIP_RES_VIEW_FORMAT_SINT_2X32: HIPresourceViewFormat_enum = 17;
 #[doc = "< 4 channels, signed 32-bit integers"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_SINT_4X32: HIPresourceViewFormat_enum = 18;
+pub const HIP_RES_VIEW_FORMAT_SINT_4X32: HIPresourceViewFormat_enum = 18;
 #[doc = "< 1 channel, 16-bit floating point"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_FLOAT_1X16: HIPresourceViewFormat_enum =
-    19;
+pub const HIP_RES_VIEW_FORMAT_FLOAT_1X16: HIPresourceViewFormat_enum = 19;
 #[doc = "< 2 channels, 16-bit floating point"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_FLOAT_2X16: HIPresourceViewFormat_enum =
-    20;
+pub const HIP_RES_VIEW_FORMAT_FLOAT_2X16: HIPresourceViewFormat_enum = 20;
 #[doc = "< 4 channels, 16-bit floating point"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_FLOAT_4X16: HIPresourceViewFormat_enum =
-    21;
+pub const HIP_RES_VIEW_FORMAT_FLOAT_4X16: HIPresourceViewFormat_enum = 21;
 #[doc = "< 1 channel, 32-bit floating point"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_FLOAT_1X32: HIPresourceViewFormat_enum =
-    22;
+pub const HIP_RES_VIEW_FORMAT_FLOAT_1X32: HIPresourceViewFormat_enum = 22;
 #[doc = "< 2 channels, 32-bit floating point"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_FLOAT_2X32: HIPresourceViewFormat_enum =
-    23;
+pub const HIP_RES_VIEW_FORMAT_FLOAT_2X32: HIPresourceViewFormat_enum = 23;
 #[doc = "< 4 channels, 32-bit floating point"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_FLOAT_4X32: HIPresourceViewFormat_enum =
-    24;
+pub const HIP_RES_VIEW_FORMAT_FLOAT_4X32: HIPresourceViewFormat_enum = 24;
 #[doc = "< Block-compressed 1"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UNSIGNED_BC1: HIPresourceViewFormat_enum =
-    25;
+pub const HIP_RES_VIEW_FORMAT_UNSIGNED_BC1: HIPresourceViewFormat_enum = 25;
 #[doc = "< Block-compressed 2"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UNSIGNED_BC2: HIPresourceViewFormat_enum =
-    26;
+pub const HIP_RES_VIEW_FORMAT_UNSIGNED_BC2: HIPresourceViewFormat_enum = 26;
 #[doc = "< Block-compressed 3"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UNSIGNED_BC3: HIPresourceViewFormat_enum =
-    27;
+pub const HIP_RES_VIEW_FORMAT_UNSIGNED_BC3: HIPresourceViewFormat_enum = 27;
 #[doc = "< Block-compressed 4 unsigned"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UNSIGNED_BC4: HIPresourceViewFormat_enum =
-    28;
+pub const HIP_RES_VIEW_FORMAT_UNSIGNED_BC4: HIPresourceViewFormat_enum = 28;
 #[doc = "< Block-compressed 4 signed"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_SIGNED_BC4: HIPresourceViewFormat_enum =
-    29;
+pub const HIP_RES_VIEW_FORMAT_SIGNED_BC4: HIPresourceViewFormat_enum = 29;
 #[doc = "< Block-compressed 5 unsigned"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UNSIGNED_BC5: HIPresourceViewFormat_enum =
-    30;
+pub const HIP_RES_VIEW_FORMAT_UNSIGNED_BC5: HIPresourceViewFormat_enum = 30;
 #[doc = "< Block-compressed 5 signed"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_SIGNED_BC5: HIPresourceViewFormat_enum =
-    31;
+pub const HIP_RES_VIEW_FORMAT_SIGNED_BC5: HIPresourceViewFormat_enum = 31;
 #[doc = "< Block-compressed 6 unsigned half-float"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UNSIGNED_BC6H: HIPresourceViewFormat_enum =
-    32;
+pub const HIP_RES_VIEW_FORMAT_UNSIGNED_BC6H: HIPresourceViewFormat_enum = 32;
 #[doc = "< Block-compressed 6 signed half-float"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_SIGNED_BC6H: HIPresourceViewFormat_enum =
-    33;
+pub const HIP_RES_VIEW_FORMAT_SIGNED_BC6H: HIPresourceViewFormat_enum = 33;
 #[doc = "< Block-compressed 7"]
-pub const HIPresourceViewFormat_enum_HIP_RES_VIEW_FORMAT_UNSIGNED_BC7: HIPresourceViewFormat_enum =
-    34;
+pub const HIP_RES_VIEW_FORMAT_UNSIGNED_BC7: HIPresourceViewFormat_enum = 34;
 #[doc = " HIP texture resource view formats"]
 pub type HIPresourceViewFormat_enum = ::std::os::raw::c_uint;
 #[doc = " HIP texture resource view formats"]
@@ -4011,17 +3995,17 @@ pub struct HIP_RESOURCE_VIEW_DESC_st {
 #[doc = " Resource view descriptor"]
 pub type HIP_RESOURCE_VIEW_DESC = HIP_RESOURCE_VIEW_DESC_st;
 #[doc = "< Host-to-Host Copy"]
-pub const hipMemcpyKind_hipMemcpyHostToHost: hipMemcpyKind = 0;
+pub const hipMemcpyHostToHost: hipMemcpyKind = 0;
 #[doc = "< Host-to-Device Copy"]
-pub const hipMemcpyKind_hipMemcpyHostToDevice: hipMemcpyKind = 1;
+pub const hipMemcpyHostToDevice: hipMemcpyKind = 1;
 #[doc = "< Device-to-Host Copy"]
-pub const hipMemcpyKind_hipMemcpyDeviceToHost: hipMemcpyKind = 2;
+pub const hipMemcpyDeviceToHost: hipMemcpyKind = 2;
 #[doc = "< Device-to-Device Copy"]
-pub const hipMemcpyKind_hipMemcpyDeviceToDevice: hipMemcpyKind = 3;
+pub const hipMemcpyDeviceToDevice: hipMemcpyKind = 3;
 #[doc = "< Runtime will automatically determine\n< copy-kind based on virtual addresses."]
-pub const hipMemcpyKind_hipMemcpyDefault: hipMemcpyKind = 4;
+pub const hipMemcpyDefault: hipMemcpyKind = 4;
 #[doc = "< Device-to-Device Copy without using compute units"]
-pub const hipMemcpyKind_hipMemcpyDeviceToDeviceNoCU: hipMemcpyKind = 1024;
+pub const hipMemcpyDeviceToDeviceNoCU: hipMemcpyKind = 1024;
 pub type hipMemcpyKind = ::std::os::raw::c_uint;
 #[doc = " HIP pithed pointer"]
 #[repr(C)]
@@ -4127,15 +4111,15 @@ pub struct HIP_MEMCPY3D {
     #[doc = "< Depth in bytes of 3D memory copy"]
     pub Depth: usize,
 }
-pub const hipMemLocationType_hipMemLocationTypeInvalid: hipMemLocationType = 0;
-pub const hipMemLocationType_hipMemLocationTypeNone: hipMemLocationType = 0;
+pub const hipMemLocationTypeInvalid: hipMemLocationType = 0;
+pub const hipMemLocationTypeNone: hipMemLocationType = 0;
 #[doc = "< Device location, thus it's HIP device ID"]
-pub const hipMemLocationType_hipMemLocationTypeDevice: hipMemLocationType = 1;
+pub const hipMemLocationTypeDevice: hipMemLocationType = 1;
 #[doc = "< Host location, id is ignored"]
-pub const hipMemLocationType_hipMemLocationTypeHost: hipMemLocationType = 2;
+pub const hipMemLocationTypeHost: hipMemLocationType = 2;
 #[doc = "< Host NUMA node location, id is host NUMA node id"]
-pub const hipMemLocationType_hipMemLocationTypeHostNuma: hipMemLocationType = 3;
-pub const hipMemLocationType_hipMemLocationTypeHostNumaCurrent: hipMemLocationType = 4;
+pub const hipMemLocationTypeHostNuma: hipMemLocationType = 3;
+pub const hipMemLocationTypeHostNumaCurrent: hipMemLocationType = 4;
 #[doc = " Specifies the type of location"]
 pub type hipMemLocationType = ::std::os::raw::c_uint;
 #[doc = " Specifies a memory location.\n\n To specify a gpu, set type = @p hipMemLocationTypeDevice and set id = the gpu's device ID"]
@@ -4148,26 +4132,90 @@ pub struct hipMemLocation {
     pub id: ::std::os::raw::c_int,
 }
 #[doc = "< Default flag"]
-pub const hipMemcpyFlags_hipMemcpyFlagDefault: hipMemcpyFlags = 0;
+pub const hipMemcpyFlagDefault: hipMemcpyFlags = 0;
 #[doc = "< Tries to overlap copy with compute work."]
-pub const hipMemcpyFlags_hipMemcpyFlagPreferOverlapWithCompute: hipMemcpyFlags = 1;
+pub const hipMemcpyFlagPreferOverlapWithCompute: hipMemcpyFlags = 1;
 #[doc = "< Prefer copy engine over compute engine."]
-pub const hipMemcpyFlags_hipMemcpyFlagExtPreferCE: hipMemcpyFlags = 256;
+pub const hipMemcpyFlagExtPreferCE: hipMemcpyFlags = 256;
 #[doc = "< Swap contents of src and dst."]
-pub const hipMemcpyFlags_hipMemcpyFlagExtOpSwap: hipMemcpyFlags = 512;
+pub const hipMemcpyFlagExtOpSwap: hipMemcpyFlags = 512;
 #[doc = "< The src pointer holds the address of the real\n< source pointer, read when the copy runs rather\n< than when it is submitted."]
-pub const hipMemcpyFlags_hipMemcpyFlagExtOpIndirectSrc: hipMemcpyFlags = 1024;
+pub const hipMemcpyFlagExtOpIndirectSrc: hipMemcpyFlags = 1024;
 #[doc = "< Same as IndirectSrc, but for the dst pointer."]
-pub const hipMemcpyFlags_hipMemcpyFlagExtOpIndirectDst: hipMemcpyFlags = 2048;
+pub const hipMemcpyFlagExtOpIndirectDst: hipMemcpyFlags = 2048;
+#[doc = "< Prefer compute engine over copy engine.\n< Linear copies only.\n< hipExtMemcpyBatchAsync only."]
+pub const hipMemcpyFlagExtPreferComputeEngine: hipMemcpyFlags = 4096;
+#[doc = "< Prefer issuing each copy individually.\n< hipExtMemcpyBatchAsync only."]
+pub const hipMemcpyFlagExtPreferLinear: hipMemcpyFlags = 8192;
+#[doc = "< Prefer one broadcast for copies with the same\n< src and size. Linear copies only.\n< hipExtMemcpyBatchAsync only."]
+pub const hipMemcpyFlagExtPreferBroadcast: hipMemcpyFlags = 16384;
 #[doc = " Flags to specify for copies within a batch. Used with hipMemcpyBatchAsync"]
 pub type hipMemcpyFlags = ::std::os::raw::c_uint;
+#[doc = "< No wait; addr must be NULL"]
+pub const hipExtMemcpyWaitNone: hipExtMemcpyWaitOp = 0;
+#[doc = "< *addr <  value"]
+pub const hipExtMemcpyWaitLt: hipExtMemcpyWaitOp = 1;
+#[doc = "< *addr <= value"]
+pub const hipExtMemcpyWaitLe: hipExtMemcpyWaitOp = 2;
+#[doc = "< *addr == value"]
+pub const hipExtMemcpyWaitEq: hipExtMemcpyWaitOp = 3;
+#[doc = "< *addr != value"]
+pub const hipExtMemcpyWaitNe: hipExtMemcpyWaitOp = 4;
+#[doc = "< *addr >= value"]
+pub const hipExtMemcpyWaitGe: hipExtMemcpyWaitOp = 5;
+#[doc = "< *addr >  value"]
+pub const hipExtMemcpyWaitGt: hipExtMemcpyWaitOp = 6;
+#[doc = " Comparison function for a per-entry wait in hipExtMemcpyBatchAsync.\n Numbered to match the underlying HSA wait function."]
+pub type hipExtMemcpyWaitOp = ::std::os::raw::c_uint;
+#[doc = " Per-entry wait condition for hipExtMemcpyBatchAsync, polled by the copy engine before\n the copy."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct hipExtMemcpyWait {
+    #[doc = "< 8-byte aligned address to poll; NULL iff compareOp is None"]
+    pub addr: *mut ::std::os::raw::c_void,
+    #[doc = "< Reference value for comparison"]
+    pub value: u64,
+    #[doc = "< AND mask applied before comparison (0 = full 64-bit word;\n< needs 64-bit poll support)"]
+    pub mask: u64,
+    #[doc = "< Comparison function; see hipExtMemcpyWaitOp"]
+    pub compareOp: u32,
+    #[doc = "< Reserved; must be 0"]
+    pub reserved0: u32,
+    #[doc = "< Reserved; must be 0 (future use)"]
+    pub reserved: [u64; 4usize],
+}
+#[doc = "< No signal; addr must be NULL"]
+pub const hipExtMemcpySignalNone: hipExtMemcpySignalOp = 0;
+#[doc = "< *addr  = data"]
+pub const hipExtMemcpySignalWrite: hipExtMemcpySignalOp = 1;
+#[doc = "< *addr += data"]
+pub const hipExtMemcpySignalAdd: hipExtMemcpySignalOp = 2;
+#[doc = "< *addr -= data"]
+pub const hipExtMemcpySignalSub: hipExtMemcpySignalOp = 3;
+#[doc = " Atomic operation for a per-entry signal in hipExtMemcpyBatchAsync."]
+pub type hipExtMemcpySignalOp = ::std::os::raw::c_uint;
+#[doc = " Per-entry signal-after-copy for hipExtMemcpyBatchAsync, applied by the copy engine\n after the copy."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct hipExtMemcpySignal {
+    #[doc = "< 8-byte aligned address to signal; NULL iff signalOp is None"]
+    pub addr: *mut ::std::os::raw::c_void,
+    #[doc = "< Data value for the atomic operation"]
+    pub data: u64,
+    #[doc = "< Atomic operation; see hipExtMemcpySignalOp"]
+    pub signalOp: u32,
+    #[doc = "< Reserved; must be 0"]
+    pub reserved0: u32,
+    #[doc = "< Reserved; must be 0 (future use)"]
+    pub reserved: [u64; 5usize],
+}
 #[doc = "< Default Invalid."]
-pub const hipMemcpySrcAccessOrder_hipMemcpySrcAccessOrderInvalid: hipMemcpySrcAccessOrder = 0;
+pub const hipMemcpySrcAccessOrderInvalid: hipMemcpySrcAccessOrder = 0;
 #[doc = "< Access to source pointer must be in stream order."]
-pub const hipMemcpySrcAccessOrder_hipMemcpySrcAccessOrderStream: hipMemcpySrcAccessOrder = 1;
-pub const hipMemcpySrcAccessOrder_hipMemcpySrcAccessOrderDuringApiCall: hipMemcpySrcAccessOrder = 2;
-pub const hipMemcpySrcAccessOrder_hipMemcpySrcAccessOrderAny: hipMemcpySrcAccessOrder = 3;
-pub const hipMemcpySrcAccessOrder_hipMemcpySrcAccessOrderMax: hipMemcpySrcAccessOrder = 2147483647;
+pub const hipMemcpySrcAccessOrderStream: hipMemcpySrcAccessOrder = 1;
+pub const hipMemcpySrcAccessOrderDuringApiCall: hipMemcpySrcAccessOrder = 2;
+pub const hipMemcpySrcAccessOrderAny: hipMemcpySrcAccessOrder = 3;
+pub const hipMemcpySrcAccessOrderMax: hipMemcpySrcAccessOrder = 2147483647;
 #[doc = " Flags to specify order in which source pointer is accessed by Batch memcpy"]
 pub type hipMemcpySrcAccessOrder = ::std::os::raw::c_uint;
 #[doc = " Attributes for copies within a batch."]
@@ -4183,11 +4231,26 @@ pub struct hipMemcpyAttributes {
     #[doc = "< Additional Flags for copies. See hipMemcpyFlags."]
     pub flags: ::std::os::raw::c_uint,
 }
+#[doc = " Attributes for copies within a batch submitted through hipExtMemcpyBatchAsync.\n hipMemcpyAttributes plus a reserved tail; do not cast between the two."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct hipExtMemcpyAttributes {
+    #[doc = "< Source access ordering; see hipMemcpySrcAccessOrder."]
+    pub srcAccessOrder: hipMemcpySrcAccessOrder,
+    #[doc = "< Location hint for src operand."]
+    pub srcLocHint: hipMemLocation,
+    #[doc = "< Location hint for destination operand."]
+    pub dstLocHint: hipMemLocation,
+    #[doc = "< Op selection and hints; see hipMemcpyFlags."]
+    pub flags: ::std::os::raw::c_uint,
+    #[doc = "< Reserved; must be 0 (future use)."]
+    pub reserved: [u32; 8usize],
+}
 #[doc = "< Mempcy operand is a valid pointer."]
-pub const hipMemcpy3DOperandType_hipMemcpyOperandTypePointer: hipMemcpy3DOperandType = 1;
+pub const hipMemcpyOperandTypePointer: hipMemcpy3DOperandType = 1;
 #[doc = "< Memcpy operand is a valid hipArray."]
-pub const hipMemcpy3DOperandType_hipMemcpyOperandTypeArray: hipMemcpy3DOperandType = 2;
-pub const hipMemcpy3DOperandType_hipMemcpyOperandTypeMax: hipMemcpy3DOperandType = 2147483647;
+pub const hipMemcpyOperandTypeArray: hipMemcpy3DOperandType = 2;
+pub const hipMemcpyOperandTypeMax: hipMemcpy3DOperandType = 2147483647;
 #[doc = " Operand types for individual copies within a batch"]
 pub type hipMemcpy3DOperandType = ::std::os::raw::c_uint;
 #[doc = " Struct representing offset into a hipArray_t in elements."]
@@ -4263,84 +4326,73 @@ pub struct hipMemcpy3DPeerParms {
     pub extent: hipExtent,
 }
 #[doc = "< The maximum number of threads per block. Depends\n< on function and device."]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: hipFunction_attribute = 0;
+pub const HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: hipFunction_attribute = 0;
 #[doc = "< The statically allocated shared memory size in bytes\n< per block required by the function."]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: hipFunction_attribute = 1;
+pub const HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: hipFunction_attribute = 1;
 #[doc = "< The user-allocated constant memory by the function in\n< bytes."]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_CONST_SIZE_BYTES: hipFunction_attribute = 2;
+pub const HIP_FUNC_ATTRIBUTE_CONST_SIZE_BYTES: hipFunction_attribute = 2;
 #[doc = "< The local memory usage of each thread by this function\n< in bytes."]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: hipFunction_attribute = 3;
+pub const HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: hipFunction_attribute = 3;
 #[doc = "< The number of registers used by each thread of this function."]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_NUM_REGS: hipFunction_attribute = 4;
+pub const HIP_FUNC_ATTRIBUTE_NUM_REGS: hipFunction_attribute = 4;
 #[doc = "< PTX version"]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_PTX_VERSION: hipFunction_attribute = 5;
+pub const HIP_FUNC_ATTRIBUTE_PTX_VERSION: hipFunction_attribute = 5;
 #[doc = "< Binary version"]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_BINARY_VERSION: hipFunction_attribute = 6;
+pub const HIP_FUNC_ATTRIBUTE_BINARY_VERSION: hipFunction_attribute = 6;
 #[doc = "< Cache mode"]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_CACHE_MODE_CA: hipFunction_attribute = 7;
+pub const HIP_FUNC_ATTRIBUTE_CACHE_MODE_CA: hipFunction_attribute = 7;
 #[doc = "< The maximum dynamic shared memory per\n< block for this function in bytes."]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES:
-    hipFunction_attribute = 8;
+pub const HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: hipFunction_attribute = 8;
 #[doc = "< The shared memory carveout preference\n< in percent of the maximum shared\n< memory."]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT:
-    hipFunction_attribute = 9;
+pub const HIP_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: hipFunction_attribute = 9;
 #[doc = "< the kernel must launch with a valid cluster size specified."]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_CLUSTER_DIM_MUST_BE_SET: hipFunction_attribute =
-    10;
+pub const HIP_FUNC_ATTRIBUTE_CLUSTER_DIM_MUST_BE_SET: hipFunction_attribute = 10;
 #[doc = "< The required cluster width in blocks"]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH: hipFunction_attribute =
-    11;
+pub const HIP_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH: hipFunction_attribute = 11;
 #[doc = "< The required cluster height in blocks"]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT: hipFunction_attribute =
-    12;
+pub const HIP_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT: hipFunction_attribute = 12;
 #[doc = "< The required cluster depth in blocks"]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH: hipFunction_attribute =
-    13;
+pub const HIP_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH: hipFunction_attribute = 13;
 #[doc = "< Is the function allowed to launch with non-portable cluster size."]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED:
-    hipFunction_attribute = 14;
+pub const HIP_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED: hipFunction_attribute = 14;
 #[doc = "< The block scheduling policy of a function."]
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE:
-    hipFunction_attribute = 15;
-pub const hipFunction_attribute_HIP_FUNC_ATTRIBUTE_MAX: hipFunction_attribute = 16;
+pub const HIP_FUNC_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE: hipFunction_attribute = 15;
+pub const HIP_FUNC_ATTRIBUTE_MAX: hipFunction_attribute = 16;
 pub type hipFunction_attribute = ::std::os::raw::c_uint;
 #[doc = "< The context on which a pointer was allocated\n< @warning This attribute is not supported in HIP"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_CONTEXT: hipPointer_attribute = 1;
+pub const HIP_POINTER_ATTRIBUTE_CONTEXT: hipPointer_attribute = 1;
 #[doc = "< memory type describing the location of a pointer"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_MEMORY_TYPE: hipPointer_attribute = 2;
+pub const HIP_POINTER_ATTRIBUTE_MEMORY_TYPE: hipPointer_attribute = 2;
 #[doc = "< address at which the pointer is allocated on the\n< device"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_DEVICE_POINTER: hipPointer_attribute = 3;
+pub const HIP_POINTER_ATTRIBUTE_DEVICE_POINTER: hipPointer_attribute = 3;
 #[doc = "< address at which the pointer is allocated on the host"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_HOST_POINTER: hipPointer_attribute = 4;
+pub const HIP_POINTER_ATTRIBUTE_HOST_POINTER: hipPointer_attribute = 4;
 #[doc = "< A pair of tokens for use with Linux kernel interface\n< @warning This attribute is not supported in HIP"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_P2P_TOKENS: hipPointer_attribute = 5;
+pub const HIP_POINTER_ATTRIBUTE_P2P_TOKENS: hipPointer_attribute = 5;
 #[doc = "< Synchronize every synchronous memory operation\n< initiated on this region"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_SYNC_MEMOPS: hipPointer_attribute = 6;
+pub const HIP_POINTER_ATTRIBUTE_SYNC_MEMOPS: hipPointer_attribute = 6;
 #[doc = "< Unique ID for an allocated memory region"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_BUFFER_ID: hipPointer_attribute = 7;
+pub const HIP_POINTER_ATTRIBUTE_BUFFER_ID: hipPointer_attribute = 7;
 #[doc = "< Indicates if the pointer points to managed memory"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_IS_MANAGED: hipPointer_attribute = 8;
+pub const HIP_POINTER_ATTRIBUTE_IS_MANAGED: hipPointer_attribute = 8;
 #[doc = "< device ordinal of a device on which a pointer\n< was allocated or registered"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_DEVICE_ORDINAL: hipPointer_attribute = 9;
+pub const HIP_POINTER_ATTRIBUTE_DEVICE_ORDINAL: hipPointer_attribute = 9;
 #[doc = "< if this pointer maps to an allocation\n< that is suitable for hipIpcGetMemHandle\n< @warning This attribute is not supported in\n< HIP"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_IS_LEGACY_HIP_IPC_CAPABLE:
-    hipPointer_attribute = 10;
+pub const HIP_POINTER_ATTRIBUTE_IS_LEGACY_HIP_IPC_CAPABLE: hipPointer_attribute = 10;
 #[doc = "< Starting address for this requested pointer"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR: hipPointer_attribute = 11;
+pub const HIP_POINTER_ATTRIBUTE_RANGE_START_ADDR: hipPointer_attribute = 11;
 #[doc = "< Size of the address range for this requested pointer"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_RANGE_SIZE: hipPointer_attribute = 12;
+pub const HIP_POINTER_ATTRIBUTE_RANGE_SIZE: hipPointer_attribute = 12;
 #[doc = "< tells if this pointer is in a valid address range\n< that is mapped to a backing allocation"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_MAPPED: hipPointer_attribute = 13;
+pub const HIP_POINTER_ATTRIBUTE_MAPPED: hipPointer_attribute = 13;
 #[doc = "< Bitmask of allowed hipmemAllocationHandleType\n< for this allocation @warning This attribute is\n< not supported in HIP"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES: hipPointer_attribute =
-    14;
+pub const HIP_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES: hipPointer_attribute = 14;
 #[doc = "< returns if the memory referenced by\n< this pointer can be used with the\n< GPUDirect RDMA API\n< @warning This attribute is not supported\n< in HIP"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_IS_GPU_DIRECT_RDMA_CAPABLE:
-    hipPointer_attribute = 15;
+pub const HIP_POINTER_ATTRIBUTE_IS_GPU_DIRECT_RDMA_CAPABLE: hipPointer_attribute = 15;
 #[doc = "< Returns the access flags the device associated with\n< for the corresponding memory referenced by the ptr"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_ACCESS_FLAGS: hipPointer_attribute = 16;
+pub const HIP_POINTER_ATTRIBUTE_ACCESS_FLAGS: hipPointer_attribute = 16;
 #[doc = "< Returns the mempool handle for the allocation if\n< it was allocated from a mempool\n< @warning This attribute is not supported in HIP"]
-pub const hipPointer_attribute_HIP_POINTER_ATTRIBUTE_MEMPOOL_HANDLE: hipPointer_attribute = 17;
+pub const HIP_POINTER_ATTRIBUTE_MEMPOOL_HANDLE: hipPointer_attribute = 17;
 pub type hipPointer_attribute = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -4670,18 +4722,18 @@ pub struct __hip_texture {
     _unused: [u8; 0],
 }
 pub type hipTextureObject_t = *mut __hip_texture;
-pub const hipTextureAddressMode_hipAddressModeWrap: hipTextureAddressMode = 0;
-pub const hipTextureAddressMode_hipAddressModeClamp: hipTextureAddressMode = 1;
-pub const hipTextureAddressMode_hipAddressModeMirror: hipTextureAddressMode = 2;
-pub const hipTextureAddressMode_hipAddressModeBorder: hipTextureAddressMode = 3;
+pub const hipAddressModeWrap: hipTextureAddressMode = 0;
+pub const hipAddressModeClamp: hipTextureAddressMode = 1;
+pub const hipAddressModeMirror: hipTextureAddressMode = 2;
+pub const hipAddressModeBorder: hipTextureAddressMode = 3;
 #[doc = " hip texture address modes"]
 pub type hipTextureAddressMode = ::std::os::raw::c_uint;
-pub const hipTextureFilterMode_hipFilterModePoint: hipTextureFilterMode = 0;
-pub const hipTextureFilterMode_hipFilterModeLinear: hipTextureFilterMode = 1;
+pub const hipFilterModePoint: hipTextureFilterMode = 0;
+pub const hipFilterModeLinear: hipTextureFilterMode = 1;
 #[doc = " hip texture filter modes"]
 pub type hipTextureFilterMode = ::std::os::raw::c_uint;
-pub const hipTextureReadMode_hipReadModeElementType: hipTextureReadMode = 0;
-pub const hipTextureReadMode_hipReadModeNormalizedFloat: hipTextureReadMode = 1;
+pub const hipReadModeElementType: hipTextureReadMode = 0;
+pub const hipReadModeNormalizedFloat: hipTextureReadMode = 1;
 #[doc = " hip texture read modes"]
 pub type hipTextureReadMode = ::std::os::raw::c_uint;
 #[doc = " hip texture reference"]
@@ -4732,9 +4784,9 @@ pub type hipSurfaceObject_t = *mut __hip_surface;
 pub struct surfaceReference {
     pub surfaceObject: hipSurfaceObject_t,
 }
-pub const hipSurfaceBoundaryMode_hipBoundaryModeZero: hipSurfaceBoundaryMode = 0;
-pub const hipSurfaceBoundaryMode_hipBoundaryModeTrap: hipSurfaceBoundaryMode = 1;
-pub const hipSurfaceBoundaryMode_hipBoundaryModeClamp: hipSurfaceBoundaryMode = 2;
+pub const hipBoundaryModeZero: hipSurfaceBoundaryMode = 0;
+pub const hipBoundaryModeTrap: hipSurfaceBoundaryMode = 1;
+pub const hipBoundaryModeClamp: hipSurfaceBoundaryMode = 2;
 #[doc = " hip surface boundary modes"]
 pub type hipSurfaceBoundaryMode = ::std::os::raw::c_uint;
 #[repr(C)]
@@ -4755,24 +4807,19 @@ pub struct ihipDevResourceDesc_t {
     _unused: [u8; 0],
 }
 pub type hipDevResourceDesc_t = *mut ihipDevResourceDesc_t;
-pub const hipDevResourceType_hipDevResourceTypeInvalid: hipDevResourceType = 0;
-pub const hipDevResourceType_hipDevResourceTypeSm: hipDevResourceType = 1;
-pub const hipDevResourceType_hipDevResourceTypeWorkqueueConfig: hipDevResourceType = 1000;
-pub const hipDevResourceType_hipDevResourceTypeWorkqueue: hipDevResourceType = 10000;
+pub const hipDevResourceTypeInvalid: hipDevResourceType = 0;
+pub const hipDevResourceTypeSm: hipDevResourceType = 1;
+pub const hipDevResourceTypeWorkqueueConfig: hipDevResourceType = 1000;
+pub const hipDevResourceTypeWorkqueue: hipDevResourceType = 10000;
 pub type hipDevResourceType = ::std::os::raw::c_uint;
-pub const hipDevSmResourceGroup_flags_hipDevSmResourceGroupDefault: hipDevSmResourceGroup_flags = 0;
-pub const hipDevSmResourceGroup_flags_hipDevSmResourceGroupBackfill: hipDevSmResourceGroup_flags =
-    1;
+pub const hipDevSmResourceGroupDefault: hipDevSmResourceGroup_flags = 0;
+pub const hipDevSmResourceGroupBackfill: hipDevSmResourceGroup_flags = 1;
 pub type hipDevSmResourceGroup_flags = ::std::os::raw::c_uint;
-pub const hipDevSmResourceSplitByCount_flags_hipDevSmResourceSplitIgnoreSmCoscheduling:
-    hipDevSmResourceSplitByCount_flags = 1;
-pub const hipDevSmResourceSplitByCount_flags_hipDevSmResourceSplitMaxPotentialClusterSize:
-    hipDevSmResourceSplitByCount_flags = 2;
+pub const hipDevSmResourceSplitIgnoreSmCoscheduling: hipDevSmResourceSplitByCount_flags = 1;
+pub const hipDevSmResourceSplitMaxPotentialClusterSize: hipDevSmResourceSplitByCount_flags = 2;
 pub type hipDevSmResourceSplitByCount_flags = ::std::os::raw::c_uint;
-pub const hipDevWorkqueueConfigScope_hipDevWorkqueueConfigScopeDeviceCtx:
-    hipDevWorkqueueConfigScope = 0;
-pub const hipDevWorkqueueConfigScope_hipDevWorkqueueConfigScopeGreenCtxBalanced:
-    hipDevWorkqueueConfigScope = 1;
+pub const hipDevWorkqueueConfigScopeDeviceCtx: hipDevWorkqueueConfigScope = 0;
+pub const hipDevWorkqueueConfigScopeGreenCtxBalanced: hipDevWorkqueueConfigScope = 1;
 pub type hipDevWorkqueueConfigScope = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -4822,17 +4869,14 @@ pub struct hipDevSmResourceGroupParams_st {
 }
 pub type hipDevSmResourceGroupParams = hipDevSmResourceGroupParams_st;
 pub type hipDevice_t = ::std::os::raw::c_int;
-pub const hipDeviceP2PAttr_hipDevP2PAttrPerformanceRank: hipDeviceP2PAttr = 0;
-pub const hipDeviceP2PAttr_hipDevP2PAttrAccessSupported: hipDeviceP2PAttr = 1;
-pub const hipDeviceP2PAttr_hipDevP2PAttrNativeAtomicSupported: hipDeviceP2PAttr = 2;
-pub const hipDeviceP2PAttr_hipDevP2PAttrHipArrayAccessSupported: hipDeviceP2PAttr = 3;
+pub const hipDevP2PAttrPerformanceRank: hipDeviceP2PAttr = 0;
+pub const hipDevP2PAttrAccessSupported: hipDeviceP2PAttr = 1;
+pub const hipDevP2PAttrNativeAtomicSupported: hipDeviceP2PAttr = 2;
+pub const hipDevP2PAttrHipArrayAccessSupported: hipDeviceP2PAttr = 3;
 pub type hipDeviceP2PAttr = ::std::os::raw::c_uint;
-pub const hipDriverEntryPointQueryResult_hipDriverEntryPointSuccess:
-    hipDriverEntryPointQueryResult = 0;
-pub const hipDriverEntryPointQueryResult_hipDriverEntryPointSymbolNotFound:
-    hipDriverEntryPointQueryResult = 1;
-pub const hipDriverEntryPointQueryResult_hipDriverEntryPointVersionNotSufficent:
-    hipDriverEntryPointQueryResult = 2;
+pub const hipDriverEntryPointSuccess: hipDriverEntryPointQueryResult = 0;
+pub const hipDriverEntryPointSymbolNotFound: hipDriverEntryPointQueryResult = 1;
+pub const hipDriverEntryPointVersionNotSufficent: hipDriverEntryPointQueryResult = 2;
 pub type hipDriverEntryPointQueryResult = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug)]
@@ -4916,29 +4960,31 @@ pub struct ihipEvent_t {
 }
 pub type hipEvent_t = *mut ihipEvent_t;
 #[doc = "< Limit of stack size in bytes on the current device, per\n< thread. The size is in units of 256 dwords, up to the\n< limit of (128K - 16)"]
-pub const hipLimit_t_hipLimitStackSize: hipLimit_t = 0;
+pub const hipLimitStackSize: hipLimit_t = 0;
 #[doc = "< Size limit in bytes of fifo used by printf call on the\n< device. Currently not supported"]
-pub const hipLimit_t_hipLimitPrintfFifoSize: hipLimit_t = 1;
+pub const hipLimitPrintfFifoSize: hipLimit_t = 1;
 #[doc = "< Limit of heap size in bytes on the current device, should\n< be less than the global memory size on the device"]
-pub const hipLimit_t_hipLimitMallocHeapSize: hipLimit_t = 2;
+pub const hipLimitMallocHeapSize: hipLimit_t = 2;
+#[doc = "< Requested persisting L2 cache size in bytes for the\n< current device. This size can be set to a value up to\n< persistingL2CacheMaxSize reported in hipDeviceProp_t."]
+pub const hipLimitPersistingL2CacheSize: hipLimit_t = 3;
 #[doc = "< Minimum allowed value in bytes for scratch limit on this\n< device. Valid only on Rocm device. This is read only."]
-pub const hipLimit_t_hipExtLimitScratchMin: hipLimit_t = 4096;
+pub const hipExtLimitScratchMin: hipLimit_t = 4096;
 #[doc = "< Maximum allowed value in bytes for scratch limit on this\n< device. Valid only on Rocm device. This is read only."]
-pub const hipLimit_t_hipExtLimitScratchMax: hipLimit_t = 4097;
+pub const hipExtLimitScratchMax: hipLimit_t = 4097;
 #[doc = "< Current scratch limit threshold in bytes on this\n< device. Must be between hipExtLimitScratchMin and\n< hipExtLimitScratchMaxValid values. Valid only on Rocm\n< device. This can be modified."]
-pub const hipLimit_t_hipExtLimitScratchCurrent: hipLimit_t = 4098;
+pub const hipExtLimitScratchCurrent: hipLimit_t = 4098;
 #[doc = "< Supported limit range"]
-pub const hipLimit_t_hipLimitRange: hipLimit_t = 4099;
+pub const hipLimitRange: hipLimit_t = 4099;
 #[doc = " hipLimit\n\n @note In HIP device limit-related APIs, any input limit value other than those defined in the\n enum is treated as \"UnsupportedLimit\" by default."]
 pub type hipLimit_t = ::std::os::raw::c_uint;
-pub const hipStreamBatchMemOpType_hipStreamMemOpWaitValue32: hipStreamBatchMemOpType = 1;
-pub const hipStreamBatchMemOpType_hipStreamMemOpWriteValue32: hipStreamBatchMemOpType = 2;
-pub const hipStreamBatchMemOpType_hipStreamMemOpWaitValue64: hipStreamBatchMemOpType = 4;
-pub const hipStreamBatchMemOpType_hipStreamMemOpWriteValue64: hipStreamBatchMemOpType = 5;
+pub const hipStreamMemOpWaitValue32: hipStreamBatchMemOpType = 1;
+pub const hipStreamMemOpWriteValue32: hipStreamBatchMemOpType = 2;
+pub const hipStreamMemOpWaitValue64: hipStreamBatchMemOpType = 4;
+pub const hipStreamMemOpWriteValue64: hipStreamBatchMemOpType = 5;
 #[doc = "< Currently not supported"]
-pub const hipStreamBatchMemOpType_hipStreamMemOpBarrier: hipStreamBatchMemOpType = 6;
+pub const hipStreamMemOpBarrier: hipStreamBatchMemOpType = 6;
 #[doc = "< Currently not supported"]
-pub const hipStreamBatchMemOpType_hipStreamMemOpFlushRemoteWrites: hipStreamBatchMemOpType = 3;
+pub const hipStreamMemOpFlushRemoteWrites: hipStreamBatchMemOpType = 3;
 #[doc = " Operations for hipStreamBatchMemOp"]
 pub type hipStreamBatchMemOpType = ::std::os::raw::c_uint;
 #[doc = " @brief Union representing batch memory operation parameters for HIP streams.\n\n hipStreamBatchMemOpParams is used to specify the parameters for batch memory\n operations in a HIP stream. This union supports various operations including\n waiting for a specific value, writing a value, and different flags for wait conditions.\n\n @details\n The union includes fields for different types of operations defined in the\n enum hipStreamBatchMemOpType:\n - hipStreamMemOpWaitValue32:  Wait for a 32-bit value.\n - hipStreamMemOpWriteValue32: Write a 32-bit value.\n - hipStreamMemOpWaitValue64:  Wait for a 64-bit value.\n - hipStreamMemOpWriteValue64: Write a 64-bit value.\n\n Each operation type includes an address, the value to wait for or write, flags, and an\n optional alias that is not relevant on AMD GPUs. Flags can be used to specify different\n wait conditions such as equality, bitwise AND, greater than or equal, and bitwise NOR.\n\n Example usage:\n @code\n hipStreamBatchMemOpParams myArray[2];\n myArray[0].operation = hipStreamMemOpWaitValue32;\n myArray[0].waitValue.address = waitAddr1;\n myArray[0].waitValue.value = 0x1;\n myArray[0].waitValue.flags = CU_STREAM_WAIT_VALUE_EQ;\n\n myArray[1].operation = hipStreamMemOpWriteValue32;\n myArray[1].writeValue.address = writeAddr1;\n myArray[1].writeValue.value = 0x1;\n myArray[1].writeValue.flags = 0x0;\n\n result = hipStreamBatchMemOp(stream, 2, myArray, 0);\n @endcode"]
@@ -5012,69 +5058,67 @@ pub struct hipBatchMemOpNodeParams {
     pub flags: ::std::os::raw::c_uint,
 }
 #[doc = "< Data will mostly be read and only occassionally\n< be written to"]
-pub const hipMemoryAdvise_hipMemAdviseSetReadMostly: hipMemoryAdvise = 1;
+pub const hipMemAdviseSetReadMostly: hipMemoryAdvise = 1;
 #[doc = "< Undo the effect of hipMemAdviseSetReadMostly"]
-pub const hipMemoryAdvise_hipMemAdviseUnsetReadMostly: hipMemoryAdvise = 2;
+pub const hipMemAdviseUnsetReadMostly: hipMemoryAdvise = 2;
 #[doc = "< Set the preferred location for the data as\n< the specified device"]
-pub const hipMemoryAdvise_hipMemAdviseSetPreferredLocation: hipMemoryAdvise = 3;
+pub const hipMemAdviseSetPreferredLocation: hipMemoryAdvise = 3;
 #[doc = "< Clear the preferred location for the data"]
-pub const hipMemoryAdvise_hipMemAdviseUnsetPreferredLocation: hipMemoryAdvise = 4;
+pub const hipMemAdviseUnsetPreferredLocation: hipMemoryAdvise = 4;
 #[doc = "< Data will be accessed by the specified device\n< so prevent page faults as much as possible"]
-pub const hipMemoryAdvise_hipMemAdviseSetAccessedBy: hipMemoryAdvise = 5;
+pub const hipMemAdviseSetAccessedBy: hipMemoryAdvise = 5;
 #[doc = "< Let HIP to decide on the page faulting policy\n< for the specified device"]
-pub const hipMemoryAdvise_hipMemAdviseUnsetAccessedBy: hipMemoryAdvise = 6;
+pub const hipMemAdviseUnsetAccessedBy: hipMemoryAdvise = 6;
 #[doc = "< The default memory model is fine-grain. That allows\n< coherent operations between host and device, while\n< executing kernels. The coarse-grain can be used\n< for data that only needs to be coherent at dispatch\n< boundaries for better performance"]
-pub const hipMemoryAdvise_hipMemAdviseSetCoarseGrain: hipMemoryAdvise = 100;
+pub const hipMemAdviseSetCoarseGrain: hipMemoryAdvise = 100;
 #[doc = "< Restores cache coherency policy back to fine-grain"]
-pub const hipMemoryAdvise_hipMemAdviseUnsetCoarseGrain: hipMemoryAdvise = 101;
+pub const hipMemAdviseUnsetCoarseGrain: hipMemoryAdvise = 101;
 #[doc = " HIP Memory Advise values\n\n @note This memory advise enumeration is used on Linux, not Windows."]
 pub type hipMemoryAdvise = ::std::os::raw::c_uint;
 #[doc = "< Updates to memory with this attribute can be\n< done coherently from all devices"]
-pub const hipMemRangeCoherencyMode_hipMemRangeCoherencyModeFineGrain: hipMemRangeCoherencyMode = 0;
+pub const hipMemRangeCoherencyModeFineGrain: hipMemRangeCoherencyMode = 0;
 #[doc = "< Writes to memory with this attribute can be\n< performed by a single device at a time"]
-pub const hipMemRangeCoherencyMode_hipMemRangeCoherencyModeCoarseGrain: hipMemRangeCoherencyMode =
-    1;
+pub const hipMemRangeCoherencyModeCoarseGrain: hipMemRangeCoherencyMode = 1;
 #[doc = "< Memory region queried contains subregions with\n< both hipMemRangeCoherencyModeFineGrain and\n< hipMemRangeCoherencyModeCoarseGrain attributes"]
-pub const hipMemRangeCoherencyMode_hipMemRangeCoherencyModeIndeterminate: hipMemRangeCoherencyMode =
-    2;
+pub const hipMemRangeCoherencyModeIndeterminate: hipMemRangeCoherencyMode = 2;
 #[doc = " HIP Coherency Mode"]
 pub type hipMemRangeCoherencyMode = ::std::os::raw::c_uint;
 #[doc = "< Whether the range will mostly be read and\n< only occassionally be written to"]
-pub const hipMemRangeAttribute_hipMemRangeAttributeReadMostly: hipMemRangeAttribute = 1;
+pub const hipMemRangeAttributeReadMostly: hipMemRangeAttribute = 1;
 #[doc = "< The preferred location of the range"]
-pub const hipMemRangeAttribute_hipMemRangeAttributePreferredLocation: hipMemRangeAttribute = 2;
+pub const hipMemRangeAttributePreferredLocation: hipMemRangeAttribute = 2;
 #[doc = "< Memory range has hipMemAdviseSetAccessedBy\n< set for the specified device"]
-pub const hipMemRangeAttribute_hipMemRangeAttributeAccessedBy: hipMemRangeAttribute = 3;
+pub const hipMemRangeAttributeAccessedBy: hipMemRangeAttribute = 3;
 #[doc = "< The last location to where the range was\n< prefetched"]
-pub const hipMemRangeAttribute_hipMemRangeAttributeLastPrefetchLocation: hipMemRangeAttribute = 4;
+pub const hipMemRangeAttributeLastPrefetchLocation: hipMemRangeAttribute = 4;
 #[doc = "< Returns coherency mode\n< @ref hipMemRangeCoherencyMode for the range"]
-pub const hipMemRangeAttribute_hipMemRangeAttributeCoherencyMode: hipMemRangeAttribute = 100;
+pub const hipMemRangeAttributeCoherencyMode: hipMemRangeAttribute = 100;
 #[doc = " HIP range attributes"]
 pub type hipMemRangeAttribute = ::std::os::raw::c_uint;
 #[doc = " (value type = int)\n Allow @p hipMemAllocAsync to use memory asynchronously freed\n in another streams as long as a stream ordering dependency\n of the allocating stream on the free action exists.\n hip events and null stream interactions can create the required\n stream ordered dependencies. (default enabled)"]
-pub const hipMemPoolAttr_hipMemPoolReuseFollowEventDependencies: hipMemPoolAttr = 1;
+pub const hipMemPoolReuseFollowEventDependencies: hipMemPoolAttr = 1;
 #[doc = " (value type = int)\n Allow reuse of already completed frees when there is no dependency\n between the free and allocation. (default enabled)"]
-pub const hipMemPoolAttr_hipMemPoolReuseAllowOpportunistic: hipMemPoolAttr = 2;
+pub const hipMemPoolReuseAllowOpportunistic: hipMemPoolAttr = 2;
 #[doc = " (value type = int)\n Allow @p hipMemAllocAsync to insert new stream dependencies\n in order to establish the stream ordering required to reuse\n a piece of memory released by cuFreeAsync (default enabled)."]
-pub const hipMemPoolAttr_hipMemPoolReuseAllowInternalDependencies: hipMemPoolAttr = 3;
+pub const hipMemPoolReuseAllowInternalDependencies: hipMemPoolAttr = 3;
 #[doc = " (value type = uint64_t)\n Amount of reserved memory in bytes to hold onto before trying\n to release memory back to the OS. When more than the release\n threshold bytes of memory are held by the memory pool, the\n allocator will try to release memory back to the OS on the\n next call to stream, event or context synchronize. (default 0)"]
-pub const hipMemPoolAttr_hipMemPoolAttrReleaseThreshold: hipMemPoolAttr = 4;
+pub const hipMemPoolAttrReleaseThreshold: hipMemPoolAttr = 4;
 #[doc = " (value type = uint64_t)\n Amount of backing memory currently allocated for the mempool."]
-pub const hipMemPoolAttr_hipMemPoolAttrReservedMemCurrent: hipMemPoolAttr = 5;
+pub const hipMemPoolAttrReservedMemCurrent: hipMemPoolAttr = 5;
 #[doc = " (value type = uint64_t)\n High watermark of backing memory allocated for the mempool since the\n last time it was reset. High watermark can only be reset to zero."]
-pub const hipMemPoolAttr_hipMemPoolAttrReservedMemHigh: hipMemPoolAttr = 6;
+pub const hipMemPoolAttrReservedMemHigh: hipMemPoolAttr = 6;
 #[doc = " (value type = uint64_t)\n Amount of memory from the pool that is currently in use by the application."]
-pub const hipMemPoolAttr_hipMemPoolAttrUsedMemCurrent: hipMemPoolAttr = 7;
+pub const hipMemPoolAttrUsedMemCurrent: hipMemPoolAttr = 7;
 #[doc = " (value type = uint64_t)\n High watermark of the amount of memory from the pool that was in use by the application since\n the last time it was reset. High watermark can only be reset to zero."]
-pub const hipMemPoolAttr_hipMemPoolAttrUsedMemHigh: hipMemPoolAttr = 8;
+pub const hipMemPoolAttrUsedMemHigh: hipMemPoolAttr = 8;
 #[doc = " HIP memory pool attributes"]
 pub type hipMemPoolAttr = ::std::os::raw::c_uint;
 #[doc = "< Default, make the address range not accessible"]
-pub const hipMemAccessFlags_hipMemAccessFlagsProtNone: hipMemAccessFlags = 0;
+pub const hipMemAccessFlagsProtNone: hipMemAccessFlags = 0;
 #[doc = "< Set the address range read accessible"]
-pub const hipMemAccessFlags_hipMemAccessFlagsProtRead: hipMemAccessFlags = 1;
+pub const hipMemAccessFlagsProtRead: hipMemAccessFlags = 1;
 #[doc = "< Set the address range read-write accessible"]
-pub const hipMemAccessFlags_hipMemAccessFlagsProtReadWrite: hipMemAccessFlags = 3;
+pub const hipMemAccessFlagsProtReadWrite: hipMemAccessFlags = 3;
 #[doc = " Specifies the memory protection flags for mapping\n"]
 pub type hipMemAccessFlags = ::std::os::raw::c_uint;
 #[doc = " Memory access descriptor structure is used to specify memory access\n permissions for a virtual memory region in Virtual Memory Management API.\n This structure changes read, and write permissions for\n specific memory regions."]
@@ -5086,27 +5130,25 @@ pub struct hipMemAccessDesc {
     #[doc = "< Accessibility flags to set"]
     pub flags: hipMemAccessFlags,
 }
-pub const hipMemAllocationType_hipMemAllocationTypeInvalid: hipMemAllocationType = 0;
+pub const hipMemAllocationTypeInvalid: hipMemAllocationType = 0;
 #[doc = " This allocation type is 'pinned', i.e. cannot migrate from its current\n location while the application is actively using it"]
-pub const hipMemAllocationType_hipMemAllocationTypePinned: hipMemAllocationType = 1;
+pub const hipMemAllocationTypePinned: hipMemAllocationType = 1;
 #[doc = " This allocation type is 'pinned', i.e. cannot migrate from its current\n location while the application is actively using it"]
-pub const hipMemAllocationType_hipMemAllocationTypeManaged: hipMemAllocationType = 2;
-#[doc = " This allocation type is 'pinned', i.e. cannot migrate from its current\n location while the application is actively using it"]
-pub const hipMemAllocationType_hipMemAllocationTypeUncached: hipMemAllocationType = 1073741824;
-#[doc = " This allocation type is 'pinned', i.e. cannot migrate from its current\n location while the application is actively using it"]
-pub const hipMemAllocationType_hipMemAllocationTypeMax: hipMemAllocationType = 2147483647;
+pub const hipMemAllocationTypeManaged: hipMemAllocationType = 2;
+#[doc = "< Allocation is uncached memory."]
+pub const hipMemAllocationTypeUncached: hipMemAllocationType = 1073741824;
+pub const hipMemAllocationTypeMax: hipMemAllocationType = 2147483647;
 #[doc = " Defines the allocation types"]
 pub type hipMemAllocationType = ::std::os::raw::c_uint;
 #[doc = "< Does not allow any export mechanism"]
-pub const hipMemAllocationHandleType_hipMemHandleTypeNone: hipMemAllocationHandleType = 0;
-pub const hipMemAllocationHandleType_hipMemHandleTypePosixFileDescriptor:
-    hipMemAllocationHandleType = 1;
+pub const hipMemHandleTypeNone: hipMemAllocationHandleType = 0;
+pub const hipMemHandleTypePosixFileDescriptor: hipMemAllocationHandleType = 1;
 #[doc = "< Allows a Win32 NT handle for exporting. (HANDLE)"]
-pub const hipMemAllocationHandleType_hipMemHandleTypeWin32: hipMemAllocationHandleType = 2;
+pub const hipMemHandleTypeWin32: hipMemAllocationHandleType = 2;
 #[doc = "< Allows a Win32 KMT handle for exporting. (D3DKMT_HANDLE)"]
-pub const hipMemAllocationHandleType_hipMemHandleTypeWin32Kmt: hipMemAllocationHandleType = 4;
+pub const hipMemHandleTypeWin32Kmt: hipMemAllocationHandleType = 4;
 #[doc = "< Allows a fabric handle to be used for exporting."]
-pub const hipMemAllocationHandleType_hipMemHandleTypeFabric: hipMemAllocationHandleType = 8;
+pub const hipMemHandleTypeFabric: hipMemAllocationHandleType = 8;
 #[doc = " Flags for specifying handle types for memory pool allocations\n"]
 pub type hipMemAllocationHandleType = ::std::os::raw::c_uint;
 #[doc = " Specifies the properties of allocations made from the pool."]
@@ -5133,40 +5175,40 @@ pub struct hipMemPoolPtrExportData {
     pub reserved: [::std::os::raw::c_uchar; 64usize],
 }
 #[doc = "< The maximum number of bytes requested for dynamically allocated shared memory"]
-pub const hipFuncAttribute_hipFuncAttributeMaxDynamicSharedMemorySize: hipFuncAttribute = 8;
+pub const hipFuncAttributeMaxDynamicSharedMemorySize: hipFuncAttribute = 8;
 #[doc = "< Sets the percentage of total shared memory allocated as the shared memory carveout"]
-pub const hipFuncAttribute_hipFuncAttributePreferredSharedMemoryCarveout: hipFuncAttribute = 9;
+pub const hipFuncAttributePreferredSharedMemoryCarveout: hipFuncAttribute = 9;
 #[doc = "< The kernel must launch with a valid cluster size specified."]
-pub const hipFuncAttribute_hipFuncAttributeClusterDimMustBeSet: hipFuncAttribute = 10;
+pub const hipFuncAttributeClusterDimMustBeSet: hipFuncAttribute = 10;
 #[doc = "< The required cluster width in blocks"]
-pub const hipFuncAttribute_hipFuncAttributeRequiredClusterWidth: hipFuncAttribute = 11;
+pub const hipFuncAttributeRequiredClusterWidth: hipFuncAttribute = 11;
 #[doc = "< The required cluster height in blocks"]
-pub const hipFuncAttribute_hipFuncAttributeRequiredClusterHeight: hipFuncAttribute = 12;
+pub const hipFuncAttributeRequiredClusterHeight: hipFuncAttribute = 12;
 #[doc = "< The required cluster depth in blocks"]
-pub const hipFuncAttribute_hipFuncAttributeRequiredClusterDepth: hipFuncAttribute = 13;
+pub const hipFuncAttributeRequiredClusterDepth: hipFuncAttribute = 13;
 #[doc = "< Is the function allowed to launch with non-portable cluster size."]
-pub const hipFuncAttribute_hipFuncAttributeNonPortableClusterSizeAllowed: hipFuncAttribute = 14;
+pub const hipFuncAttributeNonPortableClusterSizeAllowed: hipFuncAttribute = 14;
 #[doc = "< The block scheduling policy of a function."]
-pub const hipFuncAttribute_hipFuncAttributeClusterSchedulingPolicyPreference: hipFuncAttribute = 15;
-pub const hipFuncAttribute_hipFuncAttributeMax: hipFuncAttribute = 16;
+pub const hipFuncAttributeClusterSchedulingPolicyPreference: hipFuncAttribute = 15;
+pub const hipFuncAttributeMax: hipFuncAttribute = 16;
 #[doc = " @warning On AMD devices and some Nvidia devices, these hints and controls are ignored."]
 pub type hipFuncAttribute = ::std::os::raw::c_uint;
 #[doc = "< no preference for shared memory or L1 (default)"]
-pub const hipFuncCache_t_hipFuncCachePreferNone: hipFuncCache_t = 0;
+pub const hipFuncCachePreferNone: hipFuncCache_t = 0;
 #[doc = "< prefer larger shared memory and smaller L1 cache"]
-pub const hipFuncCache_t_hipFuncCachePreferShared: hipFuncCache_t = 1;
+pub const hipFuncCachePreferShared: hipFuncCache_t = 1;
 #[doc = "< prefer larger L1 cache and smaller shared memory"]
-pub const hipFuncCache_t_hipFuncCachePreferL1: hipFuncCache_t = 2;
+pub const hipFuncCachePreferL1: hipFuncCache_t = 2;
 #[doc = "< prefer equal size L1 cache and shared memory"]
-pub const hipFuncCache_t_hipFuncCachePreferEqual: hipFuncCache_t = 3;
+pub const hipFuncCachePreferEqual: hipFuncCache_t = 3;
 #[doc = " @warning On AMD devices and some Nvidia devices, these hints and controls are ignored."]
 pub type hipFuncCache_t = ::std::os::raw::c_uint;
 #[doc = "< The compiler selects a device-specific value for the banking."]
-pub const hipSharedMemConfig_hipSharedMemBankSizeDefault: hipSharedMemConfig = 0;
+pub const hipSharedMemBankSizeDefault: hipSharedMemConfig = 0;
 #[doc = "< Shared mem is banked at 4-bytes intervals and performs best\n< when adjacent threads access data 4 bytes apart."]
-pub const hipSharedMemConfig_hipSharedMemBankSizeFourByte: hipSharedMemConfig = 1;
+pub const hipSharedMemBankSizeFourByte: hipSharedMemConfig = 1;
 #[doc = "< Shared mem is banked at 8-byte intervals and performs best\n< when adjacent threads access data 4 bytes apart."]
-pub const hipSharedMemConfig_hipSharedMemBankSizeEightByte: hipSharedMemConfig = 2;
+pub const hipSharedMemBankSizeEightByte: hipSharedMemConfig = 2;
 #[doc = " @warning On AMD devices and some Nvidia devices, these hints and controls are ignored."]
 pub type hipSharedMemConfig = ::std::os::raw::c_uint;
 #[doc = " Struct for data in 3D"]
@@ -5226,22 +5268,14 @@ pub struct hipFunctionLaunchParams_t {
 }
 #[doc = " struct hipFunctionLaunchParams_t"]
 pub type hipFunctionLaunchParams = hipFunctionLaunchParams_t;
-pub const hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeOpaqueFd:
-    hipExternalMemoryHandleType_enum = 1;
-pub const hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeOpaqueWin32:
-    hipExternalMemoryHandleType_enum = 2;
-pub const hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeOpaqueWin32Kmt:
-    hipExternalMemoryHandleType_enum = 3;
-pub const hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeD3D12Heap:
-    hipExternalMemoryHandleType_enum = 4;
-pub const hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeD3D12Resource:
-    hipExternalMemoryHandleType_enum = 5;
-pub const hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeD3D11Resource:
-    hipExternalMemoryHandleType_enum = 6;
-pub const hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeD3D11ResourceKmt:
-    hipExternalMemoryHandleType_enum = 7;
-pub const hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeNvSciBuf:
-    hipExternalMemoryHandleType_enum = 8;
+pub const hipExternalMemoryHandleTypeOpaqueFd: hipExternalMemoryHandleType_enum = 1;
+pub const hipExternalMemoryHandleTypeOpaqueWin32: hipExternalMemoryHandleType_enum = 2;
+pub const hipExternalMemoryHandleTypeOpaqueWin32Kmt: hipExternalMemoryHandleType_enum = 3;
+pub const hipExternalMemoryHandleTypeD3D12Heap: hipExternalMemoryHandleType_enum = 4;
+pub const hipExternalMemoryHandleTypeD3D12Resource: hipExternalMemoryHandleType_enum = 5;
+pub const hipExternalMemoryHandleTypeD3D11Resource: hipExternalMemoryHandleType_enum = 6;
+pub const hipExternalMemoryHandleTypeD3D11ResourceKmt: hipExternalMemoryHandleType_enum = 7;
+pub const hipExternalMemoryHandleTypeNvSciBuf: hipExternalMemoryHandleType_enum = 8;
 pub type hipExternalMemoryHandleType_enum = ::std::os::raw::c_uint;
 pub use self::hipExternalMemoryHandleType_enum as hipExternalMemoryHandleType;
 #[repr(C)]
@@ -5287,25 +5321,18 @@ pub struct hipExternalMemoryMipmappedArrayDesc_st {
 }
 pub type hipExternalMemoryMipmappedArrayDesc = hipExternalMemoryMipmappedArrayDesc_st;
 pub type hipExternalMemory_t = *mut ::std::os::raw::c_void;
-pub const hipExternalSemaphoreHandleType_enum_hipExternalSemaphoreHandleTypeOpaqueFd:
-    hipExternalSemaphoreHandleType_enum = 1;
-pub const hipExternalSemaphoreHandleType_enum_hipExternalSemaphoreHandleTypeOpaqueWin32:
-    hipExternalSemaphoreHandleType_enum = 2;
-pub const hipExternalSemaphoreHandleType_enum_hipExternalSemaphoreHandleTypeOpaqueWin32Kmt:
-    hipExternalSemaphoreHandleType_enum = 3;
-pub const hipExternalSemaphoreHandleType_enum_hipExternalSemaphoreHandleTypeD3D12Fence:
-    hipExternalSemaphoreHandleType_enum = 4;
-pub const hipExternalSemaphoreHandleType_enum_hipExternalSemaphoreHandleTypeD3D11Fence:
-    hipExternalSemaphoreHandleType_enum = 5;
-pub const hipExternalSemaphoreHandleType_enum_hipExternalSemaphoreHandleTypeNvSciSync:
-    hipExternalSemaphoreHandleType_enum = 6;
-pub const hipExternalSemaphoreHandleType_enum_hipExternalSemaphoreHandleTypeKeyedMutex:
-    hipExternalSemaphoreHandleType_enum = 7;
-pub const hipExternalSemaphoreHandleType_enum_hipExternalSemaphoreHandleTypeKeyedMutexKmt:
-    hipExternalSemaphoreHandleType_enum = 8;
-pub const hipExternalSemaphoreHandleType_enum_hipExternalSemaphoreHandleTypeTimelineSemaphoreFd:
-    hipExternalSemaphoreHandleType_enum = 9;
-pub const hipExternalSemaphoreHandleType_enum_hipExternalSemaphoreHandleTypeTimelineSemaphoreWin32 : hipExternalSemaphoreHandleType_enum = 10 ;
+pub const hipExternalSemaphoreHandleTypeOpaqueFd: hipExternalSemaphoreHandleType_enum = 1;
+pub const hipExternalSemaphoreHandleTypeOpaqueWin32: hipExternalSemaphoreHandleType_enum = 2;
+pub const hipExternalSemaphoreHandleTypeOpaqueWin32Kmt: hipExternalSemaphoreHandleType_enum = 3;
+pub const hipExternalSemaphoreHandleTypeD3D12Fence: hipExternalSemaphoreHandleType_enum = 4;
+pub const hipExternalSemaphoreHandleTypeD3D11Fence: hipExternalSemaphoreHandleType_enum = 5;
+pub const hipExternalSemaphoreHandleTypeNvSciSync: hipExternalSemaphoreHandleType_enum = 6;
+pub const hipExternalSemaphoreHandleTypeKeyedMutex: hipExternalSemaphoreHandleType_enum = 7;
+pub const hipExternalSemaphoreHandleTypeKeyedMutexKmt: hipExternalSemaphoreHandleType_enum = 8;
+pub const hipExternalSemaphoreHandleTypeTimelineSemaphoreFd: hipExternalSemaphoreHandleType_enum =
+    9;
+pub const hipExternalSemaphoreHandleTypeTimelineSemaphoreWin32:
+    hipExternalSemaphoreHandleType_enum = 10;
 pub type hipExternalSemaphoreHandleType_enum = ::std::os::raw::c_uint;
 pub use self::hipExternalSemaphoreHandleType_enum as hipExternalSemaphoreHandleType;
 #[repr(C)]
@@ -5402,16 +5429,13 @@ unsafe extern "C" {
     #[doc = " Internal use only. This API may change in the future\n Pre-Compiled header for online compilation"]
     pub fn __hipGetPCH(pch: *mut *const ::std::os::raw::c_char, size: *mut ::std::os::raw::c_uint);
 }
-pub const hipGraphicsRegisterFlags_hipGraphicsRegisterFlagsNone: hipGraphicsRegisterFlags = 0;
+pub const hipGraphicsRegisterFlagsNone: hipGraphicsRegisterFlags = 0;
 #[doc = "< HIP will not write to this registered resource, read only"]
-pub const hipGraphicsRegisterFlags_hipGraphicsRegisterFlagsReadOnly: hipGraphicsRegisterFlags = 1;
-pub const hipGraphicsRegisterFlags_hipGraphicsRegisterFlagsWriteDiscard: hipGraphicsRegisterFlags =
-    2;
+pub const hipGraphicsRegisterFlagsReadOnly: hipGraphicsRegisterFlags = 1;
+pub const hipGraphicsRegisterFlagsWriteDiscard: hipGraphicsRegisterFlags = 2;
 #[doc = "< HIP will bind this resource to a surface, read and write"]
-pub const hipGraphicsRegisterFlags_hipGraphicsRegisterFlagsSurfaceLoadStore:
-    hipGraphicsRegisterFlags = 4;
-pub const hipGraphicsRegisterFlags_hipGraphicsRegisterFlagsTextureGather: hipGraphicsRegisterFlags =
-    8;
+pub const hipGraphicsRegisterFlagsSurfaceLoadStore: hipGraphicsRegisterFlags = 4;
+pub const hipGraphicsRegisterFlagsTextureGather: hipGraphicsRegisterFlags = 8;
 #[doc = " HIP Access falgs for Interop resources."]
 pub type hipGraphicsRegisterFlags = ::std::os::raw::c_uint;
 #[repr(C)]
@@ -5450,36 +5474,40 @@ pub struct hipUserObject {
 #[doc = " An opaque value that represents a user obj"]
 pub type hipUserObject_t = *mut hipUserObject;
 #[doc = "< GPU kernel node"]
-pub const hipGraphNodeType_hipGraphNodeTypeKernel: hipGraphNodeType = 0;
+pub const hipGraphNodeTypeKernel: hipGraphNodeType = 0;
 #[doc = "< Memcpy node"]
-pub const hipGraphNodeType_hipGraphNodeTypeMemcpy: hipGraphNodeType = 1;
+pub const hipGraphNodeTypeMemcpy: hipGraphNodeType = 1;
 #[doc = "< Memset node"]
-pub const hipGraphNodeType_hipGraphNodeTypeMemset: hipGraphNodeType = 2;
+pub const hipGraphNodeTypeMemset: hipGraphNodeType = 2;
 #[doc = "< Host (executable) node"]
-pub const hipGraphNodeType_hipGraphNodeTypeHost: hipGraphNodeType = 3;
+pub const hipGraphNodeTypeHost: hipGraphNodeType = 3;
 #[doc = "< Node which executes an embedded graph"]
-pub const hipGraphNodeType_hipGraphNodeTypeGraph: hipGraphNodeType = 4;
+pub const hipGraphNodeTypeGraph: hipGraphNodeType = 4;
 #[doc = "< Empty (no-op) node"]
-pub const hipGraphNodeType_hipGraphNodeTypeEmpty: hipGraphNodeType = 5;
+pub const hipGraphNodeTypeEmpty: hipGraphNodeType = 5;
 #[doc = "< External event wait node"]
-pub const hipGraphNodeType_hipGraphNodeTypeWaitEvent: hipGraphNodeType = 6;
+pub const hipGraphNodeTypeWaitEvent: hipGraphNodeType = 6;
 #[doc = "< External event record node"]
-pub const hipGraphNodeType_hipGraphNodeTypeEventRecord: hipGraphNodeType = 7;
+pub const hipGraphNodeTypeEventRecord: hipGraphNodeType = 7;
 #[doc = "< External Semaphore signal node"]
-pub const hipGraphNodeType_hipGraphNodeTypeExtSemaphoreSignal: hipGraphNodeType = 8;
+pub const hipGraphNodeTypeExtSemaphoreSignal: hipGraphNodeType = 8;
 #[doc = "< External Semaphore wait node"]
-pub const hipGraphNodeType_hipGraphNodeTypeExtSemaphoreWait: hipGraphNodeType = 9;
+pub const hipGraphNodeTypeExtSemaphoreWait: hipGraphNodeType = 9;
 #[doc = "< Memory alloc node"]
-pub const hipGraphNodeType_hipGraphNodeTypeMemAlloc: hipGraphNodeType = 10;
+pub const hipGraphNodeTypeMemAlloc: hipGraphNodeType = 10;
 #[doc = "< Memory free node"]
-pub const hipGraphNodeType_hipGraphNodeTypeMemFree: hipGraphNodeType = 11;
+pub const hipGraphNodeTypeMemFree: hipGraphNodeType = 11;
 #[doc = "< MemcpyFromSymbol node"]
-pub const hipGraphNodeType_hipGraphNodeTypeMemcpyFromSymbol: hipGraphNodeType = 12;
+pub const hipGraphNodeTypeMemcpyFromSymbol: hipGraphNodeType = 12;
 #[doc = "< MemcpyToSymbol node"]
-pub const hipGraphNodeType_hipGraphNodeTypeMemcpyToSymbol: hipGraphNodeType = 13;
+pub const hipGraphNodeTypeMemcpyToSymbol: hipGraphNodeType = 13;
 #[doc = "< BatchMemOp node"]
-pub const hipGraphNodeType_hipGraphNodeTypeBatchMemOp: hipGraphNodeType = 14;
-pub const hipGraphNodeType_hipGraphNodeTypeCount: hipGraphNodeType = 15;
+pub const hipGraphNodeTypeBatchMemOp: hipGraphNodeType = 14;
+#[doc = "< Batch of 1D memcpy node; see hipMemcpyBatchAsync"]
+pub const hipGraphNodeTypeMemcpyBatch: hipGraphNodeType = 15;
+#[doc = "< Batch of 1D memcpy node; see hipExtMemcpyBatchAsync"]
+pub const hipGraphNodeTypeExtMemcpyBatch: hipGraphNodeType = 1024;
+pub const hipGraphNodeTypeCount: hipGraphNodeType = 1025;
 #[doc = " hipGraphNodeType"]
 pub type hipGraphNodeType = ::std::os::raw::c_uint;
 pub type hipHostFn_t =
@@ -5525,11 +5553,11 @@ pub struct hipMemAllocNodeParams {
     pub dptr: *mut ::std::os::raw::c_void,
 }
 #[doc = "< Normal cache persistence."]
-pub const hipAccessProperty_hipAccessPropertyNormal: hipAccessProperty = 0;
+pub const hipAccessPropertyNormal: hipAccessProperty = 0;
 #[doc = "< Streaming access is less likely to persist from cache"]
-pub const hipAccessProperty_hipAccessPropertyStreaming: hipAccessProperty = 1;
+pub const hipAccessPropertyStreaming: hipAccessProperty = 1;
 #[doc = "< Persisting access is more likely to persist in cache"]
-pub const hipAccessProperty_hipAccessPropertyPersisting: hipAccessProperty = 2;
+pub const hipAccessPropertyPersisting: hipAccessProperty = 2;
 #[doc = " Specifies performance hint with hipAccessPolicyWindow"]
 pub type hipAccessProperty = ::std::os::raw::c_uint;
 #[doc = " Specifies access policy for a window, a contiguous extent of memory\n beginning at base_ptr and ending at base_ptr + num_bytes."]
@@ -5557,36 +5585,31 @@ pub struct hipLaunchMemSyncDomainMap {
     pub remote: ::std::os::raw::c_uchar,
 }
 #[doc = "< Launch kernels in the default domain"]
-pub const hipLaunchMemSyncDomain_hipLaunchMemSyncDomainDefault: hipLaunchMemSyncDomain = 0;
+pub const hipLaunchMemSyncDomainDefault: hipLaunchMemSyncDomain = 0;
 #[doc = "< Launch kernels in the remote domain"]
-pub const hipLaunchMemSyncDomain_hipLaunchMemSyncDomainRemote: hipLaunchMemSyncDomain = 1;
+pub const hipLaunchMemSyncDomainRemote: hipLaunchMemSyncDomain = 1;
 #[doc = " Memory Synchronization Domain"]
 pub type hipLaunchMemSyncDomain = ::std::os::raw::c_uint;
 #[doc = "< Default Synchronization Policy. Host thread waits actively"]
-pub const hipSynchronizationPolicy_hipSyncPolicyAuto: hipSynchronizationPolicy = 1;
+pub const hipSyncPolicyAuto: hipSynchronizationPolicy = 1;
 #[doc = "< Host thread spins in tight loop waiting for completition"]
-pub const hipSynchronizationPolicy_hipSyncPolicySpin: hipSynchronizationPolicy = 2;
+pub const hipSyncPolicySpin: hipSynchronizationPolicy = 2;
 #[doc = "< Host spins but yields to other threads, reducing CPU usage"]
-pub const hipSynchronizationPolicy_hipSyncPolicyYield: hipSynchronizationPolicy = 3;
+pub const hipSyncPolicyYield: hipSynchronizationPolicy = 3;
 #[doc = "< Host thread blocks (sleeps) until the stream completes"]
-pub const hipSynchronizationPolicy_hipSyncPolicyBlockingSync: hipSynchronizationPolicy = 4;
+pub const hipSyncPolicyBlockingSync: hipSynchronizationPolicy = 4;
 #[doc = " Stream Synchronization Policy.\n Can be set with hipStreamSetAttribute"]
 pub type hipSynchronizationPolicy = ::std::os::raw::c_uint;
 #[doc = "< the default scheduling policy"]
-pub const hipClusterSchedulingPolicy_hipClusterSchedulingPolicyDefault: hipClusterSchedulingPolicy =
-    0;
+pub const hipClusterSchedulingPolicyDefault: hipClusterSchedulingPolicy = 0;
 #[doc = "< distribute blocks evenly across cluster's CUs"]
-pub const hipClusterSchedulingPolicy_hipClusterSchedulingPolicySpread: hipClusterSchedulingPolicy =
-    1;
-pub const hipClusterSchedulingPolicy_hipClusterSchedulingPolicyLoadBalancing:
-    hipClusterSchedulingPolicy = 2;
+pub const hipClusterSchedulingPolicySpread: hipClusterSchedulingPolicy = 1;
+pub const hipClusterSchedulingPolicyLoadBalancing: hipClusterSchedulingPolicy = 2;
 pub type hipClusterSchedulingPolicy = ::std::os::raw::c_uint;
 #[doc = "< Regular temporal locality"]
-pub const hipExtDynDataPrefetchTemporal_hipExtDynDataPrefetchTemporalRegular:
-    hipExtDynDataPrefetchTemporal = 0;
+pub const hipExtDynDataPrefetchTemporalRegular: hipExtDynDataPrefetchTemporal = 0;
 #[doc = "< High temporal locality (prefer caching)"]
-pub const hipExtDynDataPrefetchTemporal_hipExtDynDataPrefetchTemporalHigh:
-    hipExtDynDataPrefetchTemporal = 1;
+pub const hipExtDynDataPrefetchTemporalHigh: hipExtDynDataPrefetchTemporal = 1;
 #[doc = " @brief Temporal locality hint for dynamic data prefetch."]
 pub type hipExtDynDataPrefetchTemporal = ::std::os::raw::c_uint;
 #[doc = " @brief Describes one 2D memory region to prefetch into L2 cache.\n\n @p address must be aligned to the device's L2 cache line size.\n @p width is measured in bytes and must be a multiple of the cache line size.\n @p height is the number of rows to prefetch.\n @p stride is the byte stride between the start of consecutive rows."]
@@ -5614,27 +5637,26 @@ pub struct hipExtDynDataPrefetchConfig {
     pub regions: [hipExtDynDataPrefetchRegion; 2usize],
 }
 #[doc = "< Ignored entry"]
-pub const hipLaunchAttributeID_hipLaunchAttributeIgnore: hipLaunchAttributeID = 0;
+pub const hipLaunchAttributeIgnore: hipLaunchAttributeID = 0;
 #[doc = "< Valid for Streams, graph nodes, launches"]
-pub const hipLaunchAttributeID_hipLaunchAttributeAccessPolicyWindow: hipLaunchAttributeID = 1;
+pub const hipLaunchAttributeAccessPolicyWindow: hipLaunchAttributeID = 1;
 #[doc = "< Valid for graph nodes, launches"]
-pub const hipLaunchAttributeID_hipLaunchAttributeCooperative: hipLaunchAttributeID = 2;
+pub const hipLaunchAttributeCooperative: hipLaunchAttributeID = 2;
 #[doc = "< Valid for streams"]
-pub const hipLaunchAttributeID_hipLaunchAttributeSynchronizationPolicy: hipLaunchAttributeID = 3;
+pub const hipLaunchAttributeSynchronizationPolicy: hipLaunchAttributeID = 3;
 #[doc = "< Valid for graph nodes, launches"]
-pub const hipLaunchAttributeID_hipLaunchAttributeClusterDimension: hipLaunchAttributeID = 4;
+pub const hipLaunchAttributeClusterDimension: hipLaunchAttributeID = 4;
 #[doc = "< Valid for graph nodes, launches"]
-pub const hipLaunchAttributeID_hipLaunchAttributeClusterSchedulingPolicyPreference:
-    hipLaunchAttributeID = 5;
+pub const hipLaunchAttributeClusterSchedulingPolicyPreference: hipLaunchAttributeID = 5;
 #[doc = "< Valid for graph node, streams, launches"]
-pub const hipLaunchAttributeID_hipLaunchAttributePriority: hipLaunchAttributeID = 8;
+pub const hipLaunchAttributePriority: hipLaunchAttributeID = 8;
 #[doc = "< Valid for streams, graph nodes, launches"]
-pub const hipLaunchAttributeID_hipLaunchAttributeMemSyncDomainMap: hipLaunchAttributeID = 9;
+pub const hipLaunchAttributeMemSyncDomainMap: hipLaunchAttributeID = 9;
 #[doc = "< Valid for streams, graph nodes, launches"]
-pub const hipLaunchAttributeID_hipLaunchAttributeMemSyncDomain: hipLaunchAttributeID = 10;
+pub const hipLaunchAttributeMemSyncDomain: hipLaunchAttributeID = 10;
 #[doc = "< Valid for launches. Prefetch data into L2 before kernel execution."]
-pub const hipLaunchAttributeID_hipLaunchAttributeExtDynDataPrefetch: hipLaunchAttributeID = 1024;
-pub const hipLaunchAttributeID_hipLaunchAttributeMax: hipLaunchAttributeID = 1025;
+pub const hipLaunchAttributeExtDynDataPrefetch: hipLaunchAttributeID = 1024;
+pub const hipLaunchAttributeMax: hipLaunchAttributeID = 1025;
 #[doc = "  Launch Attribute ID"]
 pub type hipLaunchAttributeID = ::std::os::raw::c_uint;
 #[doc = "  Launch Attribute Value"]
@@ -5670,97 +5692,81 @@ pub struct hipLaunchAttributeValue__bindgen_ty_1 {
     pub z: ::std::os::raw::c_uint,
 }
 #[doc = "< The update succeeded"]
-pub const hipGraphExecUpdateResult_hipGraphExecUpdateSuccess: hipGraphExecUpdateResult = 0;
+pub const hipGraphExecUpdateSuccess: hipGraphExecUpdateResult = 0;
 #[doc = "< The update failed for an unexpected reason which is described\n< in the return value of the function"]
-pub const hipGraphExecUpdateResult_hipGraphExecUpdateError: hipGraphExecUpdateResult = 1;
+pub const hipGraphExecUpdateError: hipGraphExecUpdateResult = 1;
 #[doc = "< The update failed because the topology changed"]
-pub const hipGraphExecUpdateResult_hipGraphExecUpdateErrorTopologyChanged:
-    hipGraphExecUpdateResult = 2;
+pub const hipGraphExecUpdateErrorTopologyChanged: hipGraphExecUpdateResult = 2;
 #[doc = "< The update failed because a node type changed"]
-pub const hipGraphExecUpdateResult_hipGraphExecUpdateErrorNodeTypeChanged:
-    hipGraphExecUpdateResult = 3;
-pub const hipGraphExecUpdateResult_hipGraphExecUpdateErrorFunctionChanged:
-    hipGraphExecUpdateResult = 4;
-pub const hipGraphExecUpdateResult_hipGraphExecUpdateErrorParametersChanged:
-    hipGraphExecUpdateResult = 5;
-pub const hipGraphExecUpdateResult_hipGraphExecUpdateErrorNotSupported: hipGraphExecUpdateResult =
-    6;
-pub const hipGraphExecUpdateResult_hipGraphExecUpdateErrorUnsupportedFunctionChange:
-    hipGraphExecUpdateResult = 7;
+pub const hipGraphExecUpdateErrorNodeTypeChanged: hipGraphExecUpdateResult = 3;
+pub const hipGraphExecUpdateErrorFunctionChanged: hipGraphExecUpdateResult = 4;
+pub const hipGraphExecUpdateErrorParametersChanged: hipGraphExecUpdateResult = 5;
+pub const hipGraphExecUpdateErrorNotSupported: hipGraphExecUpdateResult = 6;
+pub const hipGraphExecUpdateErrorUnsupportedFunctionChange: hipGraphExecUpdateResult = 7;
 #[doc = " Graph execution update result"]
 pub type hipGraphExecUpdateResult = ::std::os::raw::c_uint;
-pub const hipStreamCaptureMode_hipStreamCaptureModeGlobal: hipStreamCaptureMode = 0;
-pub const hipStreamCaptureMode_hipStreamCaptureModeThreadLocal: hipStreamCaptureMode = 1;
-pub const hipStreamCaptureMode_hipStreamCaptureModeRelaxed: hipStreamCaptureMode = 2;
+pub const hipStreamCaptureModeGlobal: hipStreamCaptureMode = 0;
+pub const hipStreamCaptureModeThreadLocal: hipStreamCaptureMode = 1;
+pub const hipStreamCaptureModeRelaxed: hipStreamCaptureMode = 2;
 pub type hipStreamCaptureMode = ::std::os::raw::c_uint;
 #[doc = "< Stream is not capturing"]
-pub const hipStreamCaptureStatus_hipStreamCaptureStatusNone: hipStreamCaptureStatus = 0;
+pub const hipStreamCaptureStatusNone: hipStreamCaptureStatus = 0;
 #[doc = "< Stream is actively capturing"]
-pub const hipStreamCaptureStatus_hipStreamCaptureStatusActive: hipStreamCaptureStatus = 1;
+pub const hipStreamCaptureStatusActive: hipStreamCaptureStatus = 1;
 #[doc = "< Stream is part of a capture sequence that has been\n< invalidated, but not terminated"]
-pub const hipStreamCaptureStatus_hipStreamCaptureStatusInvalidated: hipStreamCaptureStatus = 2;
+pub const hipStreamCaptureStatusInvalidated: hipStreamCaptureStatus = 2;
 pub type hipStreamCaptureStatus = ::std::os::raw::c_uint;
 #[doc = "< Add new nodes to the dependency set"]
-pub const hipStreamUpdateCaptureDependenciesFlags_hipStreamAddCaptureDependencies:
-    hipStreamUpdateCaptureDependenciesFlags = 0;
+pub const hipStreamAddCaptureDependencies: hipStreamUpdateCaptureDependenciesFlags = 0;
 #[doc = "< Replace the dependency set with the new nodes"]
-pub const hipStreamUpdateCaptureDependenciesFlags_hipStreamSetCaptureDependencies:
-    hipStreamUpdateCaptureDependenciesFlags = 1;
+pub const hipStreamSetCaptureDependencies: hipStreamUpdateCaptureDependenciesFlags = 1;
 pub type hipStreamUpdateCaptureDependenciesFlags = ::std::os::raw::c_uint;
-pub const hipGraphMemAttributeType_hipGraphMemAttrUsedMemCurrent: hipGraphMemAttributeType = 0;
+pub const hipGraphMemAttrUsedMemCurrent: hipGraphMemAttributeType = 0;
 #[doc = "< High watermark of memory, in bytes, associated with graphs since\n< the last time."]
-pub const hipGraphMemAttributeType_hipGraphMemAttrUsedMemHigh: hipGraphMemAttributeType = 1;
+pub const hipGraphMemAttrUsedMemHigh: hipGraphMemAttributeType = 1;
 #[doc = "< Amount of memory, in bytes, currently allocated for\n< graphs."]
-pub const hipGraphMemAttributeType_hipGraphMemAttrReservedMemCurrent: hipGraphMemAttributeType = 2;
+pub const hipGraphMemAttrReservedMemCurrent: hipGraphMemAttributeType = 2;
 #[doc = "< High watermark of memory, in bytes, currently allocated for\n< graphs"]
-pub const hipGraphMemAttributeType_hipGraphMemAttrReservedMemHigh: hipGraphMemAttributeType = 3;
+pub const hipGraphMemAttrReservedMemHigh: hipGraphMemAttributeType = 3;
 pub type hipGraphMemAttributeType = ::std::os::raw::c_uint;
 #[doc = "< Destructor execution is not synchronized."]
-pub const hipUserObjectFlags_hipUserObjectNoDestructorSync: hipUserObjectFlags = 1;
+pub const hipUserObjectNoDestructorSync: hipUserObjectFlags = 1;
 pub type hipUserObjectFlags = ::std::os::raw::c_uint;
 #[doc = "< Add new reference or retain."]
-pub const hipUserObjectRetainFlags_hipGraphUserObjectMove: hipUserObjectRetainFlags = 1;
+pub const hipGraphUserObjectMove: hipUserObjectRetainFlags = 1;
 pub type hipUserObjectRetainFlags = ::std::os::raw::c_uint;
-pub const hipGraphInstantiateFlags_hipGraphInstantiateFlagAutoFreeOnLaunch:
-    hipGraphInstantiateFlags = 1;
+pub const hipGraphInstantiateFlagAutoFreeOnLaunch: hipGraphInstantiateFlags = 1;
 #[doc = "< Automatically upload the graph after instantiation."]
-pub const hipGraphInstantiateFlags_hipGraphInstantiateFlagUpload: hipGraphInstantiateFlags = 2;
-pub const hipGraphInstantiateFlags_hipGraphInstantiateFlagDeviceLaunch: hipGraphInstantiateFlags =
-    4;
-pub const hipGraphInstantiateFlags_hipGraphInstantiateFlagUseNodePriority:
-    hipGraphInstantiateFlags = 8;
+pub const hipGraphInstantiateFlagUpload: hipGraphInstantiateFlags = 2;
+pub const hipGraphInstantiateFlagDeviceLaunch: hipGraphInstantiateFlags = 4;
+pub const hipGraphInstantiateFlagUseNodePriority: hipGraphInstantiateFlags = 8;
 pub type hipGraphInstantiateFlags = ::std::os::raw::c_uint;
-pub const hipGraphDebugDotFlags_hipGraphDebugDotFlagsVerbose: hipGraphDebugDotFlags = 1;
+pub const hipGraphDebugDotFlagsVerbose: hipGraphDebugDotFlags = 1;
 #[doc = "< Adds hipKernelNodeParams to output"]
-pub const hipGraphDebugDotFlags_hipGraphDebugDotFlagsKernelNodeParams: hipGraphDebugDotFlags = 4;
+pub const hipGraphDebugDotFlagsKernelNodeParams: hipGraphDebugDotFlags = 4;
 #[doc = "< Adds hipMemcpy3DParms to output"]
-pub const hipGraphDebugDotFlags_hipGraphDebugDotFlagsMemcpyNodeParams: hipGraphDebugDotFlags = 8;
+pub const hipGraphDebugDotFlagsMemcpyNodeParams: hipGraphDebugDotFlags = 8;
 #[doc = "< Adds hipMemsetParams to output"]
-pub const hipGraphDebugDotFlags_hipGraphDebugDotFlagsMemsetNodeParams: hipGraphDebugDotFlags = 16;
+pub const hipGraphDebugDotFlagsMemsetNodeParams: hipGraphDebugDotFlags = 16;
 #[doc = "< Adds hipHostNodeParams to output"]
-pub const hipGraphDebugDotFlags_hipGraphDebugDotFlagsHostNodeParams: hipGraphDebugDotFlags = 32;
-pub const hipGraphDebugDotFlags_hipGraphDebugDotFlagsEventNodeParams: hipGraphDebugDotFlags = 64;
-pub const hipGraphDebugDotFlags_hipGraphDebugDotFlagsExtSemasSignalNodeParams:
-    hipGraphDebugDotFlags = 128;
-pub const hipGraphDebugDotFlags_hipGraphDebugDotFlagsExtSemasWaitNodeParams: hipGraphDebugDotFlags =
-    256;
-pub const hipGraphDebugDotFlags_hipGraphDebugDotFlagsKernelNodeAttributes: hipGraphDebugDotFlags =
-    512;
-pub const hipGraphDebugDotFlags_hipGraphDebugDotFlagsHandles: hipGraphDebugDotFlags = 1024;
+pub const hipGraphDebugDotFlagsHostNodeParams: hipGraphDebugDotFlags = 32;
+pub const hipGraphDebugDotFlagsEventNodeParams: hipGraphDebugDotFlags = 64;
+pub const hipGraphDebugDotFlagsExtSemasSignalNodeParams: hipGraphDebugDotFlags = 128;
+pub const hipGraphDebugDotFlagsExtSemasWaitNodeParams: hipGraphDebugDotFlags = 256;
+pub const hipGraphDebugDotFlagsKernelNodeAttributes: hipGraphDebugDotFlags = 512;
+pub const hipGraphDebugDotFlagsHandles: hipGraphDebugDotFlags = 1024;
+pub const hipGraphDebugDotFlagsMemcpyBatchNodeParams: hipGraphDebugDotFlags = 65536;
 pub type hipGraphDebugDotFlags = ::std::os::raw::c_uint;
 #[doc = "< Instantiation Success"]
-pub const hipGraphInstantiateResult_hipGraphInstantiateSuccess: hipGraphInstantiateResult = 0;
+pub const hipGraphInstantiateSuccess: hipGraphInstantiateResult = 0;
 #[doc = "< Instantiation failed for an\nunexpected reason which is described in the return value of the function"]
-pub const hipGraphInstantiateResult_hipGraphInstantiateError: hipGraphInstantiateResult = 1;
+pub const hipGraphInstantiateError: hipGraphInstantiateResult = 1;
 #[doc = "< Instantiation failed due\nto invalid structure, such as cycles"]
-pub const hipGraphInstantiateResult_hipGraphInstantiateInvalidStructure: hipGraphInstantiateResult =
-    2;
+pub const hipGraphInstantiateInvalidStructure: hipGraphInstantiateResult = 2;
 #[doc = "< Instantiation for device launch failed\nbecause the graph contained an unsupported operation"]
-pub const hipGraphInstantiateResult_hipGraphInstantiateNodeOperationNotSupported:
-    hipGraphInstantiateResult = 3;
+pub const hipGraphInstantiateNodeOperationNotSupported: hipGraphInstantiateResult = 3;
 #[doc = "< Instantiation for device launch failed\ndue to the nodes belonging to different contexts"]
-pub const hipGraphInstantiateResult_hipGraphInstantiateMultipleDevicesNotSupported:
-    hipGraphInstantiateResult = 4;
+pub const hipGraphInstantiateMultipleDevicesNotSupported: hipGraphInstantiateResult = 4;
 #[doc = " hipGraphInstantiateWithParams results"]
 pub type hipGraphInstantiateResult = ::std::os::raw::c_uint;
 #[doc = " Graph Instantiation parameters"]
@@ -5831,29 +5837,25 @@ pub struct ihipMemGenericAllocationHandle {
 #[doc = " Generic handle for memory allocation"]
 pub type hipMemGenericAllocationHandle_t = *mut ihipMemGenericAllocationHandle;
 #[doc = "< Minimum granularity"]
-pub const hipMemAllocationGranularity_flags_hipMemAllocationGranularityMinimum:
-    hipMemAllocationGranularity_flags = 0;
+pub const hipMemAllocationGranularityMinimum: hipMemAllocationGranularity_flags = 0;
 #[doc = "< Recommended granularity for performance"]
-pub const hipMemAllocationGranularity_flags_hipMemAllocationGranularityRecommended:
-    hipMemAllocationGranularity_flags = 1;
+pub const hipMemAllocationGranularityRecommended: hipMemAllocationGranularity_flags = 1;
 #[doc = " Flags for granularity"]
 pub type hipMemAllocationGranularity_flags = ::std::os::raw::c_uint;
 #[doc = "< Generic handle type"]
-pub const hipMemHandleType_hipMemHandleTypeGeneric: hipMemHandleType = 0;
+pub const hipMemHandleTypeGeneric: hipMemHandleType = 0;
 #[doc = " Memory handle type"]
 pub type hipMemHandleType = ::std::os::raw::c_uint;
 #[doc = "< Map operation"]
-pub const hipMemOperationType_hipMemOperationTypeMap: hipMemOperationType = 1;
+pub const hipMemOperationTypeMap: hipMemOperationType = 1;
 #[doc = "< Unmap operation"]
-pub const hipMemOperationType_hipMemOperationTypeUnmap: hipMemOperationType = 2;
+pub const hipMemOperationTypeUnmap: hipMemOperationType = 2;
 #[doc = " Memory operation types"]
 pub type hipMemOperationType = ::std::os::raw::c_uint;
 #[doc = "< Sparse level"]
-pub const hipArraySparseSubresourceType_hipArraySparseSubresourceTypeSparseLevel:
-    hipArraySparseSubresourceType = 0;
+pub const hipArraySparseSubresourceTypeSparseLevel: hipArraySparseSubresourceType = 0;
 #[doc = "< Miptail"]
-pub const hipArraySparseSubresourceType_hipArraySparseSubresourceTypeMiptail:
-    hipArraySparseSubresourceType = 1;
+pub const hipArraySparseSubresourceTypeMiptail: hipArraySparseSubresourceType = 1;
 #[doc = " Subresource types for sparse arrays"]
 pub type hipArraySparseSubresourceType = ::std::os::raw::c_uint;
 #[doc = " Map info for arrays"]
@@ -5966,6 +5968,52 @@ pub struct hipMemFreeNodeParams {
     #[doc = "< the pointer to be freed"]
     pub dptr: *mut ::std::os::raw::c_void,
 }
+#[doc = " Batch memcpy node params: the arguments of #hipMemcpyBatchAsync, as a node. The node\n deep-copies every array, so the caller's storage need not outlive the call. Add, update and\n replace the node with #hipGraphAddNode, #hipGraphNodeSetParams, #hipGraphExecNodeSetParams and\n #hipGraphExecUpdate.\n\n The copies run as one node, unordered with respect to each other. Every copy must run on the\n device of the stream the graph is launched on, and host-to-host copies are rejected with\n #hipErrorNotSupported, because neither can be expressed as work on a single graph node."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct hipMemcpyBatchNodeParams {
+    #[doc = "< Size of \\p dsts, \\p srcs and \\p sizes. Cannot be updated in an\n< instantiated graph."]
+    pub count: usize,
+    #[doc = "< Array of destination pointers. Can be updated in an\n< instantiated graph."]
+    pub dsts: *mut *mut ::std::os::raw::c_void,
+    #[doc = "< Array of source pointers. Can be updated in an instantiated\n< graph."]
+    pub srcs: *mut *mut ::std::os::raw::c_void,
+    #[doc = "< Array of copy sizes in bytes. A size of 0 disables that copy.\n< Can be updated in an instantiated graph."]
+    pub sizes: *mut usize,
+    #[doc = "< Array of \\p numAttrs attributes, or NULL. Cannot be updated\n< in an instantiated graph."]
+    pub attrs: *mut hipMemcpyAttributes,
+    #[doc = "< Array of \\p numAttrs indices of the first copy each attribute\n< applies to. Cannot be updated in an instantiated graph."]
+    pub attrsIdxs: *mut usize,
+    #[doc = "< Size of \\p attrs and \\p attrsIdxs. Cannot be updated in an\n< instantiated graph."]
+    pub numAttrs: usize,
+    #[doc = "< Preferred execution context for the copies. Must be NULL."]
+    pub ctx: hipExecutionCtx_t,
+}
+#[doc = " Extended batch memcpy node params: the arguments of #hipExtMemcpyBatchAsync, as a node. The\n node deep-copies every array, so the caller's storage need not outlive the call. Add, update and\n replace the node with #hipGraphAddNode, #hipGraphNodeSetParams, #hipGraphExecNodeSetParams and\n #hipGraphExecUpdate.\n\n As with #hipExtMemcpyBatchAsync, the copies are unordered with respect to each other unless an\n entry waits, and the signals are applied on every launch of the graph. Every copy must run on\n the device of the stream the graph is launched on, and host-to-host copies are rejected with\n #hipErrorNotSupported, because neither can be expressed as work on a single graph node. An\n instantiated node keeps its count; everything else may be updated."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct hipExtMemcpyBatchNodeParams {
+    #[doc = "< Array of \\p count destination pointers."]
+    pub dsts: *mut *mut ::std::os::raw::c_void,
+    #[doc = "< Array of \\p count source pointers."]
+    pub srcs: *mut *mut ::std::os::raw::c_void,
+    #[doc = "< Array of \\p count copy sizes in bytes. None may be zero."]
+    pub sizes: *mut usize,
+    #[doc = "< Swap entries: bytes copied from dsts[i] to srcs[i].\n< See #hipExtMemcpyBatchAsync. NULL = symmetric."]
+    pub sizesDst: *mut usize,
+    #[doc = "< Array of \\p count waits, or NULL. See\n< #hipExtMemcpyBatchAsync."]
+    pub waits: *mut hipExtMemcpyWait,
+    #[doc = "< Array of \\p count signals, or NULL. See\n< #hipExtMemcpyBatchAsync."]
+    pub signals: *mut hipExtMemcpySignal,
+    #[doc = "< Number of copies in the batch."]
+    pub count: usize,
+    #[doc = "< Array of \\p numAttrs attributes, or NULL."]
+    pub attrs: *mut hipExtMemcpyAttributes,
+    #[doc = "< Array of \\p numAttrs copy indices each attribute starts at."]
+    pub attrsIdxs: *mut usize,
+    #[doc = "< Number of entries in \\p attrs and \\p attrsIdxs."]
+    pub numAttrs: usize,
+}
 #[doc = " Params for different graph nodes"]
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -5990,9 +6038,11 @@ pub union hipGraphNodeParams__bindgen_ty_1 {
     pub extSemWait: hipExternalSemaphoreWaitNodeParams,
     pub alloc: hipMemAllocNodeParams,
     pub free: hipMemFreeNodeParams,
+    pub memcpyBatch: hipMemcpyBatchNodeParams,
+    pub extMemcpyBatch: hipExtMemcpyBatchNodeParams,
 }
-pub const hipGraphDependencyType_hipGraphDependencyTypeDefault: hipGraphDependencyType = 0;
-pub const hipGraphDependencyType_hipGraphDependencyTypeProgrammatic: hipGraphDependencyType = 1;
+pub const hipGraphDependencyTypeDefault: hipGraphDependencyType = 0;
+pub const hipGraphDependencyTypeProgrammatic: hipGraphDependencyType = 1;
 pub type hipGraphDependencyType = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -6079,12 +6129,36 @@ pub struct hipArrayMemoryRequirements {
     pub alignment: usize,
     pub size: usize,
 }
-pub const hipMemRangeHandleType_hipMemRangeHandleTypeDmaBufFd: hipMemRangeHandleType = 1;
-pub const hipMemRangeHandleType_hipMemRangeHandleTypeMax: hipMemRangeHandleType = 2147483647;
+#[doc = " Sparse HIP array and HIP mipmapped array properties."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct hipArraySparseProperties {
+    pub tileExtent: hipArraySparseProperties__bindgen_ty_1,
+    #[doc = "< First mip level at which the mip tail begins"]
+    pub miptailFirstLevel: ::std::os::raw::c_uint,
+    #[doc = "< Total size of the mip tail"]
+    pub miptailSize: ::std::os::raw::c_ulonglong,
+    #[doc = "< Zero or ::hipArraySparsePropertiesSingleMipTail"]
+    pub flags: ::std::os::raw::c_uint,
+    #[doc = "< Reserved for future use, must be zero now"]
+    pub reserved: [::std::os::raw::c_uint; 4usize],
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct hipArraySparseProperties__bindgen_ty_1 {
+    #[doc = "< Width of sparse tile in elements"]
+    pub width: ::std::os::raw::c_uint,
+    #[doc = "< Height of sparse tile in elements"]
+    pub height: ::std::os::raw::c_uint,
+    #[doc = "< Depth of sparse tile in elements"]
+    pub depth: ::std::os::raw::c_uint,
+}
+pub const hipMemRangeHandleTypeDmaBufFd: hipMemRangeHandleType = 1;
+pub const hipMemRangeHandleTypeMax: hipMemRangeHandleType = 2147483647;
 #[doc = " Requested handle type for address range."]
 pub type hipMemRangeHandleType = ::std::os::raw::c_uint;
-pub const hipMemRangeFlags_hipMemRangeFlagDmaBufMappingTypePcie: hipMemRangeFlags = 1;
-pub const hipMemRangeFlags_hipMemRangeFlagsMax: hipMemRangeFlags = 2147483647;
+pub const hipMemRangeFlagDmaBufMappingTypePcie: hipMemRangeFlags = 1;
+pub const hipMemRangeFlagsMax: hipMemRangeFlags = 2147483647;
 #[doc = " Mem Range Flags used in hipMemGetHandleForAddressRange."]
 pub type hipMemRangeFlags = ::std::os::raw::c_uint;
 unsafe extern "C" {
@@ -6172,7 +6246,7 @@ unsafe extern "C" {
     pub fn hipSetDevice(deviceId: ::std::os::raw::c_int) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Set a list of devices that can be used.\n\n @param[in] device_arr List of devices to try\n @param[in] len Number of devices in specified list\n\n @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n @see #hipGetDevice, #hipGetDeviceCount. #hipSetDevice. #hipGetDeviceProperties.\n #hipSetDeviceFlags. #hipChooseDevice\n"]
+    #[doc = " @brief Set a list of devices that can be used.\n\n @param[in] device_arr List of devices to try\n @param[in] len Number of devices in specified list\n\n @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n @see #hipGetDevice, #hipGetDeviceCount, #hipSetDevice, hipGetDeviceProperties,\n #hipSetDeviceFlags, hipChooseDevice\n"]
     pub fn hipSetValidDevices(
         device_arr: *mut ::std::os::raw::c_int,
         len: ::std::os::raw::c_int,
@@ -6195,6 +6269,21 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
+    #[doc = " @brief Blocks until remote writes are visible to the specified scope\n\n Blocks until GPUDirect RDMA writes to the target device, issued by a third-party device\n such as an RDMA-capable NIC, are visible to the specified scope. This is a host-ordered\n visibility barrier on inbound remote writes; it does not synchronize with any stream or\n kernel.\n\n If @p scope is at or within the scope reported by\n #hipDeviceAttributeGPUDirectRDMAWritesOrdering, the writes are already ordered by the\n hardware and the call is a no-op.\n\n Support is reported by #hipDeviceAttributeGPUDirectRDMAFlushWritesOptions. The call\n returns #hipErrorNotSupported when that bitmask does not contain\n #hipFlushGPUDirectRDMAWritesOptionHost.\n\n @param [in] target The target of the operation, see #hipFlushGPUDirectRDMAWritesTarget\n @param [in] scope  The scope of the operation, see #hipFlushGPUDirectRDMAWritesScope\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported"]
+    pub fn hipDeviceFlushGPUDirectRDMAWrites(
+        target: hipFlushGPUDirectRDMAWritesTarget,
+        scope: hipFlushGPUDirectRDMAWritesScope,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns whether the device supports an execution affinity type, and the\n device's CU-masking granularity.\n\n For #hipExecAffinityTypeCUCount, @p pi is always set to 1.\n\n For #hipExtExecAffinityTypeGranularityCU and #hipExtExecAffinityTypeGranularityWGP,\n @p pi reports the granularity the runtime will actually apply to a CU mask on this\n device, so exactly one of the two is reported as supported and the other as\n unsupported. This is an effective runtime property rather than a fixed hardware one:\n WGP granularity is used on gfx10 through gfx12.4 and is controlled by the\n GPU_ENABLE_WGP_MODE environment variable, which defaults to 1. Setting\n GPU_ENABLE_WGP_MODE=0 makes those devices report CU granularity instead. gfx9 and\n gfx12.5 and later always report CU granularity, regardless of that variable.\n\n @param [out] pi   Set to 1 if @p type is supported, 0 otherwise.\n @param [in]  type The ::hipExecAffinityType to query.\n @param [in]  dev  The device ordinal to query.\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidDevice"]
+    pub fn hipDeviceGetExecAffinitySupport(
+        pi: *mut ::std::os::raw::c_int,
+        type_: hipExecAffinityType,
+        dev: hipDevice_t,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
     #[doc = " @brief Returns the default memory pool of the specified device\n\n @param [out] mem_pool Default memory pool to return\n @param [in] device    Device index for query the default memory pool\n\n @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @see hipDeviceGetDefaultMemPool, hipMallocAsync, hipMemPoolTrimTo, hipMemPoolGetAttribute,\n hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues."]
     pub fn hipDeviceGetDefaultMemPool(
         mem_pool: *mut hipMemPool_t,
@@ -6214,7 +6303,6 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Returns device properties.\n\n @param [out] prop written with device properties\n @param [in]  deviceId which device to query for information\n\n @returns #hipSuccess, #hipErrorInvalidDevice\n @bug HIP-Clang always returns 0 for maxThreadsPerMultiProcessor\n @bug HIP-Clang always returns 0 for regsPerBlock\n @bug HIP-Clang always returns 0 for l2CacheSize\n\n Populates hipGetDeviceProperties with information for the specified device."]
     pub fn hipGetDevicePropertiesR0600(
         prop: *mut hipDeviceProp_tR0600,
         deviceId: ::std::os::raw::c_int,
@@ -6229,19 +6317,19 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Set L1/Shared cache partition.\n\n @param [in] cacheConfig Cache configuration\n\n @returns #hipSuccess, #hipErrorNotInitialized, #hipErrorNotSupported\n\n Note: AMD devices do not support reconfigurable cache. This API is not implemented\n on AMD platform. If the function is called, it will return hipErrorNotSupported.\n"]
+    #[doc = " @brief Set L1/Shared cache partition.\n\n @param [in] cacheConfig Cache configuration\n\n @returns #hipSuccess, #hipErrorNotInitialized, #hipErrorInvalidValue\n\n Note: On AMD devices with a configurable LDS carveout, this is a hint used for kernels without a\n per-function preference. It is ignored on devices whose carveout is fixed.\n"]
     pub fn hipDeviceSetCacheConfig(cacheConfig: hipFuncCache_t) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Get Cache configuration for a specific Device\n\n @param [out] cacheConfig Pointer of cache configuration\n\n @returns #hipSuccess, #hipErrorNotInitialized\n Note: AMD devices do not support reconfigurable cache. This hint is ignored\n on these architectures.\n"]
+    #[doc = " @brief Get Cache configuration for a specific Device\n\n @param [out] cacheConfig Pointer of cache configuration\n\n @returns #hipSuccess, #hipErrorNotInitialized, #hipErrorInvalidValue\n Note: Returns the value set by hipDeviceSetCacheConfig() on AMD devices with a configurable LDS\n carveout, and hipFuncCachePreferNone on devices whose carveout is fixed.\n"]
     pub fn hipDeviceGetCacheConfig(cacheConfig: *mut hipFuncCache_t) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Gets resource limits of current device\n\n The function queries the size of limit value, as required by the input enum value hipLimit_t,\n which can be either #hipLimitStackSize, or #hipLimitMallocHeapSize. Any other input as\n default, the function will return #hipErrorUnsupportedLimit.\n\n @param [out] pValue Returns the size of the limit in bytes\n @param [in]  limit The limit to query\n\n @returns #hipSuccess, #hipErrorUnsupportedLimit, #hipErrorInvalidValue\n"]
+    #[doc = " @brief Gets resource limits of current device\n\n The function queries the size of limit value, as required by the input enum value hipLimit_t,\n which can be either #hipLimitStackSize, #hipLimitMallocHeapSize, or\n #hipLimitPersistingL2CacheSize. Any other input as default, the function will return\n #hipErrorUnsupportedLimit.\n\n @param [out] pValue Returns the size of the limit in bytes\n @param [in]  limit The limit to query\n\n @returns #hipSuccess, #hipErrorUnsupportedLimit, #hipErrorInvalidValue\n"]
     pub fn hipDeviceGetLimit(pValue: *mut usize, limit: hipLimit_t) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Sets resource limits of current device.\n\n As the input enum limit,\n #hipLimitStackSize sets the limit value of the stack size on the current GPU device, per thread.\n The limit size can get via hipDeviceGetLimit. The size is in units of 256 dwords, up to the limit\n (128K - 16).\n\n #hipLimitMallocHeapSize sets the limit value of the heap used by the malloc()/free()\n calls. For limit size, use the #hipDeviceGetLimit API.\n\n Any other input as default, the funtion will return hipErrorUnsupportedLimit.\n\n @param [in] limit Enum of hipLimit_t to set\n @param [in] value The size of limit value in bytes\n\n @returns #hipSuccess, #hipErrorUnsupportedLimit, #hipErrorInvalidValue\n"]
+    #[doc = " @brief Sets resource limits of current device.\n\n As the input enum limit,\n #hipLimitStackSize sets the limit value of the stack size on the current GPU device, per thread.\n The limit size can get via hipDeviceGetLimit. The size is in units of 256 dwords, up to the limit\n (128K - 16).\n\n #hipLimitMallocHeapSize sets the limit value of the heap used by the malloc()/free()\n calls. For limit size, use the #hipDeviceGetLimit API.\n\n #hipLimitPersistingL2CacheSize sets the persisting L2 cache size in bytes for the current device.\n The value must not exceed hipDeviceProp_t::persistingL2CacheMaxSize. Applications should verify\n that persistingL2CacheMaxSize is greater than 0 before using this limit.\n\n Any other input as default, the funtion will return hipErrorUnsupportedLimit.\n\n @param [in] limit Enum of hipLimit_t to set\n @param [in] value The size of limit value in bytes\n\n @returns #hipSuccess, #hipErrorUnsupportedLimit, #hipErrorInvalidValue\n"]
     pub fn hipDeviceSetLimit(limit: hipLimit_t, value: usize) -> hipError_t;
 }
 unsafe extern "C" {
@@ -6261,18 +6349,17 @@ unsafe extern "C" {
     pub fn hipSetDeviceFlags(flags: ::std::os::raw::c_uint) -> hipError_t;
 }
 unsafe extern "C" {
+    pub fn hipChooseDeviceR0600(
+        device: *mut ::std::os::raw::c_int,
+        prop: *const hipDeviceProp_tR0600,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
     #[doc = " @brief Initialize the specified device to be used for GPU executions.\n\n @param [in] device       Ordinal of the device to initialize.\n @param [in] deviceFlags  Scheduling/context flags to apply to the device. Uses the same values\n                          as hipSetDeviceFlags (e.g. #hipDeviceScheduleSpin,\n                          #hipDeviceScheduleYield, #hipDeviceScheduleBlockingSync,\n                          #hipDeviceScheduleAuto). Only honored when @p flags is\n                          #hipInitDeviceFlagsAreValid.\n @param [in] flags        Must be either 0 or #hipInitDeviceFlagsAreValid. When\n                          #hipInitDeviceFlagsAreValid, @p deviceFlags are applied to the device;\n                          when 0, @p deviceFlags are ignored.\n\n Initializes the runtime state for the requested device. Unlike hipSetDevice, this API\n does NOT make the device current for the calling thread. On the ROCm platform the primary\n context of every device is created eagerly during runtime initialization, so this call mainly\n validates the device, applies the requested flags, and ensures the device's default stream is\n created.\n\n @returns #hipSuccess, #hipErrorNoDevice, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n @see hipSetDevice, hipSetDeviceFlags"]
     pub fn hipInitDevice(
         device: ::std::os::raw::c_int,
         deviceFlags: ::std::os::raw::c_uint,
         flags: ::std::os::raw::c_uint,
-    ) -> hipError_t;
-}
-unsafe extern "C" {
-    #[doc = " @brief Device which matches hipDeviceProp_t is returned\n\n @param [out] device Pointer of the device\n @param [in]  prop Pointer of the properties\n\n @returns #hipSuccess, #hipErrorInvalidValue"]
-    pub fn hipChooseDeviceR0600(
-        device: *mut ::std::os::raw::c_int,
-        prop: *const hipDeviceProp_tR0600,
     ) -> hipError_t;
 }
 unsafe extern "C" {
@@ -6330,8 +6417,25 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
+    #[doc = " @brief Set a device-wide attribute for a kernel on a specific device.\n\n Sets @p attr for @p kernel on @p device without requiring @p device to be\n current. Supported attributes are #hipFuncAttributeMaxDynamicSharedMemorySize,\n #hipFuncAttributePreferredSharedMemoryCarveout,\n #hipFuncAttributeRequiredClusterWidth,\n #hipFuncAttributeRequiredClusterHeight,\n #hipFuncAttributeRequiredClusterDepth,\n #hipFuncAttributeNonPortableClusterSizeAllowed, and\n #hipFuncAttributeClusterSchedulingPolicyPreference.\n\n Attributes set with #hipFuncSetAttribute override values set by this function\n for the corresponding device, regardless of call order.\n\n @note On AMD devices, non-portable cluster size and cluster scheduling policy\n are stored for readback but may not affect dispatch.\n\n @param [in] kernel Kernel to set the attribute for\n @param [in] attr Attribute to set\n @param [in] value Value to set\n @param [in] device Device ordinal on which to set the attribute\n\n @returns #hipSuccess, #hipErrorInvalidResourceHandle, #hipErrorInvalidValue,\n #hipErrorInvalidDevice, #hipErrorInvalidDeviceFunction"]
+    pub fn hipKernelSetAttributeForDevice(
+        kernel: hipKernel_t,
+        attr: hipFuncAttribute,
+        value: ::std::os::raw::c_int,
+        device: ::std::os::raw::c_int,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
     #[doc = " @brief Function will be extracted for specific kernel\n\n @param [out] pFunc  Pointer to function handle for the kernel\n @param [in] kernel  kernel to get handle for\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotFound"]
     pub fn hipKernelGetFunction(pFunc: *mut hipFunction_t, kernel: hipKernel_t) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Sets the preferred carveout setting for the specific kernel on a device\n\n On devices that allow setting a L1/shared memory split, this function allows to specify a\n preference:\n - hipFuncCachePreferNone no preference for shared memory or L1 (default)\n - hipFuncCachePreferShared prefer larger shared memory and smaller L1 cache\n - hipFuncCachePreferL1 prefer larger L1 cache and smaller shared memory\n - hipFuncCachePreferEqual prefer equal size L1 cache and shared memory\n This is only a hint and the underlying driver might not honor the setting. Additionally,\n a call to hipFuncSetCacheConfig(), referring to the same symbol and device, would override the\n value passed here, regardless of the relative execution order between the calls.\n\n hipKernelSetAttributeForDevice() can also be used to set a L1/shared memory split preference,\n in a more fine grained fashion. All AMD devices that support setting the carveout support this\n function too.\n\n As not all Nvidia devices allow setting a fine grained (numeric percentage) carveout\n value, when having a mixture of devices, where some support and others do not support numeric\n carveouts, hipKernelSetCacheConfig could be use to establish a baseline.\n\n The call does nothing on devices whose carveout is fixed.\n\n @param [in] kernel  The kernel whose carveout will be specified\n @param [in] config  The enumeration specifying the L1/shared memory split\n @param [in] device  The device where change the carveout for the specific kernel\n\n @returns #hipErrorInvalidResourceHandle, #hipErrorInvalidDevice, #hipErrorInvalidDeviceFunction,\n #hipErrorMissingConfiguration, #hipErrorInvalidValue\n\n @see hipKernelSetAttributeForDevice"]
+    pub fn hipKernelSetCacheConfig(
+        kernel: hipKernel_t,
+        config: hipFuncCache_t,
+        device: hipDevice_t,
+    ) -> hipError_t;
 }
 unsafe extern "C" {
     #[doc = " @brief Set Cache configuration for a specific function\n\n @param [in] func Pointer of the function.\n @param [in] config Configuration to set.\n\n @returns #hipSuccess, #hipErrorNotInitialized\n Note: AMD devices and some Nvidia GPUS do not support reconfigurable cache.  This hint is ignored\n on those architectures.\n"]
@@ -6393,7 +6497,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Creates an asynchronous stream with the specified priority.\n\n @param[out] stream  Pointer to new stream\n @param[in] flags  Parameters to control stream creation\n @param[in] priority  Priority of the stream. Lower numbers represent higher priorities.\n @returns #hipSuccess, #hipErrorInvalidValue\n\n Creates a new asynchronous stream with the specified priority, with its associated current\n device.\n @p stream returns an opaque handle that can be used to reference the newly created stream in\n subsequent hipStream* commands. The stream is allocated on the heap and will remain allocated\n even if the handle goes out-of-scope. To release the memory used by the stream, application must\n call hipStreamDestroy.\n\n The @p flags parameter controls behavior of the stream. The valid values are #hipStreamDefault\n and #hipStreamNonBlocking.\n\n @see hipStreamCreate, hipStreamSynchronize, hipStreamWaitEvent, hipStreamDestroy\n"]
+    #[doc = " @brief Creates an asynchronous stream with the specified priority.\n\n @param[out] stream  Pointer to new stream\n @param[in] flags  Parameters to control stream creation\n @param[in] priority  Priority of the stream. Lower numbers represent higher priorities.\n Stream priority is disabled at this time.\n @returns #hipSuccess, #hipErrorInvalidValue\n\n Creates a new asynchronous stream with the specified priority, with its associated current\n device.\n @p stream returns an opaque handle that can be used to reference the newly created stream in\n subsequent hipStream* commands. The stream is allocated on the heap and will remain allocated\n even if the handle goes out-of-scope. To release the memory used by the stream, application must\n call hipStreamDestroy.\n\n The @p flags parameter controls behavior of the stream. The valid values are #hipStreamDefault\n and #hipStreamNonBlocking.\n\n @warning Stream priority is currently disabled to avoid queue-priority-related\n issues in KFD.\n\n @see hipStreamCreate, hipStreamSynchronize, hipStreamWaitEvent, hipStreamDestroy\n"]
     pub fn hipStreamCreateWithPriority(
         stream: *mut hipStream_t,
         flags: ::std::os::raw::c_uint,
@@ -6401,7 +6505,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Returns numerical values that correspond to the least and greatest stream priority.\n\n @param[in, out] leastPriority  Pointer in which a value corresponding to least priority\n is returned.\n @param[in, out] greatestPriority  Pointer in which a value corresponding to greatest priority\n is returned.\n @returns #hipSuccess\n\n Returns in *leastPriority and *greatestPriority the numerical values that correspond to the\n least and greatest stream priority respectively. Stream priorities follow a convention where\n lower numbers imply greater priorities. The range of meaningful stream priorities is given by\n [*leastPriority,*greatestPriority]. If the user attempts to create a stream with a priority\n value that is outside the meaningful range as specified by this API, the priority is\n automatically clamped to within the valid range.\n\n @warning This API is under development on AMD GPUs and simply returns #hipSuccess."]
+    #[doc = " @brief Returns numerical values that correspond to the least and greatest stream priority.\n\n @param[in, out] leastPriority  Pointer in which a value corresponding to least priority\n is returned.\n @param[in, out] greatestPriority  Pointer in which a value corresponding to\n greatest priority. Stream priority is disabled at this time.\n @returns #hipSuccess\n\n Returns in *leastPriority and *greatestPriority the numerical values that correspond to the\n least and greatest stream priority respectively. Stream priorities follow a convention where\n lower numbers imply greater priorities. The range of meaningful stream priorities is given by\n [*leastPriority,*greatestPriority]. If the user attempts to create a stream with a priority\n value that is outside the meaningful range as specified by this API, the priority is\n automatically clamped to within the valid range.\n\n @warning Stream priority is currently disabled to avoid queue-priority-related\n issues in KFD."]
     pub fn hipDeviceGetStreamPriorityRange(
         leastPriority: *mut ::std::os::raw::c_int,
         greatestPriority: *mut ::std::os::raw::c_int,
@@ -6420,7 +6524,7 @@ unsafe extern "C" {
     pub fn hipStreamSynchronize(stream: hipStream_t) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Makes the specified compute stream wait for the specified event\n\n @param[in] stream  Stream to make wait\n @param[in] event  Event to wait on\n @param[in] flags  Parameters to control the operation\n\n @returns #hipSuccess, #hipErrorInvalidHandle, #hipErrorInvalidValue,\n #hipErrorStreamCaptureIsolation\n\n This function inserts a wait operation into the specified stream.\n All future work submitted to @p stream will wait until @p event reports completion before\n beginning execution.\n\n Flags include:\n   hipEventWaitDefault: Default event creation flag.\n   hipEventWaitExternal: Wait is captured in the graph as an external event node when\n                           performing stream capture\n\n This function only waits for commands in the current stream to complete.  Notably, this function\n does not implicitly wait for commands in the default stream to complete, even if the specified\n stream is created with hipStreamNonBlocking = 0.\n\n @see hipStreamCreate, hipStreamCreateWithFlags, hipStreamCreateWithPriority,\n hipStreamSynchronize, hipStreamDestroy"]
+    #[doc = " @brief Makes the specified compute stream wait for the specified event\n\n @param[in] stream  Stream to make wait\n @param[in] event  Event to wait on\n @param[in] flags  Parameters to control the operation\n\n @returns #hipSuccess, #hipErrorInvalidHandle, #hipErrorInvalidValue,\n #hipErrorStreamCaptureInvalidated, #hipErrorStreamCaptureMerge,\n #hipErrorStreamCaptureIsolation\n\n This function inserts a wait operation into the specified stream.\n All future work submitted to @p stream will wait until @p event reports completion before\n beginning execution.\n\n The wait captures the state of @p event at the time of this call. A subsequent\n hipEventRecord() on the same event does not modify or extend a wait already enqueued:\n the pending wait still completes when the work of the earlier record completes.\n\n @p event may have been recorded on a different device than @p stream. The synchronization\n is enforced on the GPU without blocking the host.\n\n This function uses standard default stream semantics. When @p stream is the legacy default\n stream (@p hipStreamLegacy, or NULL when the per-thread default stream is not enabled), the\n wait is inserted after all prior work on every blocking stream of the same device has been\n observed, and all subsequent work on those blocking streams waits for the wait to complete.\n When @p stream is the per-thread default stream (@p hipStreamPerThread, or NULL or\n @p hipStreamLegacy when the per-thread default stream is enabled), the wait applies only\n to that per-thread stream. It still synchronizes bidirectionally with the legacy default\n stream, but does not synchronize with other user-created blocking streams on the device.\n\n Flags include:\n   hipEventWaitDefault: Default event creation flag.\n   hipEventWaitExternal: Wait is captured in the graph as an external event node when\n                           performing stream capture\n\n @see hipStreamCreate, hipStreamCreateWithFlags, hipStreamCreateWithPriority,\n hipStreamSynchronize, hipStreamDestroy"]
     pub fn hipStreamWaitEvent(
         stream: hipStream_t,
         event: hipEvent_t,
@@ -6433,14 +6537,14 @@ unsafe extern "C" {
         -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Queries the Id of a stream.\n\n @param[in] stream  Stream to be queried\n @param[in,out] flags  Pointer to an unsigned long long in which the stream's id is returned\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidHandle.\n\n @see hipStreamCreateWithFlags, hipStreamGetFlags, hipStreamCreateWithPriority, hipStreamGetPriority"]
+    #[doc = " @brief Queries the Id of a stream.\n\n @param[in] stream  Stream to be queried\n @param[in,out] streamId  Pointer to an unsigned long long in which the stream's id is returned\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidHandle.\n\n @see hipStreamCreateWithFlags, hipStreamGetFlags, hipStreamCreateWithPriority, hipStreamGetPriority"]
     pub fn hipStreamGetId(
         stream: hipStream_t,
         streamId: *mut ::std::os::raw::c_ulonglong,
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Queries the priority of a stream.\n\n @param[in] stream  Stream to be queried\n @param[in,out] priority  Pointer to an unsigned integer in which the stream's priority is\n returned\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidHandle.\n\n @see hipStreamCreateWithPriority"]
+    #[doc = " @brief Queries the priority of a stream.\n\n @param[in] stream  Stream to be queried\n @param[in,out] priority  Pointer to an unsigned integer in which the stream's priority is\n returned\n\n @warning Stream priority is currently disabled by default to avoid queue-priority-related\n issues in KFD.\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidHandle.\n\n @see hipStreamCreateWithPriority"]
     pub fn hipStreamGetPriority(
         stream: hipStream_t,
         priority: *mut ::std::os::raw::c_int,
@@ -6492,7 +6596,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "@brief queries stream attribute.\n @param[in] stream - Stream to geet attributes from\n @param[in] attr   - Attribute ID for the attribute to query\n @param[out] value  - Attribute value output\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidResourceHandle"]
+    #[doc = "@brief queries stream attribute.\n @param[in] stream - Stream to get attributes from\n @param[in] attr   - Attribute ID for the attribute to query\n @param[out] value_out  - Attribute value output\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidResourceHandle"]
     pub fn hipStreamGetAttribute(
         stream: hipStream_t,
         attr: hipLaunchAttributeID,
@@ -6594,7 +6698,7 @@ unsafe extern "C" {
     pub fn hipEventCreate(event: *mut hipEvent_t) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Record an event in the specified stream.\n\n @param[in] event event to record.\n @param[in] stream stream in which to record event.\n @param[in] flags parameter for operations\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotInitialized,\n #hipErrorInvalidHandle, #hipErrorLaunchFailure\n\n hipEventQuery() or hipEventSynchronize() must be used to determine when the event\n transitions from \"recording\" (after hipEventRecord() is called) to \"recorded\"\n (when timestamps are set, if requested).\n\n Events which are recorded in a non-NULL stream will transition to\n from recording to \"recorded\" state when they reach the head of\n the specified stream, after all previous\n commands in that stream have completed executing.\n\n Flags include:\n   hipEventRecordDefault: Default event creation flag.\n   hipEventRecordExternal: Event is captured in the graph as an external event node when\n                           performing stream capture\n\n If hipEventRecord() has been previously called on this event, then this call will overwrite any\n existing state in event.\n\n If this function is called on an event that is currently being recorded, results are undefined\n - either outstanding recording may save state into the event, and the order is not guaranteed.\n\n @note: If this function is not called before use hipEventQuery() or hipEventSynchronize(),\n #hipSuccess is returned, meaning no pending event in the stream.\n\n @see hipEventCreate, hipEventCreateWithFlags, hipEventQuery, hipEventSynchronize,\n hipEventDestroy, hipEventElapsedTime\n"]
+    #[doc = " @brief Record an event in the specified stream.\n\n @param[in] event event to record.\n @param[in] stream stream in which to record event.\n @param[in] flags parameter for operations\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotInitialized,\n #hipErrorInvalidHandle, #hipErrorLaunchFailure\n\n hipEventQuery() or hipEventSynchronize() must be used to determine when the event\n transitions from \"recording\" (after hipEventRecord() is called) to \"recorded\"\n (when timestamps are set, if requested).\n\n Events which are recorded in a non-NULL stream will transition to\n from recording to \"recorded\" state when they reach the head of\n the specified stream, after all previous\n commands in that stream have completed executing.\n\n Flags include:\n   hipEventRecordDefault: Default event creation flag.\n   hipEventRecordExternal: Event is captured in the graph as an external event node when\n                           performing stream capture\n\n This function can be called multiple times on the same event and will overwrite the previously\n captured state. The event then refers to the new record. Any hipStreamWaitEvent() calls\n enqueued after this call will wait on the new record. Calls to hipStreamWaitEvent() that were\n already enqueued before this call are not affected and will complete when the earlier record\n completes.\n\n If this function is called on an event whose previous record has not yet completed, the new\n record replaces the previous one. Timing data from hipEventElapsedTime() may be undefined if\n the previous record has not completed when this function is called.\n\n @note: If this function is not called before use hipEventQuery() or hipEventSynchronize(),\n #hipSuccess is returned, meaning no pending event in the stream.\n\n @see hipEventCreate, hipEventCreateWithFlags, hipEventQuery, hipEventSynchronize,\n hipEventDestroy, hipEventElapsedTime\n"]
     pub fn hipEventRecordWithFlags(
         event: hipEvent_t,
         stream: hipStream_t,
@@ -6605,7 +6709,7 @@ unsafe extern "C" {
     pub fn hipEventRecord(event: hipEvent_t, stream: hipStream_t) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "  @brief Destroy the specified event.\n\n  @param[in] event Event to destroy.\n  @returns #hipSuccess, #hipErrorNotInitialized, #hipErrorInvalidValue,\n #hipErrorLaunchFailure\n\n  Releases memory associated with the event.  If the event is recording but has not completed\n recording when hipEventDestroy() is called, the function will return immediately and the\n completion_future resources will be released later, when the hipDevice is synchronized.\n\n @see hipEventCreate, hipEventCreateWithFlags, hipEventQuery, hipEventSynchronize, hipEventRecord,\n hipEventElapsedTime\n\n @returns #hipSuccess"]
+    #[doc = "  @brief Destroy the specified event.\n\n  @param[in] event Event to destroy.\n  @returns #hipSuccess, #hipErrorNotInitialized, #hipErrorInvalidValue,\n #hipErrorLaunchFailure\n\n  @p hipEventDestroy returns immediately. An event may be destroyed before it is complete\n (i.e., before all work preceding the last hipEventRecord() has finished). Associated resources\n are automatically released asynchronously at completion. Any hipStreamWaitEvent() waits that\n were already enqueued on other streams or devices before the event is destroyed will still\n complete correctly when the recorded work finishes; destroying the event does not break or\n cancel those pending waits.\n\n @see hipEventCreate, hipEventCreateWithFlags, hipEventQuery, hipEventSynchronize,\n hipEventRecord, hipEventElapsedTime\n\n @returns #hipSuccess"]
     pub fn hipEventDestroy(event: hipEvent_t) -> hipError_t;
 }
 unsafe extern "C" {
@@ -6613,7 +6717,7 @@ unsafe extern "C" {
     pub fn hipEventSynchronize(event: hipEvent_t) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Return the elapsed time between two events.\n\n @param[out] ms : Return time between start and stop in ms.\n @param[in]   start : Start event.\n @param[in]   stop  : Stop event.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotReady, #hipErrorInvalidHandle,\n #hipErrorNotInitialized, #hipErrorLaunchFailure\n\n Computes the elapsed time between two events. Time is computed in ms, with\n a resolution of approximately 1 us.\n\n Events which are recorded in a NULL stream will block until all commands\n on all other streams complete execution, and then record the timestamp.\n\n Events which are recorded in a non-NULL stream will record their timestamp\n when they reach the head of the specified stream, after all previous\n commands in that stream have completed executing.  Thus the time that\n the event recorded may be significantly after the host calls hipEventRecord().\n\n If hipEventRecord() has not been called on either event, then #hipErrorInvalidHandle is\n returned. If hipEventRecord() has been called on both events, but the timestamp has not yet been\n recorded on one or both events (that is, hipEventQuery() would return #hipErrorNotReady on at\n least one of the events), then #hipErrorNotReady is returned.\n\n @see hipEventCreate, hipEventCreateWithFlags, hipEventQuery, hipEventDestroy, hipEventRecord,\n hipEventSynchronize"]
+    #[doc = " @brief Return the elapsed time between two events.\n\n @param[out] ms : Return time between start and stop in ms.\n @param[in]   start : Start event.\n @param[in]   stop  : Stop event.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotReady, #hipErrorInvalidHandle,\n #hipErrorNotInitialized, #hipErrorLaunchFailure\n\n Computes the elapsed time between two events. Time is computed in ms, with\n a resolution of approximately 1 us.\n\n Events which are recorded in a NULL stream will block until all commands\n on all other streams complete execution, and then record the timestamp.\n\n Events which are recorded in a non-NULL stream will record their timestamp\n when they reach the head of the specified stream, after all previous\n commands in that stream have completed executing.  Thus the time that\n the event recorded may be significantly after the host calls hipEventRecord().\n\n If hipEventRecord() has not been called on either event, then #hipErrorInvalidHandle is\n returned. If hipEventRecord() has been called on both events, but the timestamp has not yet been\n recorded on one or both events (that is, hipEventQuery() would return #hipErrorNotReady on at\n least one of the events), then #hipErrorNotReady is returned.\n\n @note On the AMD ROCm backend, event timestamps are obtained from GPU\n hardware profiling counters via the HSA runtime\n (@c hsa_amd_profiling_get_dispatch_time). As a result, the elapsed time\n reported by @ref hipEventElapsedTime reflects the actual GPU execution\n interval between the two recorded events, regardless of when\n @ref hipEventSynchronize or @ref hipEventElapsedTime is called on the host.\n Delaying synchronization until after GPU execution has completed does not\n increase the reported elapsed time. For more detailed per-dispatch kernel\n timing analysis, consider using rocprofv3 kernel traces.\n\n @see hipEventCreate, hipEventCreateWithFlags, hipEventQuery, hipEventDestroy, hipEventRecord,\n hipEventSynchronize"]
     pub fn hipEventElapsedTime(ms: *mut f32, start: hipEvent_t, stop: hipEvent_t) -> hipError_t;
 }
 unsafe extern "C" {
@@ -6653,14 +6757,14 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "-------------------------------------------------------------------------------------------------\n-------------------------------------------------------------------------------------------------\n  @defgroup External External Resource Interoperability\n  @{\n  @ingroup API\n\n  This section describes the external resource interoperability functions of HIP runtime API.\n\n/\n/**\n  @brief Imports an external semaphore.\n\n  @param[out] extSem_out  External semaphores to be waited on\n  @param[in] semHandleDesc Semaphore import handle descriptor\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n  @see\n\n  @note  This API is currently not supported on Linux.\n"]
+    #[doc = "-------------------------------------------------------------------------------------------------\n-------------------------------------------------------------------------------------------------\n  @defgroup External External Resource Interoperability\n  @{\n  @ingroup API\n\n  This section describes the external resource interoperability functions of HIP runtime API.\n\n/\n/**\n  @brief Imports an external semaphore.\n\n  @param[out] extSem_out  External semaphores to be waited on\n  @param[in] semHandleDesc Semaphore import handle descriptor\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n  @note  This API is currently not supported on Linux.\n"]
     pub fn hipImportExternalSemaphore(
         extSem_out: *mut hipExternalSemaphore_t,
         semHandleDesc: *const hipExternalSemaphoreHandleDesc,
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "  @brief Signals a set of external semaphore objects.\n\n  @param[in] extSemArray  External semaphores to be waited on\n  @param[in] paramsArray Array of semaphore parameters\n  @param[in] numExtSems Number of semaphores to wait on\n  @param[in] stream Stream to enqueue the wait operations in\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n  @see\n\n  @note  This API is currently not supported on Linux.\n"]
+    #[doc = "  @brief Signals a set of external semaphore objects.\n\n  @param[in] extSemArray  External semaphores to be waited on\n  @param[in] paramsArray Array of semaphore parameters\n  @param[in] numExtSems Number of semaphores to wait on\n  @param[in] stream Stream to enqueue the wait operations in\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n  @note  This API is currently not supported on Linux.\n"]
     pub fn hipSignalExternalSemaphoresAsync(
         extSemArray: *const hipExternalSemaphore_t,
         paramsArray: *const hipExternalSemaphoreSignalParams,
@@ -6669,7 +6773,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "  @brief Waits on a set of external semaphore objects\n\n  @param[in] extSemArray  External semaphores to be waited on\n  @param[in] paramsArray Array of semaphore parameters\n  @param[in] numExtSems Number of semaphores to wait on\n  @param[in] stream Stream to enqueue the wait operations in\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n  @see\n\n  @note  This API is currently not supported on Linux.\n"]
+    #[doc = "  @brief Waits on a set of external semaphore objects\n\n  @param[in] extSemArray  External semaphores to be waited on\n  @param[in] paramsArray Array of semaphore parameters\n  @param[in] numExtSems Number of semaphores to wait on\n  @param[in] stream Stream to enqueue the wait operations in\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n  @note  This API is currently not supported on Linux.\n"]
     pub fn hipWaitExternalSemaphoresAsync(
         extSemArray: *const hipExternalSemaphore_t,
         paramsArray: *const hipExternalSemaphoreWaitParams,
@@ -6678,18 +6782,18 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "  @brief Destroys an external semaphore object and releases any references to the underlying\n resource. Any outstanding signals or waits must have completed before the semaphore is destroyed.\n\n  @param[in] extSem handle to an external memory object\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n  @see\n\n  @note  This API is currently not supported on Linux.\n"]
+    #[doc = "  @brief Destroys an external semaphore object and releases any references to the underlying\n resource. Any outstanding signals or waits must have completed before the semaphore is destroyed.\n\n  @param[in] extSem handle to an external memory object\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n  @note  This API is currently not supported on Linux.\n"]
     pub fn hipDestroyExternalSemaphore(extSem: hipExternalSemaphore_t) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "  @brief Imports an external memory object.\n\n  @param[out] extMem_out  Returned handle to an external memory object\n  @param[in]  memHandleDesc Memory import handle descriptor\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n  @see\n"]
+    #[doc = "  @brief Imports an external memory object.\n\n  @param[out] extMem_out  Returned handle to an external memory object\n  @param[in]  memHandleDesc Memory import handle descriptor\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n"]
     pub fn hipImportExternalMemory(
         extMem_out: *mut hipExternalMemory_t,
         memHandleDesc: *const hipExternalMemoryHandleDesc,
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "  @brief Maps a buffer onto an imported memory object.\n\n  @param[out] devPtr Returned device pointer to buffer\n  @param[in]  extMem  Handle to external memory object\n  @param[in]  bufferDesc  Buffer descriptor\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n  @see"]
+    #[doc = "  @brief Maps a buffer onto an imported memory object.\n\n  @param[out] devPtr Returned device pointer to buffer\n  @param[in]  extMem  Handle to external memory object\n  @param[in]  bufferDesc  Buffer descriptor\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n"]
     pub fn hipExternalMemoryGetMappedBuffer(
         devPtr: *mut *mut ::std::os::raw::c_void,
         extMem: hipExternalMemory_t,
@@ -6697,7 +6801,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "  @brief Destroys an external memory object.\n\n  @param[in] extMem  External memory object to be destroyed\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n\n  @see"]
+    #[doc = "  @brief Destroys an external memory object.\n\n  @param[in] extMem  External memory object to be destroyed\n\n  @returns #hipSuccess, #hipErrorInvalidDevice, #hipErrorInvalidValue\n"]
     pub fn hipDestroyExternalMemory(extMem: hipExternalMemory_t) -> hipError_t;
 }
 unsafe extern "C" {
@@ -6823,21 +6927,21 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Advise about the usage of a given memory range to HIP.\n\n @param [in] dev_ptr  pointer to memory to set the advice for\n @param [in] count    size in bytes of the memory range, it should be CPU page size alligned.\n @param [in] advice   advice to be applied for the specified memory range\n @param [in] device   device to apply the advice for\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n This HIP API advises about the usage to be applied on unified memory allocation in the\n range starting from the pointer address devPtr, with the size of count bytes.\n The memory range must refer to managed memory allocated via the API hipMallocManaged, and the\n range will be handled with proper round down and round up respectively in the driver to\n be aligned to CPU page size, the same way as corresponding CUDA API behaves in CUDA version 8.0\n and afterwards.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
-    pub fn hipMemAdvise(
-        dev_ptr: *const ::std::os::raw::c_void,
-        count: usize,
-        advice: hipMemoryAdvise,
-        device: ::std::os::raw::c_int,
-    ) -> hipError_t;
-}
-unsafe extern "C" {
     #[doc = " @brief Advise about the usage of a given memory range to HIP.\n\n @param [in] dev_ptr    pointer to memory to set the advice for\n @param [in] count      size in bytes of the memory range, it should be CPU page size alligned.\n @param [in] advice     advice to be applied for the specified memory range\n @param [in] location   location to apply the advice for\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n This HIP API advises about the usage to be applied on unified memory allocation in the\n range starting from the pointer address devPtr, with the size of count bytes.\n The memory range must refer to managed memory allocated via the API hipMallocManaged, and the\n range will be handled with proper round down and round up respectively in the driver to\n be aligned to CPU page size, the same way as corresponding CUDA API behaves in CUDA version 8.0\n and afterwards.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
     pub fn hipMemAdvise_v2(
         dev_ptr: *const ::std::os::raw::c_void,
         count: usize,
         advice: hipMemoryAdvise,
         location: hipMemLocation,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Advise about the usage of a given memory range to HIP.\n\n @param [in] dev_ptr  pointer to memory to set the advice for\n @param [in] count    size in bytes of the memory range, it should be CPU page size alligned.\n @param [in] advice   advice to be applied for the specified memory range\n @param [in] device   device to apply the advice for\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n This HIP API advises about the usage to be applied on unified memory allocation in the\n range starting from the pointer address devPtr, with the size of count bytes.\n The memory range must refer to managed memory allocated via the API hipMallocManaged, and the\n range will be handled with proper round down and round up respectively in the driver to\n be aligned to CPU page size, the same way as corresponding CUDA API behaves in CUDA version 8.0\n and afterwards.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    pub fn hipMemAdvise(
+        dev_ptr: *const ::std::os::raw::c_void,
+        count: usize,
+        advice: hipMemoryAdvise,
+        device: ::std::os::raw::c_int,
     ) -> hipError_t;
 }
 unsafe extern "C" {
@@ -6871,7 +6975,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Allocates memory with stream ordered semantics\n\n Inserts a memory allocation operation into @p stream.\n A pointer to the allocated memory is returned immediately in *dptr.\n The allocation must not be accessed until the allocation operation completes.\n The allocation comes from the memory pool associated with the stream's device.\n\n @note The default memory pool of a device contains device memory from that device.\n @note Basic stream ordering allows future work submitted into the same stream to use the\n  allocation. Stream query, stream synchronize, and HIP events can be used to guarantee that\n  the allocation operation completes before work submitted in a separate stream runs.\n @note During stream capture, this function results in the creation of an allocation node.\n  In this case, the allocation is owned by the graph instead of the memory pool. The memory\n  pool's properties are used to set the node's creation parameters.\n\n @param [out] dev_ptr  Returned device pointer of memory allocation\n @param [in] size      Number of bytes to allocate\n @param [in] stream    The stream establishing the stream ordering contract and\n                       the memory pool to allocate from\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported, #hipErrorOutOfMemory\n\n @see hipMallocFromPoolAsync, hipFreeAsync, hipMemPoolTrimTo, hipMemPoolGetAttribute,\n hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Allocates memory with stream ordered semantics\n\n Inserts a memory allocation operation into @p stream.\n A pointer to the allocated memory is returned immediately in *dptr.\n The allocation must not be accessed until the allocation operation completes.\n The allocation comes from the memory pool associated with the stream's device.\n\n @note The default memory pool of a device contains device memory from that device.\n @note Basic stream ordering allows future work submitted into the same stream to use the\n  allocation. Stream query, stream synchronize, and HIP events can be used to guarantee that\n  the allocation operation completes before work submitted in a separate stream runs.\n @note During stream capture, this function results in the creation of an allocation node.\n  In this case, the allocation is owned by the graph instead of the memory pool. The memory\n  pool's properties are used to set the node's creation parameters.\n\n @param [out] dev_ptr  Returned device pointer of memory allocation\n @param [in] size      Number of bytes to allocate\n @param [in] stream    The stream establishing the stream ordering contract and\n                       the memory pool to allocate from\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported, #hipErrorOutOfMemory\n\n @see hipMallocFromPoolAsync, hipFreeAsync, hipMemPoolTrimTo, hipMemPoolGetAttribute,\n hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMallocAsync(
         dev_ptr: *mut *mut ::std::os::raw::c_void,
         size: usize,
@@ -6879,15 +6983,15 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Frees memory with stream ordered semantics\n\n Inserts a free operation into @p stream.\n The allocation must not be used after stream execution reaches the free.\n After this API returns, accessing the memory from any subsequent work launched on the GPU\n or querying its pointer attributes results in undefined behavior.\n\n @note During stream capture, this function results in the creation of a free node and\n must therefore be passed the address of a graph allocation.\n\n @param [in] dev_ptr Pointer to device memory to free\n @param [in] stream  The stream, where the destruciton will occur according to the execution order\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipMemPoolTrimTo, hipMemPoolGetAttribute,\n hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Frees memory with stream ordered semantics\n\n Inserts a free operation into @p stream.\n The allocation must not be used after stream execution reaches the free.\n After this API returns, accessing the memory from any subsequent work launched on the GPU\n or querying its pointer attributes results in undefined behavior.\n\n @note During stream capture, this function results in the creation of a free node and\n must therefore be passed the address of a graph allocation.\n\n @param [in] dev_ptr Pointer to device memory to free\n @param [in] stream  The stream, where the destruciton will occur according to the execution order\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipMemPoolTrimTo, hipMemPoolGetAttribute,\n hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipFreeAsync(dev_ptr: *mut ::std::os::raw::c_void, stream: hipStream_t) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Releases freed memory back to the OS\n\n Releases memory back to the OS until the pool contains fewer than @p min_bytes_to_keep\n reserved bytes, or there is no more memory that the allocator can safely release.\n The allocator cannot release OS allocations that back outstanding asynchronous allocations.\n The OS allocations may happen at different granularity from the user allocations.\n\n @note Allocations that have not been freed count as outstanding.\n @note Allocations that have been asynchronously freed but whose completion has\n not been observed on the host (eg. by a synchronize) can count as outstanding.\n\n @param[in] mem_pool          The memory pool to trim allocations\n @param[in] min_bytes_to_hold If the pool has less than min_bytes_to_hold reserved,\n then the TrimTo operation is a no-op.  Otherwise the memory pool will contain\n at least min_bytes_to_hold bytes reserved after the operation.\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute,\n hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Releases freed memory back to the OS\n\n Releases memory back to the OS until the pool contains fewer than @p min_bytes_to_keep\n reserved bytes, or there is no more memory that the allocator can safely release.\n The allocator cannot release OS allocations that back outstanding asynchronous allocations.\n The OS allocations may happen at different granularity from the user allocations.\n\n @note Allocations that have not been freed count as outstanding.\n @note Allocations that have been asynchronously freed but whose completion has\n not been observed on the host (eg. by a synchronize) can count as outstanding.\n\n @param[in] mem_pool          The memory pool to trim allocations\n @param[in] min_bytes_to_hold If the pool has less than min_bytes_to_hold reserved,\n then the TrimTo operation is a no-op.  Otherwise the memory pool will contain\n at least min_bytes_to_hold bytes reserved after the operation.\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute,\n hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMemPoolTrimTo(mem_pool: hipMemPool_t, min_bytes_to_hold: usize) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Sets attributes of a memory pool\n\n Supported attributes are:\n - @p hipMemPoolAttrReleaseThreshold: (value type = cuuint64_t)\n                                  Amount of reserved memory in bytes to hold onto before trying\n                                  to release memory back to the OS. When more than the release\n                                  threshold bytes of memory are held by the memory pool, the\n                                  allocator will try to release memory back to the OS on the\n                                  next call to stream, event or context synchronize. (default 0)\n - @p hipMemPoolReuseFollowEventDependencies: (value type = int)\n                                  Allow @p hipMallocAsync to use memory asynchronously freed\n                                  in another stream as long as a stream ordering dependency\n                                  of the allocating stream on the free action exists.\n                                  HIP events and null stream interactions can create the required\n                                  stream ordered dependencies. (default enabled)\n - @p hipMemPoolReuseAllowOpportunistic: (value type = int)\n                                  Allow reuse of already completed frees when there is no\n dependency between the free and allocation. (default enabled)\n - @p hipMemPoolReuseAllowInternalDependencies: (value type = int)\n                                  Allow @p hipMallocAsync to insert new stream dependencies\n                                  in order to establish the stream ordering required to reuse\n                                  a piece of memory released by @p hipFreeAsync (default enabled).\n\n @param [in] mem_pool The memory pool to modify\n @param [in] attr     The attribute to modify\n @param [in] value    Pointer to the value to assign\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute,\n hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Sets attributes of a memory pool\n\n Supported attributes are:\n - @p hipMemPoolAttrReleaseThreshold: (value type = cuuint64_t)\n                                  Amount of reserved memory in bytes to hold onto before trying\n                                  to release memory back to the OS. When more than the release\n                                  threshold bytes of memory are held by the memory pool, the\n                                  allocator will try to release memory back to the OS on the\n                                  next call to stream, event or context synchronize. (default 0)\n - @p hipMemPoolReuseFollowEventDependencies: (value type = int)\n                                  Allow @p hipMallocAsync to use memory asynchronously freed\n                                  in another stream as long as a stream ordering dependency\n                                  of the allocating stream on the free action exists.\n                                  HIP events and null stream interactions can create the required\n                                  stream ordered dependencies. (default enabled)\n - @p hipMemPoolReuseAllowOpportunistic: (value type = int)\n                                  Allow reuse of already completed frees when there is no\n dependency between the free and allocation. (default enabled)\n - @p hipMemPoolReuseAllowInternalDependencies: (value type = int)\n                                  Allow @p hipMallocAsync to insert new stream dependencies\n                                  in order to establish the stream ordering required to reuse\n                                  a piece of memory released by @p hipFreeAsync (default enabled).\n\n @param [in] mem_pool The memory pool to modify\n @param [in] attr     The attribute to modify\n @param [in] value    Pointer to the value to assign\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute,\n hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMemPoolSetAttribute(
         mem_pool: hipMemPool_t,
         attr: hipMemPoolAttr,
@@ -6895,7 +6999,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Gets attributes of a memory pool\n\n Supported attributes are:\n - @p hipMemPoolAttrReleaseThreshold: (value type = cuuint64_t)\n                                  Amount of reserved memory in bytes to hold onto before trying\n                                  to release memory back to the OS. When more than the release\n                                  threshold bytes of memory are held by the memory pool, the\n                                  allocator will try to release memory back to the OS on the\n                                  next call to stream, event or context synchronize. (default 0)\n - @p hipMemPoolReuseFollowEventDependencies: (value type = int)\n                                  Allow @p hipMallocAsync to use memory asynchronously freed\n                                  in another stream as long as a stream ordering dependency\n                                  of the allocating stream on the free action exists.\n                                  HIP events and null stream interactions can create the required\n                                  stream ordered dependencies. (default enabled)\n - @p hipMemPoolReuseAllowOpportunistic: (value type = int)\n                                  Allow reuse of already completed frees when there is no\n dependency between the free and allocation. (default enabled)\n - @p hipMemPoolReuseAllowInternalDependencies: (value type = int)\n                                  Allow @p hipMallocAsync to insert new stream dependencies\n                                  in order to establish the stream ordering required to reuse\n                                  a piece of memory released by @p hipFreeAsync (default enabled).\n\n @param [in] mem_pool The memory pool to get attributes of\n @param [in] attr     The attribute to get\n @param [in] value    Retrieved value\n\n @returns  #hipSuccess, #hipErrorInvalidValue\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync,\n hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess,\n hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Gets attributes of a memory pool\n\n Supported attributes are:\n - @p hipMemPoolAttrReleaseThreshold: (value type = cuuint64_t)\n                                  Amount of reserved memory in bytes to hold onto before trying\n                                  to release memory back to the OS. When more than the release\n                                  threshold bytes of memory are held by the memory pool, the\n                                  allocator will try to release memory back to the OS on the\n                                  next call to stream, event or context synchronize. (default 0)\n - @p hipMemPoolReuseFollowEventDependencies: (value type = int)\n                                  Allow @p hipMallocAsync to use memory asynchronously freed\n                                  in another stream as long as a stream ordering dependency\n                                  of the allocating stream on the free action exists.\n                                  HIP events and null stream interactions can create the required\n                                  stream ordered dependencies. (default enabled)\n - @p hipMemPoolReuseAllowOpportunistic: (value type = int)\n                                  Allow reuse of already completed frees when there is no\n dependency between the free and allocation. (default enabled)\n - @p hipMemPoolReuseAllowInternalDependencies: (value type = int)\n                                  Allow @p hipMallocAsync to insert new stream dependencies\n                                  in order to establish the stream ordering required to reuse\n                                  a piece of memory released by @p hipFreeAsync (default enabled).\n\n @param [in] mem_pool The memory pool to get attributes of\n @param [in] attr     The attribute to get\n @param [in] value    Retrieved value\n\n @returns  #hipSuccess, #hipErrorInvalidValue\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync,\n hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess,\n hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMemPoolGetAttribute(
         mem_pool: hipMemPool_t,
         attr: hipMemPoolAttr,
@@ -6903,7 +7007,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Controls visibility of the specified pool between devices\n\n @param [in] mem_pool   Memory pool for acccess change\n @param [in] desc_list  Array of access descriptors. Each descriptor instructs the access to\n enable for a single gpu\n @param [in] count  Number of descriptors in the map array.\n\n @returns  #hipSuccess, #hipErrorInvalidValue\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute,\n hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Controls visibility of the specified pool between devices\n\n @param [in] mem_pool   Memory pool for acccess change\n @param [in] desc_list  Array of access descriptors. Each descriptor instructs the access to\n enable for a single gpu\n @param [in] count  Number of descriptors in the map array.\n\n @returns  #hipSuccess, #hipErrorInvalidValue\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute,\n hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMemPoolSetAccess(
         mem_pool: hipMemPool_t,
         desc_list: *const hipMemAccessDesc,
@@ -6911,7 +7015,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Returns the accessibility of a pool from a device\n\n Returns the accessibility of the pool's memory from the specified location.\n\n @param [out] flags    Accessibility of the memory pool from the specified location/device\n @param [in] mem_pool   Memory pool being queried\n @param [in] location  Location/device for memory pool access\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute,\n hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Returns the accessibility of a pool from a device\n\n Returns the accessibility of the pool's memory from the specified location.\n\n @param [out] flags    Accessibility of the memory pool from the specified location/device\n @param [in] mem_pool   Memory pool being queried\n @param [in] location  Location/device for memory pool access\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute,\n hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMemPoolGetAccess(
         flags: *mut hipMemAccessFlags,
         mem_pool: hipMemPool_t,
@@ -6919,18 +7023,18 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Creates a memory pool\n\n Creates a HIP memory pool and returns the handle in @p mem_pool. The @p pool_props determines\n the properties of the pool such as the backing device and IPC capabilities.\n\n By default, the memory pool will be accessible from the device it is allocated on.\n\n @param [out] mem_pool    Contains createed memory pool\n @param [in] pool_props   Memory pool properties\n\n @note Specifying hipMemHandleTypeNone creates a memory pool that will not support IPC.\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute,\n hipMemPoolDestroy, hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAttribute,\n hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Creates a memory pool\n\n Creates a HIP memory pool and returns the handle in @p mem_pool. The @p pool_props determines\n the properties of the pool such as the backing device and IPC capabilities.\n\n By default, the memory pool will be accessible from the device it is allocated on.\n\n @param [out] mem_pool    Contains createed memory pool\n @param [in] pool_props   Memory pool properties\n\n @note Specifying hipMemHandleTypeNone creates a memory pool that will not support IPC.\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute,\n hipMemPoolDestroy, hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAttribute,\n hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMemPoolCreate(
         mem_pool: *mut hipMemPool_t,
         pool_props: *const hipMemPoolProps,
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Destroys the specified memory pool\n\n If any pointers obtained from this pool haven't been freed or\n the pool has free operations that haven't completed\n when @p hipMemPoolDestroy is invoked, the function will return immediately and the\n resources associated with the pool will be released automatically\n once there are no more outstanding allocations.\n\n Destroying the current mempool of a device sets the default mempool of\n that device as the current mempool for that device.\n\n @param [in] mem_pool Memory pool for destruction\n\n @note A device's default memory pool cannot be destroyed.\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute,\n hipMemPoolCreate hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAttribute,\n hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Destroys the specified memory pool\n\n If any pointers obtained from this pool haven't been freed or\n the pool has free operations that haven't completed\n when @p hipMemPoolDestroy is invoked, the function will return immediately and the\n resources associated with the pool will be released automatically\n once there are no more outstanding allocations.\n\n Destroying the current mempool of a device sets the default mempool of\n that device as the current mempool for that device.\n\n @param [in] mem_pool Memory pool for destruction\n\n @note A device's default memory pool cannot be destroyed.\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n @see hipMallocFromPoolAsync, hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute,\n hipMemPoolCreate hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAttribute,\n hipMemPoolSetAccess, hipMemPoolGetAccess\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMemPoolDestroy(mem_pool: hipMemPool_t) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Allocates memory from a specified pool with stream ordered semantics.\n\n Inserts an allocation operation into @p stream.\n A pointer to the allocated memory is returned immediately in @p dev_ptr.\n The allocation must not be accessed until the allocation operation completes.\n The allocation comes from the specified memory pool.\n\n @note The specified memory pool may be from a device different than that of the specified @p\n stream.\n\n Basic stream ordering allows future work submitted into the same stream to use the allocation.\n Stream query, stream synchronize, and HIP events can be used to guarantee that the allocation\n operation completes before work submitted in a separate stream runs.\n\n @note During stream capture, this function results in the creation of an allocation node. In this\n case, the allocation is owned by the graph instead of the memory pool. The memory pool's\n properties are used to set the node's creation parameters.\n\n @param [out] dev_ptr Returned device pointer\n @param [in] size     Number of bytes to allocate\n @param [in] mem_pool The pool to allocate from\n @param [in] stream   The stream establishing the stream ordering semantic\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported, #hipErrorOutOfMemory\n\n @see hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute, hipMemPoolCreate\n hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess,\n hipMemPoolGetAccess,\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Allocates memory from a specified pool with stream ordered semantics.\n\n Inserts an allocation operation into @p stream.\n A pointer to the allocated memory is returned immediately in @p dev_ptr.\n The allocation must not be accessed until the allocation operation completes.\n The allocation comes from the specified memory pool.\n\n @note The specified memory pool may be from a device different than that of the specified @p\n stream.\n\n Basic stream ordering allows future work submitted into the same stream to use the allocation.\n Stream query, stream synchronize, and HIP events can be used to guarantee that the allocation\n operation completes before work submitted in a separate stream runs.\n\n @note During stream capture, this function results in the creation of an allocation node. In this\n case, the allocation is owned by the graph instead of the memory pool. The memory pool's\n properties are used to set the node's creation parameters.\n\n @param [out] dev_ptr Returned device pointer\n @param [in] size     Number of bytes to allocate\n @param [in] mem_pool The pool to allocate from\n @param [in] stream   The stream establishing the stream ordering semantic\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported, #hipErrorOutOfMemory\n\n @see hipMallocAsync, hipFreeAsync, hipMemPoolGetAttribute, hipMemPoolCreate\n hipMemPoolTrimTo, hipDeviceSetMemPool, hipMemPoolSetAttribute, hipMemPoolSetAccess,\n hipMemPoolGetAccess,\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMallocFromPoolAsync(
         dev_ptr: *mut *mut ::std::os::raw::c_void,
         size: usize,
@@ -6939,7 +7043,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Exports a memory pool to the requested handle type.\n\n Given an IPC capable mempool, create an OS handle to share the pool with another process.\n A recipient process can convert the shareable handle into a mempool with @p\n hipMemPoolImportFromShareableHandle. Individual pointers can then be shared with the @p\n hipMemPoolExportPointer and @p hipMemPoolImportPointer APIs. The implementation of what the\n shareable handle is and how it can be transferred is defined by the requested handle type.\n\n @note To create an IPC capable mempool, create a mempool with a @p hipMemAllocationHandleType\n other than @p hipMemHandleTypeNone.\n\n @param [out] shared_handle Pointer to the location in which to store the requested handle\n @param [in] mem_pool       Pool to export\n @param [in] handle_type    The type of handle to create\n @param [in] flags          Must be 0\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorOutOfMemory\n\n @see hipMemPoolImportFromShareableHandle\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Exports a memory pool to the requested handle type.\n\n Given an IPC capable mempool, create an OS handle to share the pool with another process.\n A recipient process can convert the shareable handle into a mempool with @p\n hipMemPoolImportFromShareableHandle. Individual pointers can then be shared with the @p\n hipMemPoolExportPointer and @p hipMemPoolImportPointer APIs. The implementation of what the\n shareable handle is and how it can be transferred is defined by the requested handle type.\n\n @note To create an IPC capable mempool, create a mempool with a @p hipMemAllocationHandleType\n other than @p hipMemHandleTypeNone.\n\n @param [out] shared_handle Pointer to the location in which to store the requested handle\n @param [in] mem_pool       Pool to export\n @param [in] handle_type    The type of handle to create\n @param [in] flags          Must be 0\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorOutOfMemory\n\n @see hipMemPoolImportFromShareableHandle\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMemPoolExportToShareableHandle(
         shared_handle: *mut ::std::os::raw::c_void,
         mem_pool: hipMemPool_t,
@@ -6948,7 +7052,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Imports a memory pool from a shared handle.\n\n Specific allocations can be imported from the imported pool with @p hipMemPoolImportPointer.\n\n @note Imported memory pools do not support creating new allocations.\n As such imported memory pools may not be used in @p hipDeviceSetMemPool\n or @p hipMallocFromPoolAsync calls.\n\n @param [out] mem_pool     Returned memory pool\n @param [in] shared_handle OS handle of the pool to open\n @param [in] handle_type   The type of handle being imported\n @param [in] flags         Must be 0\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorOutOfMemory\n\n @see hipMemPoolExportToShareableHandle\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Imports a memory pool from a shared handle.\n\n Specific allocations can be imported from the imported pool with @p hipMemPoolImportPointer.\n\n @note Imported memory pools do not support creating new allocations.\n As such imported memory pools may not be used in @p hipDeviceSetMemPool\n or @p hipMallocFromPoolAsync calls.\n\n @param [out] mem_pool     Returned memory pool\n @param [in] shared_handle OS handle of the pool to open\n @param [in] handle_type   The type of handle being imported\n @param [in] flags         Must be 0\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorOutOfMemory\n\n @see hipMemPoolExportToShareableHandle\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMemPoolImportFromShareableHandle(
         mem_pool: *mut hipMemPool_t,
         shared_handle: *mut ::std::os::raw::c_void,
@@ -6957,14 +7061,14 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Export data to share a memory pool allocation between processes.\n\n Constructs @p export_data for sharing a specific allocation from an already shared memory pool.\n The recipient process can import the allocation with the @p hipMemPoolImportPointer api.\n The data is not a handle and may be shared through any IPC mechanism.\n\n @param[out] export_data  Returned export data\n @param[in] dev_ptr       Pointer to memory being exported\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorOutOfMemory\n\n @see hipMemPoolImportPointer\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Export data to share a memory pool allocation between processes.\n\n Constructs @p export_data for sharing a specific allocation from an already shared memory pool.\n The recipient process can import the allocation with the @p hipMemPoolImportPointer api.\n The data is not a handle and may be shared through any IPC mechanism.\n\n @param[out] export_data  Returned export data\n @param[in] dev_ptr       Pointer to memory being exported\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorOutOfMemory\n\n @see hipMemPoolImportPointer\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMemPoolExportPointer(
         export_data: *mut hipMemPoolPtrExportData,
         dev_ptr: *mut ::std::os::raw::c_void,
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Import a memory pool allocation from another process.\n\n Returns in @p dev_ptr a pointer to the imported memory.\n The imported memory must not be accessed before the allocation operation completes\n in the exporting process. The imported memory must be freed from all importing processes before\n being freed in the exporting process. The pointer may be freed with @p hipFree\n or @p hipFreeAsync. If @p hipFreeAsync is used, the free must be completed\n on the importing process before the free operation on the exporting process.\n\n @note The @p hipFreeAsync api may be used in the exporting process before\n the @p hipFreeAsync operation completes in its stream as long as the\n @p hipFreeAsync in the exporting process specifies a stream with\n a stream dependency on the importing process's @p hipFreeAsync.\n\n @param [out] dev_ptr     Pointer to imported memory\n @param [in] mem_pool     Memory pool from which to import a pointer\n @param [in] export_data  Data specifying the memory to import\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotInitialized, #hipErrorOutOfMemory\n\n @see hipMemPoolExportPointer\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Import a memory pool allocation from another process.\n\n Returns in @p dev_ptr a pointer to the imported memory.\n The imported memory must not be accessed before the allocation operation completes\n in the exporting process. The imported memory must be freed from all importing processes before\n being freed in the exporting process. The pointer may be freed with @p hipFree\n or @p hipFreeAsync. If @p hipFreeAsync is used, the free must be completed\n on the importing process before the free operation on the exporting process.\n\n @note The @p hipFreeAsync api may be used in the exporting process before\n the @p hipFreeAsync operation completes in its stream as long as the\n @p hipFreeAsync in the exporting process specifies a stream with\n a stream dependency on the importing process's @p hipFreeAsync.\n\n @param [out] dev_ptr     Pointer to imported memory\n @param [in] mem_pool     Memory pool from which to import a pointer\n @param [in] export_data  Data specifying the memory to import\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotInitialized, #hipErrorOutOfMemory\n\n @see hipMemPoolExportPointer\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues.\n"]
     pub fn hipMemPoolImportPointer(
         dev_ptr: *mut *mut ::std::os::raw::c_void,
         mem_pool: hipMemPool_t,
@@ -6972,7 +7076,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Sets memory pool for memory location and allocation type.\n\n"]
+    #[doc = " @brief Sets memory pool for memory location and allocation type.\n @param [in] location location type to set the memory pool, currently only\n hipMemLocationTypeDevice is supported\n @param [in] type allocation type for which to set the default memory pool,\n currently only hipMemAllocationTypePinned & hipMemAllocationTypeManaged are supported\n @param [in] pool memory pool to set\n\n @returns #hipSuccess, #hipErrorInvalidValue"]
     pub fn hipMemSetMemPool(
         location: *mut hipMemLocation,
         type_: hipMemAllocationType,
@@ -6980,7 +7084,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Retrieves memory pool for memory location and allocation type.\n\n"]
+    #[doc = " @brief Retrieves memory pool for a given memory location and allocation type.\n @param [out] pool returns memory pool to retrieve.\n @param [in] location location type to get the memory pool, currently only\n hipMemLocationTypeDevice is supported\n @param [in] type allocation type for which to get the default memory pool,\n currently only hipMemAllocationTypePinned & hipMemAllocationTypeManaged are supported\n\n @returns #hipSuccess, #hipErrorInvalidValue\n"]
     pub fn hipMemGetMemPool(
         pool: *mut hipMemPool_t,
         location: *mut hipMemLocation,
@@ -7019,7 +7123,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "  @brief Register host memory so it can be accessed from the current device.\n\n  @param[out] hostPtr Pointer to host memory to be registered.\n  @param[in] sizeBytes Size of the host memory\n  @param[in] flags  See below.\n\n  Flags:\n  - #hipHostRegisterDefault   Memory is Mapped and Portable\n  - #hipHostRegisterPortable  Memory is considered registered by all contexts.  HIP only supports\n one context so this is always assumed true.\n  - #hipHostRegisterMapped    Map the allocation into the address space for the current device.\n The device pointer can be obtained with #hipHostGetDevicePointer.\n  - #hipExtHostRegisterUncached  Map the host memory onto extended fine grained access system\n memory pool.\n\n  After registering the memory, use #hipHostGetDevicePointer to obtain the mapped device pointer.\n  On many systems, the mapped device pointer will have a different value than the mapped host\n pointer.  Applications must use the device pointer in device code, and the host pointer in host\n code.\n\n  On some systems, registered memory is pinned.  On some systems, registered memory may not be\n actually be pinned but uses OS or hardware facilities to all GPU access to the host memory.\n\n  Developers are strongly encouraged to register memory blocks which are aligned to the host\n cache-line size. (typically 64-bytes but can be obtains from the CPUID instruction).\n\n  If registering non-aligned pointers, the application must take care when register pointers from\n the same cache line on different devices.  HIP's coarse-grained synchronization model does not\n guarantee correct results if different devices write to different parts of the same cache block -\n typically one of the writes will \"win\" and overwrite data from the other registered memory\n region.\n\n  @returns #hipSuccess, #hipErrorOutOfMemory\n\n  @see hipHostUnregister, hipHostGetFlags, hipHostGetDevicePointer"]
+    #[doc = "  @brief Register host memory so it can be accessed from the current device.\n\n  @param[out] hostPtr Pointer to host memory to be registered.\n  @param[in] sizeBytes Size of the host memory\n  @param[in] flags  See below.\n\n  Flags:\n  - #hipHostRegisterDefault   Memory is Mapped and Portable\n  - #hipHostRegisterPortable  Memory is considered registered by all contexts.  HIP only supports\n one context so this is always assumed true.\n  - #hipHostRegisterMapped    Map the allocation into the address space for the current device.\n The device pointer can be obtained with #hipHostGetDevicePointer.\n  - #hipExtHostRegisterUncached  Map the host memory onto extended fine grained access system\n memory pool.\n\n  After registering the memory, use #hipHostGetDevicePointer to obtain the mapped device pointer.\n  On many systems, the mapped device pointer will have a different value than the mapped host\n pointer.  Applications must use the device pointer in device code, and the host pointer in host\n code.\n\n  On some systems, registered memory is pinned.  On some systems, registered memory may not be\n actually be pinned but uses OS or hardware facilities to all GPU access to the host memory.\n\n  Developers are strongly encouraged to register memory blocks which are aligned to the host\n cache-line size. (typically 64-bytes but can be obtains from the CPUID instruction).\n\n  If registering non-aligned pointers, the application must take care when register pointers from\n the same cache line on different devices.  HIP's coarse-grained synchronization model does not\n guarantee correct results if different devices write to different parts of the same cache block -\n typically one of the writes will \"win\" and overwrite data from the other registered memory\n region.\n\n  @warning Avoid registering very large host memory allocations (for example,\n multi-gigabyte buffers such as LLM KV caches) with hipHostRegister.\n\n Unregistering large pinned allocations through hipHostUnregister, or\n during process termination, requires synchronous kernel-level page-table\n cleanup and unmapping. This operation can incur significant delays and\n may trigger kernel CPU soft-lockup warnings.\n\n For large shared-memory workloads, use Shared Virtual Memory (SVM) via\n hipMallocManaged or Heterogeneous Memory Management (HMM)-based memory\n management instead.\n\n  @returns #hipSuccess, #hipErrorOutOfMemory\n\n  @see hipHostUnregister, hipHostGetFlags, hipHostGetDevicePointer"]
     pub fn hipHostRegister(
         hostPtr: *mut ::std::os::raw::c_void,
         sizeBytes: usize,
@@ -7176,7 +7280,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "  @brief Returns a global pointer from a module.\n  @ingroup Module\n\n  Returns in *dptr and *bytes the pointer and size of the global of name name located in module\n hmod. If no variable of that name exists, it returns hipErrorNotFound. Both parameters dptr and\n bytes are optional. If one of them is NULL, it is ignored and hipSuccess is returned.\n\n  @param[out]  dptr  Returns global device pointer\n  @param[out]  bytes Returns global size in bytes\n  @param[in]   hmod  Module to retrieve global from\n  @param[in]   name  Name of global to retrieve\n\n  @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotFound, #hipErrorInvalidContext\n"]
+    #[doc = "  @brief Returns a global pointer from a module.\n  @ingroup Module\n\n  Returns in *dptr and *bytes the pointer and size of the global of name name located in module\n hmod. If no variable of that name exists, it returns hipErrorNotFound. A registered\n `__device__` global that the compiler dropped from the loaded code object is also reported as\n hipErrorNotFound (the runtime no longer aborts). Both parameters dptr and bytes are optional.\n If one of them is NULL, it is ignored and hipSuccess is returned.\n\n  @param[out]  dptr  Returns global device pointer\n  @param[out]  bytes Returns global size in bytes\n  @param[in]   hmod  Module to retrieve global from\n  @param[in]   name  Name of global to retrieve\n\n  @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotFound, #hipErrorInvalidContext\n"]
     pub fn hipModuleGetGlobal(
         dptr: *mut hipDeviceptr_t,
         bytes: *mut usize,
@@ -7185,7 +7289,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "  @brief Gets device pointer associated with symbol on the device.\n\n  @param[out]  devPtr  pointer to the device associated the symbole\n  @param[in]   symbol  pointer to the symbole of the device\n\n  @returns #hipSuccess, #hipErrorInvalidValue\n"]
+    #[doc = "  @brief Gets device pointer associated with symbol on the device.\n\n  @param[out]  devPtr  pointer to the device associated the symbole\n  @param[in]   symbol  pointer to the symbole of the device\n\n  @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidSymbol\n"]
     pub fn hipGetSymbolAddress(
         devPtr: *mut *mut ::std::os::raw::c_void,
         symbol: *const ::std::os::raw::c_void,
@@ -7248,7 +7352,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "  @brief Copies data from src to dst asynchronously.\n\n  The copy is always performed by the device associated with the specified stream.\n\n  For multi-gpu or peer-to-peer configurations, it is recommended to use a stream which is\n attached to the device where the src data is physically located.\n  For optimal peer-to-peer copies, the copy device must be able to access the src and dst\n pointers (by calling hipDeviceEnablePeerAccess) with copy agent as the current device and\n src/dest as the peerDevice argument. If enabling device peer access is not done, the memory copy\n will still work, but will perform the copy using a staging buffer on the host.\n\n  @note If host or dst are not pinned, the memory copy will be performed synchronously. For\n best performance, use hipHostMalloc to allocate host memory that is transferred asynchronously.\n\n  @param[out] dst Data being copy to\n  @param[in]  src Data being copy from\n  @param[in]  sizeBytes Data size in bytes\n  @param[in]  kind  Type of memory transfer\n  @param[in]  stream  Stream identifier\n  @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorUnknown\n\n  @see hipMemcpy, hipMemcpy2D, hipMemcpyToArray, hipMemcpy2DToArray, hipMemcpyFromArray,\n hipMemcpy2DFromArray, hipMemcpyArrayToArray, hipMemcpy2DArrayToArray, hipMemcpyToSymbol,\n hipMemcpyFromSymbol, hipMemcpy2DAsync, hipMemcpyToArrayAsync, hipMemcpy2DToArrayAsync,\n hipMemcpyFromArrayAsync, hipMemcpy2DFromArrayAsync, hipMemcpyToSymbolAsync,\n hipMemcpyFromSymbolAsync"]
+    #[doc = "  @brief Copies data from src to dst asynchronously.\n\n  The copy is always performed by the device associated with the specified stream.\n\n  For multi-gpu or peer-to-peer configurations, it is recommended to use a stream which is\n attached to the device where the src data is physically located.\n  For optimal peer-to-peer copies, the copy device must be able to access the src and dst\n pointers (by calling hipDeviceEnablePeerAccess) with copy agent as the current device and\n src/dest as the peerDevice argument. If enabling device peer access is not done, the memory copy\n will still work, but will perform the copy using a staging buffer on the host.\n\n  @note For transfers between device memory and pageable (not pinned) host memory, the function\n might be synchronous with respect to the host. If pageable memory must first be staged to pinned\n memory, the runtime may synchronize with the stream and stage the copy into pinned memory. For\n asynchronous transfers, use hipHostMalloc to allocate the host memory.\n\n  @param[out] dst Data being copy to\n  @param[in]  src Data being copy from\n  @param[in]  sizeBytes Data size in bytes\n  @param[in]  kind  Type of memory transfer\n  @param[in]  stream  Stream identifier\n  @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorUnknown\n\n  @see hipMemcpy, hipMemcpy2D, hipMemcpyToArray, hipMemcpy2DToArray, hipMemcpyFromArray,\n hipMemcpy2DFromArray, hipMemcpyArrayToArray, hipMemcpy2DArrayToArray, hipMemcpyToSymbol,\n hipMemcpyFromSymbol, hipMemcpy2DAsync, hipMemcpyToArrayAsync, hipMemcpy2DToArrayAsync,\n hipMemcpyFromArrayAsync, hipMemcpy2DFromArrayAsync, hipMemcpyToSymbolAsync,\n hipMemcpyFromSymbolAsync"]
     pub fn hipMemcpyAsync(
         dst: *mut ::std::os::raw::c_void,
         src: *const ::std::os::raw::c_void,
@@ -7503,7 +7607,15 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = "  @brief Copies data between host and device.\n\n hipMemcpy2D supports memory matrix copy from the pointed area src to the pointed area dst.\n The copy direction is defined by kind which must be one of #hipMemcpyHostToDevice,\n #hipMemcpyHostToDevice, #hipMemcpyDeviceToHost #hipMemcpyDeviceToDevice or #hipMemcpyDefault.\n Device to Device copies don't need to wait for host synchronization.\n The copy is executed on the default null tream. The src and dst must not overlap.\n dpitch and spitch are the widths in bytes in memory matrix, width cannot exceed dpitch or\n spitch.\n\n For hipMemcpy2D, the copy is always performed by the current device (set by hipSetDevice).\n For multi-gpu or peer-to-peer configurations, it is recommended to set the current device to the\n device where the src data is physically located. For optimal peer-to-peer copies, the copy device\n must be able to access the src and dst pointers (by calling hipDeviceEnablePeerAccess with copy\n agent as the current device and src/dst as the peerDevice argument.  if this is not done, the\n hipMemcpy2D will still work, but will perform the copy using a staging buffer on the host.\n\n  @warning  Calling hipMemcpy2D with dst and src pointers that do not match the hipMemcpyKind\n results in undefined behavior.\n\n  @param[out]  dst Destination memory address\n  @param[in]   dpitch Pitch size in bytes of destination memory\n  @param[in]   src    Source memory address\n  @param[in]   spitch Pitch size in bytes of source memory\n  @param[in]   width  Width size in bytes of matrix transfer (columns)\n  @param[in]   height Height size in bytes of matrix transfer (rows)\n  @param[in]   kind   Type of transfer\n  @returns     #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidPitchValue,\n #hipErrorInvalidDevicePointer, #hipErrorInvalidMemcpyDirection\n\n  @see hipMemcpy, hipMemcpyToArray, hipMemcpy2DToArray, hipMemcpyFromArray, hipMemcpyToSymbol,\n hipMemcpyAsync"]
+    #[doc = " @brief Gets a HIP array plane from a multiplanar HIP array.\n\n @note HIP does not implement multiplanar arrays. On AMD devices no array a caller can create\n has planes, so well-formed calls always report #hipErrorNotSupported. On NVIDIA devices the\n call forwards to cuArrayGetPlane, which succeeds for an array created as multiplanar through\n the CUDA driver API.\n\n @param[out] pPlaneArray - pointer to the returned HIP array that represents a single format\n plane of the input HIP array hArray\n @param[in] hArray - multiplanar HIP array\n @param[in] planeIdx - index of the array plane\n\n @returns #hipErrorInvalidValue if @p pPlaneArray is nullptr, #hipErrorInvalidHandle if\n @p hArray is not a valid array. Otherwise #hipErrorNotSupported on AMD devices, or on NVIDIA\n devices #hipSuccess and the requested plane for a multiplanar array.\n\n @see hipArrayCreate, hipArray3DCreate, hipArrayDestroy"]
+    pub fn hipArrayGetPlane(
+        pPlaneArray: *mut hipArray_t,
+        hArray: hipArray_t,
+        planeIdx: ::std::os::raw::c_uint,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = "  @brief Copies data between host and device.\n\n hipMemcpy2D supports memory matrix copy from the pointed area src to the pointed area dst.\n The copy direction is defined by kind which must be one of #hipMemcpyHostToDevice,\n #hipMemcpyHostToDevice, #hipMemcpyDeviceToHost #hipMemcpyDeviceToDevice or #hipMemcpyDefault.\n Device to Device copies don't need to wait for host synchronization.\n The copy is executed on the default null tream. The src and dst must not overlap.\n dpitch and spitch are the widths in bytes in memory matrix, width cannot exceed dpitch or\n spitch.\n\n For hipMemcpy2D, the copy is always performed by the current device (set by hipSetDevice).\n For multi-gpu or peer-to-peer configurations, it is recommended to set the current device to the\n device where the src data is physically located. For optimal peer-to-peer copies, the copy device\n must be able to access the src and dst pointers (by calling hipDeviceEnablePeerAccess with copy\n agent as the current device and src/dst as the peerDevice argument.  if this is not done, the\n hipMemcpy2D will still work, but will perform the copy using a staging buffer on the host.\n\n  @warning  Calling hipMemcpy2D with dst and src pointers that do not match the hipMemcpyKind\n results in undefined behavior.\n\n  @param[out]  dst Destination memory address\n  @param[in]   dpitch Pitch size in bytes of destination memory\n  @param[in]   src    Source memory address\n  @param[in]   spitch Pitch size in bytes of source memory\n  @param[in]   width  Width size in bytes of matrix transfer (columns)\n  @param[in]   height Height of matrix transfer (rows)\n  @param[in]   kind   Type of transfer\n  @returns     #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidPitchValue,\n #hipErrorInvalidDevicePointer, #hipErrorInvalidMemcpyDirection\n\n  @see hipMemcpy, hipMemcpyToArray, hipMemcpy2DToArray, hipMemcpyFromArray, hipMemcpyToSymbol,\n hipMemcpyAsync"]
     pub fn hipMemcpy2D(
         dst: *mut ::std::os::raw::c_void,
         dpitch: usize,
@@ -7668,7 +7780,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Perform Batch of 1D copies\n\n @param [out] dsts  - Array of destination pointers\n @param [in] srcs      - Array of source pointers.\n @param [in] sizes     - Array of sizes for memcpy operations\n @param [in] count     - Size of dsts, srcs and sizes arrays\n @param [in] attrs     - Array of memcpy attributes (not supported)\n @param [in] attrsIdxs - Array of indices to map attrs to copies (not supported)\n @param [in] numAttrs  - Size of attrs and attrsIdxs arrays (not supported)\n @param [in] failIdx   - Pointer to a location to return failure index inside the batch\n @param [in] stream    - stream used to enqueue operations in.\n\n @returns #hipSuccess, #hipErrorInvalidValue"]
+    #[doc = " @brief Perform Batch of 1D copies\n\n @param [out] dsts  - Array of destination pointers\n @param [in] srcs      - Array of source pointers.\n @param [in] sizes     - Array of sizes for memcpy operations\n @param [in] count     - Size of dsts, srcs and sizes arrays\n @param [in] attrs     - Array of memcpy attributes (not supported)\n @param [in] attrsIdxs - Array of indices to map attrs to copies (not supported)\n @param [in] numAttrs  - Size of attrs and attrsIdxs arrays (not supported)\n @param [in] failIdx   - Pointer to a location to return failure index inside the batch\n @param [in] stream    - stream used to enqueue operations in.\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n On a capturing stream the batch is recorded as a single #hipGraphNodeTypeMemcpyBatch node\n instead of being performed; see #hipMemcpyBatchNodeParams."]
     pub fn hipMemcpyBatchAsync(
         dsts: *mut *mut ::std::os::raw::c_void,
         srcs: *mut *mut ::std::os::raw::c_void,
@@ -7682,11 +7794,45 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
+    #[doc = " @brief Perform Batch of 1D copies with extended operation support.[BETA]\n\n Extended hipMemcpyBatchAsync. The operation and hints for each copy are selected\n through attrs[i].flags (hipMemcpyFlags). On a capturing stream the batch is recorded as a\n single #hipGraphNodeTypeExtMemcpyBatch node; see #hipExtMemcpyBatchNodeParams.\n\n @param [in] dsts        - Array of destination pointers.\n @param [in] srcs        - Array of source pointers.\n @param [in] sizes       - Bytes copied from srcs[i] to dsts[i].\n @param [in] sizesDst    - Swap entries: bytes copied from dsts[i] to srcs[i],\n                            0 < sizesDst[i] <= sizes[i]. Must be 0 for non-swap entries.\n                            NULL = symmetric.\n @param [in] waits       - Optional array of count waits; copy i starts once waits[i] is\n                            satisfied. NULL = no waits.\n @param [in] signals     - Optional array of count signals; signals[i] is applied after\n                            copy i completes. NULL = no signals.\n @param [in] count       - Number of copy operations.\n @param [in] attrs       - Array of hipExtMemcpyAttributes.\n @param [in] attrsIdxs   - Array mapping attributes to copy index ranges.\n @param [in] numAttrs    - Number of entries in attrs/attrsIdxs.\n @param [in] stream      - Stream to execute on.\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported,\n          #hipErrorInvalidResourceHandle\n\n A wait or signal entry returns #hipErrorInvalidValue if it is malformed (unknown op,\n nonzero reserved field, NULL or misaligned address, address outside a HIP allocation).\n It returns #hipErrorNotSupported if the device has no copy-engine waits/signals, for a\n signal without 64-bit PCIe atomics, for a masked compare spanning both 32-bit halves\n (including mask 0) without 64-bit polls, for copies that don't run on a copy engine\n (host-to-host, hipMemcpyFlagExtPreferComputeEngine), and for asymmetric swaps the device\n splits into two copies.\n\n @note A wait may only depend on work enqueued before it, including lower-index entries\n       of the same batch. Waiting on later work can deadlock, because streams and batch\n       entries share copy-engine queues.\n\n @warning This API is marked as Beta. While this feature is complete, it can\n          change and might have outstanding issues."]
+    pub fn hipExtMemcpyBatchAsync(
+        dsts: *mut *mut ::std::os::raw::c_void,
+        srcs: *mut *mut ::std::os::raw::c_void,
+        sizes: *mut usize,
+        sizesDst: *mut usize,
+        waits: *mut hipExtMemcpyWait,
+        signals: *mut hipExtMemcpySignal,
+        count: usize,
+        attrs: *mut hipExtMemcpyAttributes,
+        attrsIdxs: *mut usize,
+        numAttrs: usize,
+        stream: hipStream_t,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
     #[doc = " @brief Perform Batch of 3D copies\n\n @param [in] numOps  - Total number of memcpy operations.\n @param [in] opList  - Array of size numOps containing the actual memcpy operations.\n @param [in] failIdx - Pointer to a location to return the index of the copy where a failure\n                     - was encountered.\n @param [in] flags   - Flags for future use, must be zero now.\n @param [in] stream  - The stream to enqueue the operations in.\n\n @returns #hipSuccess, #hipErrorInvalidValue"]
     pub fn hipMemcpy3DBatchAsync(
         numOps: usize,
         opList: *mut hipMemcpy3DBatchOp,
         failIdx: *mut usize,
+        flags: ::std::os::raw::c_ulonglong,
+        stream: hipStream_t,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Performs asynchronous memory copy operation with the specified attributes.\n\n Performs asynchronous memory copy operation where @p dst and @p src are the destination\n and source pointers respectively. @p size specifies the number of bytes to copy. @p attr\n specifies the attributes for the copy and @p stream specifies the stream to enqueue the\n operation in.\n\n The @p srcLocHint and @p dstLocHint members of @p attr are ignored when the pointers are not\n managed memory or memory allocated outside HIP.\n\n @param [out] dst   - Destination memory address. Must not be NULL.\n @param [in] src    - Source memory address. Must not be NULL.\n @param [in] size   - Number of bytes to copy. Must be nonzero.\n @param [in] attr   - Pointer to hipMemcpyAttributes structure. Must not be NULL.\n @param [in] stream - Stream for the asynchronous operation\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidResourceHandle,\n #hipErrorNotSupported\n\n @see hipMemcpy, hipMemcpyAsync, hipMemcpyBatchAsync, hipMemcpy3DWithAttributesAsync"]
+    pub fn hipMemcpyWithAttributesAsync(
+        dst: *mut ::std::os::raw::c_void,
+        src: *const ::std::os::raw::c_void,
+        size: usize,
+        attr: *mut hipMemcpyAttributes,
+        stream: hipStream_t,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Performs 3D memory copy with attributes asynchronously.\n\n Performs the copy operation specified in @p op. @p flags specifies the flags for the copy\n and @p stream specifies the stream to enqueue the operation in.\n\n @param [in] op     - Pointer to hipMemcpy3DBatchOp structure containing copy parameters.\n                      Must not be NULL. The width, height and depth components of\n                      @p op->extent must not be 0.\n @param [in] flags  - Operation flags. Reserved for future use, must be zero now.\n @param [in] stream - Stream for asynchronous execution\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidResourceHandle,\n #hipErrorNotSupported\n\n @see hipMemcpy3DBatchAsync, hipMemcpyWithAttributesAsync"]
+    pub fn hipMemcpy3DWithAttributesAsync(
+        op: *mut hipMemcpy3DBatchOp,
         flags: ::std::os::raw::c_ulonglong,
         stream: hipStream_t,
     ) -> hipError_t;
@@ -7704,6 +7850,21 @@ unsafe extern "C" {
     pub fn hipMipmappedArrayGetMemoryRequirements(
         memoryRequirements: *mut hipArrayMemoryRequirements,
         mipmap: hipMipmappedArray_t,
+        device: hipDevice_t,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns the layout properties of a sparse HIP array.\n\n @param [out] sparseProperties - Pointer to hipArraySparseProperties\n @param [in] array - HIP array to get the sparse properties of\n\n @returns #hipErrorInvalidValue, #hipErrorInvalidHandle, #hipErrorNotSupported\n\n @note Sparse HIP arrays are not currently supported on AMD devices;\n This function always reports #hipErrorNotSupported for well-formed arguments."]
+    pub fn hipArrayGetSparseProperties(
+        sparseProperties: *mut hipArraySparseProperties,
+        array: hipArray_t,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns the memory requirements of a HIP array.\n\n @param[out] memoryRequirements Pointer to hipArrayMemoryRequirements\n @param[in] array HIP array to get the memory requirements of\n @param[in] device Device to get the memory requirements for\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidHandle, #hipErrorInvalidDevice,\n #hipErrorNotSupported\n\n Returns the memory requirements of a HIP array in memoryRequirements.\n\n The returned value in hipArrayMemoryRequirements::size represents the total size of the HIP\n array. The returned value in hipArrayMemoryRequirements::alignment represents the alignment\n necessary for mapping the HIP array.\n\n A mipmap level array obtained with hipMipmappedArrayGetLevel or hipGetMipmappedArrayLevel owns\n no memory of its own, so #hipErrorInvalidValue is returned for it. Use\n hipMipmappedArrayGetMemoryRequirements on the mipmapped array it belongs to instead.\n\n @note Unlike CUDA, HIP has no deferred-mapping array flag, so this query is accepted for any\n other HIP array. The values describe the memory backing the array on the device it was created\n on."]
+    pub fn hipArrayGetMemoryRequirements(
+        memoryRequirements: *mut hipArrayMemoryRequirements,
+        array: hipArray_t,
         device: hipDevice_t,
     ) -> hipError_t;
 }
@@ -7727,7 +7888,7 @@ unsafe extern "C" {
     pub fn hipDeviceDisablePeerAccess(peerDeviceId: ::std::os::raw::c_int) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Copies memory between two peer accessible devices.\n\n @param [out] dst - Destination device pointer\n @param [in] dstDeviceId - Destination device\n @param [in] src - Source device pointer\n @param [in] srcDeviceId - Source device\n @param [in] sizeBytes - Size of memory copy in bytes\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidDevice"]
+    #[doc = " @brief Copies memory between two devices.\n\n @param [out] dst - Destination device pointer\n @param [in] dstDeviceId - Destination device\n @param [in] src - Source device pointer\n @param [in] srcDeviceId - Source device\n @param [in] sizeBytes - Size of memory copy in bytes\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidDevice"]
     pub fn hipMemcpyPeer(
         dst: *mut ::std::os::raw::c_void,
         dstDeviceId: ::std::os::raw::c_int,
@@ -7737,7 +7898,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Copies memory between two peer accessible devices asynchronously.\n\n @param [out] dst - Destination device pointer\n @param [in] dstDeviceId - Destination device\n @param [in] src - Source device pointer\n @param [in] srcDevice - Source device\n @param [in] sizeBytes - Size of memory copy in bytes\n @param [in] stream - Stream identifier\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidDevice"]
+    #[doc = " @brief Copies memory between two devices asynchronously.\n\n @param [out] dst - Destination device pointer\n @param [in] dstDeviceId - Destination device\n @param [in] src - Source device pointer\n @param [in] srcDevice - Source device\n @param [in] sizeBytes - Size of memory copy in bytes\n @param [in] stream - Stream identifier\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidDevice"]
     pub fn hipMemcpyPeerAsync(
         dst: *mut ::std::os::raw::c_void,
         dstDeviceId: ::std::os::raw::c_int,
@@ -7865,7 +8026,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Destroy a HIP context [Deprecated]\n\n @param [in] ctx Context to destroy\n\n @returns #hipSuccess, #hipErrorInvalidValue\n\n @see hipCtxCreate, hipCtxGetFlags, hipCtxPopCurrent, hipCtxGetCurrent,hipCtxSetCurrent,\n hipCtxPushCurrent, hipCtxSetCacheConfig, hipCtxSynchronize , hipCtxGetDevice\n\n @warning  This API is deprecated on the AMD platform, only for equivalent cuCtx driver API on the\n NVIDIA platform."]
+    #[doc = " @brief Destroy a HIP context [Deprecated]\n\n @param [in] ctx Context to destroy\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidContext\n\n @see hipCtxCreate, hipCtxGetFlags, hipCtxPopCurrent, hipCtxGetCurrent,hipCtxSetCurrent,\n hipCtxPushCurrent, hipCtxSetCacheConfig, hipCtxSynchronize , hipCtxGetDevice\n @warning Returns #hipErrorInvalidContext when the context was not created by a prior\n hipCtxCreate.\n\n @warning  This API is deprecated on the AMD platform, only for equivalent cuCtx driver API on the\n NVIDIA platform."]
     pub fn hipCtxDestroy(ctx: hipCtx_t) -> hipError_t;
 }
 unsafe extern "C" {
@@ -7969,7 +8130,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Frees the module\n\n @param [in] module  Module to free\n\n @returns #hipSuccess, #hipErrorInvalidResourceHandle\n\n The module is freed, and the code objects associated with it are destroyed."]
+    #[doc = " @brief Frees the module\n\n @param [in] module  Module to free\n\n @returns #hipSuccess, #hipErrorInvalidResourceHandle, #hipErrorNotFound,\n          #hipErrorNotPermitted\n\n The module is freed, and the code objects associated with it are destroyed.\n\n @note Returns #hipErrorNotPermitted if @p module was obtained from\n hipLibraryGetModule(). Such a module is owned by its library and should be released with\n hipLibraryUnload() instead.\n\n @see hipLibraryGetModule, hipLibraryUnload"]
     pub fn hipModuleUnload(module: hipModule_t) -> hipError_t;
 }
 unsafe extern "C" {
@@ -7984,6 +8145,14 @@ unsafe extern "C" {
     #[doc = " @brief Returns the number of functions within a module.\n\n @param [in] mod  Module to get function count from\n @param [out] count  function count from module\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidContext, #hipErrorNotInitialized,\n #hipErrorNotFound,"]
     pub fn hipModuleGetFunctionCount(
         count: *mut ::std::os::raw::c_uint,
+        mod_: hipModule_t,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns the function handles within a module.\n\n @param [out] functions Buffer where the function handles are returned\n @param [in] numFunctions Maximum number of function handles to return to the buffer\n @param [in] mod Module to query from\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidResourceHandle,\n #hipErrorInvalidContext, #hipErrorNotInitialized, #hipErrorNotFound"]
+    pub fn hipModuleEnumerateFunctions(
+        functions: *mut hipFunction_t,
+        numFunctions: ::std::os::raw::c_uint,
         mod_: hipModule_t,
     ) -> hipError_t;
 }
@@ -8042,7 +8211,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Get device pointer to a `__device__` global variable defined in a library.\n\n Returns the device pointer and size of the named global symbol within the\n library's code object. Mirrors CUDA's `cuLibraryGetGlobal` /\n `cudaLibraryGetGlobal`. Either `dptr` or `bytes` (but not both) may be NULL.\n\n @param [out] dptr   Pointer to receive the device pointer, may be NULL.\n @param [out] bytes  Pointer to receive the size in bytes, may be NULL.\n @param [in]  library Input hip library handle.\n @param [in]  name   Name of the global symbol to look up.\n @return #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidResourceHandle,\n         #hipErrorNotFound"]
+    #[doc = " @brief Get device pointer to a `__device__` global variable defined in a library.\n\n Returns the device pointer and size of the named global symbol within the\n library's code object. Mirrors CUDA's `cuLibraryGetGlobal` /\n `cudaLibraryGetGlobal`. Either `dptr` or `bytes` (but not both) may be NULL.\n\n @param [out] dptr   Pointer to receive the device pointer, may be NULL.\n @param [out] bytes  Pointer to receive the size in bytes, may be NULL.\n @param [in]  library Input hip library handle.\n @param [in]  name   Name of the global symbol to look up.\n @return #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidResourceHandle,\n         #hipErrorNotFound, #hipErrorInvalidSymbol"]
     pub fn hipLibraryGetGlobal(
         dptr: *mut *mut ::std::os::raw::c_void,
         bytes: *mut usize,
@@ -8060,7 +8229,11 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Retrieve kernel handles within a library\n\n @param [out] kernels Buffer for kernel handles\n @param [in] numKernels Maximum number of kernel handles to return to buffer\n @oaram [in] library Library handle to query from\n @return #hipSuccess, #hipErrorInvalidValue"]
+    #[doc = " @brief Get the module handle backing a library.\n\n Returns the hipModule_t that @p library was loaded into, so a library can be\n consumed by the module-based APIs\n\n @param [out] pMod    Pointer to receive the module handle.\n @param [in]  library Input hip library handle to retrieve module from.\n @return #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidResourceHandle,\n         #hipErrorNotFound\n\n @note The returned module is owned by @p library and stays valid until\n hipLibraryUnload(). Do not release it with hipModuleUnload(), which returns\n #hipErrorNotPermitted for such a handle.\n\n @see hipLibraryLoadData, hipLibraryLoadFromFile, hipLibraryUnload,\n hipModuleGetFunction, hipModuleUnload"]
+    pub fn hipLibraryGetModule(pMod: *mut hipModule_t, library: hipLibrary_t) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Retrieve kernel handles within a library\n\n @param [out] kernels Buffer for kernel handles\n @param [in] numKernels Maximum number of kernel handles to return to buffer\n @param [in] library Library handle to query from\n @return #hipSuccess, #hipErrorInvalidValue"]
     pub fn hipLibraryEnumerateKernels(
         kernels: *mut hipKernel_t,
         numKernels: ::std::os::raw::c_uint,
@@ -8851,7 +9024,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Ends capture on a stream, returning the captured graph.\n\n @param [in] stream - Stream to end capture.\n @param [out] pGraph - Captured graph.\n\n @returns #hipSuccess, #hipErrorInvalidValue\n"]
+    #[doc = " @brief Ends capture on a stream, returning the captured graph.\n\n @param [in] stream - Stream to end capture.\n @param [out] pGraph - Captured graph. Set to NULL on every error.\n\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorStreamCaptureInvalidated,\n #hipErrorStreamCaptureUnjoined\n"]
     pub fn hipStreamEndCapture(stream: hipStream_t, pGraph: *mut hipGraph_t) -> hipError_t;
 }
 unsafe extern "C" {
@@ -8881,7 +9054,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Update the set of dependencies in a capturing stream\n\n @param [in] stream  Stream that is being captured.\n @param [in] dependencies  Pointer to an array of nodes to add/replace.\n @param [in] numDependencies  Size of the dependencies array.\n @param [in] flags  Flag to update dependency set. Should be one of the values\n in enum #hipStreamUpdateCaptureDependenciesFlags.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorIllegalState\n"]
+    #[doc = " @brief Update the set of dependencies in a capturing stream\n\n @param [in] stream  Stream that is being captured.\n @param [in] dependencies  Pointer to an array of nodes to add/replace.\n @param [in] numDependencies  Size of the dependencies array.\n @param [in] flags  Flag to update dependency set. Should be one of the values\n in enum #hipStreamUpdateCaptureDependenciesFlags.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorIllegalState,\n #hipErrorStreamCaptureInvalidated\n"]
     pub fn hipStreamUpdateCaptureDependencies(
         stream: hipStream_t,
         dependencies: *mut hipGraphNode_t,
@@ -8965,6 +9138,31 @@ unsafe extern "C" {
     pub fn hipGraphNodeGetType(node: hipGraphNode_t, pType: *mut hipGraphNodeType) -> hipError_t;
 }
 unsafe extern "C" {
+    #[doc = " @brief Returns the local node ID of a graph node.\n\n @param [in] node - Node to query.\n @param [out] nodeId - Returns the node ID.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n Returns the node ID of @p node in @p nodeId. The value matches the node ID reported by\n #hipGraphDebugDotPrint. The local node ID and graph ID together uniquely identify the node.\n"]
+    pub fn hipGraphNodeGetLocalId(
+        node: hipGraphNode_t,
+        nodeId: *mut ::std::os::raw::c_uint,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns an ID used by tools to identify a graph node.\n\n @param [in] node - Node to query.\n @param [out] toolsId - Returns the ID used by tools.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n"]
+    pub fn hipGraphNodeGetToolsId(
+        node: hipGraphNode_t,
+        toolsId: *mut ::std::os::raw::c_ulonglong,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns the ID of a graph.\n\n @param [in] graph - Graph to query.\n @param [out] graphId - Returns the graph ID.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n Returns the ID of @p graph in @p graphId. The value matches the graph ID reported by\n #hipGraphDebugDotPrint.\n"]
+    pub fn hipGraphGetId(graph: hipGraph_t, graphId: *mut ::std::os::raw::c_uint) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns the ID of an executable graph.\n\n @param [in] graphExec - Executable graph to query.\n @param [out] graphId - Returns the executable graph ID.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n Returns the ID of @p graphExec in @p graphId.\n"]
+    pub fn hipGraphExecGetId(
+        graphExec: hipGraphExec_t,
+        graphId: *mut ::std::os::raw::c_uint,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
     #[doc = " @brief Remove a node from the graph.\n\n @param [in] node - graph node to remove\n @returns #hipSuccess, #hipErrorInvalidValue\n"]
     pub fn hipGraphDestroyNode(node: hipGraphNode_t) -> hipError_t;
 }
@@ -9034,6 +9232,13 @@ unsafe extern "C" {
 unsafe extern "C" {
     #[doc = " @brief Updates parameters of a graph's node.\n\n @param [in] node - Instance of the node to set parameters for.\n @param [in] nodeParams - Pointer to the parameters to be set.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorInvalidDeviceFunction,\n #hipErrorNotSupported.\n"]
     pub fn hipGraphNodeSetParams(
+        node: hipGraphNode_t,
+        nodeParams: *mut hipGraphNodeParams,
+    ) -> hipError_t;
+}
+unsafe extern "C" {
+    #[doc = " @brief Returns a graph node's parameters.\n\n @param [in] node - Instance of the node to get parameters from.\n @param [out] nodeParams - Pointer to return the node's type and parameters.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported.\n\n Any pointers returned in \\p nodeParams point to memory owned by the node. That memory remains\n valid until the node is destroyed or its parameters are set, and must not be modified. A 1D\n memcpy node is described by linear #hipMemcpy3DParms. Memcpy nodes that copy to or from a\n symbol, driver memcpy nodes and batch memory operation nodes have no description in\n #hipGraphNodeParams and return #hipErrorNotSupported.\n\n @note Not yet available on the NVIDIA backend.\n"]
+    pub fn hipGraphNodeGetParams(
         node: hipGraphNode_t,
         nodeParams: *mut hipGraphNodeParams,
     ) -> hipError_t;
@@ -9658,11 +9863,11 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Frees an address range reservation made via hipMemAddressReserve\n\n @param [in] devPtr - starting address of the range.\n @param [in] size - size of the range.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Frees an address range reservation made via hipMemAddressReserve\n\n @param [in] devPtr - starting address of the range.\n @param [in] size - size of the range.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n"]
     pub fn hipMemAddressFree(devPtr: *mut ::std::os::raw::c_void, size: usize) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Reserves an address range\n\n @param [out] ptr - starting address of the reserved range.\n @param [in] size - size of the reservation.\n @param [in] alignment - alignment of the address.\n @param [in] addr - requested starting address of the range.\n @param [in] flags - currently unused, must be zero.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Reserves an address range\n\n @param [out] ptr - starting address of the reserved range.\n @param [in] size - size of the reservation.\n @param [in] alignment - alignment of the address.\n @param [in] addr - requested starting address of the range.\n @param [in] flags - currently unused, must be zero.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n"]
     pub fn hipMemAddressReserve(
         ptr: *mut *mut ::std::os::raw::c_void,
         size: usize,
@@ -9672,7 +9877,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Creates a memory handle for the allocation described by the properties and given size\n\n @param [out] handle - value of the returned handle.\n @param [in] size - size of the allocation.\n @param [in] prop - properties of the allocation.\n @param [in] flags - currently unused, must be zero.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n This API creates a memory allocation on the target device specified through the prop structure.\n The prop allocation type must be specified as either #hipMemAllocationTypePinned or\n #hipMemAllocationTypeUncached.\n The prop location type must be specified as #hipMemLocationTypeDevice or #hipMemLocationTypeHost.\n Any other value results in #hipErrorInvalidValue.\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Creates a memory handle for the allocation described by the properties and given size\n\n @param [out] handle - value of the returned handle.\n @param [in] size - size of the allocation.\n @param [in] prop - properties of the allocation.\n @param [in] flags - currently unused, must be zero.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n This API creates a memory allocation on the target device specified through the prop structure.\n The prop allocation type must be specified as either #hipMemAllocationTypePinned or\n #hipMemAllocationTypeUncached.\n The prop location type must be specified as #hipMemLocationTypeDevice or #hipMemLocationTypeHost.\n Any other value results in #hipErrorInvalidValue.\n"]
     pub fn hipMemCreate(
         handle: *mut hipMemGenericAllocationHandle_t,
         size: usize,
@@ -9690,7 +9895,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Get the access flags set for the given location and ptr.\n\n @param [out] flags - flags for this location.\n @param [in] location - target location.\n @param [in] ptr - address to check the access flags.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Get the access flags set for the given location and ptr.\n\n @param [out] flags - flags for this location.\n @param [in] location - target location.\n @param [in] ptr - address to check the access flags.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n"]
     pub fn hipMemGetAccess(
         flags: *mut ::std::os::raw::c_ulonglong,
         location: *const hipMemLocation,
@@ -9698,7 +9903,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Calculates either the minimal or recommended granularity.\n\n @param [out] granularity - returned granularity.\n @param [in] prop - location properties.\n @param [in] option - determines which granularity to return.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows.\n"]
+    #[doc = " @brief Calculates either the minimal or recommended granularity.\n\n @param [out] granularity - returned granularity.\n @param [in] prop - location properties.\n @param [in] option - determines which granularity to return.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n"]
     pub fn hipMemGetAllocationGranularity(
         granularity: *mut usize,
         prop: *const hipMemAllocationProp,
@@ -9706,7 +9911,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Retrieve the property structure of the given handle.\n\n @param [out] prop - properties of the given handle.\n @param [in] handle - handle to perform the query on.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Retrieve the property structure of the given handle.\n\n @param [out] prop - properties of the given handle.\n @param [in] handle - handle to perform the query on.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n"]
     pub fn hipMemGetAllocationPropertiesFromHandle(
         prop: *mut hipMemAllocationProp,
         handle: hipMemGenericAllocationHandle_t,
@@ -9721,7 +9926,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Maps an allocation handle to a reserved virtual address range.\n\n @param [in] ptr - address where the memory will be mapped.\n @param [in] size - size of the mapping.\n @param [in] offset - offset into the memory, currently must be zero.\n @param [in] handle - memory allocation to be mapped.\n @param [in] flags - currently unused, must be zero.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Maps an allocation handle to a reserved virtual address range.\n\n @param [in] ptr - address where the memory will be mapped.\n @param [in] size - size of the mapping.\n @param [in] offset - offset into the memory, currently must be zero.\n @param [in] handle - memory allocation to be mapped.\n @param [in] flags - currently unused, must be zero.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n"]
     pub fn hipMemMap(
         ptr: *mut ::std::os::raw::c_void,
         size: usize,
@@ -9739,18 +9944,18 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Release a memory handle representing a memory allocation which was previously allocated\n through hipMemCreate.\n\n @param [in] handle - handle of the memory allocation.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Release a memory handle representing a memory allocation which was previously allocated\n through hipMemCreate.\n\n @param [in] handle - handle of the memory allocation.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n"]
     pub fn hipMemRelease(handle: hipMemGenericAllocationHandle_t) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Returns the allocation handle of the backing memory allocation given the address.\n\n @param [out] handle - handle representing addr.\n @param [in] addr - address to look up.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Returns the allocation handle of the backing memory allocation given the address.\n\n @param [out] handle - handle representing addr.\n @param [in] addr - address to look up.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n"]
     pub fn hipMemRetainAllocationHandle(
         handle: *mut hipMemGenericAllocationHandle_t,
         addr: *mut ::std::os::raw::c_void,
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Set the access flags for each location specified in desc for the given virtual address\n range.\n\n @param [in] ptr - starting address of the virtual address range.\n @param [in] size - size of the range.\n @param [in] desc - array of hipMemAccessDesc.\n @param [in] count - number of hipMemAccessDesc in desc.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Set the access flags for each location specified in desc for the given virtual address\n range.\n\n @param [in] ptr - starting address of the virtual address range.\n @param [in] size - size of the range.\n @param [in] desc - array of hipMemAccessDesc.\n @param [in] count - number of hipMemAccessDesc in desc.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n"]
     pub fn hipMemSetAccess(
         ptr: *mut ::std::os::raw::c_void,
         size: usize,
@@ -9759,7 +9964,7 @@ unsafe extern "C" {
     ) -> hipError_t;
 }
 unsafe extern "C" {
-    #[doc = " @brief Unmap memory allocation of a given address range.\n\n @param [in] ptr - starting address of the range to unmap.\n @param [in] size - size of the virtual address range.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n\n @note  This API is implemented on Linux and is under development on Microsoft Windows."]
+    #[doc = " @brief Unmap memory allocation of a given address range.\n\n @param [in] ptr - starting address of the range to unmap.\n @param [in] size - size of the virtual address range.\n @returns #hipSuccess, #hipErrorInvalidValue, #hipErrorNotSupported\n"]
     pub fn hipMemUnmap(ptr: *mut ::std::os::raw::c_void, size: usize) -> hipError_t;
 }
 unsafe extern "C" {

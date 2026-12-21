@@ -7,11 +7,10 @@
 fn ws5b_stage0_vmm_stable_va_spike() {
     use grim_backend_rocm::device::handles::hipGetDeviceCount;
     use grim_hip_sys::{
-        hipMemAccessDesc, hipMemAccessFlags_hipMemAccessFlagsProtReadWrite,
-        hipMemAddressFree, hipMemAddressReserve, hipMemAllocationGranularity_flags_hipMemAllocationGranularityMinimum,
-        hipMemAllocationProp, hipMemAllocationType_hipMemAllocationTypePinned, hipMemCreate,
-        hipMemGenericAllocationHandle_t, hipMemGetAllocationGranularity, hipMemLocation,
-        hipMemLocationType_hipMemLocationTypeDevice, hipMemMap, hipMemRelease, hipMemSetAccess,
+        hipMemAccessDesc, hipMemAccessFlagsProtReadWrite, hipMemAddressFree, hipMemAddressReserve,
+        hipMemAllocationGranularityMinimum, hipMemAllocationProp, hipMemAllocationTypePinned,
+        hipMemCreate, hipMemGenericAllocationHandle_t, hipMemGetAllocationGranularity,
+        hipMemLocation, hipMemLocationTypeDevice, hipMemMap, hipMemRelease, hipMemSetAccess,
         hipMemUnmap,
     };
 
@@ -23,19 +22,15 @@ fn ws5b_stage0_vmm_stable_va_spike() {
     }
 
     let mut prop: hipMemAllocationProp = unsafe { std::mem::zeroed() };
-    prop.type_ = hipMemAllocationType_hipMemAllocationTypePinned;
+    prop.type_ = hipMemAllocationTypePinned;
     prop.location = hipMemLocation {
-        type_: hipMemLocationType_hipMemLocationTypeDevice,
+        type_: hipMemLocationTypeDevice,
         id: 0,
     };
 
     let mut gran: usize = 0;
     let grc = unsafe {
-        hipMemGetAllocationGranularity(
-            &mut gran,
-            &prop,
-            hipMemAllocationGranularity_flags_hipMemAllocationGranularityMinimum,
-        )
+        hipMemGetAllocationGranularity(&mut gran, &prop, hipMemAllocationGranularityMinimum)
     };
     eprintln!("[ws5b-vmm-spike] granularity rc={grc:?}, gran={gran}");
     if grc != 0 || gran == 0 {
@@ -60,10 +55,10 @@ fn ws5b_stage0_vmm_stable_va_spike() {
 
     let access = hipMemAccessDesc {
         location: hipMemLocation {
-            type_: hipMemLocationType_hipMemLocationTypeDevice,
+            type_: hipMemLocationTypeDevice,
             id: 0,
         },
-        flags: hipMemAccessFlags_hipMemAccessFlagsProtReadWrite,
+        flags: hipMemAccessFlagsProtReadWrite,
     };
 
     let mut path_a_ok = false;

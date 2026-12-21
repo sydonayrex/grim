@@ -34,7 +34,7 @@ fn live_gpu_elastic_slab_vmm_detach_and_reattach_same_va() {
             va_before,
             src1.as_ptr() as *const _,
             src1.len(),
-            grim_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice,
+            grim_hip_sys::hipMemcpyHostToDevice,
         )
     };
     assert_eq!(c1, 0);
@@ -43,7 +43,7 @@ fn live_gpu_elastic_slab_vmm_detach_and_reattach_same_va() {
             dst1.as_mut_ptr() as *mut _,
             va_before,
             dst1.len(),
-            grim_hip_sys::hipMemcpyKind_hipMemcpyDeviceToHost,
+            grim_hip_sys::hipMemcpyDeviceToHost,
         )
     };
     assert_eq!(c2, 0);
@@ -74,7 +74,7 @@ fn live_gpu_elastic_slab_vmm_detach_and_reattach_same_va() {
             va_before,
             src2.as_ptr() as *const _,
             src2.len(),
-            grim_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice,
+            grim_hip_sys::hipMemcpyHostToDevice,
         )
     };
     assert_eq!(c3, 0);
@@ -83,7 +83,7 @@ fn live_gpu_elastic_slab_vmm_detach_and_reattach_same_va() {
             dst2.as_mut_ptr() as *mut _,
             va_before,
             dst2.len(),
-            grim_hip_sys::hipMemcpyKind_hipMemcpyDeviceToHost,
+            grim_hip_sys::hipMemcpyDeviceToHost,
         )
     };
     assert_eq!(c4, 0);
@@ -125,7 +125,7 @@ fn live_gpu_async_stage_admits_after_landing_at_same_va() {
                 va,
                 src.as_ptr() as _,
                 src.len(),
-                grim_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice
+                grim_hip_sys::hipMemcpyHostToDevice
             ),
             0
         );
@@ -134,7 +134,7 @@ fn live_gpu_async_stage_admits_after_landing_at_same_va() {
                 got.as_mut_ptr() as _,
                 va,
                 got.len(),
-                grim_hip_sys::hipMemcpyKind_hipMemcpyDeviceToHost
+                grim_hip_sys::hipMemcpyDeviceToHost
             ),
             0
         );
@@ -170,7 +170,7 @@ fn live_gpu_async_stage_admits_after_landing_at_same_va() {
                 va,
                 src2.as_ptr() as _,
                 src2.len(),
-                grim_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice
+                grim_hip_sys::hipMemcpyHostToDevice
             ),
             0
         );
@@ -179,7 +179,7 @@ fn live_gpu_async_stage_admits_after_landing_at_same_va() {
                 got2.as_mut_ptr() as _,
                 va,
                 got2.len(),
-                grim_hip_sys::hipMemcpyKind_hipMemcpyDeviceToHost
+                grim_hip_sys::hipMemcpyDeviceToHost
             ),
             0
         );

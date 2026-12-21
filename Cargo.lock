@@ -2746,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "grim-hip-sys"
-version = "7.16.2638501"
+version = "7.19.2649401"
 dependencies = [
  "libc",
  "libloading 0.8.9",

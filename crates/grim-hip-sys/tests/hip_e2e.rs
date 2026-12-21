@@ -65,11 +65,11 @@ extern "C" __global__ void kernel(float a, float *x, float *b, float *out, int n
             ptr::null(),
             ptr::null(),
         );
-        assert_eq!(status, ffi::hiprtcResult_HIPRTC_SUCCESS, "create program");
+        assert_eq!(status, ffi::HIPRTC_SUCCESS, "create program");
     }
     unsafe {
         let status = ffi::hiprtcCompileProgram(program, 0, ptr::null());
-        if status != ffi::hiprtcResult_HIPRTC_SUCCESS {
+        if status != ffi::HIPRTC_SUCCESS {
             let mut log_size: usize = 0;
             ffi::hiprtcGetProgramLogSize(program, &mut log_size);
             let mut log = vec![0i8; log_size];
@@ -87,19 +87,16 @@ extern "C" __global__ void kernel(float a, float *x, float *b, float *out, int n
     unsafe {
         assert_eq!(
             ffi::hiprtcGetCodeSize(program, &mut code_size),
-            ffi::hiprtcResult_HIPRTC_SUCCESS
+            ffi::HIPRTC_SUCCESS
         );
     }
     let mut code = vec![0u8; code_size];
     unsafe {
         assert_eq!(
             ffi::hiprtcGetCode(program, code.as_mut_ptr() as *mut _),
-            ffi::hiprtcResult_HIPRTC_SUCCESS
+            ffi::HIPRTC_SUCCESS
         );
-        assert_eq!(
-            ffi::hiprtcDestroyProgram(&mut program),
-            ffi::hiprtcResult_HIPRTC_SUCCESS
-        );
+        assert_eq!(ffi::hiprtcDestroyProgram(&mut program), ffi::HIPRTC_SUCCESS);
     }
     assert!(!code.is_empty(), "compiled code is empty");
 
@@ -121,7 +118,7 @@ extern "C" __global__ void kernel(float a, float *x, float *b, float *out, int n
                 device_x,
                 x.as_ptr() as *const _,
                 n * 4,
-                ffi::hipMemcpyKind_hipMemcpyHostToDevice
+                ffi::hipMemcpyHostToDevice
             ),
             0
         );
@@ -130,7 +127,7 @@ extern "C" __global__ void kernel(float a, float *x, float *b, float *out, int n
                 device_b,
                 b.as_ptr() as *const _,
                 n * 4,
-                ffi::hipMemcpyKind_hipMemcpyHostToDevice
+                ffi::hipMemcpyHostToDevice
             ),
             0
         );
@@ -192,7 +189,7 @@ extern "C" __global__ void kernel(float a, float *x, float *b, float *out, int n
                 out.as_mut_ptr() as *mut _,
                 device_out,
                 n * 4,
-                ffi::hipMemcpyKind_hipMemcpyDeviceToHost
+                ffi::hipMemcpyDeviceToHost
             ),
             0
         );

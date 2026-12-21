@@ -15,17 +15,22 @@ Apache-2.0 — both license texts ship in this directory.
 2. **Single bindings include.** Upstream compiles all committed files and
    cfg-selects one; here `build.rs` copies exactly one selected file into
    `OUT_DIR/bindings.rs`.
-3. **Bindings source.** `src/bindings/bindings_26385.rs` was generated for
-   the installed HIP patch 26385 (ROCm 7.16) with:
+3. **Bindings source.** `src/bindings/bindings_26494.rs` was generated for
+   the installed HIP patch 26494 (ROCm 10.4 nightly tree, HIP 7.19.0) with:
    ```bash
-   bindgen --no-layout-tests --output src/bindings/bindings_26385.rs wrapper.h -- \
-     -D__HIP_PLATFORM_AMD__ -I/opt/rocm/include -resource-dir /usr/lib/clang/23
+   bindgen --no-layout-tests --no-prepend-enum-name \
+     --output src/bindings/bindings_26494.rs wrapper.h -- \
+     -D__HIP_PLATFORM_AMD__ -I<rocm>/include -resource-dir /usr/lib/clang/23
    ```
-   To support a new HIP patch, regenerate the same way and add a
-   `hip_<patch> = []` feature.
+   `--no-prepend-enum-name` keeps the historical unprefixed constant names
+   (`hipSuccess`, `hipMemcpyHostToDevice`, ...) that grim's call sites use.
+   The earlier `bindings_26385.rs` (HIP 7.16, generated without the flag by
+   an older bindgen whose enum-const naming differed) was superseded and
+   removed on 2026-12-20. To support a new HIP patch, regenerate the same way
+   and add a `hip_<patch> = []` feature.
 4. `hipGraphExtendFromGlobalStream` is a grim-specific declaration not present
-   in the HIP 7.16 headers; it remains hand-declared in
-   `grim-backend-rocm/src/device/handles.rs`.
+   in the HIP 7.19 headers either (verified by grep of the generated file); it
+   remains hand-declared in `grim-backend-rocm/src/device/handles.rs`.
 
 ## Failure semantics
 
@@ -35,12 +40,11 @@ Apache-2.0 — both license texts ship in this directory.
 
 ## cubecl-hip compat binding
 
-`crates/grim-cl-hip` (package `cubecl-hip` 0.10.0) deps
+`crates/grim-cl-hip` (package `grim-cl-hip` 0.10.0) deps
 `cubecl-hip-sys = { path = "../grim-hip-sys", package = "grim-hip-sys" }` —
 a Cargo dep-rename, so its vendored `cubecl_hip_sys::…` import paths resolve
-to these ROCm 7.16 bindings. The root `[patch.crates-io] cubecl-hip` entry
-binds upstream consumers to the vendored crate. This replaces the deleted
-`crates/cubecl-hip-sys` re-export shim: the crates.io `cubecl-hip-sys` 7.2
-file does not compile against ROCm 7.16 headers (bindgen renamed the enum
-consts), so it never enters the graph.
+to these HIP 7.19 bindings. This replaces the deleted
+`crates/cubecl-hip-sys` re-export shim: the crates.io `cubecl-hip-sys` file is
+generated for an old HIP and does not compile against the installed ROCm
+headers (bindgen's enum-const naming differs), so it never enters the graph.
 

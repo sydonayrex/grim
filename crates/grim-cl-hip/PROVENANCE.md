@@ -30,8 +30,12 @@ package, and a fork should carry its own name.)
   versions; `path = "../cubecl-*"` dropped.
 - `cubecl-hip-sys` dependency binds to `grim-hip-sys` via a Cargo dep-rename
   (`cubecl-hip-sys = { path = "../grim-hip-sys", package = "grim-hip-sys" }`),
-  which carries the ROCm 7.16-generated bindings while keeping the vendored
+  which carries the HIP 7.19-generated bindings while keeping the vendored
   `cubecl_hip_sys::…` import paths valid.
+- Binding-constant names updated in `src/compute/command.rs` and
+  `src/compute/context.rs` (`hipMemcpy*`, `HIPRTC_SUCCESS`,
+  `hipErrorOutOfMemory`) to match the regenerated grim-hip-sys bindings -
+  a name-only change, no behavior change.
 
 ## Consumed via
 
@@ -39,7 +43,7 @@ package, and a fork should carry its own name.)
 (`grim-cl-hip = { path = "../grim-cl-hip", optional = true }`, feature
 `cubecl`) and uses it directly (`use grim_cl_hip::{AmdDevice, HipRuntime}`).
 The `cubecl` umbrella is used WITHOUT its `hip` feature, so the registry
-`cubecl-hip` — and its `cubecl-hip-sys` 7.2 bindings, which do not compile
-against ROCm 7.16 headers — never enter the graph. There is no `[patch]`
+`cubecl-hip` — and its registry `cubecl-hip-sys` bindings, which do not compile
+against the installed ROCm headers — never enter the graph. There is no `[patch]`
 entry: a patch requires the package name to match, which a renamed fork
 cannot satisfy.

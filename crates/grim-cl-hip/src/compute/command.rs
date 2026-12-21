@@ -16,10 +16,7 @@ use cubecl_core::{
     },
     zspace::{Shape, Strides, striding::has_pitched_row_major_strides},
 };
-use cubecl_hip_sys::{
-    HIP_SUCCESS, hipMemcpyKind_hipMemcpyDeviceToHost, hipMemcpyKind_hipMemcpyHostToDevice,
-    ihipStream_t,
-};
+use cubecl_hip_sys::{HIP_SUCCESS, hipMemcpyDeviceToHost, hipMemcpyHostToDevice, ihipStream_t};
 use cubecl_runtime::{
     compiler::CubeTask,
     id::KernelId,
@@ -471,7 +468,7 @@ pub(crate) unsafe fn write_to_cpu(
             pitch,
             width_bytes,
             dim_y,
-            hipMemcpyKind_hipMemcpyDeviceToHost,
+            hipMemcpyDeviceToHost,
             stream,
         );
 
@@ -533,7 +530,7 @@ unsafe fn write_to_gpu(
                 width_bytes,
                 width_bytes,
                 height.max(1),
-                hipMemcpyKind_hipMemcpyHostToDevice,
+                hipMemcpyHostToDevice,
                 stream,
             );
             assert_eq!(status, HIP_SUCCESS, "Should send data to device");

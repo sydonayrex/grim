@@ -24,9 +24,9 @@ fn dg3_cu_mask_decode_graph_replays_concurrently_with_prefill_stream() {
     let mut d_dst: *mut c_void = std::ptr::null_mut();
     let mut d_pref: *mut c_void = std::ptr::null_mut();
     unsafe {
-        let h2d = grim_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice;
-        let d2h = grim_hip_sys::hipMemcpyKind_hipMemcpyDeviceToHost;
-        let d2d = grim_hip_sys::hipMemcpyKind_hipMemcpyDeviceToDevice;
+        let h2d = grim_hip_sys::hipMemcpyHostToDevice;
+        let d2h = grim_hip_sys::hipMemcpyDeviceToHost;
+        let d2d = grim_hip_sys::hipMemcpyDeviceToDevice;
         assert_eq!(grim_hip_sys::hipMalloc(&mut d_src, 4096), 0);
         assert_eq!(grim_hip_sys::hipMalloc(&mut d_dst, 4096), 0);
         assert_eq!(grim_hip_sys::hipMalloc(&mut d_pref, 4096), 0);
@@ -38,7 +38,7 @@ fn dg3_cu_mask_decode_graph_replays_concurrently_with_prefill_stream() {
         assert_eq!(
             grim_hip_sys::hipStreamBeginCapture(
                 s_dec as _,
-                grim_hip_sys::hipStreamCaptureMode_hipStreamCaptureModeThreadLocal
+                grim_hip_sys::hipStreamCaptureModeThreadLocal
             ),
             0
         );

@@ -465,7 +465,7 @@ pub unsafe fn hipGraphExtendFromGlobalStream(
     _stream: *mut c_void,
     _flags: u32,
 ) -> HipErrorT {
-    ffi::hipError_t_hipErrorNotSupported as HipErrorT
+    ffi::hipErrorNotSupported as HipErrorT
 }
 pub unsafe fn hipGraphUpload(exec: *mut c_void, stream: *mut c_void) -> HipErrorT {
     unsafe { ffi::hipGraphUpload(exec as _, stream as _) as HipErrorT }

@@ -11,7 +11,7 @@ use cubecl_core::{
 };
 use cubecl_cpp::formatter::format_cpp;
 use cubecl_cpp::shared::CompilationOptions;
-use cubecl_hip_sys::{HIP_SUCCESS, get_hip_include_path, hiprtcResult_HIPRTC_SUCCESS};
+use cubecl_hip_sys::{HIP_SUCCESS, HIPRTC_SUCCESS, get_hip_include_path};
 use cubecl_runtime::timestamp_profiler::TimestampProfiler;
 use cubecl_runtime::{
     compiler::CompilationError,
@@ -137,7 +137,7 @@ impl HipContext {
                 std::ptr::null_mut(),
             );
 
-            if status != hiprtcResult_HIPRTC_SUCCESS {
+            if status != HIPRTC_SUCCESS {
                 Err(CompilationError::Generic {
                     reason: format!(
                         "Unable to create the program from the source: HIP STATUS: {status}"
@@ -169,12 +169,12 @@ impl HipContext {
             let status =
                 cubecl_hip_sys::hiprtcCompileProgram(program, options.len() as i32, options_ptr);
 
-            if status != hiprtcResult_HIPRTC_SUCCESS {
+            if status != HIPRTC_SUCCESS {
                 let mut log_size: usize = 0;
                 let status =
                     cubecl_hip_sys::hiprtcGetProgramLogSize(program, &mut log_size as *mut usize);
 
-                if status != hiprtcResult_HIPRTC_SUCCESS {
+                if status != HIPRTC_SUCCESS {
                     Err(CompilationError::Generic {
                         reason: format!(
                             "An error during compilation happened, but we're unable to fetch the error log size. STATUS: {status}"
@@ -186,7 +186,7 @@ impl HipContext {
                 let mut log_buffer = vec![0; log_size];
                 let status = cubecl_hip_sys::hiprtcGetProgramLog(program, log_buffer.as_mut_ptr());
 
-                if status != hiprtcResult_HIPRTC_SUCCESS {
+                if status != HIPRTC_SUCCESS {
                     Err(CompilationError::Generic {
                         reason: format!(
                             "An error during compilation happened, but we're unable to fetch the error log content. STATUS: {status}"
@@ -219,7 +219,7 @@ impl HipContext {
         // pointer to receive the size of the compiled binary.
         unsafe {
             let status = cubecl_hip_sys::hiprtcGetCodeSize(program, &mut code_size);
-            if status != hiprtcResult_HIPRTC_SUCCESS {
+            if status != HIPRTC_SUCCESS {
                 Err(CompilationError::Generic {
                     reason: format!(
                         "Unable to get the size of the compiled code. STATUS: {status}"
@@ -234,7 +234,7 @@ impl HipContext {
         unsafe {
             let status = cubecl_hip_sys::hiprtcGetCode(program, code.as_mut_ptr());
 
-            if status != hiprtcResult_HIPRTC_SUCCESS {
+            if status != HIPRTC_SUCCESS {
                 Err(CompilationError::Generic {
                     reason: format!("Unable to get the compiled code. STATUS: {status}"),
                     backtrace: BackTrace::capture(),
@@ -284,7 +284,7 @@ impl HipContext {
         unsafe {
             let codeptr = code.as_ptr();
             let status = cubecl_hip_sys::hipModuleLoadData(&mut module, codeptr as *const _);
-            if status != hiprtcResult_HIPRTC_SUCCESS {
+            if status != HIPRTC_SUCCESS {
                 return Err(CompilationError::Generic {
                     reason: format!("Unable to load the compiled module. STATUS: {status}"),
                     backtrace: BackTrace::capture(),
@@ -298,7 +298,7 @@ impl HipContext {
         unsafe {
             let status =
                 cubecl_hip_sys::hipModuleGetFunction(&mut func, module, func_name.as_ptr());
-            if status != hiprtcResult_HIPRTC_SUCCESS {
+            if status != HIPRTC_SUCCESS {
                 return Err(CompilationError::Generic {
                     reason: format!(
                         "Unable to load the function in the compiled module. STATUS: {status}"
@@ -359,7 +359,7 @@ impl HipContext {
                 std::ptr::null_mut(),
             );
 
-            if status == cubecl_hip_sys::hipError_t_hipErrorOutOfMemory {
+            if status == cubecl_hip_sys::hipErrorOutOfMemory {
                 Err(LaunchError::OutOfMemory {
                     reason: format!("Out of memory when launching kernel: {kernel_id:?}"),
                     backtrace: BackTrace::capture(),

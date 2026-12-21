@@ -32,15 +32,15 @@ fn dg1_vmm_detach_reattach_replays_same_hip_graph_with_zero_recapture() {
         assert_eq!(grim_hip_sys::hipMalloc(&mut d_dst, 4096), 0);
         assert_eq!(hipStreamCreateWithFlags(&mut stream, 0, 0), 0);
 
-        let h2d = grim_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice;
-        let d2h = grim_hip_sys::hipMemcpyKind_hipMemcpyDeviceToHost;
-        let d2d = grim_hip_sys::hipMemcpyKind_hipMemcpyDeviceToDevice;
+        let h2d = grim_hip_sys::hipMemcpyHostToDevice;
+        let d2h = grim_hip_sys::hipMemcpyDeviceToHost;
+        let d2d = grim_hip_sys::hipMemcpyDeviceToDevice;
 
         // 1. Capture HIP graph once reading from `vmm_va` -> `d_dst`.
         assert_eq!(
             grim_hip_sys::hipStreamBeginCapture(
                 stream as _,
-                grim_hip_sys::hipStreamCaptureMode_hipStreamCaptureModeThreadLocal
+                grim_hip_sys::hipStreamCaptureModeThreadLocal
             ),
             0
         );

@@ -59,8 +59,8 @@ fn kvq_rocm_decode_graph_0_ulp_parity_and_advancing_total_dev() {
     let mut d_total: *mut c_void = std::ptr::null_mut();
 
     unsafe {
-        let h2d = grim_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice;
-        let d2h = grim_hip_sys::hipMemcpyKind_hipMemcpyDeviceToHost;
+        let h2d = grim_hip_sys::hipMemcpyHostToDevice;
+        let d2h = grim_hip_sys::hipMemcpyDeviceToHost;
         assert_eq!(grim_hip_sys::hipMalloc(&mut d_q, q_host.len() * 4), 0);
         assert_eq!(grim_hip_sys::hipMalloc(&mut d_k, k_packed.len()), 0);
         assert_eq!(grim_hip_sys::hipMalloc(&mut d_v, v_packed.len()), 0);
@@ -78,7 +78,7 @@ fn kvq_rocm_decode_graph_0_ulp_parity_and_advancing_total_dev() {
         assert_eq!(
             grim_hip_sys::hipStreamBeginCapture(
                 stream as _,
-                grim_hip_sys::hipStreamCaptureMode_hipStreamCaptureModeThreadLocal
+                grim_hip_sys::hipStreamCaptureModeThreadLocal
             ),
             0
         );
@@ -245,7 +245,7 @@ fn kvq_rocm_multi_row_causal_limit() {
     let mut d_total: *mut c_void = std::ptr::null_mut();
     let mut d_out: *mut c_void = std::ptr::null_mut();
     unsafe {
-        let h2d = grim_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice;
+        let h2d = grim_hip_sys::hipMemcpyHostToDevice;
         assert_eq!(grim_hip_sys::hipMalloc(&mut d_q, q_bytes), 0);
         assert_eq!(grim_hip_sys::hipMalloc(&mut d_k, k_packed.len()), 0);
         assert_eq!(grim_hip_sys::hipMalloc(&mut d_v, v_packed.len()), 0);
@@ -260,8 +260,8 @@ fn kvq_rocm_multi_row_causal_limit() {
     let mut run = |total: i32, rows: i32, q_row: usize| -> Vec<f32> {
         let mut out_host = vec![0.0f32; rows as usize * num_heads * head_dim];
         unsafe {
-            let h2d = grim_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice;
-            let d2h = grim_hip_sys::hipMemcpyKind_hipMemcpyDeviceToHost;
+            let h2d = grim_hip_sys::hipMemcpyHostToDevice;
+            let d2h = grim_hip_sys::hipMemcpyDeviceToHost;
             assert_eq!(grim_hip_sys::hipMemcpy(d_total, &total as *const i32 as _, 4, h2d), 0);
             let mut nh_i = num_heads as i32;
             let mut nkv_i = num_kv_heads as i32;

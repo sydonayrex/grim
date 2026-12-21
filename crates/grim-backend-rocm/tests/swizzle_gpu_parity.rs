@@ -195,7 +195,7 @@ impl DeviceBuf {
                 self.0,
                 host.as_ptr() as *const c_void,
                 host.len(),
-                grim_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice,
+                grim_hip_sys::hipMemcpyHostToDevice,
             )
         };
         if status != 0 {
@@ -215,7 +215,7 @@ impl DeviceBuf {
                 host.as_mut_ptr() as *mut c_void,
                 self.0,
                 len * 2,
-                grim_hip_sys::hipMemcpyKind_hipMemcpyDeviceToHost,
+                grim_hip_sys::hipMemcpyDeviceToHost,
             )
         };
         if status != 0 {

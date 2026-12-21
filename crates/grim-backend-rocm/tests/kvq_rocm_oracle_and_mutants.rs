@@ -134,8 +134,8 @@ mod gpu_tests {
                     assert_eq!(grim_hip_sys::hipMalloc(&mut d_out, q_host.len() * 4), 0);
                     assert_eq!(grim_hip_sys::hipMalloc(&mut d_total, 4), 0);
 
-                    let h2d = grim_hip_sys::hipMemcpyKind_hipMemcpyHostToDevice;
-                    let d2h = grim_hip_sys::hipMemcpyKind_hipMemcpyDeviceToHost;
+                    let h2d = grim_hip_sys::hipMemcpyHostToDevice;
+                    let d2h = grim_hip_sys::hipMemcpyDeviceToHost;
                     assert_eq!(grim_hip_sys::hipMemcpy(d_q, q_host.as_ptr() as _, q_host.len() * 4, h2d), 0);
                     assert_eq!(grim_hip_sys::hipMemcpy(d_k_f32, k_host.as_ptr() as _, k_host.len() * 4, h2d), 0);
                     assert_eq!(grim_hip_sys::hipMemcpy(d_v_f32, v_host.as_ptr() as _, v_host.len() * 4, h2d), 0);

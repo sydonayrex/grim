@@ -56,7 +56,7 @@ impl RocmVmmSlabBackend {
             grim_hip_sys::hipMemGetAllocationGranularity(
                 &mut gran,
                 &prop,
-                grim_hip_sys::hipMemAllocationGranularity_flags_hipMemAllocationGranularityMinimum,
+                grim_hip_sys::hipMemAllocationGranularityMinimum,
             )
         };
         if grc != 0 || gran == 0 {
@@ -115,9 +115,9 @@ impl RocmVmmSlabBackend {
 
     fn alloc_prop(device_id: i32) -> grim_hip_sys::hipMemAllocationProp {
         let mut prop: grim_hip_sys::hipMemAllocationProp = unsafe { std::mem::zeroed() };
-        prop.type_ = grim_hip_sys::hipMemAllocationType_hipMemAllocationTypePinned;
+        prop.type_ = grim_hip_sys::hipMemAllocationTypePinned;
         prop.location = grim_hip_sys::hipMemLocation {
-            type_: grim_hip_sys::hipMemLocationType_hipMemLocationTypeDevice,
+            type_: grim_hip_sys::hipMemLocationTypeDevice,
             id: device_id,
         };
         prop
@@ -142,10 +142,10 @@ impl RocmVmmSlabBackend {
         }
         let access = grim_hip_sys::hipMemAccessDesc {
             location: grim_hip_sys::hipMemLocation {
-                type_: grim_hip_sys::hipMemLocationType_hipMemLocationTypeDevice,
+                type_: grim_hip_sys::hipMemLocationTypeDevice,
                 id: device_id,
             },
-            flags: grim_hip_sys::hipMemAccessFlags_hipMemAccessFlagsProtReadWrite,
+            flags: grim_hip_sys::hipMemAccessFlagsProtReadWrite,
         };
         let arc = unsafe { grim_hip_sys::hipMemSetAccess(va, size, &access, 1) };
         if arc != 0 {
