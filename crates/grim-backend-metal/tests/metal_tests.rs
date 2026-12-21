@@ -3665,9 +3665,31 @@ fn test_metal_neutral_scythe_worker() {
     let tail = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
     let stop = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
 
-    let worker = ScytheRingWorker::new(&dev, slots, 4, head, tail, stop);
-    let handle = worker.launch_bounded(1).unwrap();
+    let worker = ScytheRingWorker::new(slots, 4, head, tail, stop);
+    let handle = worker.launch_bounded(&dev, 1).unwrap();
     handle.synchronize().unwrap();
 
+    assert_eq!(worker.tail().to_cpu_vec_f32().unwrap()[0].to_bits(), 1);
+}
+
+#[test]
+fn test_metal_neutral_scythe_enqueue() {
+    use grim_backend_metal::MetalStorage;
+    use grim_tensor::scythe::{ScytheRingWorker, ScytheTaskDescriptor};
+    let dev = MetalDevice::new(0).unwrap();
+    let slots = dev.zeros(&Shape::new(vec![64]), DType::U32).unwrap(); // 4 x 64B slots
+    let head = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    let tail = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    let stop = dev.zeros(&Shape::new(vec![1]), DType::U32).unwrap();
+    let worker = ScytheRingWorker::new(slots, 4, head, tail, stop);
+
+    let slots_io = worker.slots().as_any().downcast_ref::<MetalStorage>().unwrap();
+    let head_io = worker.head().as_any().downcast_ref::<MetalStorage>().unwrap();
+    let desc = ScytheTaskDescriptor::default(); // opcode 0 (nop), status pending
+    assert_eq!(worker.enqueue(&desc, slots_io, head_io).unwrap(), 0);
+    assert_eq!(worker.head().to_cpu_vec_f32().unwrap()[0].to_bits(), 1);
+
+    let handle = worker.launch_bounded(&dev, 1).unwrap();
+    handle.synchronize().unwrap();
     assert_eq!(worker.tail().to_cpu_vec_f32().unwrap()[0].to_bits(), 1);
 }

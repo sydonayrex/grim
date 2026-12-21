@@ -4741,24 +4741,20 @@ impl grim_tensor::scythe::ScytheRingOps for MetalDevice {
 }
 
 impl MetalStorage {
-    /// Overwrite the host-visible side with f32 values: the shared buffer on
-    /// Apple, the host shadow elsewhere. Used by ops whose CPU fallback runs
-    /// on every target.
+    /// Write raw bytes at a byte offset of the host-visible side: the shared
+    /// buffer on Apple, the host shadow elsewhere.
     #[allow(dead_code)]
-    pub(crate) fn write_f32_host(&self, values: &[f32]) -> Result<()> {
-        // SAFETY: the slice covers `values.len() * 4` initialized bytes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 4)
-        };
+    pub(crate) fn write_bytes_host(&self, offset: usize, bytes: &[u8]) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
             if let Some(ref buf) = self.buffer {
-                let n = bytes.len().min(buf.length() as usize);
-                // SAFETY: `n` bytes fit in the buffer's writable storage.
+                let room = (buf.length() as usize).saturating_sub(offset);
+                let n = bytes.len().min(room);
+                // SAFETY: `n` bytes fit after `offset` in the buffer.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         bytes.as_ptr(),
-                        buf.contents().as_ptr() as *mut u8,
+                        (buf.contents().as_ptr() as *mut u8).add(offset),
                         n,
                     );
                 }
@@ -4766,19 +4762,40 @@ impl MetalStorage {
             }
             if let Some(ref data) = self.data {
                 let mut guard = data.lock().unwrap_or_else(|e| e.into_inner());
-                let n = bytes.len().min(guard.len());
-                guard[..n].copy_from_slice(&bytes[..n]);
+                let room = guard.len().saturating_sub(offset);
+                let n = bytes.len().min(room);
+                guard[offset..offset + n].copy_from_slice(&bytes[..n]);
                 return Ok(());
             }
-            Err(Error::Backend("storage has no backing".into()))
+            return Err(Error::Backend("storage has no backing".into()));
         }
         #[cfg(not(target_vendor = "apple"))]
         {
             let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-            let n = bytes.len().min(guard.len());
-            guard[..n].copy_from_slice(&bytes[..n]);
+            let room = guard.len().saturating_sub(offset);
+            let n = bytes.len().min(room);
+            guard[offset..offset + n].copy_from_slice(&bytes[..n]);
             Ok(())
         }
+    }
+
+    /// Overwrite the host-visible side with f32 values.
+    #[allow(dead_code)]
+    pub(crate) fn write_f32_host(&self, values: &[f32]) -> Result<()> {
+        // SAFETY: the slice covers `values.len() * 4` initialized bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 4)
+        };
+        self.write_bytes_host(0, bytes)
+    }
+}
+
+impl grim_tensor::scythe::RingWrite for MetalStorage {
+    fn write_bytes(&self, byte_offset: usize, bytes: &[u8]) -> Result<()> {
+        self.write_bytes_host(byte_offset, bytes)
+    }
+    fn write_u32(&self, elem_offset: usize, value: u32) -> Result<()> {
+        self.write_bytes_host(elem_offset * 4, &value.to_le_bytes())
     }
 }
 

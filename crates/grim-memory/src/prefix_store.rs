@@ -1258,7 +1258,7 @@ impl BackgroundPrefixWriter {
         let bytes = job.bytes();
         // Reserve resident bytes first; a rejected reservation is a drop, not
         // a wait.
-        let reserved = self.queued_bytes.fetch_update(
+        let reserved = self.queued_bytes.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |cur| {

@@ -270,8 +270,7 @@ pub trait ScytheRingOps {
 /// Backend-neutral handle to one Scythe ring: descriptor slots plus the
 /// head/tail/stop words, driven through whichever backend's ring ops the
 /// caller has. The engine can hold this without naming ROCm types.
-pub struct ScytheRingWorker<'a> {
-    launcher: &'a dyn ScytheRingOps,
+pub struct ScytheRingWorker {
     slots: Box<dyn crate::BackendStorage>,
     head: Box<dyn crate::BackendStorage>,
     tail: Box<dyn crate::BackendStorage>,
@@ -279,24 +278,24 @@ pub struct ScytheRingWorker<'a> {
     capacity: u32,
 }
 
-impl<'a> ScytheRingWorker<'a> {
+impl ScytheRingWorker {
     pub fn new(
-        launcher: &'a dyn ScytheRingOps,
         slots: Box<dyn crate::BackendStorage>,
         capacity: u32,
         head: Box<dyn crate::BackendStorage>,
         tail: Box<dyn crate::BackendStorage>,
         stop: Box<dyn crate::BackendStorage>,
     ) -> Self {
-        Self { launcher, slots, head, tail, stop, capacity }
+        Self { slots, head, tail, stop, capacity }
     }
 
     /// Drain at most `max_tasks` published descriptors.
     pub fn launch_bounded(
         &self,
+        launcher: &dyn ScytheRingOps,
         max_tasks: u32,
     ) -> crate::error::Result<Box<dyn crate::backend::ComputeHandle>> {
-        self.launcher.launch_scythe_persistent_dispatch(
+        launcher.launch_scythe_persistent_dispatch(
             self.slots.as_ref(), self.capacity, self.tail.as_ref(),
             self.head.as_ref(), self.stop.as_ref(), max_tasks, 0,
         )
@@ -305,13 +304,51 @@ impl<'a> ScytheRingWorker<'a> {
     /// Park a resident worker until `stop` is set.
     pub fn launch_resident(
         &self,
+        launcher: &dyn ScytheRingOps,
     ) -> crate::error::Result<Box<dyn crate::backend::ComputeHandle>> {
-        self.launcher.launch_scythe_persistent_dispatch(
+        launcher.launch_scythe_persistent_dispatch(
             self.slots.as_ref(), self.capacity, self.tail.as_ref(),
             self.head.as_ref(), self.stop.as_ref(), u32::MAX, 1,
         )
     }
 
+    /// Publish one descriptor into the next slot and advance the head word.
+    /// The ring words must be host-writable (`RingWrite`).
+    pub fn enqueue(
+        &self,
+        desc: &ScytheTaskDescriptor,
+        slots_io: &dyn RingWrite,
+        head_io: &dyn RingWrite,
+    ) -> crate::error::Result<u32> {
+        let head = self
+            .head
+            .to_cpu_vec_f32()?
+            .first()
+            .map(|v| v.to_bits())
+            .unwrap_or(0);
+        let slot = head % self.capacity.max(1);
+        // SAFETY: the descriptor is a plain repr(C) POD; the slice covers it.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                desc as *const ScytheTaskDescriptor as *const u8,
+                std::mem::size_of::<ScytheTaskDescriptor>(),
+            )
+        };
+        slots_io.write_bytes(slot as usize * 64, bytes)?;
+        head_io.write_u32(0, head + 1)?;
+        Ok(head)
+    }
+
     pub fn tail(&self) -> &dyn crate::BackendStorage { self.tail.as_ref() }
     pub fn slots(&self) -> &dyn crate::BackendStorage { self.slots.as_ref() }
+    pub fn head(&self) -> &dyn crate::BackendStorage { self.head.as_ref() }
+    pub fn stop(&self) -> &dyn crate::BackendStorage { self.stop.as_ref() }
 }
+
+/// Host-side write access to ring words (descriptor slots, head/tail/stop).
+pub trait RingWrite {
+    fn write_bytes(&self, byte_offset: usize, bytes: &[u8]) -> crate::error::Result<()>;
+    /// Write one u32 at a u32 element offset.
+    fn write_u32(&self, elem_offset: usize, value: u32) -> crate::error::Result<()>;
+}
+

@@ -48,6 +48,8 @@ fn session_pin_secs() -> u64 {
         .unwrap_or(300)
 }
 pub mod model_loader;
+#[cfg(feature = "metal")]
+pub mod scythe_metal;
 pub mod packing;
 pub mod pipelines;
 pub mod rope_scaling;
