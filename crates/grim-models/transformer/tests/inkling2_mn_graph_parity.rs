@@ -303,8 +303,8 @@ fn inkling2_mn_graph_m567_matches_eager() -> std::result::Result<(), Box<dyn std
     let w6: Vec<u32> = w7[..6].to_vec();
     let w5: Vec<u32> = w7[..5].to_vec();
     let p1 = prompt.len();
-    let p2 = p1 + w6.len();
-    let p3 = p2 + w5.len();
+    let p2 = p1 + w7.len();
+    let p3 = p2 + w6.len();
 
     // Eager reference: multi-row forward per window (returns the last row).
     let mut sess_b = CausalLm::new_session(&model);
@@ -433,8 +433,8 @@ fn inkling2_mn_graph_capture8_replay76() -> std::result::Result<(), Box<dyn std:
     let w7: Vec<u32> = w8[..7].to_vec();
     let w6: Vec<u32> = w8[..6].to_vec();
     let p1 = prompt.len();
-    let p2 = p1 + w7.len();
-    let p3 = p2 + w6.len();
+    let p2 = p1 + w8.len();
+    let p3 = p2 + w7.len();
 
     let mut sess_b = CausalLm::new_session(&model);
     let _ = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
