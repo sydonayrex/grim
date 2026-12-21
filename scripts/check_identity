@@ -159,16 +159,32 @@ def run_prompt_cli(bin_path: str, model: str, prompt: str, max_tokens: int, extr
     env["GRIM_DUMP_GEN_TOKENS"] = str(tok_file)
     cmd = [
         "flock", "/tmp/grim-gpu.lock",
-        bin_path, "run", model, prompt,
+        bin_path, "run", model,
         "--temperature", "0", "--max-tokens", str(max_tokens), "--seed", "0", "--raw",
     ]
+    if prompt.startswith("-"):
+        cmd.append("--")  # protect a diff-like prompt from clap flag parsing
+    cmd.append(prompt)
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
     if res.returncode != 0:
         raise RuntimeError(f"command failed ({res.returncode}): {res.stderr[-500:]}")
     if tok_file.exists():
-        data = json.loads(tok_file.read_text())
-        tokens = data if isinstance(data, list) else data.get("tokens", [])
-        margins = data.get("margins", []) if isinstance(data, dict) else []
+        raw = tok_file.read_text().strip()
+        data = None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = None  # grim writes a comma-separated int list, not JSON
+        if isinstance(data, list):
+            tokens = [int(t) for t in data]
+            margins = []
+        elif isinstance(data, dict):
+            tokens = data.get("tokens", [])
+            margins = data.get("margins", [])
+        else:
+            # Comma-separated token-id list from GRIM_DUMP_GEN_TOKENS
+            tokens = [int(t) for t in raw.split(",") if t.strip()]
+            margins = []
     else:
         # Fallback: hash/encode raw stdout bytes when token dump hook is unavailable
         tokens = list(res.stdout.encode("utf-8"))
