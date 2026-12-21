@@ -4500,13 +4500,24 @@ impl Qwen35 {
                 self.draft_nextn_one(curr_tok, &curr_h, pos, cache)?;
             pos_log.push(pos);
             if want_conf {
-                let p_max = match logits.to_vec_f32() {
-                    Ok(v) if !v.is_empty() => {
-                        let max_v = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                        let sum_exp: f32 = v.iter().map(|&x| (x - max_v).exp()).sum();
-                        if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
+                let p_max = if let Some(rocm) = logits
+                    .device()
+                    .ordinal()
+                    .and_then(grim_backend_rocm::RocmDevice::shared_if_alive)
+                {
+                    let vocab = logits.shape().elem_count();
+                    rocm.argmax_top1_prob_f32(logits.storage().as_ref(), vocab)
+                        .map(|(_, p)| p)
+                        .unwrap_or(1.0)
+                } else {
+                    match logits.to_vec_f32() {
+                        Ok(v) if !v.is_empty() => {
+                            let max_v = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let sum_exp: f32 = v.iter().map(|&x| (x - max_v).exp()).sum();
+                            if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
+                        }
+                        _ => 1.0,
                     }
-                    _ => 1.0,
                 };
                 confidence.push(p_max);
                 if i > 0 && min_conf > 0.0 && p_max < min_conf {

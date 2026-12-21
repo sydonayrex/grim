@@ -13058,6 +13058,107 @@ extern "C" __global__ void grim_slice_rows_f32(
     dst[idx] = src[start_elem + idx];
 }
 
+extern "C" __global__ void grim_logits_argmax_top1_stage1_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ part_max,
+    float* __restrict__ part_sum,
+    unsigned int* __restrict__ part_idx,
+    int vocab
+) {
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int stride = blockDim.x * gridDim.x;
+    float t_max = -3.402823466e+38f;
+    float t_sum = 0.0f;
+    unsigned int t_idx = 0;
+    for (int i = bid * blockDim.x + tid; i < vocab; i += stride) {
+        float x = logits[i];
+        if (x > t_max) {
+            t_sum = (t_sum > 0.0f) ? (t_sum * expf(t_max - x) + 1.0f) : 1.0f;
+            t_max = x;
+            t_idx = (unsigned int)i;
+        } else {
+            t_sum += expf(x - t_max);
+        }
+    }
+    __shared__ float s_max[256];
+    __shared__ float s_sum[256];
+    __shared__ unsigned int s_idx[256];
+    s_max[tid] = t_max;
+    s_sum[tid] = t_sum;
+    s_idx[tid] = t_idx;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            float m1 = s_max[tid];
+            float m2 = s_max[tid + off];
+            float sum1 = s_sum[tid];
+            float sum2 = s_sum[tid + off];
+            unsigned int i1 = s_idx[tid];
+            unsigned int i2 = s_idx[tid + off];
+            if (m2 > m1 || (m2 == m1 && i2 < i1)) {
+                s_sum[tid] = sum2 + (sum1 > 0.0f ? sum1 * expf(m1 - m2) : 0.0f);
+                s_max[tid] = m2;
+                s_idx[tid] = i2;
+            } else {
+                s_sum[tid] = sum1 + (sum2 > 0.0f ? sum2 * expf(m2 - m1) : 0.0f);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        part_max[bid] = s_max[0];
+        part_sum[bid] = s_sum[0];
+        part_idx[bid] = s_idx[0];
+    }
+}
+
+extern "C" __global__ void grim_logits_argmax_top1_stage2_f32(
+    const float* __restrict__ part_max,
+    const float* __restrict__ part_sum,
+    const unsigned int* __restrict__ part_idx,
+    unsigned int* __restrict__ out_pair, // [0]=argmax_id (u32), [1]=top1_prob bits (f32)
+    int n_parts
+) {
+    const int tid = threadIdx.x;
+    __shared__ float s_max[256];
+    __shared__ float s_sum[256];
+    __shared__ unsigned int s_idx[256];
+    if (tid < n_parts) {
+        s_max[tid] = part_max[tid];
+        s_sum[tid] = part_sum[tid];
+        s_idx[tid] = part_idx[tid];
+    } else {
+        s_max[tid] = -3.402823466e+38f;
+        s_sum[tid] = 0.0f;
+        s_idx[tid] = 0;
+    }
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            float m1 = s_max[tid];
+            float m2 = s_max[tid + off];
+            float sum1 = s_sum[tid];
+            float sum2 = s_sum[tid + off];
+            unsigned int i1 = s_idx[tid];
+            unsigned int i2 = s_idx[tid + off];
+            if (m2 > m1 || (m2 == m1 && i2 < i1)) {
+                s_sum[tid] = sum2 + (sum1 > 0.0f ? sum1 * expf(m1 - m2) : 0.0f);
+                s_max[tid] = m2;
+                s_idx[tid] = i2;
+            } else {
+                s_sum[tid] = sum1 + (sum2 > 0.0f ? sum2 * expf(m2 - m1) : 0.0f);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_pair[0] = s_idx[0];
+        float prob = (s_sum[0] > 0.0f) ? (1.0f / s_sum[0]) : 0.0f;
+        out_pair[1] = __float_as_uint(prob);
+    }
+}
+
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

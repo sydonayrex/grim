@@ -4463,6 +4463,95 @@ impl RocmDevice {
         )?;
         Ok((Box::new(out_storage), Box::new(RocmHandle::new(Some(stream)))))
     }
+
+    /// Compute `(argmax_id, top1_softmax_prob)` for a single 1-D `f32` logit row of length `vocab`
+    /// on the GPU and copy only 8 bytes back to the host.
+    pub fn argmax_top1_prob_f32(
+        &self,
+        logits: &dyn BackendStorage,
+        vocab: usize,
+    ) -> Result<(u32, f32)> {
+        if vocab == 0 {
+            return Ok((0, 0.0));
+        }
+        let l_r = logits
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .ok_or_else(|| Error::Backend("argmax_top1_prob_f32: logits not ROCm".into()))?;
+        let mut l_ptr = l_r
+            .device_ptr
+            .ok_or_else(|| Error::Backend("argmax_top1_prob_f32: null logits ptr".into()))?;
+        let n_parts: usize = 256;
+        let part_max = RocmStorage::alloc_gpu(
+            &Shape::new(vec![n_parts]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let part_sum = RocmStorage::alloc_gpu(
+            &Shape::new(vec![n_parts]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let part_idx = RocmStorage::alloc_gpu(
+            &Shape::new(vec![n_parts]),
+            grim_tensor::DType::U32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let out_pair = RocmStorage::alloc_gpu(
+            &Shape::new(vec![2]),
+            grim_tensor::DType::U32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut pm_ptr = part_max.device_ptr.unwrap();
+        let mut ps_ptr = part_sum.device_ptr.unwrap();
+        let mut pi_ptr = part_idx.device_ptr.unwrap();
+        let mut op_ptr = out_pair.device_ptr.unwrap();
+        let mut vocab_i = vocab as i32;
+        let mut n_parts_i = n_parts as i32;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let _s1 = self.launch_compute_kernel(
+            "grim_logits_argmax_top1_stage1_f32",
+            crate::HipDim3::new(n_parts as u32, 1, 1),
+            crate::HipDim3::new(256, 1, 1),
+            &mut [
+                arg(&mut l_ptr),
+                arg(&mut pm_ptr),
+                arg(&mut ps_ptr),
+                arg(&mut pi_ptr),
+                arg(&mut vocab_i),
+            ],
+        )?;
+        let stream = self.launch_compute_kernel(
+            "grim_logits_argmax_top1_stage2_f32",
+            crate::HipDim3::new(1, 1, 1),
+            crate::HipDim3::new(256, 1, 1),
+            &mut [
+                arg(&mut pm_ptr),
+                arg(&mut ps_ptr),
+                arg(&mut pi_ptr),
+                arg(&mut op_ptr),
+                arg(&mut n_parts_i),
+            ],
+        )?;
+        let mut host_pair = [0u32; 2];
+        crate::check_hip("argmax_top1_prob_f32 hipMemcpyAsync", unsafe {
+            crate::hipMemcpyAsync(
+                host_pair.as_mut_ptr() as *mut std::ffi::c_void,
+                op_ptr as *const std::ffi::c_void,
+                8,
+                crate::HipMemcpyKind::DeviceToHost,
+                stream,
+            )
+        })?;
+        crate::check_hip("argmax_top1_prob_f32 hipStreamSynchronize", unsafe {
+            crate::hipStreamSynchronize(stream)
+        })?;
+        Ok((host_pair[0], f32::from_bits(host_pair[1])))
+    }
 }
 
 // ── I1: grouped-MoE weight-read duplication trace (debug only) ─────────────
