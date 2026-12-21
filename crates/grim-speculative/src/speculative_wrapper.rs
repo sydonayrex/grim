@@ -37,16 +37,16 @@ fn decode_graph_m2_enabled() -> bool {
 ///
 /// DEFAULT OFF. The radiance contract (old/repo/radiance/spec.md section 10)
 /// is that every emitted token is the target's; the graph's captured M-row
-/// kernels are not bit-equal to the M=1 decode rows, and the rowwise exactness
-/// switches are inert inside a captured graph. The eager window with the exact
-/// per-row path armed is the only configuration measured lossless at 2k
-/// context (0 divergences over 256 tokens vs 1 HARD for the graph at token
-/// 99). `GRIM_MTP_VERIFY_GRAPH=1` restores the graph for speed experiments;
-/// the replay-ring path (GRIM_SPEC_REPLAY_STATE) still requires it.
+/// Multi-row graph verify is enabled by default now that single-launch
+/// shared-weight GEMVs (with GRIM_KDA_ROWWISE_ATTN opt-in) pass Gate D1
+/// (22/22 bitwise 0.000e0) and T1 parity-soak (0 divergences, 0 hard at
+/// depth=3 and depth=4), delivering 29.5 tok/s (+37.9% vs off) at d3 and
+/// 23.5 tok/s (+9.8% vs off) at d4. Set `GRIM_MTP_VERIFY_GRAPH=0|false|off`
+/// to force eager per-row verify.
 fn mtp_verify_graph_enabled() -> bool {
-    matches!(
+    !matches!(
         std::env::var("GRIM_MTP_VERIFY_GRAPH").as_deref(),
-        Ok("1") | Ok("true") | Ok("on")
+        Ok("0") | Ok("false") | Ok("off")
     )
 }
 
