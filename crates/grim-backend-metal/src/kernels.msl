@@ -7026,3 +7026,39 @@ kernel void grim_fused_quant_gemm_q8_0_packed(
     }
     C[row * N + col] = acc;
 }
+
+// C[M,N] = A[M,K] @ dequant_mxfp8(B[N,K])^T, quantizing B on the fly with
+// the same per-32 E8M0 scale as grim_quant_mxfp8.
+kernel void grim_fused_quant_gemm_mxfp8(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int col = int(tid.x);
+    if (row >= m || col >= n) return;
+    int blocks = k / 32;
+    float acc = 0.0f;
+    for (int blk = 0; blk < blocks; ++blk) {
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            amax = max(amax, abs(b[col * k + blk * 32 + j]));
+        }
+        uchar se = 0u;
+        if (amax > 0.0f) {
+            int e = clamp(int(ceil(log2(amax / 448.0f))) + 127, 0, 255);
+            se = uchar(e);
+        }
+        float scale = exp2(float(int(se)) - 127.0f);
+        for (int j = 0; j < 32; ++j) {
+            int ki = blk * 32 + j;
+            uchar code = float_to_fp8_e4m3_msl(b[col * k + ki] / max(scale, 1e-30f));
+            acc += a[row * k + ki] * metal_fp8_e4m3_to_float(code) * scale;
+        }
+    }
+    out[row * n + col] = acc;
+}
