@@ -1369,3 +1369,60 @@ fn test_metal_gptq_3bit_dequant_gemm() {
         assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_gptq_backward_gemm() {
+    use grim_tensor::dtype::{GroupQuantScheme, GpuIntConfig};
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k, group_size, bits, vpw) = (2usize, 2usize, 8usize, 4usize, 4u8, 8usize);
+    let dy_data = [0.5f32, -1.0, 2.0, 0.25];
+    let dy = dev.from_cpu(&dy_data, &Shape::new(vec![m, n]), DType::F32).unwrap();
+
+    let qw: [u32; 2] = [0x8765_4321, 0xFEDC_BA98];
+    let qz: [u32; 2] = [0x21, 0x43];
+    let sc: [f32; 4] = [0.5, 1.0, 2.0, 0.25];
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    for w in qw { blob.extend_from_slice(&w.to_le_bytes()); }
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    for w in qz { blob.extend_from_slice(&w.to_le_bytes()); }
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    for v in sc { blob.extend_from_slice(&v.to_le_bytes()); }
+    blob.extend_from_slice(&0u64.to_le_bytes());
+
+    let b = dev
+        .from_cpu_bytes(
+            &blob,
+            &Shape::new(vec![blob.len()]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::GroupInt(GpuIntConfig {
+                    bits,
+                    group_size,
+                    scheme: GroupQuantScheme::Symmetric,
+                    desc_act: false,
+                }),
+            },
+        )
+        .unwrap();
+
+    let (dx, h) = dev
+        .quantized_matmul_backward_dx(dy.as_ref(), b.as_ref(), &[], 8, m, n, k, &Shape::new(vec![m, k]), None)
+        .unwrap();
+    h.synchronize().unwrap();
+
+    let got = dx.to_cpu_vec_f32().unwrap();
+    for row in 0..m {
+        for kk in 0..k {
+            let group = kk / group_size;
+            let mut want = 0.0f32;
+            for col in 0..n {
+                let code = ((qw[col] >> ((kk % vpw) * bits as usize)) & 0xF) as f32;
+                let zero = ((qz[group] >> (col * bits as usize)) & 0xF) as f32;
+                want += dy_data[row * n + col] * (code - zero) * sc[group * n + col];
+            }
+            let idx = row * k + kk;
+            assert!((got[idx] - want).abs() < 1e-4, "dx[{idx}]: got {} want {want}", got[idx]);
+        }
+    }
+}

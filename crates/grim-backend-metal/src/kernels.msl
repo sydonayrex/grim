@@ -7105,3 +7105,56 @@ kernel void grim_fused_quant_gemm_nvfp4(
     }
     out[row * n + col] = acc;
 }
+
+// dX[M,K] = dY[M,N] @ dequant_gptq(B[N,K])^T (2/4/8-bit; 3-bit uses the
+// corrected 96-bit extraction).
+kernel void grim_fused_dequant_backward_gemm_gptq(
+    device const float* dy [[buffer(0)]],
+    device const uchar* B [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant int& m [[buffer(3)]],
+    constant int& n [[buffer(4)]],
+    constant int& k [[buffer(5)]],
+    constant int& bits [[buffer(6)]],
+    constant int& group_size [[buffer(7)]],
+    constant int& vpw [[buffer(8)]],
+    constant int& has_g_idx [[buffer(9)]],
+    constant long& qw_off [[buffer(10)]],
+    constant long& qz_off [[buffer(11)]],
+    constant long& sc_off [[buffer(12)]],
+    constant long& gi_off [[buffer(13)]],
+    uint2 tid [[thread_position_in_grid]]
+) {
+    int row = int(tid.y);
+    int kk = int(tid.x);
+    if (row >= m || kk >= k) return;
+    device const uint* qweight = (device const uint*)(B + qw_off);
+    device const uint* qzeros = (device const uint*)(B + qz_off);
+    device const float* scales = (device const float*)(B + sc_off);
+    device const uint* g_idx = (device const uint*)(B + gi_off);
+    int zpw = (n + vpw - 1) / vpw;
+    uint mask = (1u << uint(bits)) - 1u;
+    int group = (has_g_idx != 0) ? int(g_idx[kk]) : (kk / group_size);
+    float acc = 0.0f;
+    for (int col = 0; col < n; ++col) {
+        float code;
+        float zero;
+        if (bits == 3) {
+            int lane = kk % 32;
+            long wbase = (long)(kk / 32) * 3 * n + col;
+            uint w0 = qweight[wbase];
+            uint w1 = qweight[wbase + 1];
+            uint w2 = qweight[wbase + 2];
+            code = float(gptq_extract3(w0, w1, w2, lane * 3));
+            long zbase = (long)group * (3 * ((n + 31) / 32)) + (col / 32) * 3;
+            zero = float(gptq_extract3(qzeros[zbase], qzeros[zbase + 1], qzeros[zbase + 2], (col % 32) * 3) + 1u);
+        } else {
+            uint word = qweight[(kk / vpw) * n + col];
+            code = float((word >> ((kk % vpw) * bits)) & mask);
+            uint zword = qzeros[group * zpw + col / vpw];
+            zero = float((zword >> ((col % vpw) * bits)) & mask);
+        }
+        acc += dy[row * n + col] * (code - zero) * scales[group * n + col];
+    }
+    dx[row * k + kk] = acc;
+}

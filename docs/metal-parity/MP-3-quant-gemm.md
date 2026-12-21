@@ -115,3 +115,4 @@ CUDA kernel added upstream is a new ticket.
 
 Real-toolchain verification (running the Linux/CUDA build) is tracked
 separately and requires CI access or Linux/CUDA hardware.
+- GPTQ backward GEMM (`grim_fused_dequant_backward_gemm_gptq`, 2/4/8-bit plus the corrected 3-bit extraction) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
