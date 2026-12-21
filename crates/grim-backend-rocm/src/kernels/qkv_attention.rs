@@ -12191,6 +12191,22 @@ extern "C" __global__ void grim_inkling2_pos_scale(
     out[s] = 1.0f + alpha * (float)log(r);
 }
 
+// Derive per-row causal device scalars `[kv_len, cache_offset]` for row `row_off`
+// inside a row-exact `seq > 1` graph capture loop:
+//   out[0] = base[1] + row_off + 1   (causal kv_len for this row)
+//   out[1] = base[1] + row_off       (destination row / cache_offset for this row)
+extern "C" __global__ void grim_inkling2_offset_scalars(
+    const int* __restrict__ base_scalars,
+    int* __restrict__ out_scalars,
+    int row_off
+) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const int co = base_scalars[1] + row_off;
+        out_scalars[0] = co + 1;
+        out_scalars[1] = co;
+    }
+}
+
 // In-place attn[i] *= sigmoid(gate[i])
 extern "C" __global__ void grim_inkling2_gated_sigmoid_mul(
     float* __restrict__ attn,

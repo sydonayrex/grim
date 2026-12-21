@@ -5219,6 +5219,26 @@ impl Inkling2Loop {
         positions: &[u32],
         slot: &mut Inkling2LoopSlotState,
     ) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
+        self.attention_gpu_row(
+            rocm0, base_ord, layer, layer_idx, q_in_dev, k_in_dev, v_in_dev, seq, positions, slot, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_gpu_row(
+        &self,
+        rocm0: &grim_backend_rocm::RocmDevice,
+        base_ord: usize,
+        layer: &Inkling2LoopLayer,
+        layer_idx: usize,
+        q_in_dev: &Tensor,
+        k_in_dev: &Tensor,
+        v_in_dev: &Tensor,
+        seq: usize,
+        positions: &[u32],
+        slot: &mut Inkling2LoopSlotState,
+        row_off: Option<usize>,
+    ) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
         use grim_tensor::CoreTensorOps;
         // Per-row exact attention for the verify window: each row runs the WHOLE
         // M=1 attention path (same kernel selection, same reductions) so a row
@@ -5254,7 +5274,7 @@ impl Inkling2Loop {
                 let q_t = row_t(q_in_dev, qw)?;
                 let k_t = row_t(k_in_dev, kw)?;
                 let v_t = row_t(v_in_dev, vw)?;
-                let y = self.attention_gpu(
+                let y = self.attention_gpu_row(
                     rocm0,
                     base_ord,
                     layer,
@@ -5265,6 +5285,7 @@ impl Inkling2Loop {
                     1,
                     &positions[r..r + 1],
                     slot,
+                    Some(r),
                 )?;
                 rocm0.copy_bytes_into(
                     out.as_ref(),
@@ -5427,12 +5448,26 @@ impl Inkling2Loop {
             slot.gpu_kv = Inkling2GpuKvArena::new(arena_ord, use_k8v4, arena_f32, nkv, hd, init_cap);
         }
         let arena = slot.gpu_kv.as_mut().ok_or_else(|| grim_tensor::error::Error::Backend("gpu_kv alloc failed".into()))?;
+        let scalars_idx = slot.capture_ord.unwrap_or(base_ord).min(1);
+        let (_row_scalars_guard, active_sptr) = if capturing {
+            let base_sptr = self.graph_scalars_ptrs[scalars_idx]
+                .load(std::sync::atomic::Ordering::Acquire);
+            if base_sptr == 0 {
+                return Err(grim_tensor::error::Error::Backend("inkling2 capture: scalars not attached".into()));
+            }
+            if let Some(r) = row_off {
+                let (buf, ptr) = rocm0.inkling2_offset_scalars(base_sptr, r)?;
+                (Some(buf), ptr)
+            } else {
+                (None, base_sptr)
+            }
+        } else {
+            (None, 0u64)
+        };
         let appended = if capturing {
             // Graph path: append at the DEVICE-side cache_offset (the captured
             // copy's destination offset is a frozen kernel argument otherwise).
-            let sptr = self.graph_scalars_ptrs[slot.capture_ord.unwrap_or(base_ord).min(1)]
-                .load(std::sync::atomic::Ordering::Acquire);
-            arena.append_dev_devidx(k_conv.as_ref(), v_normed.as_ref(), base_ord, seq, sptr)
+            arena.append_dev_devidx(k_conv.as_ref(), v_normed.as_ref(), base_ord, seq, active_sptr)
         } else {
             arena.append_dev(k_conv.as_ref(), v_normed.as_ref(), base_ord, seq, window)
         };
@@ -5489,13 +5524,11 @@ impl Inkling2Loop {
         let gate_dev = layer.o_gate.forward(q_in_dev)?;
         let ps_dev = if layer.is_full {
             if capturing {
-                let sptr = self.graph_scalars_ptrs[slot.capture_ord.unwrap_or(base_ord).min(1)]
-                    .load(std::sync::atomic::Ordering::Acquire);
-                if sptr == 0 {
+                if active_sptr == 0 {
                     return Err(grim_tensor::error::Error::Backend("inkling2 capture: scalars not attached for pos_scale".into()));
                 }
                 Some(rocm0.inkling2_pos_scale_from_scalars(
-                    sptr,
+                    active_sptr,
                     seq,
                     self.cfg.log_scaling_alpha,
                     self.cfg.log_scaling_n_floor as f32,
@@ -5552,9 +5585,7 @@ impl Inkling2Loop {
                 // the warmup walk must exercise exactly the ops the capture
                 // bracket records (kernel modules are loaded on first use and
                 // a module load inside the bracket invalidates the capture).
-                let scalars_idx = slot.capture_ord.unwrap_or(base_ord).min(1);
-                let scalars_ptr = self.graph_scalars_ptrs[scalars_idx]
-                    .load(std::sync::atomic::Ordering::Acquire);
+                let scalars_ptr = active_sptr;
                 if scalars_ptr == 0 {
                     return Err(grim_tensor::error::Error::Backend("inkling2 capture: scalars not attached".into()));
                 }
@@ -7935,7 +7966,7 @@ impl Inkling2Loop {
         // pinned copy, which is illegal inside a capture bracket, hence the
         // `!graph.capturing` guard.
         if warmup || !graph.capturing {
-            self.inkling2_write_scalars_for_pos(gs, live_pos)
+            self.inkling2_write_scalars_for_pos(gs, live_pos, seq)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
         }
         let dbg_arc = gs.dbg.clone();
@@ -8380,8 +8411,9 @@ impl Inkling2Loop {
         &self,
         gs: &Inkling2GraphState,
         pos: u32,
+        seq: usize,
     ) -> std::result::Result<(), grim_core::error::Error> {
-        let kv_len = (pos + 1) as i32;
+        let kv_len = (pos + seq as u32) as i32;
         let cache_offset = pos as i32;
         let bits = [f32::from_bits(kv_len as u32), f32::from_bits(cache_offset as u32)];
         for (dev, mirror) in gs.scalars_devs.iter().enumerate() {
@@ -8568,7 +8600,7 @@ impl Inkling2Loop {
                 self.inkling2_apply_state_snapshot(gs, lens, rings);
             }
         }
-        self.inkling2_write_scalars_for_pos(gs, graph.buffers.current_pos)
+        self.inkling2_write_scalars_for_pos(gs, graph.buffers.current_pos, 1)
     }
 
     /// seq=N replay staging: per-row positions `pos..pos+seq` folded into the

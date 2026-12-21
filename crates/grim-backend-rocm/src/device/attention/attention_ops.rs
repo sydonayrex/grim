@@ -3544,6 +3544,30 @@ impl RocmDevice {
         Ok(out_buf)
     }
 
+    /// Derive a 2-int `[kv_len, cache_offset]` device scalars buffer for row
+    /// `row_off` inside a row-exact `seq > 1` capture loop:
+    /// `out = [base[1] + row_off + 1, base[1] + row_off]`.
+    pub fn inkling2_offset_scalars(
+        &self,
+        base_scalars_ptr: u64,
+        row_off: usize,
+    ) -> Result<(Box<dyn BackendStorage>, u64)> {
+        use grim_tensor::CoreTensorOps;
+        let out_buf = self.zeros(&Shape::new(vec![2]), DType::F32)?;
+        let out_s = asr!(self, out_buf.as_ref())?;
+        let mut bptr = base_scalars_ptr;
+        let mut optr = out_s.device_ptr.ok_or_else(|| Error::Backend("offset_scalars: out ptr".into()))?;
+        let mut ro = row_off as i32;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let _stream = self.launch_compute_kernel(
+            "grim_inkling2_offset_scalars",
+            crate::HipDim3::new(1, 1, 1),
+            crate::HipDim3::new(1, 1, 1),
+            &mut [arg(&mut bptr), arg(&mut optr), arg(&mut ro)],
+        )?;
+        Ok((out_buf, optr))
+    }
+
     /// In-place `attn[i] *= sigmoid(gate[i])` on GPU.
     pub fn inkling2_gated_sigmoid_mul_inplace(
         &self,
