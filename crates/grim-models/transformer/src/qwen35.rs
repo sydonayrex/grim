@@ -194,6 +194,10 @@ pub struct Qwen35LayerCache {
     pub k_scales_device: Option<Box<dyn grim_tensor::BackendStorage>>,
     #[doc(hidden)]
     pub v_scales_device: Option<Box<dyn grim_tensor::BackendStorage>>,
+    /// Pinned unquantized F32 V[0] row ([num_kv_heads * head_dim]) for K8V4
+    /// attention so token 0 (attention sink) is not corrupted by Q4_1 quant.
+    #[doc(hidden)]
+    pub v_sink0_device: Option<Box<dyn grim_tensor::BackendStorage>>,
     /// Quantized paged KV cache, used when `GRIM_KV_QUANT` selects a packed
     /// format. `k_pages`/`v_pages` hold packed sub-blocks; `block_table` maps
     /// logical page index -> physical page id for the paged attention kernel.
@@ -309,6 +313,7 @@ impl Clone for Qwen35LayerCache {
             v_device: None,
             k_scales_device: None,
             v_scales_device: None,
+            v_sink0_device: None,
             k_pages: None,
             v_pages: None,
             block_table: None,
@@ -354,6 +359,7 @@ impl Qwen35LayerCache {
             v_device: None,
             k_scales_device: None,
             v_scales_device: None,
+            v_sink0_device: None,
             k_pages: None,
             v_pages: None,
             block_table: None,
@@ -8395,6 +8401,18 @@ fn attention_layer_d2d(
         for (r, count, src_off) in
             ring_append_runs(|a| evict.arena_row(a), cache.current_pos, seq_len)
         {
+            if r == 0 && count > 0 && kv_arena_format_qwen(&device) == grim_backend_rocm::KvArenaFormat::K8V4 {
+                let row_elems = blk.num_kv_heads * blk.head_dim;
+                let sink = dev.alloc_storage(&Shape::new(vec![row_elems]), DType::F32)?;
+                dev.copy_slice_range(
+                    sink.as_ref(),
+                    0,
+                    v_dev_t.storage().as_ref(),
+                    src_off * row_elems,
+                    row_elems,
+                )?;
+                cache.v_sink0_device = Some(sink);
+            }
             arena_append_kv_rows(
                 &dev,
                 &device,
@@ -8478,6 +8496,18 @@ fn attention_layer_d2d(
         for (r, count, src_off) in
             ring_append_runs(|a| evict.arena_row(a), cache.current_pos, seq_len)
         {
+            if r == 0 && count > 0 && kv_arena_format_qwen(&device) == grim_backend_rocm::KvArenaFormat::K8V4 {
+                let row_elems = blk.num_kv_heads * blk.head_dim;
+                let sink = dev.alloc_storage(&Shape::new(vec![row_elems]), DType::F32)?;
+                dev.copy_slice_range(
+                    sink.as_ref(),
+                    0,
+                    v_dev_t.storage().as_ref(),
+                    src_off * row_elems,
+                    row_elems,
+                )?;
+                cache.v_sink0_device = Some(sink);
+            }
             arena_append_kv_rows(
                 &dev,
                 &device,
@@ -8678,7 +8708,7 @@ fn attention_layer_d2d(
         // arm must beat the `_` f32 fallthrough or the byte arena would be
         // read as raw floats.
         _ if format == grim_backend_rocm::KvArenaFormat::K8V4 => {
-            crate::shared_attention::fused_or_scalar_attention_k8v4_arena_device(
+            crate::shared_attention::fused_or_scalar_attention_k8v4_arena_device_with_sink0(
                 q_rope.storage().as_ref(),
                 k_arena.as_ref(),
                 v_arena.as_ref(),
@@ -8688,6 +8718,7 @@ fn attention_layer_d2d(
                 blk.head_dim,
                 seq_len,
                 &device,
+                cache.v_sink0_device.as_deref(),
             )?
         }
         _ if format == grim_backend_rocm::KvArenaFormat::K6V4 => {

@@ -2622,6 +2622,33 @@ impl RocmDevice {
         cache_offset: u32,
         out_shape: &Shape,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.qkv_attention_k8v4_with_v_sink0(
+            q,
+            k_q81,
+            v_q41,
+            num_kv_heads,
+            kv_seq_len,
+            cache_offset,
+            out_shape,
+            None,
+        )
+    }
+
+    pub fn qkv_attention_k8v4_with_v_sink0(
+        &self,
+        q: &dyn BackendStorage,
+        k_q81: &dyn BackendStorage,
+        v_q41: &dyn BackendStorage,
+        num_kv_heads: usize,
+        kv_seq_len: usize,
+        cache_offset: u32,
+        out_shape: &Shape,
+        v_sink0: Option<&dyn BackendStorage>,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let mut vsink0_p: u64 = match v_sink0 {
+            Some(s) => as_rocm(s)?.device_ptr.unwrap_or(0),
+            None => 0,
+        };
         let q_s = as_rocm(q)?;
         let k_s = as_rocm(k_q81)?;
         let v_s = as_rocm(v_q41)?;
@@ -2707,6 +2734,7 @@ impl RocmDevice {
                 &mut [
                     arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut bp_arg), arg(&mut optr),
                     arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl), arg(&mut co), arg(&mut isd), arg(&mut kk_i),
+                    arg(&mut vsink0_p),
                 ],
             )?;
             if _keep_alive.is_some() {

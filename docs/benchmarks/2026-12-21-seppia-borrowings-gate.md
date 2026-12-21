@@ -41,7 +41,7 @@ See `docs/benchmarks/ab-k8v4-fold-2026-12-20.md` for full L4 data and `plans/Gri
 
 | Model | K8V4 Status | Mean KL vs Q8_1 / F32 | Top-1 | Gate / Notes |
 |---|---|---|---|---|
-| Qwen3.8-27B | Default for MTP | `4.811e-3` (vs Q8_1 @ 2k), `7.384e-3` (vs F32 @ 1k) | 8/8 (vs Q8_1), 4/5 (vs F32, 0.040-nat tie) | `ab-k8v4-fold-2026-12-20.md:80-97` |
+| Qwen3.5-9B-Q4_K_M | Default (MTP) + pinned `v_sink0` | `8.118e-4` (vs Q8_1 @ 2.5k, was `3.659e-2`), `4.580e-4` (vs F32 @ short, was `5.843e-2`) | **8/8** (vs Q8_1), **5/5** (vs F32), 0 confident flips | **PASS** after 3-layer `v_sink0` fix (`pos=0` KL vs F32: `2.887e-1 → 2.436e-6`) |
 | Qwen4-35B-A3B (`Qwen38FlashNext`) | Default (`head_dim == 256` unless `GRIM_QSA_KV_F32=1`) | NOT MEASURED (this session) | NOT MEASURED | `GRIM_KV_K8V4` defaults `false` for generic paged KV |
 | Inkling-2-Mini | Eager default; graph capture opt-in (`GRIM_INKLING2_K8V4_CAPTURE=1`) | NOT MEASURED (this session) | Match F32 on 5-tok prompt (`...? Paris, France. It`) | Dec-20 release binary did NOT fault at 5-tok (TTFT 157.01 ms, decode 76.78 ms/tok, KV 56 MB/card vs F32 168.79 ms / 77.86 ms/tok / 256 MB/card) or 2051-tok (`kv_cap=4107`, TTFT 31.08 s, decode 140.04 ms/tok, `decode-graph: active`). Keep opt-in until branch-built binary + KL gate run. |
 

@@ -9285,7 +9285,8 @@ extern "C" __global__ void grim_qkv_attention_wmma_k8v4_v2(
     const int* __restrict__ block_ids, // nullptr => dense, else [n_q_tiles, num_kv_heads, k_keep]
     float* __restrict__ out,
     int num_heads, int num_kv_heads, int head_dim, int seq_len, int kv_seq_len,
-    int cache_offset, float inv_sqrt_d, int k_keep
+    int cache_offset, float inv_sqrt_d, int k_keep,
+    const float* __restrict__ v_sink0 // optional pinned F32 V[0] ([num_kv_heads, head_dim])
 ) {
     constexpr int BR = 16;
     constexpr int BC = 32;
@@ -9429,12 +9430,16 @@ extern "C" __global__ void grim_qkv_attention_wmma_k8v4_v2(
             const int vj = j0 + c;
             _Float16 val = (_Float16)0.0f;
             if (vj < hi) {
-                const unsigned char* bp = v_arena + (long long)vj * v_row_bytes + (long long)kv_head * v_head_bytes + blk * 20;
-                const float d_scale = __half2float(*reinterpret_cast<const __half*>(bp));
-                const float m_off = __half2float(*reinterpret_cast<const __half*>(bp + 2));
-                const unsigned char packed = bp[4 + (lane & 15)];
-                const int nib = (lane < 16) ? (packed & 0x0F) : ((packed >> 4) & 0x0F);
-                val = (_Float16)(d_scale * (float)nib + m_off);
+                if (vj == 0 && v_sink0 != nullptr) {
+                    val = (_Float16)v_sink0[(long long)kv_head * head_dim + blk * 32 + lane];
+                } else {
+                    const unsigned char* bp = v_arena + (long long)vj * v_row_bytes + (long long)kv_head * v_head_bytes + blk * 20;
+                    const float d_scale = __half2float(*reinterpret_cast<const __half*>(bp));
+                    const float m_off = __half2float(*reinterpret_cast<const __half*>(bp + 2));
+                    const unsigned char packed = bp[4 + (lane & 15)];
+                    const int nib = (lane < 16) ? (packed & 0x0F) : ((packed >> 4) & 0x0F);
+                    val = (_Float16)(d_scale * (float)nib + m_off);
+                }
             }
             sKV.vt[blk * 32 + lane][c] = val;
         }
