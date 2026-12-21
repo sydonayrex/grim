@@ -3788,3 +3788,49 @@ fn test_metal_fused_quant_gemm_mxfp8() {
         assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
     }
 }
+
+#[test]
+fn test_metal_fused_quant_gemm_nvfp4() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k) = (2usize, 2usize, 32usize);
+    let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32) * 0.1 - 0.3).collect();
+    let b_data: Vec<f32> = (0..n * k).map(|i| ((i % 11) as f32) * 0.2 - 1.0).collect();
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let b = dev.from_cpu(&b_data, &Shape::new(vec![n, k]), DType::F32).unwrap();
+
+    let (out, h) = dev.fused_quant_gemm_nvfp4(a.as_ref(), b.as_ref(), &Shape::new(vec![m, n])).unwrap();
+    h.synchronize().unwrap();
+
+    let e2m1 = |c: i32| -> f32 {
+        let mag = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(c & 7) as usize];
+        if c & 8 != 0 { -mag } else { mag }
+    };
+    let mut want = vec![0.0f32; m * n];
+    for i in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0f32;
+            for sub in 0..k / 16 {
+                let vals = &b_data[col * k + sub * 16..col * k + sub * 16 + 16];
+                let amax = vals.iter().fold(0.0f32, |mx, v| mx.max(v.abs()));
+                let e = if amax > 0.0 { ((amax / 6.0).log2().ceil() as i32).clamp(-6, 8) } else { 0 };
+                let scale = 2.0f32.powi(e);
+                for (j, bv) in vals.iter().enumerate() {
+                    let av = bv.abs() / scale.max(1e-30);
+                    let mut best = 0usize;
+                    let mut best_err = f32::MAX;
+                    for c in 0..8usize {
+                        let err = (av - e2m1(c as i32)).abs();
+                        if err < best_err { best_err = err; best = c; }
+                    }
+                    let code = best as i32 | if *bv < 0.0 { 8 } else { 0 };
+                    acc += a_data[i * k + sub * 16 + j] * e2m1(code) * scale;
+                }
+            }
+            want[i * n + col] = acc;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "out[{i}]: got {g} want {w}");
+    }
+}
