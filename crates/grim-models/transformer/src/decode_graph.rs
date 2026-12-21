@@ -19777,9 +19777,11 @@ pub fn inkling2_multi_row_verify_refused() -> bool {
 }
 
 /// Pure form of the refusal predicate (testable without mutating the
-/// process environment): only `GRIM_INKLING2_PAD_REPLAY=1` opts back in.
+/// process environment): multi-row verify is enabled by default now that
+/// per-row causal scalars and sconv ring clamping pass all 13 parity gates;
+/// `GRIM_INKLING2_PAD_REPLAY=0|false|off` opts out to per-row verify.
 pub fn inkling2_multi_row_verify_refused_for(pad_replay: Option<&str>) -> bool {
-    pad_replay != Some("1")
+    matches!(pad_replay, Some("0" | "false" | "off"))
 }
 
 #[cfg(test)]
@@ -19789,10 +19791,12 @@ mod multi_row_verify_refusal_tests {
     /// The M=n refusal and the MTP per-row verify guard both read this
     /// predicate; this pins its contract.
     #[test]
-    fn pad_replay_is_the_only_opt_out() {
-        assert!(inkling2_multi_row_verify_refused_for(None));
-        assert!(inkling2_multi_row_verify_refused_for(Some("0")));
-        assert!(inkling2_multi_row_verify_refused_for(Some("true")));
+    fn pad_replay_opt_out_only_when_explicitly_disabled() {
+        assert!(!inkling2_multi_row_verify_refused_for(None));
         assert!(!inkling2_multi_row_verify_refused_for(Some("1")));
+        assert!(!inkling2_multi_row_verify_refused_for(Some("true")));
+        assert!(inkling2_multi_row_verify_refused_for(Some("0")));
+        assert!(inkling2_multi_row_verify_refused_for(Some("false")));
+        assert!(inkling2_multi_row_verify_refused_for(Some("off")));
     }
 }
