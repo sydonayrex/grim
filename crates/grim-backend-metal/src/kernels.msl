@@ -7123,7 +7123,6 @@ kernel void grim_fused_dequant_backward_gemm_gptq(
     constant long& qz_off [[buffer(11)]],
     constant long& sc_off [[buffer(12)]],
     constant long& gi_off [[buffer(13)]],
-    constant int& diag [[buffer(14)]],
     uint2 tid [[thread_position_in_grid]]
 ) {
     int row = int(tid.y);
@@ -7137,9 +7136,6 @@ kernel void grim_fused_dequant_backward_gemm_gptq(
     uint mask = (1u << uint(bits)) - 1u;
     int group = (has_g_idx != 0) ? int(g_idx[kk]) : (kk / group_size);
     float acc = 0.0f;
-    float diag_code = 0.0f;
-    float diag_zero = 0.0f;
-    float diag_scale = 0.0f;
     for (int col = 0; col < n; ++col) {
         float code;
         float zero;
@@ -7158,16 +7154,7 @@ kernel void grim_fused_dequant_backward_gemm_gptq(
             uint zword = qzeros[group * zpw + col / vpw];
             zero = float((zword >> ((col % vpw) * bits)) & mask);
         }
-        float sc_v = scales[group * n + col];
-        diag_code = code;
-        diag_zero = zero;
-        diag_scale = sc_v;
-        acc += dy[row * n + col] * (code - zero) * sc_v;
+        acc += dy[row * n + col] * (code - zero) * scales[group * n + col];
     }
-    if (diag != 0 && row == 0 && kk == 0) {
-        // Encoded probe: bits*1000 + code*100 + zero*10 + scale.
-        dx[0] = float(bits) * 1000.0f + diag_code * 100.0f + diag_zero * 10.0f + diag_scale;
-    } else {
-        dx[row * k + kk] = acc;
-    }
+    dx[row * k + kk] = acc;
 }

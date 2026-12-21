@@ -1818,9 +1818,9 @@ impl QuantOps for MetalDevice {
                         enc.setBytes_length_atIndex(mtl_bytes(&bits_v), 4, 6);
                         enc.setBytes_length_atIndex(mtl_bytes(&gs_v), 4, 7);
                         enc.setBytes_length_atIndex(mtl_bytes(&vpw), 4, 8);
-                        enc.setBytes_length_atIndex(mtl_bytes(&qw_off), 4, 9);
-                        enc.setBytes_length_atIndex(mtl_bytes(&qz_off), 4, 10);
-                        enc.setBytes_length_atIndex(mtl_bytes(&sc_off), 4, 11);
+                        enc.setBytes_length_atIndex(mtl_bytes(&qw_off), 8, 9);
+                        enc.setBytes_length_atIndex(mtl_bytes(&qz_off), 8, 10);
+                        enc.setBytes_length_atIndex(mtl_bytes(&sc_off), 8, 11);
                     }
                     enc.dispatchThreads_threadsPerThreadgroup(
                         mtl_size(k as u64, m as u64, 1),
@@ -1985,9 +1985,9 @@ impl QuantOps for MetalDevice {
                         enc.setBytes_length_atIndex(mtl_bytes(&bits_v), 4, 6);
                         enc.setBytes_length_atIndex(mtl_bytes(&gs_v), 4, 7);
                         enc.setBytes_length_atIndex(mtl_bytes(&vpw), 4, 8);
-                        enc.setBytes_length_atIndex(mtl_bytes(&qw_off), 4, 9);
-                        enc.setBytes_length_atIndex(mtl_bytes(&qz_off), 4, 10);
-                        enc.setBytes_length_atIndex(mtl_bytes(&sc_off), 4, 11);
+                        enc.setBytes_length_atIndex(mtl_bytes(&qw_off), 8, 9);
+                        enc.setBytes_length_atIndex(mtl_bytes(&qz_off), 8, 10);
+                        enc.setBytes_length_atIndex(mtl_bytes(&sc_off), 8, 11);
                     }
                     enc.dispatchThreads_threadsPerThreadgroup(
                         mtl_size(k as u64, m as u64, 1),
@@ -2152,9 +2152,9 @@ impl QuantOps for MetalDevice {
                         enc.setBytes_length_atIndex(mtl_bytes(&bits_v), 4, 6);
                         enc.setBytes_length_atIndex(mtl_bytes(&gs_v), 4, 7);
                         enc.setBytes_length_atIndex(mtl_bytes(&vpw), 4, 8);
-                        enc.setBytes_length_atIndex(mtl_bytes(&qw_off), 4, 9);
-                        enc.setBytes_length_atIndex(mtl_bytes(&qz_off), 4, 10);
-                        enc.setBytes_length_atIndex(mtl_bytes(&sc_off), 4, 11);
+                        enc.setBytes_length_atIndex(mtl_bytes(&qw_off), 8, 9);
+                        enc.setBytes_length_atIndex(mtl_bytes(&qz_off), 8, 10);
+                        enc.setBytes_length_atIndex(mtl_bytes(&sc_off), 8, 11);
                     }
                     enc.dispatchThreads_threadsPerThreadgroup(
                         mtl_size(k as u64, m as u64, 1),
@@ -2319,9 +2319,9 @@ impl QuantOps for MetalDevice {
                         enc.setBytes_length_atIndex(mtl_bytes(&bits_v), 4, 6);
                         enc.setBytes_length_atIndex(mtl_bytes(&gs_v), 4, 7);
                         enc.setBytes_length_atIndex(mtl_bytes(&vpw), 4, 8);
-                        enc.setBytes_length_atIndex(mtl_bytes(&qw_off), 4, 9);
-                        enc.setBytes_length_atIndex(mtl_bytes(&qz_off), 4, 10);
-                        enc.setBytes_length_atIndex(mtl_bytes(&sc_off), 4, 11);
+                        enc.setBytes_length_atIndex(mtl_bytes(&qw_off), 8, 9);
+                        enc.setBytes_length_atIndex(mtl_bytes(&qz_off), 8, 10);
+                        enc.setBytes_length_atIndex(mtl_bytes(&sc_off), 8, 11);
                     }
                     enc.dispatchThreads_threadsPerThreadgroup(
                         mtl_size(k as u64, m as u64, 1),
@@ -2405,7 +2405,6 @@ impl QuantOps for MetalDevice {
                     let bits_v = cfg.bits as i32;
                     let gs_v = cfg.group_size as i32;
                     let hg_v = i32::from(has_g_idx);
-                    let diag_v: i32 = i32::from(std::env::var_os("GRIM_GPTQ_DIAG").is_some());
                     unsafe {
                         enc.setBytes_length_atIndex(mtl_bytes(&m_v), 4, 3);
                         enc.setBytes_length_atIndex(mtl_bytes(&n_v), 4, 4);
@@ -2414,11 +2413,10 @@ impl QuantOps for MetalDevice {
                         enc.setBytes_length_atIndex(mtl_bytes(&gs_v), 4, 7);
                         enc.setBytes_length_atIndex(mtl_bytes(&vpw), 4, 8);
                         enc.setBytes_length_atIndex(mtl_bytes(&hg_v), 4, 9);
-                        enc.setBytes_length_atIndex(mtl_bytes(&qw_off), 4, 10);
-                        enc.setBytes_length_atIndex(mtl_bytes(&qz_off), 4, 11);
-                        enc.setBytes_length_atIndex(mtl_bytes(&sc_off), 4, 12);
-                        enc.setBytes_length_atIndex(mtl_bytes(&gi_off), 4, 13);
-                        enc.setBytes_length_atIndex(mtl_bytes(&diag_v), 4, 14);
+                        enc.setBytes_length_atIndex(mtl_bytes(&qw_off), 8, 10);
+                        enc.setBytes_length_atIndex(mtl_bytes(&qz_off), 8, 11);
+                        enc.setBytes_length_atIndex(mtl_bytes(&sc_off), 8, 12);
+                        enc.setBytes_length_atIndex(mtl_bytes(&gi_off), 8, 13);
                     }
                     enc.dispatchThreads_threadsPerThreadgroup(
                         mtl_size(k as u64, m as u64, 1),
