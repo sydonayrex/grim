@@ -5307,6 +5307,15 @@ kernel void grim_w8a8_fp8_gemm(
 
 // GPTQ/GroupInt fused dequant GEMM (4/2/8-bit, no 3-bit):
 //   C[row,col] = sum_k A[row,k] * (code(k,col) - zero(group,col)) * scale(group,col)
+// Extract 3 bits at `bit` from the 96-bit little-endian value [w0, w1, w2].
+// (The CUDA read_code3 reads w2 for bit >= 32, which skips w1's range; this
+// is the corrected extraction for the layout documented on MP-3.)
+static inline uint gptq_extract3(uint w0, uint w1, uint w2, int bit) {
+    if (bit < 32) return (w0 >> bit) & 7u;
+    if (bit < 64) return (w1 >> (bit - 32)) & 7u;
+    return (w2 >> (bit - 64)) & 7u;
+}
+
 kernel void grim_gptq_dequant_gemm(
     device const float* A [[buffer(0)]],
     device const uchar* B [[buffer(1)]],
@@ -5336,12 +5345,29 @@ kernel void grim_gptq_dequant_gemm(
     float acc = 0.0f;
     for (int kk = 0; kk < K; ++kk) {
         int group = (has_g_idx != 0) ? int(g_idx[kk]) : (kk / group_size);
-        uint word = qweight[(kk / vpw) * N + col];
-        uint code = (word >> ((kk % vpw) * bits)) & mask;
-        uint zword = qzeros[group * zpw + col / vpw];
-        float zero = float((zword >> ((col % vpw) * bits)) & mask);
         float scale = scales[group * N + col];
-        acc += A[row * K + kk] * (float(code) - zero) * scale;
+        if (bits == 3) {
+            // Mirrors grim_gptq_read_code3: 32 values span 3 consecutive u32
+            // words per column; the zero plane packs 32 columns per group.
+            int lane = kk % 32;
+            long wbase = (long)(kk / 32) * 3 * N + col;
+            uint w0 = qweight[wbase];
+            uint w1 = qweight[wbase + 1];
+            uint w2 = qweight[wbase + 2];
+            uint code3 = gptq_extract3(w0, w1, w2, lane * 3);
+            long zbase = (long)group * (3 * ((N + 31) / 32)) + (col / 32) * 3;
+            uint z0 = qzeros[zbase];
+            uint z1 = qzeros[zbase + 1];
+            uint z2 = qzeros[zbase + 2];
+            uint zero3 = gptq_extract3(z0, z1, z2, (col % 32) * 3);
+            acc += A[row * K + kk] * (float(code3) - float(zero3 + 1u)) * scale;
+        } else {
+            uint word = qweight[(kk / vpw) * N + col];
+            uint code = (word >> ((kk % vpw) * bits)) & mask;
+            uint zword = qzeros[group * zpw + col / vpw];
+            float zero = float((zword >> ((col % vpw) * bits)) & mask);
+            acc += A[row * K + kk] * (float(code) - zero) * scale;
+        }
     }
     C[row * N + col] = acc;
 }

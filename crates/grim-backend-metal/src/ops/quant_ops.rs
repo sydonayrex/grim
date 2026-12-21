@@ -530,11 +530,6 @@ impl QuantOps for MetalDevice {
                         }
 
                         if let DTypeStorage::GroupInt(cfg) = b_packed.dtype().storage {
-                            if cfg.bits == 3 {
-                                return Err(Error::Unimplemented(
-                                    "Metal GPTQ: 3-bit packing is not supported".into(),
-                                ));
-                            }
                             let blob_bytes = b_buf.length();
                             let (qw_off, qz_off, sc_off, gi_off, has_g_idx) =
                                 grim_quant::gptq_segment_offsets(

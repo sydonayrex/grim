@@ -13950,6 +13950,7 @@ pub fn gptq_segment_offsets(
 ) -> Result<(i64, i64, i64, i64, bool)> {
     let vpw: usize = match bits {
         2 => 16,
+        3 => 0, // 32 values / 3 u32 words; handled separately below
         4 => 8,
         8 => 1,
         _ => {
@@ -13964,16 +13965,22 @@ pub fn gptq_segment_offsets(
         ));
     }
     let overflow = || Error::Backend("gptq gemm: segment size overflow".to_string());
-    let qw_len = k
-        .div_ceil(vpw)
-        .checked_mul(n)
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(overflow)?;
     let groups = k.div_ceil(group_size);
-    let qz_len = groups
-        .checked_mul(n.div_ceil(vpw))
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(overflow)?;
+    // 3-bit packs 32 values into 3 u32 words per column, and 32 columns'
+    // zeros into 3 words per group (mirrors grim_gptq_read_code3).
+    let (qw_words, qz_words) = if bits == 3 {
+        (
+            k.div_ceil(32).checked_mul(3).and_then(|v| v.checked_mul(n)).ok_or_else(overflow)?,
+            groups.checked_mul(3).and_then(|v| v.checked_mul(n.div_ceil(32))).ok_or_else(overflow)?,
+        )
+    } else {
+        (
+            k.div_ceil(vpw).checked_mul(n).ok_or_else(overflow)?,
+            groups.checked_mul(n.div_ceil(vpw)).ok_or_else(overflow)?,
+        )
+    };
+    let qw_len = qw_words.checked_mul(4).ok_or_else(overflow)?;
+    let qz_len = qz_words.checked_mul(4).ok_or_else(overflow)?;
     let sc_len = groups
         .checked_mul(n)
         .and_then(|v| v.checked_mul(4))

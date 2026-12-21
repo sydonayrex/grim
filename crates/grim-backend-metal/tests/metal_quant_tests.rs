@@ -487,6 +487,7 @@ fn test_metal_marlin_w4a16_gemm() {
     let mut blob = Vec::new();
     for w in qw { blob.extend_from_slice(&w.to_le_bytes()); }
     for v in sc { blob.extend_from_slice(&v.to_le_bytes()); }
+    blob.extend_from_slice(&0u64.to_le_bytes());
 
     let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32) * 0.25 - 0.5).collect();
     let a = dev.from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32).unwrap();
@@ -1295,5 +1296,76 @@ fn test_metal_fused_dequant_backward_gemm_nutfp4() {
     let got = dx.to_cpu_vec_f32().unwrap();
     for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
         assert!((g - w).abs() < 1e-3 * w.abs().max(1.0), "dx[{i}]: got {g} want {w}");
+    }
+}
+
+#[test]
+fn test_metal_gptq_3bit_dequant_gemm() {
+    let dev = MetalDevice::new(0).unwrap();
+    let (m, n, k, group_size) = (2usize, 2usize, 32usize, 32usize);
+    let qw: [u32; 6] = [
+        0xAAAA_AAAA, 0xBBBB_BBBB, 0xCCCC_CCCC, 0xDDDD_DDDD, 0xEEEE_EEEE, 0xFFFF_FFFF,
+    ];
+    let qz: [u32; 3] = [0x1234_5678, 0x9ABC_DEF0, 0x0F1E_2D3C];
+    let sc: [f32; 2] = [0.5, 2.0];
+
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    for w in qw { blob.extend_from_slice(&w.to_le_bytes()); }
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    for w in qz { blob.extend_from_slice(&w.to_le_bytes()); }
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    for v in sc { blob.extend_from_slice(&v.to_le_bytes()); }
+    blob.extend_from_slice(&0u64.to_le_bytes());
+
+    let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32) * 0.25 - 0.5).collect();
+    let a = dev.from_cpu(&a_data, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let b = dev
+        .from_cpu_bytes(
+            &blob,
+            &Shape::new(vec![blob.len()]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::GroupInt(grim_tensor::dtype::GpuIntConfig {
+                    bits: 3,
+                    group_size,
+                    scheme: grim_tensor::dtype::GroupQuantScheme::Symmetric,
+                    desc_act: false,
+                }),
+            },
+        )
+        .unwrap();
+
+    let (out, h) = dev
+        .quantized_matmul(a.as_ref(), b.as_ref(), &[], QuantFormat::Q8_0, &Shape::new(vec![m, n]))
+        .unwrap();
+    h.synchronize().unwrap();
+
+    // Reference mirrors grim_gptq_read_code3's indexing.
+    let extract3 = |w0: u32, w1: u32, w2: u32, bit: i32| -> u32 {
+        match bit {
+            0..=31 => (w0 >> bit) & 7,
+            32..=63 => (w1 >> (bit - 32)) & 7,
+            _ => (w2 >> (bit - 64)) & 7,
+        }
+    };
+    let mut want = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0f32;
+            for kk in 0..k {
+                let group = kk / group_size;
+                let lane = (kk % 32) as i32;
+                let code = extract3(qw[col], qw[col + 1], qw[col + 2], lane * 3);
+                let zbase = col / 32 * 3;
+                let zero = extract3(qz[zbase], qz[zbase + 1], qz[zbase + 2], (col % 32) as i32 * 3) + 1;
+                acc += a_data[row * k + kk] * (code as f32 - zero as f32) * sc[group * n + col];
+            }
+            want[row * n + col] = acc;
+        }
+    }
+    let got = out.to_cpu_vec_f32().unwrap();
+    for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!((g - w).abs() < 1e-4, "out[{i}]: got {g} want {w}");
     }
 }
