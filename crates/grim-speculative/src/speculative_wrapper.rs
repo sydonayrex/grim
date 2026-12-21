@@ -3356,7 +3356,12 @@ impl SpeculativeCausalLm {
                 };
                 // Release-mode position mirror (not a debug_assert: the soak
                 // runs release builds where debug_assert compiles out).
-                self.check_graph_position(session)?;
+                // Only check when the M=2 graph actually served this window:
+                // if eager verify ran while a prewarmed graph sits at pos=0,
+                // the graph cursor is legitimately untouched.
+                if use_m2_graph && !eager_fallback {
+                    self.check_graph_position(session)?;
+                }
                 let t_rb_ms = timing.rb_ms;
                 let t_draft_ms = timing.draft_ms;
                 ledger.draft_ms = t_draft_ms;
