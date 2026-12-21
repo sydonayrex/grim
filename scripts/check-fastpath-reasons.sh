@@ -22,7 +22,7 @@ while IFS= read -r hit; do
     echo "SILENT-DISABLE $hit"
     violations=$((violations + 1))
   fi
-done < <(grep -rnE "disable_decode_graph|graph_capture_enabled\s*=\s*false|allow_fastpath\s*=\s*false|GRIM_STRICT_FASTPATH" "${TARGETS[@]}" 2>/dev/null | grep -v "fn " | grep -v "test" || true)
+done < <(grep -rnE "disable_decode_graph|graph_capture_enabled\s*=\s*false|allow_fastpath\s*=\s*false|GRIM_STRICT_FASTPATH" "${TARGETS[@]}" 2>/dev/null | grep -v "fn " | grep -v "test" | grep -vE ":[0-9]+:\s*//" || true)
 
 if [ "$violations" -gt 0 ]; then
   echo "FAIL: $violations silent fast-path disable site(s) without reason note"

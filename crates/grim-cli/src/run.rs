@@ -411,11 +411,14 @@ pub(crate) fn should_prewarm_decode_graph(kv_cap: usize, min_free_mb: Option<u64
 /// gfx12 (RDNA4) tolerates a much larger prefill chunk than the conservative
 /// default. Measured on gfx12: 20K prompt +12.1%, 64K +2.6%, UD-Q4_K_XL 20K
 /// +26%, first-token KL <= 5e-5.
+#[cfg(test)]
 pub(crate) const PREFILL_CHUNK_CEILING_GFX12: usize = 32768;
 /// Conservative ceiling for every other arch.
+#[cfg(test)]
 pub(crate) const PREFILL_CHUNK_CEILING_DEFAULT: usize = 4096;
 
 /// Pure arch -> chunk ceiling. Unknown arch never raises the ceiling.
+#[cfg(test)]
 pub(crate) fn chunk_ceiling_for_arch(gcn_arch: &str) -> usize {
     match gcn_arch {
         "gfx1200" | "gfx1201" => PREFILL_CHUNK_CEILING_GFX12,
@@ -425,6 +428,7 @@ pub(crate) fn chunk_ceiling_for_arch(gcn_arch: &str) -> usize {
 
 /// Pure VRAM -> chunk_size mapping with an explicit `>= 512` floor so 200k KV
 /// shrinking free VRAM never collapses chunk size below 512.
+#[cfg(test)]
 pub(crate) fn compute_auto_chunk_size_for_vram(min_free_mb: u64, gcn_arch: &str) -> usize {
     grim_engine::prefill_chunk_cap::chunk_for_free_mb(min_free_mb, gcn_arch)
 }
