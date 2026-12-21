@@ -426,16 +426,7 @@ pub(crate) fn chunk_ceiling_for_arch(gcn_arch: &str) -> usize {
 /// Pure VRAM -> chunk_size mapping with an explicit `>= 512` floor so 200k KV
 /// shrinking free VRAM never collapses chunk size below 512.
 pub(crate) fn compute_auto_chunk_size_for_vram(min_free_mb: u64, gcn_arch: &str) -> usize {
-    let ceiling = chunk_ceiling_for_arch(gcn_arch);
-    if min_free_mb >= 2560 {
-        ceiling
-    } else if min_free_mb >= 1200 {
-        2048
-    } else if min_free_mb >= 640 {
-        1024
-    } else {
-        512
-    }
+    grim_engine::prefill_chunk_cap::chunk_for_free_mb(min_free_mb, gcn_arch)
 }
 
 /// Pure VRAM + planned KV -> chunk_size mapping: subtracts planned per-card KV
@@ -446,7 +437,7 @@ pub(crate) fn compute_auto_chunk_size_for_vram_after_kv(
     planned_kv_mb: u64,
     gcn_arch: &str,
 ) -> usize {
-    compute_auto_chunk_size_for_vram(min_free_mb.saturating_sub(planned_kv_mb), gcn_arch)
+    grim_engine::prefill_chunk_cap::clamp_after_planned_kv(min_free_mb, planned_kv_mb, gcn_arch)
 }
 
 /// Env vars the >=128k long-context auto-profile would set. Any of these being

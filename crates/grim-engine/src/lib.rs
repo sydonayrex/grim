@@ -2,6 +2,7 @@
 pub mod cache_blend;
 /// KVA late-layer prefill skip planner (`GRIM_ASTRUM_KVA_SPLIT`).
 pub mod kva_prefill;
+pub mod prefill_chunk_cap;
 pub use kva_prefill::{KvaSplitPlan, LayerPrefillMode};
 
 /// WI-HYBRID Layer 2: max session-scoped decode-graph slots per model.
