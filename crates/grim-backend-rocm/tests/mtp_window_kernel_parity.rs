@@ -1384,3 +1384,28 @@ fn conv1d_batch_scan_bitwise_matches_single_steps() {
     assert_eq!(nd(&batch_out, &ref_out), 0, "scan outputs != single steps (bitwise)");
     assert_eq!(nd(&batch_state, &ref_state), 0, "scan ring state != single steps (bitwise)");
 }
+
+/// Depth-4 (M=5) IQ3_XXS single-pass 5-row GEMV (`rows_r5`) must be bitwise
+/// equal to 5 sequential M=1 GEMVs on every row `0..5`.
+#[test]
+fn iq3xxs_m5_rows_r5_bitwise_matches_m1() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let (n, k, m) = (256usize, 512usize, 5usize);
+    let mut seed = 0x51C3_0005u64;
+    let a_rows: Vec<Vec<f32>> = (0..m)
+        .map(|_| (0..k).map(|_| rand_f32(&mut seed)).collect())
+        .collect();
+    let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
+    let iq3xxs = grim_quant::quant_iq3xxs(&b_f32).expect("iq3xxs");
+    let (solo, batched) = run_case_m(&dev, "iq3xxs_r5", QuantFormat::Iq3Xxs, &iq3xxs, &a_rows, n, k);
+    for r in 0..m {
+        assert!(
+            bit_equal(&solo[r], &batched[r]),
+            "IQ3_XXS m=5 row {r} (rows_r5) is not bitwise equal to m=1"
+        );
+    }
+}

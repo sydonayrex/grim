@@ -3514,6 +3514,60 @@ impl RocmDevice {
         Ok(Box::new(RocmHandle::new(Some(stream))))
     }
 
+    /// Compute Inkling-2 log-position scaling vector `[seq_len]` on device from
+    /// the graph scalars buffer (`scalars[1] == cache_offset`) so captured
+    /// decode-graph replays match eager `pos_scale` bit-for-bit.
+    pub fn inkling2_pos_scale_from_scalars(
+        &self,
+        scalars_ptr: u64,
+        seq_len: usize,
+        alpha: f32,
+        n_floor: f32,
+    ) -> Result<Box<dyn BackendStorage>> {
+        use grim_tensor::CoreTensorOps;
+        let out_buf = self.zeros(&Shape::new(vec![seq_len]), DType::F32)?;
+        let out_s = asr!(self, out_buf.as_ref())?;
+        let mut sptr = scalars_ptr;
+        let mut optr = out_s.device_ptr.ok_or_else(|| Error::Backend("pos_scale: out ptr".into()))?;
+        let mut sl = seq_len as i32;
+        let mut a = alpha;
+        let mut nf = n_floor;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let _stream = self.launch_compute_kernel(
+            "grim_inkling2_pos_scale",
+            crate::HipDim3::new(seq_len.div_ceil(32) as u32, 1, 1),
+            crate::HipDim3::new(32, 1, 1),
+            &mut [
+                arg(&mut sptr), arg(&mut optr), arg(&mut sl), arg(&mut a), arg(&mut nf),
+            ],
+        )?;
+        Ok(out_buf)
+    }
+
+    /// Derive a 2-int `[kv_len, cache_offset]` device scalars buffer for row
+    /// `row_off` inside a row-exact `seq > 1` capture loop:
+    /// `out = [base[1] + row_off + 1, base[1] + row_off]`.
+    pub fn inkling2_offset_scalars(
+        &self,
+        base_scalars_ptr: u64,
+        row_off: usize,
+    ) -> Result<(Box<dyn BackendStorage>, u64)> {
+        use grim_tensor::CoreTensorOps;
+        let out_buf = self.zeros(&Shape::new(vec![3]), DType::F32)?;
+        let out_s = asr!(self, out_buf.as_ref())?;
+        let mut bptr = base_scalars_ptr;
+        let mut optr = out_s.device_ptr.ok_or_else(|| Error::Backend("offset_scalars: out ptr".into()))?;
+        let mut ro = row_off as i32;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let _stream = self.launch_compute_kernel(
+            "grim_inkling2_offset_scalars",
+            crate::HipDim3::new(1, 1, 1),
+            crate::HipDim3::new(1, 1, 1),
+            &mut [arg(&mut bptr), arg(&mut optr), arg(&mut ro)],
+        )?;
+        Ok((out_buf, optr))
+    }
+
     /// In-place `attn[i] *= sigmoid(gate[i])` on GPU.
     pub fn inkling2_gated_sigmoid_mul_inplace(
         &self,
@@ -4083,6 +4137,21 @@ impl RocmDevice {
         k: usize,
         prev_len: usize,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.inkling2_sconv_static_devseq(x, w_static, state, seq, dim, k, prev_len, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_sconv_static_devseq(
+        &self,
+        x: &dyn BackendStorage,
+        w_static: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        seq: usize,
+        dim: usize,
+        k: usize,
+        prev_len: usize,
+        scalars_ptr: u64,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         let x_s = asr!(self, x)?;
         let w_s = asr!(self, w_static)?;
         let st_s = asr!(self, state)?;
@@ -4096,12 +4165,13 @@ impl RocmDevice {
         let mut dm = dim as i32;
         let mut kk = k as i32;
         let mut pl = prev_len as i32;
+        let mut scptr = scalars_ptr;
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let stream = self.launch_compute_kernel(
             "grim_inkling2_sconv_static",
             crate::HipDim3::new(dim.div_ceil(256) as u32, 1, 1),
             crate::HipDim3::new(256, 1, 1),
-            &mut [arg(&mut xptr), arg(&mut wptr), arg(&mut sptr), arg(&mut optr), arg(&mut sl), arg(&mut dm), arg(&mut kk), arg(&mut pl)],
+            &mut [arg(&mut xptr), arg(&mut wptr), arg(&mut sptr), arg(&mut optr), arg(&mut sl), arg(&mut dm), arg(&mut kk), arg(&mut pl), arg(&mut scptr)],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
@@ -4120,6 +4190,23 @@ impl RocmDevice {
         k: usize,
         prev_len: usize,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.inkling2_sconv_dynamic_devseq(x, taps, w_static, state, seq, heads, head_dim, k, prev_len, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_sconv_dynamic_devseq(
+        &self,
+        x: &dyn BackendStorage,
+        taps: &dyn BackendStorage,
+        w_static: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        seq: usize,
+        heads: usize,
+        head_dim: usize,
+        k: usize,
+        prev_len: usize,
+        scalars_ptr: u64,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         let x_s = asr!(self, x)?;
         let t_s = asr!(self, taps)?;
         let w_s = asr!(self, w_static)?;
@@ -4137,12 +4224,13 @@ impl RocmDevice {
         let mut hd = head_dim as i32;
         let mut kk = k as i32;
         let mut pl = prev_len as i32;
+        let mut scptr = scalars_ptr;
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let stream = self.launch_compute_kernel(
             "grim_inkling2_sconv_dynamic",
             crate::HipDim3::new(dim.div_ceil(256) as u32, 1, 1),
             crate::HipDim3::new(256, 1, 1),
-            &mut [arg(&mut xptr), arg(&mut tptr), arg(&mut wptr), arg(&mut sptr), arg(&mut optr), arg(&mut sl), arg(&mut nh), arg(&mut hd), arg(&mut kk), arg(&mut pl)],
+            &mut [arg(&mut xptr), arg(&mut tptr), arg(&mut wptr), arg(&mut sptr), arg(&mut optr), arg(&mut sl), arg(&mut nh), arg(&mut hd), arg(&mut kk), arg(&mut pl), arg(&mut scptr)],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
@@ -4270,6 +4358,199 @@ impl RocmDevice {
             ],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Broadcast-add `e [rows, h]` across `hc` streams into `hn [rows, hc * h]`:
+    /// `out[(t * hc + c) * h + i] = e[t * h + i] + hn[(t * hc + c) * h + i]`.
+    pub fn qwen4_mtp_broadcast_add(
+        &self,
+        e: &dyn BackendStorage,
+        hn: &dyn BackendStorage,
+        rows: usize,
+        hc: usize,
+        h: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let e_r = e
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .ok_or_else(|| Error::Backend("qwen4_mtp_broadcast_add: e not ROCm".into()))?;
+        let hn_r = hn
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .ok_or_else(|| Error::Backend("qwen4_mtp_broadcast_add: hn not ROCm".into()))?;
+        let total = rows * hc * h;
+        let out_shape = Shape::new(vec![rows, hc * h]);
+        let out_storage = RocmStorage::alloc_gpu(
+            &out_shape,
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("qwen4_mtp_broadcast_add: null out ptr".into()))?;
+        let mut e_ptr = e_r
+            .device_ptr
+            .ok_or_else(|| Error::Backend("qwen4_mtp_broadcast_add: null e ptr".into()))?;
+        let mut hn_ptr = hn_r
+            .device_ptr
+            .ok_or_else(|| Error::Backend("qwen4_mtp_broadcast_add: null hn ptr".into()))?;
+        let mut o_ptr = out_ptr;
+        let mut rows_i = rows as i32;
+        let mut hc_i = hc as i32;
+        let mut h_i = h as i32;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let threads = 256u32;
+        let blocks = ((total as u32).saturating_add(threads - 1) / threads).max(1);
+        let stream = self.launch_compute_kernel(
+            "grim_qwen4_mtp_broadcast_add_f32",
+            crate::HipDim3::new(blocks, 1, 1),
+            crate::HipDim3::new(threads, 1, 1),
+            &mut [
+                arg(&mut e_ptr),
+                arg(&mut hn_ptr),
+                arg(&mut o_ptr),
+                arg(&mut rows_i),
+                arg(&mut hc_i),
+                arg(&mut h_i),
+            ],
+        )?;
+        Ok((Box::new(out_storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Copy a contiguous slice of `num_rows` rows (each of `row_elems` f32s) starting at `start_row`
+    /// on the device without any host round-trip.
+    pub fn slice_rows_f32(
+        &self,
+        src: &dyn BackendStorage,
+        start_row: usize,
+        num_rows: usize,
+        row_elems: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let src_r = src
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .ok_or_else(|| Error::Backend("slice_rows_f32: src not ROCm".into()))?;
+        let count = num_rows * row_elems;
+        let out_shape = Shape::new(vec![num_rows, row_elems]);
+        let out_storage = RocmStorage::alloc_gpu(
+            &out_shape,
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut s_ptr = src_r
+            .device_ptr
+            .ok_or_else(|| Error::Backend("slice_rows_f32: null src ptr".into()))?;
+        let mut d_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("slice_rows_f32: null dst ptr".into()))?;
+        let mut start_elem = (start_row * row_elems) as i64;
+        let mut count_i64 = count as i64;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let threads = 256u32;
+        let blocks = ((count as u32).saturating_add(threads - 1) / threads).max(1);
+        let stream = self.launch_compute_kernel(
+            "grim_slice_rows_f32",
+            crate::HipDim3::new(blocks, 1, 1),
+            crate::HipDim3::new(threads, 1, 1),
+            &mut [
+                arg(&mut s_ptr),
+                arg(&mut d_ptr),
+                arg(&mut start_elem),
+                arg(&mut count_i64),
+            ],
+        )?;
+        Ok((Box::new(out_storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Compute `(argmax_id, top1_softmax_prob)` for a single 1-D `f32` logit row of length `vocab`
+    /// on the GPU and copy only 8 bytes back to the host.
+    pub fn argmax_top1_prob_f32(
+        &self,
+        logits: &dyn BackendStorage,
+        vocab: usize,
+    ) -> Result<(u32, f32)> {
+        if vocab == 0 {
+            return Ok((0, 0.0));
+        }
+        let l_r = logits
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .ok_or_else(|| Error::Backend("argmax_top1_prob_f32: logits not ROCm".into()))?;
+        let mut l_ptr = l_r
+            .device_ptr
+            .ok_or_else(|| Error::Backend("argmax_top1_prob_f32: null logits ptr".into()))?;
+        let n_parts: usize = 256;
+        let part_max = RocmStorage::alloc_gpu(
+            &Shape::new(vec![n_parts]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let part_sum = RocmStorage::alloc_gpu(
+            &Shape::new(vec![n_parts]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let part_idx = RocmStorage::alloc_gpu(
+            &Shape::new(vec![n_parts]),
+            grim_tensor::DType::U32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let out_pair = RocmStorage::alloc_gpu(
+            &Shape::new(vec![2]),
+            grim_tensor::DType::U32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut pm_ptr = part_max.device_ptr.unwrap();
+        let mut ps_ptr = part_sum.device_ptr.unwrap();
+        let mut pi_ptr = part_idx.device_ptr.unwrap();
+        let mut op_ptr = out_pair.device_ptr.unwrap();
+        let mut vocab_i = vocab as i32;
+        let mut n_parts_i = n_parts as i32;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let _s1 = self.launch_compute_kernel(
+            "grim_logits_argmax_top1_stage1_f32",
+            crate::HipDim3::new(n_parts as u32, 1, 1),
+            crate::HipDim3::new(256, 1, 1),
+            &mut [
+                arg(&mut l_ptr),
+                arg(&mut pm_ptr),
+                arg(&mut ps_ptr),
+                arg(&mut pi_ptr),
+                arg(&mut vocab_i),
+            ],
+        )?;
+        let stream = self.launch_compute_kernel(
+            "grim_logits_argmax_top1_stage2_f32",
+            crate::HipDim3::new(1, 1, 1),
+            crate::HipDim3::new(256, 1, 1),
+            &mut [
+                arg(&mut pm_ptr),
+                arg(&mut ps_ptr),
+                arg(&mut pi_ptr),
+                arg(&mut op_ptr),
+                arg(&mut n_parts_i),
+            ],
+        )?;
+        let mut host_pair = [0u32; 2];
+        crate::check_hip("argmax_top1_prob_f32 hipMemcpyAsync", unsafe {
+            crate::hipMemcpyAsync(
+                host_pair.as_mut_ptr() as *mut std::ffi::c_void,
+                op_ptr as *const std::ffi::c_void,
+                8,
+                crate::HipMemcpyKind::DeviceToHost,
+                stream,
+            )
+        })?;
+        crate::check_hip("argmax_top1_prob_f32 hipStreamSynchronize", unsafe {
+            crate::hipStreamSynchronize(stream)
+        })?;
+        Ok((host_pair[0], f32::from_bits(host_pair[1])))
     }
 }
 

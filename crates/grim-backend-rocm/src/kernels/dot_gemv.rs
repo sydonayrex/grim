@@ -16410,6 +16410,138 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq3xxs_q81_gemv_rows
 }
 
 // ----------------------------------------------------------------------------
+// IQ3_XXS 5-Row Weight Reuse dot4 GEMV (M == 5, depth=4 MTP verify in 1 pass)
+// ----------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq3xxs_q81_gemv_rows_r5(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B_iq3xxs,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    __shared__ uint32_t s_grid[256];
+    #pragma unroll
+    for (int i = threadIdx.x; i < 256; i += 128) {
+        s_grid[i] = IQ3XXS_GRID[i];
+    }
+    __syncthreads();
+
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col_base = blockIdx.x * 16 + wave * 4;
+    const int row_base = blockIdx.y * 5;
+    if (row_base >= M || col_base >= N) return;
+
+    const int active_rows = (row_base + 5 <= M) ? 5 : (M - row_base);
+    const int sub  = lane & 7;
+    const int slot = lane >> 3;
+
+    const int n_sb = K / 256;
+    const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 98;
+    const unsigned char* b0 = B_iq3xxs + (long long)col_base * col_stride;
+
+    float facc[5][4];
+    #pragma unroll
+    for (int r = 0; r < 5; r++) {
+        #pragma unroll
+        for (int j = 0; j < 4; j++) facc[r][j] = 0.0f;
+    }
+
+    for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+        const int sb = sb_base + slot;
+        const bool sb_valid = (sb < n_sb);
+        float d_a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        int a4[5][8];
+        #pragma unroll
+        for (int r = 0; r < 5; r++) {
+            if (sb_valid && r < active_rows) {
+                const unsigned char* a_blk = A_q81 + (long long)(row_base + r) * a_row_stride
+                    + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+                d_a[r] = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+                __builtin_memcpy(a4[r], a_blk + 4, 32);
+            } else {
+                #pragma unroll
+                for (int w = 0; w < 8; w++) a4[r][w] = 0;
+            }
+        }
+
+        float db_col[4];
+        uint2 q_col[4];
+        uint32_t aux_col[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (sb_valid && j < active_cols) {
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 98;
+                const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
+                const unsigned char* ss = b_sb + 66;
+                const uint32_t aux = ((const uint32_t*)ss)[sub];
+                db_col[j] = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                aux_col[j] = aux;
+                const unsigned char* qs = b_sb + 2;
+                q_col[j] = ((const uint2*)(qs + sub * 8))[0];
+            } else {
+                db_col[j] = 0.0f;
+                aux_col[j] = 0u;
+                q_col[j] = make_uint2(0u, 0u);
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const uint8_t* q_sub = (const uint8_t*)&q_col[j];
+            const uint32_t aux = aux_col[j];
+            int sumi[5] = {0, 0, 0, 0, 0};
+            #pragma unroll
+            for (int l = 0; l < 4; l++) {
+                const uint32_t g0 = s_grid[q_sub[2 * l + 0]];
+                const uint32_t g1 = s_grid[q_sub[2 * l + 1]];
+                const uint32_t s = grim_unpack_ksigns((uint8_t)(aux >> (7 * l))) & 0xFFu;
+                const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(s));
+                const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(s >> 4));
+                #pragma unroll
+                for (int r = 0; r < 5; r++) {
+                    if (r < active_rows) {
+                        sumi[r] = grim_sdot4(a4[r][2 * l + 0], grid_l, sumi[r]);
+                        sumi[r] = grim_sdot4(a4[r][2 * l + 1], grid_h, sumi[r]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 5; r++) {
+                if (r < active_rows) {
+                    facc[r][j] += db_col[j] * d_a[r] * (float)sumi[r];
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 5; r++) {
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                facc[r][j] += __shfl_xor(facc[r][j], off);
+            }
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < 5; r++) {
+            if (r < active_rows) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j < active_cols) {
+                        C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
 // IQ3_S dot4 GEMV (110 bytes per 256 weights, 8 sub-blocks of 32 weights)
 // ----------------------------------------------------------------------------
 extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_q81_gemv(

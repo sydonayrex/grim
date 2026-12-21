@@ -5219,6 +5219,26 @@ impl Inkling2Loop {
         positions: &[u32],
         slot: &mut Inkling2LoopSlotState,
     ) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
+        self.attention_gpu_row(
+            rocm0, base_ord, layer, layer_idx, q_in_dev, k_in_dev, v_in_dev, seq, positions, slot, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_gpu_row(
+        &self,
+        rocm0: &grim_backend_rocm::RocmDevice,
+        base_ord: usize,
+        layer: &Inkling2LoopLayer,
+        layer_idx: usize,
+        q_in_dev: &Tensor,
+        k_in_dev: &Tensor,
+        v_in_dev: &Tensor,
+        seq: usize,
+        positions: &[u32],
+        slot: &mut Inkling2LoopSlotState,
+        row_off: Option<usize>,
+    ) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
         use grim_tensor::CoreTensorOps;
         // Per-row exact attention for the verify window: each row runs the WHOLE
         // M=1 attention path (same kernel selection, same reductions) so a row
@@ -5254,7 +5274,7 @@ impl Inkling2Loop {
                 let q_t = row_t(q_in_dev, qw)?;
                 let k_t = row_t(k_in_dev, kw)?;
                 let v_t = row_t(v_in_dev, vw)?;
-                let y = self.attention_gpu(
+                let y = self.attention_gpu_row(
                     rocm0,
                     base_ord,
                     layer,
@@ -5265,6 +5285,7 @@ impl Inkling2Loop {
                     1,
                     &positions[r..r + 1],
                     slot,
+                    Some(r),
                 )?;
                 rocm0.copy_bytes_into(
                     out.as_ref(),
@@ -5327,17 +5348,36 @@ impl Inkling2Loop {
             dump_whole(ks_w, &dir, &format!("p{p}_l{layer_idx}_w_k"));
             dump_whole(vs_w, &dir, &format!("p{p}_l{layer_idx}_w_v"));
         }
+        let capturing_early = rocm0.is_capturing()
+            || self.graph_state.try_lock().map(|g| g.is_some()).unwrap_or(true);
+        let scalars_idx_early = slot.capture_ord.unwrap_or(base_ord).min(1);
+        let (_sconv_scalars_guard, sconv_sptr) = if capturing_early {
+            let base_sptr = self.graph_scalars_ptrs[scalars_idx_early]
+                .load(std::sync::atomic::Ordering::Acquire);
+            if base_sptr != 0 {
+                if let Some(r) = row_off {
+                    let (buf, ptr) = rocm0.inkling2_offset_scalars(base_sptr, r)?;
+                    (Some(buf), ptr)
+                } else {
+                    (None, base_sptr)
+                }
+            } else {
+                (None, 0u64)
+            }
+        } else {
+            (None, 0u64)
+        };
         let (k_conv, v_conv) = if layer.is_full {
             let kp_w = layer.k_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_conv_proj_dev".into()))?;
             let vp_w = layer.v_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_conv_proj_dev".into()))?;
             let k_taps = rocm_linear_f32(rocm0, k_in_dev.storage().as_ref(), kp_w, seq, nkv * layer.k)?;
             let v_taps = rocm_linear_f32(rocm0, v_in_dev.storage().as_ref(), vp_w, seq, nkv * layer.k)?;
-            let (kc, _) = rocm0.inkling2_sconv_dynamic(k_lin.storage().as_ref(), k_taps.as_ref(), ks_w, k_st, seq, nkv, hd, layer.k, slot.k_sconv_len)?;
-            let (vc, _) = rocm0.inkling2_sconv_dynamic(v_lin.storage().as_ref(), v_taps.as_ref(), vs_w, v_st, seq, nkv, hd, layer.k, slot.v_sconv_len)?;
+            let (kc, _) = rocm0.inkling2_sconv_dynamic_devseq(k_lin.storage().as_ref(), k_taps.as_ref(), ks_w, k_st, seq, nkv, hd, layer.k, slot.k_sconv_len, sconv_sptr)?;
+            let (vc, _) = rocm0.inkling2_sconv_dynamic_devseq(v_lin.storage().as_ref(), v_taps.as_ref(), vs_w, v_st, seq, nkv, hd, layer.k, slot.v_sconv_len, sconv_sptr)?;
             (kc, vc)
         } else {
-            let (kc, _) = rocm0.inkling2_sconv_static(k_lin.storage().as_ref(), ks_w, k_st, seq, kv_dim, layer.k, slot.k_sconv_len)?;
-            let (vc, _) = rocm0.inkling2_sconv_static(v_lin.storage().as_ref(), vs_w, v_st, seq, kv_dim, layer.k, slot.v_sconv_len)?;
+            let (kc, _) = rocm0.inkling2_sconv_static_devseq(k_lin.storage().as_ref(), ks_w, k_st, seq, kv_dim, layer.k, slot.k_sconv_len, sconv_sptr)?;
+            let (vc, _) = rocm0.inkling2_sconv_static_devseq(v_lin.storage().as_ref(), vs_w, v_st, seq, kv_dim, layer.k, slot.v_sconv_len, sconv_sptr)?;
             (kc, vc)
         };
         slot.k_sconv_len = (slot.k_sconv_len + seq).min(hist);
@@ -5427,12 +5467,26 @@ impl Inkling2Loop {
             slot.gpu_kv = Inkling2GpuKvArena::new(arena_ord, use_k8v4, arena_f32, nkv, hd, init_cap);
         }
         let arena = slot.gpu_kv.as_mut().ok_or_else(|| grim_tensor::error::Error::Backend("gpu_kv alloc failed".into()))?;
+        let scalars_idx = slot.capture_ord.unwrap_or(base_ord).min(1);
+        let (_row_scalars_guard, active_sptr) = if capturing {
+            let base_sptr = self.graph_scalars_ptrs[scalars_idx]
+                .load(std::sync::atomic::Ordering::Acquire);
+            if base_sptr == 0 {
+                return Err(grim_tensor::error::Error::Backend("inkling2 capture: scalars not attached".into()));
+            }
+            if let Some(r) = row_off {
+                let (buf, ptr) = rocm0.inkling2_offset_scalars(base_sptr, r)?;
+                (Some(buf), ptr)
+            } else {
+                (None, base_sptr)
+            }
+        } else {
+            (None, 0u64)
+        };
         let appended = if capturing {
             // Graph path: append at the DEVICE-side cache_offset (the captured
             // copy's destination offset is a frozen kernel argument otherwise).
-            let sptr = self.graph_scalars_ptrs[slot.capture_ord.unwrap_or(base_ord).min(1)]
-                .load(std::sync::atomic::Ordering::Acquire);
-            arena.append_dev_devidx(k_conv.as_ref(), v_normed.as_ref(), base_ord, seq, sptr)
+            arena.append_dev_devidx(k_conv.as_ref(), v_normed.as_ref(), base_ord, seq, active_sptr)
         } else {
             arena.append_dev(k_conv.as_ref(), v_normed.as_ref(), base_ord, seq, window)
         };
@@ -5487,17 +5541,29 @@ impl Inkling2Loop {
         let sinks_dev = layer.sink.forward(q_in_dev)?;
         grim_backend_rocm::trace_capture_state("attn: before gate", rocm0.active_stream());
         let gate_dev = layer.o_gate.forward(q_in_dev)?;
-        let ps_dev = if layer.is_full && !capturing {
-            let ps: Vec<f32> = positions
-                .iter()
-                .map(|&p| {
-                    1.0 + self.cfg.log_scaling_alpha
-                        * (((p as f64 + 1.0) / self.cfg.log_scaling_n_floor as f64)
-                            .max(1.0)
-                            .ln() as f32)
-                })
-                .collect();
-            Some(rocm0.from_cpu(&ps, &Shape::new(vec![seq]), grim_tensor::DType::F32)?)
+        let ps_dev = if layer.is_full {
+            if capturing {
+                if active_sptr == 0 {
+                    return Err(grim_tensor::error::Error::Backend("inkling2 capture: scalars not attached for pos_scale".into()));
+                }
+                Some(rocm0.inkling2_pos_scale_from_scalars(
+                    active_sptr,
+                    seq,
+                    self.cfg.log_scaling_alpha,
+                    self.cfg.log_scaling_n_floor as f32,
+                )?)
+            } else {
+                let ps: Vec<f32> = positions
+                    .iter()
+                    .map(|&p| {
+                        1.0 + self.cfg.log_scaling_alpha
+                            * (((p as f64 + 1.0) / self.cfg.log_scaling_n_floor as f64)
+                                .max(1.0)
+                                .ln() as f32)
+                    })
+                    .collect();
+                Some(rocm0.from_cpu(&ps, &Shape::new(vec![seq]), grim_tensor::DType::F32)?)
+            }
         } else {
             None
         };
@@ -5538,9 +5604,7 @@ impl Inkling2Loop {
                 // the warmup walk must exercise exactly the ops the capture
                 // bracket records (kernel modules are loaded on first use and
                 // a module load inside the bracket invalidates the capture).
-                let scalars_idx = slot.capture_ord.unwrap_or(base_ord).min(1);
-                let scalars_ptr = self.graph_scalars_ptrs[scalars_idx]
-                    .load(std::sync::atomic::Ordering::Acquire);
+                let scalars_ptr = active_sptr;
                 if scalars_ptr == 0 {
                     return Err(grim_tensor::error::Error::Backend("inkling2 capture: scalars not attached".into()));
                 }
@@ -6485,11 +6549,19 @@ impl Inkling2Loop {
         if seq > 1 && !rocm0.is_capturing() {
             let _ = SconvRollbackBuf::save_into(&mut slot.attn_sconv_rb, &rocm0, slot.attn_sconv_dev.as_deref().unwrap(), h_attn.as_ref(), slot.attn_sconv_len, seq, hdim, hist);
         }
-        let (h_conv, _) = rocm0.inkling2_sconv_static(
+        let attn_sconv_sptr = if rocm0.is_capturing()
+            || self.graph_state.try_lock().map(|g| g.is_some()).unwrap_or(true)
+        {
+            self.graph_scalars_ptrs[slot.capture_ord.unwrap_or(base_ord).min(1)]
+                .load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            0u64
+        };
+        let (h_conv, _) = rocm0.inkling2_sconv_static_devseq(
             h_attn.as_ref(),
             layer.attn_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("attn_sconv_dev".into()))?,
             slot.attn_sconv_dev.as_deref().unwrap(),
-            seq, hdim, layer.k, slot.attn_sconv_len,
+            seq, hdim, layer.k, slot.attn_sconv_len, attn_sconv_sptr,
         )?;
         slot.attn_sconv_len = (slot.attn_sconv_len + seq).min(hist);
         if let Some(dir) = sub_dump_dir(&rocm0) {
@@ -6609,11 +6681,11 @@ impl Inkling2Loop {
         if seq > 1 && !rocm0.is_capturing() {
             let _ = SconvRollbackBuf::save_into(&mut slot.mlp_sconv_rb, &rocm0, slot.mlp_sconv_dev.as_deref().unwrap(), mlp_raw.as_ref(), slot.mlp_sconv_len, seq, hdim, hist);
         }
-        let (mlp_out, _) = rocm0.inkling2_sconv_static(
+        let (mlp_out, _) = rocm0.inkling2_sconv_static_devseq(
             mlp_raw.as_ref(),
             layer.mlp_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("mlp_sconv_dev".into()))?,
             slot.mlp_sconv_dev.as_deref().unwrap(),
-            seq, hdim, layer.k, slot.mlp_sconv_len,
+            seq, hdim, layer.k, slot.mlp_sconv_len, attn_sconv_sptr,
         )?;
         slot.mlp_sconv_len = (slot.mlp_sconv_len + seq).min(hist);
         rocm0.inkling2_add_inplace(mlp_out.as_ref(), h_conv.as_ref(), seq * hdim)?;
@@ -7550,7 +7622,7 @@ impl Inkling2Loop {
         for (dev, ptr_atomic) in self.graph_scalars_ptrs.iter().enumerate() {
             let dev_rocm = grim_backend_rocm::RocmDevice::shared(dev);
             let mirror = dev_rocm
-                .zeros(&Shape::new(vec![2]), grim_tensor::DType::F32)
+                .zeros(&Shape::new(vec![3]), grim_tensor::DType::F32)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
             // The zero fill must be VISIBLE before the first captured launch:
             // the devlen kernel reads this pair as (kv_len, cache_offset), and
@@ -7921,7 +7993,7 @@ impl Inkling2Loop {
         // pinned copy, which is illegal inside a capture bracket, hence the
         // `!graph.capturing` guard.
         if warmup || !graph.capturing {
-            self.inkling2_write_scalars_for_pos(gs, live_pos)
+            self.inkling2_write_scalars_for_pos(gs, live_pos, seq)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
         }
         let dbg_arc = gs.dbg.clone();
@@ -8366,10 +8438,16 @@ impl Inkling2Loop {
         &self,
         gs: &Inkling2GraphState,
         pos: u32,
+        seq: usize,
     ) -> std::result::Result<(), grim_core::error::Error> {
-        let kv_len = (pos + 1) as i32;
+        let kv_len = (pos + seq as u32) as i32;
         let cache_offset = pos as i32;
-        let bits = [f32::from_bits(kv_len as u32), f32::from_bits(cache_offset as u32)];
+        let real_seq = seq as i32;
+        let bits = [
+            f32::from_bits(kv_len as u32),
+            f32::from_bits(cache_offset as u32),
+            f32::from_bits(real_seq as u32),
+        ];
         for (dev, mirror) in gs.scalars_devs.iter().enumerate() {
             grim_backend_rocm::RocmDevice::shared(dev)
                 .write_f32_into_async(mirror.as_ref(), &bits)
@@ -8554,7 +8632,7 @@ impl Inkling2Loop {
                 self.inkling2_apply_state_snapshot(gs, lens, rings);
             }
         }
-        self.inkling2_write_scalars_for_pos(gs, graph.buffers.current_pos)
+        self.inkling2_write_scalars_for_pos(gs, graph.buffers.current_pos, 1)
     }
 
     /// seq=N replay staging: per-row positions `pos..pos+seq` folded into the
@@ -8588,7 +8666,12 @@ impl Inkling2Loop {
         // the current-window leak; the change was reverted as unproven.
         let kv_len = (pos + seq as u32) as i32;
         let cache_offset = pos as i32;
-        let bits = [f32::from_bits(kv_len as u32), f32::from_bits(cache_offset as u32)];
+        let real_seq = host_advance as i32;
+        let bits = [
+            f32::from_bits(kv_len as u32),
+            f32::from_bits(cache_offset as u32),
+            f32::from_bits(real_seq as u32),
+        ];
         for (dev, mirror) in gs.scalars_devs.iter().enumerate() {
             grim_backend_rocm::RocmDevice::shared(dev)
                 .write_f32_into_async(mirror.as_ref(), &bits)

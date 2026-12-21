@@ -19,17 +19,25 @@ pub struct WidthConfig {
     /// Hard bounds on the number of drafted tokens verified.
     pub min_k: usize,
     pub max_k: usize,
+    /// Early-exit threshold on cumulative reach probability (strata `early_cut = 0.04`).
+    /// Draft/verify stops extending once `survival < early_cut` (0.0 disables).
+    pub early_cut: f32,
 }
 
 impl Default for WidthConfig {
     fn default() -> Self {
+        // Calibrated to measured RDNA4 Qwen3.8 27B MTP timings:
+        // verify_base ~46 ms (M=1), ~4.5 ms/extra packed row (shared-weight dot4),
+        // draft ~4.3 ms/step. Prior 0.5/0.1/0.3 ratio (draft/base = 0.60) over-clamped
+        // profitable depth=3..4 windows down to k=1.
         Self {
-            verify_base_ms: 0.5,
-            verify_slope_ms: 0.1,
-            draft_cost_ms: 0.3,
+            verify_base_ms: 46.0,
+            verify_slope_ms: 4.5,
+            draft_cost_ms: 4.3,
             default_confidence: 0.75,
             min_k: 1,
             max_k: 8,
+            early_cut: 0.04,
         }
     }
 }
@@ -40,6 +48,8 @@ pub struct WidthController {
     config: WidthConfig,
     accept_ema: f64,
     steps: u64,
+    /// Per-width measured verify latency EMA in ms (index = verify width `k`, 1..=8).
+    verify_ms_ema: [Option<f64>; 9],
 }
 
 impl WidthController {
@@ -48,6 +58,7 @@ impl WidthController {
             config,
             accept_ema: 0.75,
             steps: 0,
+            verify_ms_ema: [None; 9],
         }
     }
 
@@ -97,6 +108,23 @@ impl WidthController {
         self.steps += 1;
     }
 
+    /// Record a measured target-verify latency (ms) for verify width `k` (`1..=8`).
+    pub fn observe_verify_ms(&mut self, width: usize, ms: f64) {
+        if width == 0 || width >= self.verify_ms_ema.len() || !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        self.verify_ms_ema[width] = Some(match self.verify_ms_ema[width] {
+            Some(prev) => 0.8 * prev + 0.2 * ms,
+            None => ms,
+        });
+    }
+
+    /// True when the draft chain should continue extending given cumulative reach
+    /// probability `survival` (early-exits when `survival < early_cut`).
+    pub fn should_continue_draft(&self, survival: f32) -> bool {
+        self.config.early_cut <= 0.0 || survival >= self.config.early_cut
+    }
+
     /// Choose a verify width `k` for this round.
     ///
     /// `confidence` holds per-position survival estimates; `proposed` is the
@@ -129,13 +157,20 @@ impl WidthController {
                 .clamp(0.01, 1.0) as f64;
             survival *= c;
             expected += survival;
-            let cost = self.config.verify_base_ms
-                + self.config.verify_slope_ms * k as f64
-                + self.config.draft_cost_ms;
+            let verify_ms = self
+                .verify_ms_ema
+                .get(k)
+                .copied()
+                .flatten()
+                .unwrap_or(self.config.verify_base_ms + self.config.verify_slope_ms * k as f64);
+            let cost = verify_ms + self.config.draft_cost_ms;
             let utility = expected / cost.max(1e-6);
             if utility > best_utility {
                 best_utility = utility;
                 best = k;
+            }
+            if !self.should_continue_draft(survival as f32) {
+                break;
             }
         }
         best.max(floor)
@@ -145,6 +180,27 @@ impl WidthController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_cut_stops_deep_low_confidence_draft_chain() {
+        let c = WidthController::new(WidthConfig::default());
+        assert!(c.should_continue_draft(0.50));
+        assert!(!c.should_continue_draft(0.03));
+        // High confidence for 3 steps -> allows depth=3..4; sharp drop stops early.
+        assert_eq!(c.choose(&[0.95, 0.95, 0.95, 0.95], 4, 256), 4);
+        assert!(c.choose(&[0.90, 0.03, 0.99, 0.99], 4, 256) <= 2);
+    }
+
+    #[test]
+    fn measured_verify_ms_ema_steers_depth3_vs_depth4() {
+        let mut c = WidthController::new(WidthConfig::default());
+        // If depth=4 verify is much more expensive than depth=3, controller prefers depth=3.
+        c.observe_verify_ms(1, 10.0);
+        c.observe_verify_ms(2, 11.0);
+        c.observe_verify_ms(3, 12.0);
+        c.observe_verify_ms(4, 30.0);
+        assert_eq!(c.choose(&[0.9, 0.9, 0.9, 0.9], 4, 256), 3);
+    }
 
     #[test]
     fn width_respects_proposed_and_bounds() {

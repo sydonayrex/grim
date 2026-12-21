@@ -1761,9 +1761,9 @@ impl LlamaBlock {
             // gate/up/down GEMVs sum in a different order than the M=1
             // kernels, which is the residual M-row variance the soak sees.
             let rowwise_ffn = buffers.batch.max(1) >= 2
-                && !matches!(
+                && matches!(
                     std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                    Ok("0" | "off" | "false")
+                    Ok("1" | "on" | "true")
                 );
             let fused_residual_ffn = self.ffn_norm.kind == NormKind::Rms
                 && dot_fused_ok(dev, hidden)
@@ -3822,9 +3822,9 @@ impl Qwen35Block {
                 // WI-2 rowwise fused QKV (env-gated): per-row M=1 (re-quantize the
                 // normed row, fused GEMV, copy to the output row). Fixed offsets.
                 let rowwise_qkv = buffers.batch.max(1) >= 2
-                    && !matches!(
+                    && matches!(
                         std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                        Ok("0" | "off" | "false")
+                        Ok("1" | "on" | "true")
                     );
                 if rowwise_qkv {
                     let batch = buffers.batch.max(1);
@@ -4040,9 +4040,9 @@ impl Qwen35Block {
                 let nv = buffers.v_buf[layer_idx].shape().dims().last().copied().unwrap_or(0);
                 let rowwise_qkv_attn = buffers.batch.max(1) >= 2
                     && nk == nv
-                    && !matches!(
+                    && matches!(
                         std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                        Ok("0" | "off" | "false")
+                        Ok("1" | "on" | "true")
                     );
                 if rowwise_qkv_attn {
                     let hid = self.hidden_size;
@@ -4884,9 +4884,9 @@ impl Qwen35Block {
                 // (measured 2e-3 vs eager), so wider verify batches use the
                 // batched launch instead.
                 let rowwise_attn2 = buffers.batch == 2
-                    && !matches!(
+                    && matches!(
                         std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                        Ok("0" | "off" | "false")
+                        Ok("1" | "on" | "true")
                     )
                     // Per-op switch for the bisect: disable ONLY this launch
                     // while the other rowwise ops (o_proj etc.) stay on.
@@ -5093,9 +5093,9 @@ impl Qwen35Block {
             // WI-2 rowwise (env-gated): run wo as `batch` M=1 GEMMs so the graph
             // M=2 verify reproduces M=1 bits. Captured copies, fixed row offsets.
             let rowwise = batch >= 2
-                && !matches!(
+                && matches!(
                     std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                    Ok("0" | "off" | "false")
+                    Ok("1" | "on" | "true")
                 );
             if rowwise {
                 let n_q = buffers.attn_out_buf[layer_idx].shape().dims().get(1).copied().unwrap_or(0);
@@ -5905,9 +5905,9 @@ if std::env::var_os("GRIM_FFN_TRACE").is_some() { eprintln!("[ffn-flow] {} layer
         // WI-2 rowwise alpha (env-gated): per-row M=1 GEMMs (scratch + captured
         // copies, fixed offsets) so the graph M=2 verify reproduces M=1 bits.
         let rowwise_alpha = buffers.batch.max(1) >= 2
-            && !matches!(
+            && matches!(
                 std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                Ok("0" | "off" | "false")
+                Ok("1" | "on" | "true")
             );
         let flags = if rowwise_alpha {
             let batch = buffers.batch.max(1);
@@ -6260,9 +6260,9 @@ if std::env::var_os("GRIM_FFN_TRACE").is_some() { eprintln!("[ffn-flow] {} layer
         // with FIXED row offsets (no alloc inside capture); Q4_K is already bit-exact
         // but Q6_K ssm_out is the residual seed. Launch counter fails loud if 0.
         let rowwise = kda_buf.branch.shape().dims().first().copied().unwrap_or(1) >= 2
-            && !matches!(
+            && matches!(
                 std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                Ok("0" | "off" | "false")
+                Ok("1" | "on" | "true")
             );
         if rowwise {
             let rows = kda_buf.branch.shape().dims().first().copied().unwrap_or(1);
@@ -6654,6 +6654,11 @@ struct NextnDecodeGraph {
     graph_key: String,
     draft_tok_dev: RocmStorage,
     logits_clone_dev: RocmStorage,
+    /// Persistent output ring (8 slots) eliminating per-step `alloc_gpu` for
+    /// `[1, vocab]` logits and `[1, hidden]` block hidden in `draft_nextn_one_graph`.
+    logits_ring: Vec<std::sync::Arc<RocmStorage>>,
+    hidden_ring: Vec<std::sync::Arc<RocmStorage>>,
+    ring_cursor: usize,
     pinned_tok: SendPtr,
     ev_tok: SendPtr,
 }
@@ -7303,6 +7308,28 @@ impl Qwen35 {
             capture_res?;
             end_res.map_err(|e| grim_core::error::Error::Backend(format!("nextn capture end: {e}")))?;
 
+            let mut logits_ring = Vec::with_capacity(8);
+            let mut hidden_ring = Vec::with_capacity(8);
+            for _ in 0..8 {
+                logits_ring.push(std::sync::Arc::new(
+                    RocmStorage::alloc_gpu(
+                        &Shape::new(vec![1, vocab]),
+                        DType::F32,
+                        &dev.allocator_handle(),
+                        dev_ord,
+                    )
+                    .map_err(|e| grim_core::error::Error::Backend(format!("nextn logits_ring: {e}")))?,
+                ));
+                hidden_ring.push(std::sync::Arc::new(
+                    RocmStorage::alloc_gpu(
+                        &Shape::new(vec![1, hidden]),
+                        DType::F32,
+                        &dev.allocator_handle(),
+                        dev_ord,
+                    )
+                    .map_err(|e| grim_core::error::Error::Backend(format!("nextn hidden_ring: {e}")))?,
+                ));
+            }
             *g_guard = Some(Box::new(NextnDecodeGraph {
                 dev_ord,
                 buffers,
@@ -7314,6 +7341,9 @@ impl Qwen35 {
                 graph_key,
                 draft_tok_dev,
                 logits_clone_dev,
+                logits_ring,
+                hidden_ring,
+                ring_cursor: 0,
                 pinned_tok: SendPtr(pinned_raw),
                 ev_tok: SendPtr(ev_raw),
             }));
@@ -7428,9 +7458,10 @@ impl Qwen35 {
 
         nextn_cache.current_pos += 1;
 
-        // Copy logits & block_hidden views (device-side D2D into standalone tensors)
-        let logits_s = RocmStorage::alloc_gpu(&Shape::new(vec![1, vocab]), DType::F32, &dev.allocator_handle(), dev_ord)
-            .map_err(|e| grim_core::error::Error::Backend(format!("nextn logits copy: {e}")))?;
+        // Reuse persistent output ring slots (zero per-step alloc_gpu!)
+        let ring_idx = ng.ring_cursor % ng.logits_ring.len();
+        ng.ring_cursor = ng.ring_cursor.wrapping_add(1);
+        let logits_s = ng.logits_ring[ring_idx].clone();
         if let (Some(dst), Some(src)) = (logits_s.device_ptr(), ng.buffers.head_output.device_ptr()) {
             unsafe {
                 let _ = grim_backend_rocm::hipMemcpyAsync(
@@ -7442,8 +7473,7 @@ impl Qwen35 {
                 );
             }
         }
-        let hidden_s = RocmStorage::alloc_gpu(&Shape::new(vec![1, hidden]), DType::F32, &dev.allocator_handle(), dev_ord)
-            .map_err(|e| grim_core::error::Error::Backend(format!("nextn hidden copy: {e}")))?;
+        let hidden_s = ng.hidden_ring[ring_idx].clone();
         if let (Some(dst), Some(src)) = (hidden_s.device_ptr(), ng.buffers.layer_output[0].device_ptr()) {
             unsafe {
                 let _ = grim_backend_rocm::hipMemcpyAsync(
@@ -7457,14 +7487,14 @@ impl Qwen35 {
         }
 
         let logits = Tensor::new(
-            std::sync::Arc::new(logits_s),
+            logits_s,
             Shape::new(vec![1, vocab]),
             DType::F32,
             QuantProvenance::GrimNative,
             target_dev.clone(),
         );
         let block_hidden = Tensor::new(
-            std::sync::Arc::new(hidden_s),
+            hidden_s,
             Shape::new(vec![1, hidden]),
             DType::F32,
             QuantProvenance::GrimNative,
@@ -19777,9 +19807,11 @@ pub fn inkling2_multi_row_verify_refused() -> bool {
 }
 
 /// Pure form of the refusal predicate (testable without mutating the
-/// process environment): only `GRIM_INKLING2_PAD_REPLAY=1` opts back in.
+/// process environment): multi-row verify is enabled by default now that
+/// per-row causal scalars and sconv ring clamping pass all 13 parity gates;
+/// `GRIM_INKLING2_PAD_REPLAY=0|false|off` opts out to per-row verify.
 pub fn inkling2_multi_row_verify_refused_for(pad_replay: Option<&str>) -> bool {
-    pad_replay != Some("1")
+    matches!(pad_replay, Some("0" | "false" | "off"))
 }
 
 #[cfg(test)]
@@ -19789,10 +19821,12 @@ mod multi_row_verify_refusal_tests {
     /// The M=n refusal and the MTP per-row verify guard both read this
     /// predicate; this pins its contract.
     #[test]
-    fn pad_replay_is_the_only_opt_out() {
-        assert!(inkling2_multi_row_verify_refused_for(None));
-        assert!(inkling2_multi_row_verify_refused_for(Some("0")));
-        assert!(inkling2_multi_row_verify_refused_for(Some("true")));
+    fn pad_replay_opt_out_only_when_explicitly_disabled() {
+        assert!(!inkling2_multi_row_verify_refused_for(None));
         assert!(!inkling2_multi_row_verify_refused_for(Some("1")));
+        assert!(!inkling2_multi_row_verify_refused_for(Some("true")));
+        assert!(inkling2_multi_row_verify_refused_for(Some("0")));
+        assert!(inkling2_multi_row_verify_refused_for(Some("false")));
+        assert!(inkling2_multi_row_verify_refused_for(Some("off")));
     }
 }

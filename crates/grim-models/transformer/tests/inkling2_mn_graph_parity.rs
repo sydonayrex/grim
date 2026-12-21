@@ -303,8 +303,8 @@ fn inkling2_mn_graph_m567_matches_eager() -> std::result::Result<(), Box<dyn std
     let w6: Vec<u32> = w7[..6].to_vec();
     let w5: Vec<u32> = w7[..5].to_vec();
     let p1 = prompt.len();
-    let p2 = p1 + w6.len();
-    let p3 = p2 + w5.len();
+    let p2 = p1 + w7.len();
+    let p3 = p2 + w6.len();
 
     // Eager reference: multi-row forward per window (returns the last row).
     let mut sess_b = CausalLm::new_session(&model);
@@ -433,8 +433,8 @@ fn inkling2_mn_graph_capture8_replay76() -> std::result::Result<(), Box<dyn std:
     let w7: Vec<u32> = w8[..7].to_vec();
     let w6: Vec<u32> = w8[..6].to_vec();
     let p1 = prompt.len();
-    let p2 = p1 + w7.len();
-    let p3 = p2 + w6.len();
+    let p2 = p1 + w8.len();
+    let p3 = p2 + w7.len();
 
     let mut sess_b = CausalLm::new_session(&model);
     let _ = CausalLm::forward(&model, &mut *sess_b, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
@@ -753,14 +753,17 @@ fn inkling2_mn_graph_decode_equivalence() -> std::result::Result<(), Box<dyn std
         .map_err(|e| format!("graph window: {e}"))?;
     let graph_rows = g.to_vec_f32()?;
 
-    // Isolated eager reference: detach hands the slots back at the
-    // post-prefill state.
+    // Isolated eager reference from a clean post-prefill session.
     model.inkling2_dbg_detach(&mut *sess);
-    let snap = model.inkling2_dbg_snapshot(&mut *sess).expect("snapshot");
+    drop(sess);
+    let mut sess_ref = CausalLm::new_session(&model);
+    let _ = CausalLm::forward(&model, &mut *sess_ref, &ids_tensor(&prompt), &pos_tensor(0, prompt.len()), &[])
+        .expect("ref prefill");
+    let snap = model.inkling2_dbg_snapshot(&mut *sess_ref).expect("snapshot");
     let mut worst = 0.0f32;
     for r in 0..w.len() {
-        model.inkling2_dbg_restore(&mut *sess, &snap);
-        let o = CausalLm::forward(&model, &mut *sess, &ids_tensor(&w[..=r]), &pos_tensor(p1, r + 1), &[])
+        model.inkling2_dbg_restore(&mut *sess_ref, &snap);
+        let o = CausalLm::forward(&model, &mut *sess_ref, &ids_tensor(&w[..=r]), &pos_tensor(p1, r + 1), &[])
             .expect("prefix")
             .to_vec_f32()
             .expect("prefix logits");
@@ -771,7 +774,7 @@ fn inkling2_mn_graph_decode_equivalence() -> std::result::Result<(), Box<dyn std
         eprintln!("[decode-equiv] row {r}: rel={rel:.3e}");
         worst = worst.max(rel);
     }
-    model.inkling2_dbg_restore(&mut *sess, &snap);
+    model.inkling2_dbg_restore(&mut *sess_ref, &snap);
     assert!(
         worst <= 5e-2,
         "multi-row is not decode-equivalent: worst rel {worst}"

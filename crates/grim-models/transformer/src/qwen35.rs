@@ -2958,10 +2958,15 @@ impl Qwen35Nextn {
                         grim_backend_rocm::as_rocm(normed.storage().as_ref()),
                         grim_backend_rocm::as_rocm(output_head.weight.storage().as_ref()),
                     ) {
-                        if matches!(
+                        let is_q6k = matches!(
                             output_head.weight.dtype().storage,
                             grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q6K)
-                        ) && x_r.device_ordinal() == w_r.device_ordinal()
+                        );
+                        let is_iq4xs = matches!(
+                            output_head.weight.dtype().storage,
+                            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ4XS)
+                        );
+                        if (is_q6k || is_iq4xs) && x_r.device_ordinal() == w_r.device_ordinal()
                         {
                             let ord = w_r.device_ordinal();
                             let dev = grim_backend_rocm::RocmDevice::shared(ord);
@@ -2980,9 +2985,9 @@ impl Qwen35Nextn {
                                     ord,
                                 ),
                             ) {
-                                if dev.launch_quantize_q8_1(x_r, &act_q81, 1, k).is_ok()
-                                    && dev
-                                        .launch_dot4_q6k_q81_gemv_sub_v4(
+                                let launched = dev.launch_quantize_q8_1(x_r, &act_q81, 1, k).is_ok()
+                                    && if is_q6k {
+                                        dev.launch_dot4_q6k_q81_gemv_sub_v4(
                                             &act_q81,
                                             w_r,
                                             &out_r,
@@ -2991,7 +2996,18 @@ impl Qwen35Nextn {
                                             k,
                                         )
                                         .is_ok()
-                                {
+                                    } else {
+                                        dev.launch_dot4_iq4xs_q81_gemv_for_ab(
+                                            &act_q81,
+                                            w_r,
+                                            &out_r,
+                                            1,
+                                            draft_vocab_n,
+                                            k,
+                                        )
+                                        .is_ok()
+                                    };
+                                if launched {
                                     break 'head Tensor::new(
                                         std::sync::Arc::new(out_r),
                                         grim_tensor::Shape::new(vec![1, draft_vocab_n]),
@@ -4500,13 +4516,24 @@ impl Qwen35 {
                 self.draft_nextn_one(curr_tok, &curr_h, pos, cache)?;
             pos_log.push(pos);
             if want_conf {
-                let p_max = match logits.to_vec_f32() {
-                    Ok(v) if !v.is_empty() => {
-                        let max_v = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                        let sum_exp: f32 = v.iter().map(|&x| (x - max_v).exp()).sum();
-                        if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
+                let p_max = if let Some(rocm) = logits
+                    .device()
+                    .ordinal()
+                    .and_then(grim_backend_rocm::RocmDevice::shared_if_alive)
+                {
+                    let vocab = logits.shape().elem_count();
+                    rocm.argmax_top1_prob_f32(logits.storage().as_ref(), vocab)
+                        .map(|(_, p)| p)
+                        .unwrap_or(1.0)
+                } else {
+                    match logits.to_vec_f32() {
+                        Ok(v) if !v.is_empty() => {
+                            let max_v = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let sum_exp: f32 = v.iter().map(|&x| (x - max_v).exp()).sum();
+                            if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
+                        }
+                        _ => 1.0,
                     }
-                    _ => 1.0,
                 };
                 confidence.push(p_max);
                 if i > 0 && min_conf > 0.0 && p_max < min_conf {

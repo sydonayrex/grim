@@ -12174,6 +12174,41 @@ extern "C" __global__ void grim_inkling2_l2_clip(
     }
 }
 
+// Compute Inkling-2 log-position scale vector on device from graph scalars
+// (`scalars[1] == cache_offset`) so capture and eager apply identical scaling.
+extern "C" __global__ void grim_inkling2_pos_scale(
+    const int* __restrict__ scalars, // scalars[1] = cache_offset
+    float* __restrict__ out,         // [seq_len]
+    int seq_len,
+    float alpha,
+    float n_floor
+) {
+    const int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= seq_len) return;
+    const double p = (double)(scalars[1] + s) + 1.0;
+    const double ratio = p / (double)n_floor;
+    const double r = (ratio > 1.0) ? ratio : 1.0;
+    out[s] = 1.0f + alpha * (float)log(r);
+}
+
+// Derive per-row causal device scalars `[kv_len, cache_offset]` for row `row_off`
+// inside a row-exact `seq > 1` graph capture loop:
+//   out[0] = base[1] + row_off + 1   (causal kv_len for this row)
+//   out[1] = base[1] + row_off       (destination row / cache_offset for this row)
+extern "C" __global__ void grim_inkling2_offset_scalars(
+    const int* __restrict__ base_scalars,
+    int* __restrict__ out_scalars,
+    int row_off
+) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const int co = base_scalars[1] + row_off;
+        out_scalars[0] = co + 1;
+        out_scalars[1] = co;
+        const int real_seq = base_scalars[2];
+        out_scalars[2] = (real_seq <= 0 || row_off < real_seq) ? 1 : 0;
+    }
+}
+
 // In-place attn[i] *= sigmoid(gate[i])
 extern "C" __global__ void grim_inkling2_gated_sigmoid_mul(
     float* __restrict__ attn,
@@ -12470,7 +12505,8 @@ extern "C" __global__ void grim_inkling2_sconv_static(
     const float* __restrict__ w_static,
     float* __restrict__ state,
     float* __restrict__ out,
-    int seq, int dim, int k, int prev_len
+    int seq, int dim, int k, int prev_len,
+    const int* __restrict__ scalars
 ) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= dim) return;
@@ -12499,15 +12535,16 @@ extern "C" __global__ void grim_inkling2_sconv_static(
         }
         out[(long long)s * dim + c] = acc * norm;
     }
-    // Update ring state to last min(prev_len + seq, hist) rows
-    const int new_len = (prev_len + seq < hist) ? (prev_len + seq) : hist;
+    // Update ring state to last min(prev_len + eff_seq, hist) rows
+    const int eff_seq = (scalars != nullptr && scalars[2] >= 0 && scalars[2] < seq) ? scalars[2] : seq;
+    const int new_len = (prev_len + eff_seq < hist) ? (prev_len + eff_seq) : hist;
     for (int i = 0; i < new_len; ++i) {
-        const int age = new_len - 1 - i; // 0 = most recent (s = seq-1)
+        const int age = new_len - 1 - i; // 0 = most recent (s = eff_seq-1)
         float val = 0.0f;
-        if (age < seq) {
-            val = x[(long long)(seq - 1 - age) * dim + c];
+        if (age < eff_seq) {
+            val = x[(long long)(eff_seq - 1 - age) * dim + c];
         } else {
-            const int back = age - seq + 1;
+            const int back = age - eff_seq + 1;
             if (back <= prev_len) val = ring[prev_len - back];
         }
         state[(long long)i * dim + c] = val;
@@ -12521,7 +12558,8 @@ extern "C" __global__ void grim_inkling2_sconv_dynamic(
     const float* __restrict__ w_static,
     float* __restrict__ state,
     float* __restrict__ out,
-    int seq, int heads, int head_dim, int k, int prev_len
+    int seq, int heads, int head_dim, int k, int prev_len,
+    const int* __restrict__ scalars
 ) {
     const int dim = heads * head_dim;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -12553,14 +12591,15 @@ extern "C" __global__ void grim_inkling2_sconv_dynamic(
         }
         out[(long long)s * dim + c] = acc * norm;
     }
-    const int new_len = (prev_len + seq < hist) ? (prev_len + seq) : hist;
+    const int eff_seq = (scalars != nullptr && scalars[2] >= 0 && scalars[2] < seq) ? scalars[2] : seq;
+    const int new_len = (prev_len + eff_seq < hist) ? (prev_len + eff_seq) : hist;
     for (int i = 0; i < new_len; ++i) {
         const int age = new_len - 1 - i;
         float val = 0.0f;
-        if (age < seq) {
-            val = x[(long long)(seq - 1 - age) * dim + c];
+        if (age < eff_seq) {
+            val = x[(long long)(eff_seq - 1 - age) * dim + c];
         } else {
-            const int back = age - seq + 1;
+            const int back = age - eff_seq + 1;
             if (back <= prev_len) val = ring[prev_len - back];
         }
         state[(long long)i * dim + c] = val;
@@ -12991,6 +13030,133 @@ extern "C" __global__ void grim_qkv_attention_k6v4_decode_v2(
     }
     const float inv_s = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
     out[((long long)qi * num_heads + h) * head_dim + tid] = acc * inv_s;
+}
+
+extern "C" __global__ void grim_qwen4_mtp_broadcast_add_f32(
+    const float* __restrict__ e,   // [rows, h]
+    const float* __restrict__ hn,  // [rows, hc * h]
+    float* __restrict__ out,       // [rows, hc * h]
+    int rows, int hc, int h
+) {
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)rows * hc * h;
+    if (idx >= total) return;
+    const long long row_stride = (long long)hc * h;
+    const long long t = idx / row_stride;
+    const long long i = idx % h;
+    out[idx] = e[t * h + i] + hn[idx];
+}
+
+extern "C" __global__ void grim_slice_rows_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    long long start_elem,
+    long long count
+) {
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    dst[idx] = src[start_elem + idx];
+}
+
+extern "C" __global__ void grim_logits_argmax_top1_stage1_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ part_max,
+    float* __restrict__ part_sum,
+    unsigned int* __restrict__ part_idx,
+    int vocab
+) {
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int stride = blockDim.x * gridDim.x;
+    float t_max = -3.402823466e+38f;
+    float t_sum = 0.0f;
+    unsigned int t_idx = 0;
+    for (int i = bid * blockDim.x + tid; i < vocab; i += stride) {
+        float x = logits[i];
+        if (x > t_max) {
+            t_sum = (t_sum > 0.0f) ? (t_sum * expf(t_max - x) + 1.0f) : 1.0f;
+            t_max = x;
+            t_idx = (unsigned int)i;
+        } else {
+            t_sum += expf(x - t_max);
+        }
+    }
+    __shared__ float s_max[256];
+    __shared__ float s_sum[256];
+    __shared__ unsigned int s_idx[256];
+    s_max[tid] = t_max;
+    s_sum[tid] = t_sum;
+    s_idx[tid] = t_idx;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            float m1 = s_max[tid];
+            float m2 = s_max[tid + off];
+            float sum1 = s_sum[tid];
+            float sum2 = s_sum[tid + off];
+            unsigned int i1 = s_idx[tid];
+            unsigned int i2 = s_idx[tid + off];
+            if (m2 > m1 || (m2 == m1 && i2 < i1)) {
+                s_sum[tid] = sum2 + (sum1 > 0.0f ? sum1 * expf(m1 - m2) : 0.0f);
+                s_max[tid] = m2;
+                s_idx[tid] = i2;
+            } else {
+                s_sum[tid] = sum1 + (sum2 > 0.0f ? sum2 * expf(m2 - m1) : 0.0f);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        part_max[bid] = s_max[0];
+        part_sum[bid] = s_sum[0];
+        part_idx[bid] = s_idx[0];
+    }
+}
+
+extern "C" __global__ void grim_logits_argmax_top1_stage2_f32(
+    const float* __restrict__ part_max,
+    const float* __restrict__ part_sum,
+    const unsigned int* __restrict__ part_idx,
+    unsigned int* __restrict__ out_pair, // [0]=argmax_id (u32), [1]=top1_prob bits (f32)
+    int n_parts
+) {
+    const int tid = threadIdx.x;
+    __shared__ float s_max[256];
+    __shared__ float s_sum[256];
+    __shared__ unsigned int s_idx[256];
+    if (tid < n_parts) {
+        s_max[tid] = part_max[tid];
+        s_sum[tid] = part_sum[tid];
+        s_idx[tid] = part_idx[tid];
+    } else {
+        s_max[tid] = -3.402823466e+38f;
+        s_sum[tid] = 0.0f;
+        s_idx[tid] = 0;
+    }
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            float m1 = s_max[tid];
+            float m2 = s_max[tid + off];
+            float sum1 = s_sum[tid];
+            float sum2 = s_sum[tid + off];
+            unsigned int i1 = s_idx[tid];
+            unsigned int i2 = s_idx[tid + off];
+            if (m2 > m1 || (m2 == m1 && i2 < i1)) {
+                s_sum[tid] = sum2 + (sum1 > 0.0f ? sum1 * expf(m1 - m2) : 0.0f);
+                s_max[tid] = m2;
+                s_idx[tid] = i2;
+            } else {
+                s_sum[tid] = sum1 + (sum2 > 0.0f ? sum2 * expf(m2 - m1) : 0.0f);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_pair[0] = s_idx[0];
+        float prob = (s_sum[0] > 0.0f) ? (1.0f / s_sum[0]) : 0.0f;
+        out_pair[1] = __float_as_uint(prob);
+    }
 }
 
 "#;
