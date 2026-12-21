@@ -14,7 +14,7 @@ use crate::autotune::GemmOp;
 use crate::device::cuda_device::CudaDevice;
 use crate::device::handles::{
     CUBLAS_OP_N, CUBLAS_OP_T, CUBLAS_STATUS_SUCCESS, CUfunction, CudaHandle, cuLaunchKernel,
-    cuModuleGetFunction, cublasSetStream, cublasSgemm_v2, cudaDeviceSynchronize,
+    cuModuleGetFunction, cublasSetStream, cublasSgemm_v2, cudaStreamSynchronize,
     cudaMemcpy, cudaMemcpyHostToDevice, cudaSetDevice, cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
@@ -744,15 +744,17 @@ impl CoreTensorOps for CudaDevice {
             }
         }
 
-        // Sync so the staging buffer can be dropped, then surface a sync
-        // failure: on failure the kernel may still be reading it, so leak the
-        // staging rather than free it under a failed synchronize.
+        // Sync this device's stream so the staging buffer can be dropped, then
+        // surface a sync failure: on failure the kernel may still be reading it,
+        // so leak the staging rather than free it under a failed synchronize.
+        // Stream-scoped rather than device-wide: a device-wide sync is illegal
+        // while another thread captures, and this op only needs its own stream.
         unsafe {
-            let sync_res = cudaDeviceSynchronize();
+            let sync_res = cudaStreamSynchronize(self.stream());
             if sync_res != cudaSuccess {
                 std::mem::forget(indices_storage);
                 return Err(Error::Backend(format!(
-                    "embedding: cudaDeviceSynchronize failed with error code {sync_res}"
+                    "embedding: cudaStreamSynchronize failed with error code {sync_res}"
                 )));
             }
         }
@@ -913,7 +915,8 @@ impl CoreTensorOps for CudaDevice {
         // Both staging buffers are read by the kernels, so wait before dropping.
         // A failed wait must not be reported as a successful gather: the
         // kernels may still reference the staging memory, so leak it instead.
-        let sync_res = unsafe { cudaDeviceSynchronize() };
+        // Stream-scoped: the op only needs its own stream ordered.
+        let sync_res = unsafe { cudaStreamSynchronize(self.stream()) };
         let handle = launched?;
         if sync_res != cudaSuccess {
             std::mem::forget(indices_storage);
