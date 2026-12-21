@@ -133,6 +133,8 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_CONFIG_DIR` | config directory override | `~/.grim` or `/etc/grim` | grim-core |
 | `GRIM_CONTEXT` | integer context tokens | model default | grim-core |
 | `GRIM_FALLBACK_LOG` | `1` / `json` / `true` emits one machine-readable JSON line per fallback to stderr | off | grim-core |
+| `GRIM_FASTPATH_LOG` | on unless `== "0"`; emits one `[fastpath]` summary line per request at completion | on | grim-engine |
+| `GRIM_STRICT_FASTPATH` | `1` / `true` / `on` returns an error when any fast path reports `OFF(reason)` | off | grim-core, grim-engine |
 | `GRIM_HOST` | bind IP | `127.0.0.1` | grim-cli, grim-core |
 | `GRIM_INSECURE_TLS` | `1` / `true`; debug builds only (release always verifies) | off | grim-core |
 | `GRIM_KERNEL_TIMEOUT` | integer seconds | `300` | grim-core |

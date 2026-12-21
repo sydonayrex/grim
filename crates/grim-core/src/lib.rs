@@ -46,4 +46,7 @@ pub use paths::{grim_config_dir, grim_log_dir, grim_models_dir, grim_plugins_dir
 pub use sampler::Sampler;
 pub use session::{DeterminismMode, GraphBuilder, Session};
 pub use spec_stats::SpecStats;
-pub use telemetry::{FallbackEvent, FallbackReason, emit_fallback, fallback_enabled};
+pub use telemetry::{
+    FallbackEvent, FallbackReason, FastPathCollector, FastPathEntry, FastPathStatus,
+    emit_fallback, fallback_enabled, strict_fastpath_enabled,
+};
