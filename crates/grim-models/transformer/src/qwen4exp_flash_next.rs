@@ -5044,9 +5044,9 @@ impl Qwen38PleLayer {
                             self.conv_dilation,
                         )?;
                         rocm.copy_slice_range(out_st.as_ref(), r * hc_dim, &out_r, 0, hc_dim)?;
-                        if rows == 2 && r == 0 {
-                            // MTP verify window: the base row is always committed.
-                            ple_base_row::save(ord, state_slot.as_ref().expect("state slot"))?;
+                        if (2..=8).contains(&rows) && r + 1 < rows {
+                            // MTP verify window: save PLE conv state after each committable row.
+                            ple_base_row::save_row(ord, r, state_slot.as_ref().expect("state slot"))?;
                         }
                     }
                     let out_t = Tensor::new(
@@ -5610,15 +5610,15 @@ pub(crate) mod ple_base_row {
     use grim_core::error::Result;
     use grim_tensor::Tensor;
 
-    type Slot = (usize, usize);
+    type Slot = (usize, usize, usize);
     static SLOTS: OnceLock<Mutex<HashMap<Slot, grim_backend_rocm::RocmStorage>>> = OnceLock::new();
 
     fn slots() -> &'static Mutex<HashMap<Slot, grim_backend_rocm::RocmStorage>> {
         SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    /// Copies `state` into the slot (stream-ordered).
-    pub fn save(ord: usize, state: &Tensor) -> Result<()> {
+    /// Copies `state` into `(ord, elems, row)` (stream-ordered).
+    pub fn save_row(ord: usize, row: usize, state: &Tensor) -> Result<()> {
         let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) else {
             return Ok(());
         };
@@ -5626,39 +5626,61 @@ pub(crate) mod ple_base_row {
             .storage()
             .as_any()
             .downcast_ref::<grim_backend_rocm::RocmStorage>()
-            .ok_or_else(|| grim_core::Error::Backend("ple_base_row::save: not RocmStorage".into()))?;
+            .ok_or_else(|| grim_core::Error::Backend("ple_base_row::save_row: not RocmStorage".into()))?;
         let mut map = slots().lock().unwrap_or_else(|e| e.into_inner());
         let elems = state.shape().elem_count();
-        if !map.contains_key(&(ord, elems)) {
-            map.insert((ord, elems), rocm.alloc_f32_uninit(state.shape())?);
+        let key = (ord, elems, row);
+        if !map.contains_key(&key) {
+            map.insert(key, rocm.alloc_f32_uninit(state.shape())?);
         }
-        let buf = map.get(&(ord, elems)).expect("just inserted");
+        let buf = map.get(&key).expect("just inserted");
         rocm.launch_memcpy_d2d(buf, src, 0, elems * 4)?;
         Ok(())
     }
 
-    /// Whether a base row was saved for `(ord, elems)`.
-    pub fn has(ord: usize, elems: usize) -> bool {
-        slots().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(ord, elems))
+    /// Copies `state` into row 0 (stream-ordered).
+    #[allow(dead_code)]
+    pub fn save(ord: usize, state: &Tensor) -> Result<()> {
+        save_row(ord, 0, state)
     }
 
-    /// Copies the slot into `dst`. `false` when no base row was saved for this shape.
-    pub fn restore(ord: usize, dst: &Tensor) -> Result<bool> {
+    /// Whether row `row` was saved for `(ord, elems)`.
+    pub fn has_row(ord: usize, elems: usize, row: usize) -> bool {
+        slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(ord, elems, row))
+    }
+
+    /// Whether a base row (row 0) was saved for `(ord, elems)`.
+    #[allow(dead_code)]
+    pub fn has(ord: usize, elems: usize) -> bool {
+        has_row(ord, elems, 0)
+    }
+
+    /// Copies slot `(ord, elems, row)` into `dst`. `false` when not saved.
+    pub fn restore_row(ord: usize, row: usize, dst: &Tensor) -> Result<bool> {
         let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) else {
             return Ok(false);
         };
         let elems = dst.shape().elem_count();
         let map = slots().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(buf) = map.get(&(ord, elems)) else {
+        let Some(buf) = map.get(&(ord, elems, row)) else {
             return Ok(false);
         };
         let d = dst
             .storage()
             .as_any()
             .downcast_ref::<grim_backend_rocm::RocmStorage>()
-            .ok_or_else(|| grim_core::Error::Backend("ple_base_row::restore: not RocmStorage".into()))?;
+            .ok_or_else(|| grim_core::Error::Backend("ple_base_row::restore_row: not RocmStorage".into()))?;
         rocm.launch_memcpy_d2d(d, buf, 0, elems * 4)?;
         Ok(true)
+    }
+
+    /// Copies row 0 into `dst`. `false` when no base row was saved for this shape.
+    #[allow(dead_code)]
+    pub fn restore(ord: usize, dst: &Tensor) -> Result<bool> {
+        restore_row(ord, 0, dst)
     }
 }
 
@@ -5845,8 +5867,14 @@ pub struct Qwen38GdnSession {
     /// Wide hidden state `[1, hc*hidden]` of the base row of the last 2-row window
     /// (the draft head reads it after a reject; see `commit_window_base_row`).
     pub window_base_hidden: Option<Tensor>,
+    /// Per-row wide hidden states `[1, hc*hidden]` for rows `0..seq_len-1` of a
+    /// multi-row MTP verify window (`commit_window_rows`).
+    pub window_row_hidden: Vec<Option<Tensor>>,
     /// `ngram_ctx` as of the base row of the last 2-row window.
     pub ngram_base_row: Vec<u32>,
+    /// Per-row `ngram_ctx` after committing row `r` (`0..seq_len-1`) of a
+    /// multi-row MTP verify window.
+    pub ngram_window_rows: Vec<Vec<u32>>,
     /// Draft head slot bookkeeping: the state before the last draft row was
     /// appended (see `qwen4_mtp::DraftSlotMark`). Truncated when that draft was
     /// not committed, so the slot does not grow monotonically.
@@ -5854,51 +5882,63 @@ pub struct Qwen38GdnSession {
 }
 
 impl Qwen38GdnSession {
-    /// MTP reject fast path. Call AFTER the pre-window snapshot has been
-    /// restored (host `pos`/n-gram context, KV cursors). Makes the live state
-    /// the state right after the verify window's BASE row: every GDN layer's
-    /// `conv_state`/`ssm_state`, each arena the window appended to (`len + 1`),
-    /// the PLE conv slot and the n-gram context. Row 0 is always committed, so
-    /// this is exactly the state a seq=1 replay of the base row would produce -
-    /// it IS that row's state, saved during the window - and the replay forward
-    /// (~25 ms) is skipped.
-    ///
-    /// Returns `false` (state untouched) when any base-row piece is missing, so
-    /// the caller can fall back to restore + replay.
+    /// MTP reject fast path for row 0 (`accepted_count == 0`).
     pub fn commit_window_base_row(&mut self) -> Result<bool> {
+        self.commit_window_rows(0)
+    }
+
+    /// MTP partial-accept fast path for `accepted_count` in `0..seq_len-1`.
+    /// Call AFTER the pre-window snapshot has been restored.
+    ///
+    /// Restores GDN, KV/QSA lengths, PLE conv state, and n-gram context to the
+    /// state right after row `accepted_count`, avoiding `1 + accepted_count`
+    /// full trunk rebuild forwards.
+    ///
+    /// Returns `false` (state untouched) when any piece for `accepted_count` is
+    /// missing, so the caller can fall back to restore + replay.
+    pub fn commit_window_rows(&mut self, accepted_count: usize) -> Result<bool> {
         if self.window_kv_touched.len() != self.dev_kv.len() {
             return Ok(false);
         }
         // Validate everything up front so a miss leaves the state untouched.
         let mut any = false;
         for dc in self.device_caches.iter().flatten() {
-            if dc.base_row.is_none() {
+            if !crate::qwen4exp_gdn_device::Qwen38GdnDeviceCache::has_window_row(dc, accepted_count) {
                 return Ok(false);
             }
             any = true;
         }
-        if !any || self.window_base_hidden.is_none() {
+        let has_hidden = if accepted_count == 0 {
+            self.window_base_hidden.is_some()
+        } else {
+            self.window_row_hidden
+                .get(accepted_count)
+                .is_some_and(Option::is_some)
+        };
+        if !any || !has_hidden {
             return Ok(false);
         }
         if self
             .ple_conv_dev
             .iter()
             .flatten()
-            .any(|p| !p.device().ordinal().is_some_and(|o| ple_base_row::has(o, p.shape().elem_count())))
+            .any(|p| {
+                !p.device()
+                    .ordinal()
+                    .is_some_and(|o| ple_base_row::has_row(o, p.shape().elem_count(), accepted_count))
+            })
         {
             return Ok(false);
         }
         for dc in self.device_caches.iter_mut().flatten() {
-            crate::qwen4exp_gdn_device::Qwen38GdnDeviceCache::restore_base_row(dc)?;
+            crate::qwen4exp_gdn_device::Qwen38GdnDeviceCache::restore_window_row(dc, accepted_count)?;
         }
+        let adv = 1 + accepted_count;
         for (arena, &touched) in self.dev_kv.iter_mut().zip(self.window_kv_touched.iter()) {
             if let (Some(arena), true) = (arena, touched) {
-                arena.len += 1;
-                // The base row's indexer key is still in the pool tail (the
-                // window appended it before the rollback restored the length),
-                // so the pool's count follows the committed history.
+                arena.len += adv;
                 if let Some(pool) = arena.idx_pool.as_mut() {
-                    pool.appended += 1;
+                    pool.appended += adv;
                 }
                 if let (Some(ord), Some(len_r)) = (
                     arena.len_dev.device().ordinal(),
@@ -5914,14 +5954,21 @@ impl Qwen38GdnSession {
             let Some(ord) = p.device().ordinal() else {
                 continue;
             };
-            if !ple_base_row::restore(ord, p)? {
-                return Err(grim_core::Error::Session(
-                    "commit_window_base_row: no PLE base row saved for this window".into(),
-                ));
+            if !ple_base_row::restore_row(ord, accepted_count, p)? {
+                return Err(grim_core::Error::Session(format!(
+                    "commit_window_rows({accepted_count}): no PLE row saved for this window"
+                )));
             }
         }
-        if !self.ngram_base_row.is_empty() {
+        if let Some(ng) = self.ngram_window_rows.get(accepted_count).filter(|v| !v.is_empty()) {
+            self.ngram_ctx = ng.clone();
+        } else if accepted_count == 0 && !self.ngram_base_row.is_empty() {
             self.ngram_ctx = self.ngram_base_row.clone();
+        }
+        if accepted_count > 0 {
+            if let Some(h) = self.window_row_hidden.get(accepted_count).and_then(|o| o.clone()) {
+                self.window_base_hidden = Some(h);
+            }
         }
         Ok(true)
     }
@@ -7051,8 +7098,8 @@ impl Qwen38FlashNext {
             if gdn_state.qsa_keys.len() < self.layers.len() {
                 gdn_state.qsa_keys.resize(self.layers.len(), Vec::new());
             }
-            // MTP verify window bookkeeping (see `commit_window_base_row`).
-            if seq_len == 2 {
+            // MTP verify window bookkeeping (see `commit_window_rows`).
+            if (2..=8).contains(&seq_len) {
                 gdn_state.window_kv_pre =
                     gdn_state.dev_kv.iter().map(|a| a.as_ref().map(|x| x.len)).collect();
             }
@@ -7324,7 +7371,7 @@ impl Qwen38FlashNext {
             }
             gdn_state.ngram_ctx =
                 ngram_hist[ngram_hist.len().saturating_sub(n_prev)..].to_vec();
-            if seq_len == 2 && gdn_state.window_kv_pre.len() == gdn_state.dev_kv.len() {
+            if (2..=8).contains(&seq_len) && gdn_state.window_kv_pre.len() == gdn_state.dev_kv.len() {
                 // Which KV arenas the window appended to (the draft head's slot
                 // is in the same vec and is NOT touched by the trunk window).
                 gdn_state.window_kv_touched = gdn_state
@@ -7333,10 +7380,17 @@ impl Qwen38FlashNext {
                     .zip(gdn_state.window_kv_pre.iter())
                     .map(|(a, pre)| matches!((a, pre), (Some(a), Some(pre)) if a.len > *pre))
                     .collect();
-                // n-gram context after the base row only = drop the window's last token.
-                let h = ngram_hist.len();
-                if h >= n_prev + 1 {
-                    gdn_state.ngram_base_row = ngram_hist[h - n_prev - 1..h - 1].to_vec();
+                // Per-row n-gram context after committing row `r` (`0..seq_len-1`).
+                gdn_state.ngram_window_rows.clear();
+                for r in 0..(seq_len - 1) {
+                    let start = r + 1;
+                    let end = start + n_prev;
+                    if end <= ngram_hist.len() {
+                        gdn_state.ngram_window_rows.push(ngram_hist[start..end].to_vec());
+                    }
+                }
+                if let Some(first) = gdn_state.ngram_window_rows.first() {
+                    gdn_state.ngram_base_row = first.clone();
                 }
             }
             // Parity probe (GRIM_MTP_STATE_HASH=1): fold a few state slices into
@@ -7508,29 +7562,34 @@ impl Qwen38FlashNext {
             h = grim_nn::modules::move_to_device(&h, &self.device)?;
         }
         session.set_last_wide_hidden_state(h.clone());
-        // MTP window: keep the base row's wide hidden for the reject fast path.
-        if seq_len == 2 {
+        // MTP window: keep per-row wide hidden states for partial-accept fast path.
+        if (2..=8).contains(&seq_len) {
             if let Some(rocm) =
                 h.device().ordinal().and_then(grim_backend_rocm::RocmDevice::shared_if_alive)
             {
                 use grim_tensor::backend::CoreTensorOps as _;
                 use grim_tensor::MemoryOps as _;
                 use grim_tensor::{DType, QuantProvenance};
-                let row = h.shape().elem_count() / 2;
+                let row = h.shape().elem_count() / seq_len;
                 let row_shape = Shape::new(vec![1, row]);
-                let row_st = rocm.as_ref().zeros(&row_shape, DType::F32)?;
-                rocm.copy_slice_range(row_st.as_ref(), 0, h.storage().as_ref(), 0, row)?;
+                let mut rows_h = Vec::with_capacity(seq_len - 1);
+                for r in 0..(seq_len - 1) {
+                    let row_st = rocm.as_ref().zeros(&row_shape, DType::F32)?;
+                    rocm.copy_slice_range(row_st.as_ref(), 0, h.storage().as_ref(), r * row, row)?;
+                    rows_h.push(Some(Tensor::new(
+                        std::sync::Arc::from(row_st),
+                        row_shape.clone(),
+                        DType::F32,
+                        QuantProvenance::default(),
+                        h.device().clone(),
+                    )));
+                }
                 if let Some(st) = session
                     .model_state_mut()
                     .and_then(|s| s.downcast_mut::<Qwen38GdnSession>())
                 {
-                    st.window_base_hidden = Some(Tensor::new(
-                        std::sync::Arc::from(row_st),
-                        row_shape,
-                        DType::F32,
-                        QuantProvenance::default(),
-                        h.device().clone(),
-                    ));
+                    st.window_base_hidden = rows_h.first().and_then(|o| o.clone());
+                    st.window_row_hidden = rows_h;
                 }
             }
         }

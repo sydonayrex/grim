@@ -63,9 +63,115 @@ pub struct Qwen38GdnDeviceCache {
     /// rejected window restores this instead of replaying the row
     /// (`Qwen38GdnSession::commit_window_base_row`).
     pub base_row: Option<(Tensor, Tensor)>,
+    /// Additional per-row `[conv, ssm]` copies for rows `1..seq_len-1` of a
+    /// multi-row MTP verify window (`extra_rows[row - 1]`), lazily allocated.
+    pub extra_rows: Vec<(Tensor, Tensor)>,
 }
 
 impl Qwen38GdnDeviceCache {
+    /// Ensures `extra_rows` has slots for rows `1..seq_len-1` before taking
+    /// immutable references into `cache.{conv,ssm}_state`.
+    pub(crate) fn ensure_window_rows(cache: &mut Qwen38GdnDeviceCache, seq_len: usize) -> Result<()> {
+        if seq_len <= 2 {
+            return Ok(());
+        }
+        let need = seq_len - 2;
+        if cache.extra_rows.len() >= need {
+            return Ok(());
+        }
+        let Some(ord) = cache.conv_state.device().ordinal() else {
+            return Ok(());
+        };
+        let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) else {
+            return Ok(());
+        };
+        while cache.extra_rows.len() < need {
+            let conv_buf = Tensor::new(
+                Arc::new(rocm.alloc_f32_uninit(cache.conv_state.shape())?),
+                cache.conv_state.shape().clone(),
+                DType::F32,
+                QuantProvenance::default(),
+                cache.conv_state.device().clone(),
+            );
+            let ssm_buf = Tensor::new(
+                Arc::new(rocm.alloc_f32_uninit(cache.ssm_state.shape())?),
+                cache.ssm_state.shape().clone(),
+                DType::F32,
+                QuantProvenance::default(),
+                cache.ssm_state.device().clone(),
+            );
+            cache.extra_rows.push((conv_buf, ssm_buf));
+        }
+        Ok(())
+    }
+
+    /// Copies `cache.{conv,ssm}_state` into slot `row` (`0` -> `base_row`,
+    /// `row >= 1` -> `extra_rows[row - 1]`). Stream-ordered.
+    pub(crate) fn save_window_row(cache: &Qwen38GdnDeviceCache, row: usize) -> Result<()> {
+        if row == 0 {
+            return Self::save_base_row(cache);
+        }
+        let Some((conv_r, ssm_r)) = cache.extra_rows.get(row - 1) else {
+            return Ok(());
+        };
+        let Some(ord) = cache.conv_state.device().ordinal() else {
+            return Ok(());
+        };
+        let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) else {
+            return Ok(());
+        };
+        rocm.launch_memcpy_d2d(
+            as_rocm_storage(conv_r, "window_row conv")?,
+            as_rocm_storage(&cache.conv_state, "conv_state")?,
+            0,
+            cache.conv_state.shape().elem_count() * 4,
+        )?;
+        rocm.launch_memcpy_d2d(
+            as_rocm_storage(ssm_r, "window_row ssm")?,
+            as_rocm_storage(&cache.ssm_state, "ssm_state")?,
+            0,
+            cache.ssm_state.shape().elem_count() * 4,
+        )?;
+        Ok(())
+    }
+
+    /// True when slot `row` is allocated and available for `restore_window_row`.
+    pub(crate) fn has_window_row(cache: &Qwen38GdnDeviceCache, row: usize) -> bool {
+        if row == 0 {
+            cache.base_row.is_some()
+        } else {
+            cache.extra_rows.len() >= row
+        }
+    }
+
+    /// Restores `cache.{conv,ssm}_state` from slot `row`.
+    pub(crate) fn restore_window_row(cache: &mut Qwen38GdnDeviceCache, row: usize) -> Result<()> {
+        if row == 0 {
+            return Self::restore_base_row(cache);
+        }
+        let Some((conv_r, ssm_r)) = cache.extra_rows.get(row - 1) else {
+            return Err(Error::Backend(format!("restore_window_row: missing slot {row}")));
+        };
+        let Some(ord) = cache.conv_state.device().ordinal() else {
+            return Err(Error::Backend("restore_window_row: no device ordinal".into()));
+        };
+        let rocm = grim_backend_rocm::RocmDevice::shared_if_alive(ord)
+            .ok_or_else(|| Error::Backend(format!("restore_window_row: no live ROCm device {ord}")))?;
+        rocm.launch_memcpy_d2d(
+            as_rocm_storage(&cache.conv_state, "conv_state")?,
+            as_rocm_storage(conv_r, "window_row conv")?,
+            0,
+            cache.conv_state.shape().elem_count() * 4,
+        )?;
+        rocm.launch_memcpy_d2d(
+            as_rocm_storage(&cache.ssm_state, "ssm_state")?,
+            as_rocm_storage(ssm_r, "window_row ssm")?,
+            0,
+            cache.ssm_state.shape().elem_count() * 4,
+        )?;
+        Ok(())
+    }
+
     /// Copies `cache.{conv,ssm}_state` into `cache.base_row` (stream-ordered).
     /// No-op when the cache has no base-row slot.
     pub(crate) fn save_base_row(cache: &Qwen38GdnDeviceCache) -> Result<()> {
@@ -219,6 +325,7 @@ impl Qwen38GdnDeviceCache {
             conv_out_buf,
             acc_buf,
             base_row,
+            extra_rows: Vec::new(),
         })
     }
 }
@@ -376,6 +483,10 @@ pub fn gdn_sequence_on_device(
         ))
     })?;
 
+    if (2..=8).contains(&seq_len) {
+        Qwen38GdnDeviceCache::ensure_window_rows(cache, seq_len)?;
+    }
+
     let qkv_r = as_rocm_storage(qkv, "qkv")?;
     let conv_w_r = as_rocm_storage(conv_w, "conv_w")?;
     let alpha_r = as_rocm_storage(alpha, "alpha")?;
@@ -480,9 +591,10 @@ pub fn gdn_sequence_on_device(
             eps * head_dim as f32,
         )?;
         dev.launch_memcpy_d2d(&all_acc_st, acc_r, t * acc_row_bytes, acc_row_bytes)?;
-        if t == 0 && seq_len == 2 {
-            // MTP verify window: the base row is always committed; keep its state.
-            Qwen38GdnDeviceCache::save_base_row(cache)?;
+        if (2..=8).contains(&seq_len) && t + 1 < seq_len {
+            // MTP verify window: save recurrent state after each row `0..seq_len-1`
+            // so partial accepts commit in ~1 ms without rebuilding the trunk.
+            Qwen38GdnDeviceCache::save_window_row(cache, t)?;
         }
     }
 
