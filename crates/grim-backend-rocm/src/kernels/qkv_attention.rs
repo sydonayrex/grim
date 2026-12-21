@@ -19675,7 +19675,7 @@ mod kv_kernel_source_structure_tests {
 }
 
 static SPLITK_SCRATCH_POOL: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<usize, (u64, u64, u64, usize)>>,
+    std::sync::Mutex<std::collections::HashMap<(usize, u64), (u64, u64, u64, usize)>>,
 > = std::sync::OnceLock::new();
 static SPLITK_CAPTURE_SKIP_WARNED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -19718,7 +19718,10 @@ fn get_or_alloc_splitk_scratch(
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap();
     let dev_idx = dev.ordinal();
-    if let Some(&(po, pm, ps, cap)) = guard.get(&dev_idx) {
+    // E3: key by (device, stream) matching TOT_DEV_POOL/Q81_TOT_DEV_POOL so
+    // concurrent streams on the same device never alias split-KV partials.
+    let skey = (dev_idx, dev.active_stream() as u64);
+    if let Some(&(po, pm, ps, cap)) = guard.get(&skey) {
         if cap >= need_out_bytes {
             return Ok(Some((po, pm, ps)));
         }
@@ -19736,7 +19739,7 @@ fn get_or_alloc_splitk_scratch(
     let pm_new = alloc_dev(need_ms_bytes)?;
     let ps_new = alloc_dev(need_ms_bytes)?;
     // Do not hipFree old pointers: a previously captured graph may still reference them.
-    if let Some(&(_, _, _, old_cap)) = guard.get(&dev_idx) {
+    if let Some(&(_, _, _, old_cap)) = guard.get(&skey) {
         let hd = (head_dim as usize).max(1);
         let leaked = old_cap + 2 * (old_cap / hd); // out + max + sum
         let total = SPLITK_SCRATCH_RETAINED
@@ -19751,7 +19754,7 @@ fn get_or_alloc_splitk_scratch(
             );
         }
     }
-    guard.insert(dev_idx, (po_new, pm_new, ps_new, need_out_bytes));
+    guard.insert(skey, (po_new, pm_new, ps_new, need_out_bytes));
     Ok(Some((po_new, pm_new, ps_new)))
 }
 
@@ -19783,7 +19786,8 @@ pub fn prewarm_splitk_scratch_ordinal(
     let map = SPLITK_SCRATCH_POOL
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap();
-    if let Some(&(_, _, _, cap)) = guard.get(&dev_idx) {
+    let skey = (dev_idx, crate::RocmDevice::shared(dev_idx).active_stream() as u64);
+    if let Some(&(_, _, _, cap)) = guard.get(&skey) {
         if cap >= need_out_bytes {
             return Ok(());
         }
@@ -19802,7 +19806,7 @@ pub fn prewarm_splitk_scratch_ordinal(
     let po_new = alloc_dev(need_out_bytes)?;
     let pm_new = alloc_dev(need_ms_bytes)?;
     let ps_new = alloc_dev(need_ms_bytes)?;
-    guard.insert(dev_idx, (po_new, pm_new, ps_new, need_out_bytes));
+    guard.insert(skey, (po_new, pm_new, ps_new, need_out_bytes));
     Ok(())
 }
 

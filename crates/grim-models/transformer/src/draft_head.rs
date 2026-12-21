@@ -144,7 +144,7 @@ pub fn draft_head_logits_n(
     let q8_bytes = (k / 32) * 36;
     let key = WorkspaceKey {
         device_ordinal: ord,
-        stream_id: 0,
+        stream_id: dev.active_stream() as usize,
         k,
         full_vocab_rows,
     };
