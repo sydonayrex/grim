@@ -688,3 +688,31 @@ impl BackendStorage for CudaStorage {
         self.device_ptr
     }
 }
+
+impl grim_tensor::scythe::RingWrite for CudaStorage {
+    fn write_bytes(&self, byte_offset: usize, bytes: &[u8]) -> Result<()> {
+        let ptr = self
+            .device_ptr
+            .ok_or_else(|| Error::Backend("ring write: storage has no device pointer".into()))?;
+        let dst = (ptr as usize + byte_offset) as *mut c_void;
+        let res = unsafe {
+            cudaMemcpy(
+                dst,
+                bytes.as_ptr() as *const c_void,
+                bytes.len(),
+                cudaMemcpyHostToDevice,
+            )
+        };
+        if res != cudaSuccess {
+            return Err(Error::Backend(format!(
+                "ring write: cudaMemcpy H2D failed with error code {res}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn write_u32(&self, elem_offset: usize, value: u32) -> Result<()> {
+        self.write_bytes(elem_offset * 4, &value.to_le_bytes())
+    }
+}
+
