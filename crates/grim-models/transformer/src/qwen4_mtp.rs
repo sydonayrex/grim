@@ -720,12 +720,18 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                     break;
                 }
             };
-            let draft_logits = match self.base.lm_head_forward(&sample) {
-                Ok(l) => l,
-                Err(e) => {
-                    step_err = Some(e);
-                    break;
-                }
+            let draft_logits = match crate::draft_head::draft_head_logits(
+                &sample,
+                self.base.output_head(),
+            ) {
+                Some(l) => l,
+                None => match self.base.lm_head_forward(&sample) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        step_err = Some(e);
+                        break;
+                    }
+                },
             };
             let draft_id = if !draft_logits.device().is_cpu()
                 && crate::qwen4exp_flash_next::qwen4_device_argmax_enabled()
@@ -738,8 +744,14 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                     }
                 }
             } else {
+                let row_len = draft_logits
+                    .shape()
+                    .dims()
+                    .last()
+                    .copied()
+                    .unwrap_or(vocab);
                 match draft_logits.to_vec_f32() {
-                    Ok(logits) => argmax(&logits[logits.len() - vocab..]) as u32,
+                    Ok(logits) => argmax(&logits[logits.len().saturating_sub(row_len)..]) as u32,
                     Err(e) => {
                         step_err = Some(Error::Tensor(e));
                         break;

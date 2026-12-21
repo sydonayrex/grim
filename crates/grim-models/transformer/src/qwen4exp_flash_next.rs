@@ -6744,6 +6744,12 @@ impl Qwen38FlashNext {
         }
     }
 
+    /// Shared reference to the trunk's `lm_head` (`output`) projection so
+    /// `Qwen4MtpProvider` can call `draft_head::draft_head_logits` directly (C0b).
+    pub fn output_head(&self) -> &Linear {
+        &self.output
+    }
+
     /// Project a normalized hidden state `[rows, hidden]` through the trunk's `output` (`lm_head`)
     /// (shared by `Qwen4MtpProvider` to avoid duplicating the 248K-vocab LM head in VRAM).
     pub fn lm_head_forward(&self, normed: &Tensor) -> Result<Tensor> {
