@@ -13032,6 +13032,32 @@ extern "C" __global__ void grim_qkv_attention_k6v4_decode_v2(
     out[((long long)qi * num_heads + h) * head_dim + tid] = acc * inv_s;
 }
 
+extern "C" __global__ void grim_qwen4_mtp_broadcast_add_f32(
+    const float* __restrict__ e,   // [rows, h]
+    const float* __restrict__ hn,  // [rows, hc * h]
+    float* __restrict__ out,       // [rows, hc * h]
+    int rows, int hc, int h
+) {
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)rows * hc * h;
+    if (idx >= total) return;
+    const long long row_stride = (long long)hc * h;
+    const long long t = idx / row_stride;
+    const long long i = idx % h;
+    out[idx] = e[t * h + i] + hn[idx];
+}
+
+extern "C" __global__ void grim_slice_rows_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    long long start_elem,
+    long long count
+) {
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    dst[idx] = src[start_elem + idx];
+}
+
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

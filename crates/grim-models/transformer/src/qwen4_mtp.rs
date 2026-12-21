@@ -130,6 +130,25 @@ impl Qwen4MtpHead {
         let hn = self.fc_hidden.forward(&hn)?;
         let hn = crate::block::reshaped_view(&hn, &Shape::new(vec![rows, hc * h]))?;
 
+        if let Some(ord) = token_embedding.device().ordinal() {
+            if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                let (storage, _handle) = rocm.qwen4_mtp_broadcast_add(
+                    e.storage().as_ref(),
+                    hn.storage().as_ref(),
+                    rows,
+                    hc,
+                    h,
+                )?;
+                return Ok(Tensor::new(
+                    std::sync::Arc::from(storage),
+                    Shape::new(vec![rows, hc * h]),
+                    grim_tensor::DType::F32,
+                    e.provenance().clone(),
+                    token_embedding.device().clone(),
+                ));
+            }
+        }
+
         let e_v = e.to_vec_f32()?;
         let hn_v = hn.to_vec_f32()?;
         let mut out = vec![0.0f32; rows * hc * h];
@@ -281,8 +300,15 @@ fn argmax(v: &[f32]) -> usize {
 /// Zero unless `GRIM_FLASH_MTP` is on (the path is opt-in), otherwise the
 /// loaded head count capped by [`crate::native_mtp::MTP_MAX_DRAFT_DEPTH`].
 fn qwen4_mtp_depth(nextn_layers: usize, flash_mtp: bool) -> usize {
-    if !flash_mtp {
+    if !flash_mtp || nextn_layers == 0 {
         return 0;
+    }
+    if let Some(d) = std::env::var("GRIM_MTP_DEPTH")
+        .ok()
+        .or_else(|| std::env::var("GRIM_MTP_DRAFT_ITERS").ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        return d.clamp(1, crate::native_mtp::MTP_MAX_DRAFT_DEPTH);
     }
     nextn_layers.min(crate::native_mtp::MTP_MAX_DRAFT_DEPTH)
 }
@@ -485,21 +511,35 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
         let hc_dim = self.cfg.hc_count * self.cfg.hidden_size;
         let rows = wide.shape().elem_count() / hc_dim.max(1);
         let wide_last = if rows > 1 {
-            let v = wide.to_vec_f32()?;
-            let t = cpu_tensor(
-                v[(rows - 1) * hc_dim..].to_vec(),
-                Shape::new(vec![1, hc_dim]),
-            );
-            if self.base.device().is_cpu() {
-                t
+            if let Some(rocm) = wide
+                .device()
+                .ordinal()
+                .and_then(grim_backend_rocm::RocmDevice::shared_if_alive)
+            {
+                let (storage, _handle) =
+                    rocm.slice_rows_f32(wide.storage().as_ref(), rows - 1, 1, hc_dim)?;
+                Tensor::new(
+                    std::sync::Arc::from(storage),
+                    Shape::new(vec![1, hc_dim]),
+                    grim_tensor::DType::F32,
+                    wide.provenance().clone(),
+                    wide.device().clone(),
+                )
             } else {
-                grim_nn::modules::move_to_device(&t, self.base.device())?
+                let v = wide.to_vec_f32()?;
+                let t = cpu_tensor(
+                    v[(rows - 1) * hc_dim..].to_vec(),
+                    Shape::new(vec![1, hc_dim]),
+                );
+                if self.base.device().is_cpu() {
+                    t
+                } else {
+                    grim_nn::modules::move_to_device(&t, self.base.device())?
+                }
             }
         } else {
             wide
         };
-
-        let embed = self.base.embed_single_token(next_id)?;
 
         let mut state: crate::qwen4exp_flash_next::Qwen38GdnSession = match session
             .model_state_mut()
@@ -519,10 +559,11 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
         }
         let pos = session.current_pos().saturating_sub(1) as u32;
 
-        // A marked draft whose frontier did not advance was not committed: drop
-        // its KV/QSA rows and restore the slot's recurrent state before the next
-        // draft, so rejected rows never condition it (and the slot stops growing).
+        // A marked draft whose frontier did not advance (or only partially advanced
+        // when depth > 1) left uncommitted draft rows in the draft slot: truncate
+        // the rejected tail so future drafts are never conditioned on rejected tokens.
         if let Some(mark) = state.draft_slot_mark.take() {
+            let advanced = pos.saturating_sub(mark.pos) as usize;
             if mark.pos == pos {
                 state.qsa_keys[slot].truncate(mark.qsa_len);
                 state.kv_k[slot].truncate(mark.k_len);
@@ -555,6 +596,35 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                 if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                     eprintln!("[qwen4-mtp-trunc] pos={pos} dropped an uncommitted draft row");
                 }
+            } else if advanced < self.depth {
+                // Multi-step draft partially accepted: keep only the `advanced` committed
+                // rows in the device KV arena and drop the rejected tail.
+                if let Some(arena) = state.dev_kv.get_mut(slot).and_then(|a| a.as_mut()) {
+                    if let Some(base_len) = mark.dev_len {
+                        let target_len = (base_len + advanced).min(arena.len);
+                        if target_len < arena.len {
+                            arena.len = target_len;
+                            if let (Some(ord), Some(len_r)) = (
+                                arena.len_dev.device().ordinal(),
+                                arena
+                                    .len_dev
+                                    .storage()
+                                    .as_any()
+                                    .downcast_ref::<grim_backend_rocm::RocmStorage>(),
+                            ) {
+                                if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                                    let _ = rocm.write_i32_scalar(len_r, target_len as i32);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(base_app) = mark.pool_appended {
+                        if let Some(pool) = arena.idx_pool.as_mut() {
+                            let target_app = (base_app + advanced).min(pool.appended);
+                            pool.appended = target_app;
+                        }
+                    }
+                }
             }
         }
         let mark = DraftSlotMark {
@@ -572,34 +642,76 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
             cache: Some(state.caches[slot].clone()),
         };
 
-        let draft = self.head.draft_step(
-            &embed,
-            &wide_last,
-            &[pos],
-            &self.cfg,
-            &mut state.caches[slot],
-            &mut state.qsa_keys[slot],
-            &mut state.kv_k[slot],
-            &mut state.kv_v[slot],
-            state.dev_kv.get_mut(slot),
-        );
+        let steps = self.depth.max(1);
+        let mut drafts = Vec::with_capacity(steps);
+        let mut cur_tok = next_id;
+        let mut cur_wide = wide_last;
+        let mut step_err: Option<Error> = None;
+        for step in 0..steps {
+            let embed = match self.base.embed_single_token(cur_tok) {
+                Ok(e) => e,
+                Err(e) => {
+                    step_err = Some(e);
+                    break;
+                }
+            };
+            let draft = self.head.draft_step(
+                &embed,
+                &cur_wide,
+                &[pos + step as u32],
+                &self.cfg,
+                &mut state.caches[slot],
+                &mut state.qsa_keys[slot],
+                &mut state.kv_k[slot],
+                &mut state.kv_v[slot],
+                state.dev_kv.get_mut(slot),
+            );
+            let (sample, multi) = match draft {
+                Ok(pair) => pair,
+                Err(e) => {
+                    step_err = Some(e);
+                    break;
+                }
+            };
+            let draft_logits = match self.base.lm_head_forward(&sample) {
+                Ok(l) => l,
+                Err(e) => {
+                    step_err = Some(e);
+                    break;
+                }
+            };
+            let draft_id = if !draft_logits.device().is_cpu()
+                && crate::qwen4exp_flash_next::qwen4_device_argmax_enabled()
+            {
+                match crate::qwen4exp_flash_next::argmax_last_row_on_device(&draft_logits) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        step_err = Some(e);
+                        break;
+                    }
+                }
+            } else {
+                match draft_logits.to_vec_f32() {
+                    Ok(logits) => argmax(&logits[logits.len() - vocab..]) as u32,
+                    Err(e) => {
+                        step_err = Some(Error::Tensor(e));
+                        break;
+                    }
+                }
+            };
+            drafts.push(draft_id);
+            cur_tok = draft_id;
+            cur_wide = multi;
+        }
         state.draft_slot_mark = Some(mark);
         session.set_model_state(Box::new(state));
-        let (sample, _multi) = draft?;
-
-        let draft_logits = self.base.lm_head_forward(&sample)?;
-        let draft_id = if !draft_logits.device().is_cpu()
-            && crate::qwen4exp_flash_next::qwen4_device_argmax_enabled()
-        {
-            crate::qwen4exp_flash_next::argmax_last_row_on_device(&draft_logits)?
-        } else {
-            let logits = draft_logits.to_vec_f32()?;
-            argmax(&logits[logits.len() - vocab..]) as u32
-        };
-        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
-            eprintln!("[qwen4-mtp-draft] pos={pos} next_id={next_id} draft_id={draft_id}");
+        if let Some(e) = step_err {
+            return Err(e);
         }
-        Ok(vec![draft_id])
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!("[qwen4-mtp-draft] pos={pos} next_id={next_id} drafts={drafts:?}");
+        }
+        Ok(drafts)
     }
 }
 

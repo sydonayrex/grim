@@ -4359,6 +4359,110 @@ impl RocmDevice {
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
+
+    /// Broadcast-add `e [rows, h]` across `hc` streams into `hn [rows, hc * h]`:
+    /// `out[(t * hc + c) * h + i] = e[t * h + i] + hn[(t * hc + c) * h + i]`.
+    pub fn qwen4_mtp_broadcast_add(
+        &self,
+        e: &dyn BackendStorage,
+        hn: &dyn BackendStorage,
+        rows: usize,
+        hc: usize,
+        h: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let e_r = e
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .ok_or_else(|| Error::Backend("qwen4_mtp_broadcast_add: e not ROCm".into()))?;
+        let hn_r = hn
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .ok_or_else(|| Error::Backend("qwen4_mtp_broadcast_add: hn not ROCm".into()))?;
+        let total = rows * hc * h;
+        let out_shape = Shape::new(vec![rows, hc * h]);
+        let out_storage = RocmStorage::alloc_gpu(
+            &out_shape,
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("qwen4_mtp_broadcast_add: null out ptr".into()))?;
+        let mut e_ptr = e_r
+            .device_ptr
+            .ok_or_else(|| Error::Backend("qwen4_mtp_broadcast_add: null e ptr".into()))?;
+        let mut hn_ptr = hn_r
+            .device_ptr
+            .ok_or_else(|| Error::Backend("qwen4_mtp_broadcast_add: null hn ptr".into()))?;
+        let mut o_ptr = out_ptr;
+        let mut rows_i = rows as i32;
+        let mut hc_i = hc as i32;
+        let mut h_i = h as i32;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let threads = 256u32;
+        let blocks = ((total as u32).saturating_add(threads - 1) / threads).max(1);
+        let stream = self.launch_compute_kernel(
+            "grim_qwen4_mtp_broadcast_add_f32",
+            crate::HipDim3::new(blocks, 1, 1),
+            crate::HipDim3::new(threads, 1, 1),
+            &mut [
+                arg(&mut e_ptr),
+                arg(&mut hn_ptr),
+                arg(&mut o_ptr),
+                arg(&mut rows_i),
+                arg(&mut hc_i),
+                arg(&mut h_i),
+            ],
+        )?;
+        Ok((Box::new(out_storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Copy a contiguous slice of `num_rows` rows (each of `row_elems` f32s) starting at `start_row`
+    /// on the device without any host round-trip.
+    pub fn slice_rows_f32(
+        &self,
+        src: &dyn BackendStorage,
+        start_row: usize,
+        num_rows: usize,
+        row_elems: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let src_r = src
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .ok_or_else(|| Error::Backend("slice_rows_f32: src not ROCm".into()))?;
+        let count = num_rows * row_elems;
+        let out_shape = Shape::new(vec![num_rows, row_elems]);
+        let out_storage = RocmStorage::alloc_gpu(
+            &out_shape,
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut s_ptr = src_r
+            .device_ptr
+            .ok_or_else(|| Error::Backend("slice_rows_f32: null src ptr".into()))?;
+        let mut d_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("slice_rows_f32: null dst ptr".into()))?;
+        let mut start_elem = (start_row * row_elems) as i64;
+        let mut count_i64 = count as i64;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let threads = 256u32;
+        let blocks = ((count as u32).saturating_add(threads - 1) / threads).max(1);
+        let stream = self.launch_compute_kernel(
+            "grim_slice_rows_f32",
+            crate::HipDim3::new(blocks, 1, 1),
+            crate::HipDim3::new(threads, 1, 1),
+            &mut [
+                arg(&mut s_ptr),
+                arg(&mut d_ptr),
+                arg(&mut start_elem),
+                arg(&mut count_i64),
+            ],
+        )?;
+        Ok((Box::new(out_storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
 }
 
 // ── I1: grouped-MoE weight-read duplication trace (debug only) ─────────────
