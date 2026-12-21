@@ -2932,7 +2932,7 @@ impl Qwen38FlashNextBlock {
                                 gate_raw,
                             )?;
                             let dev_c = slot.as_mut().expect("initialized above");
-                            if seq_len == 1 && crate::qwen4exp_decode_graph::flash_decode_graph_enabled() {
+                            if seq_len <= 8 && crate::qwen4exp_decode_graph::flash_decode_graph_enabled() {
                                 if let Some(dg_slot) = decode_graph {
                                     if dg_slot.is_none() {
                                         *dg_slot = Some(
@@ -2959,6 +2959,7 @@ impl Qwen38FlashNextBlock {
                                             n_v_heads,
                                             n_k_heads,
                                             head_dim,
+                                            seq_len,
                                             dev_c,
                                             dg,
                                         );
@@ -2983,7 +2984,7 @@ impl Qwen38FlashNextBlock {
                             )
                         }) {
                             Ok(gated_t) => {
-                                gdn_cache.pos += 1;
+                                gdn_cache.pos += seq_len;
                                 return apply_flash_loop_lora_if(
                                     pass_loras,
                                     grim_loops::LoopLoraTarget::GdnOut,
