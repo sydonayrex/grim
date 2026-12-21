@@ -189,7 +189,7 @@ def run_prompt_cli(bin_path: str, model: str, prompt: str, max_tokens: int, extr
     cmd = [
         "flock", "/tmp/grim-gpu.lock",
         bin_path, "run", model,
-        "--temperature", "0", "--max-tokens", str(max_tokens), "--seed", "0", "--raw",
+        "--temperature", "0", "--repeat-penalty", "1.0", "--max-tokens", str(max_tokens), "--seed", "0", "--raw",
     ]
     if prompt.startswith("-"):
         cmd.append("--")  # protect a diff-like prompt from clap flag parsing

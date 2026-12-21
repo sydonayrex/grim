@@ -21,6 +21,28 @@ pub fn draft_vocab_env() -> usize {
     })
 }
 
+/// Optional runtime tier override set by `grim-speculative::DraftVocabTiers`
+/// when `GRIM_MTP_VOCAB_TIERS=1` (0 = unset). Explicit `GRIM_MTP_DRAFT_VOCAB`
+/// env override always wins.
+static TIER_VOCAB_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+pub fn set_tier_vocab_override(rows: usize) {
+    TIER_VOCAB_OVERRIDE.store(rows, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Effective draft-vocab row count: explicit `GRIM_MTP_DRAFT_VOCAB` always
+/// wins over any runtime tier override.
+#[inline]
+pub fn effective_draft_vocab_rows() -> usize {
+    let explicit = draft_vocab_env();
+    if explicit > 0 {
+        return explicit;
+    }
+    TIER_VOCAB_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Key identifying an isolated draft-head buffer pair (never shared across
 /// devices or streams).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,7 +114,7 @@ pub fn workspace_allocations() -> u64 {
 /// Returns `Some(logits)` with shape `[1, draft_vocab_n]` on success, or
 /// `None` when the caller should fall back to its full-vocab head path.
 pub fn draft_head_logits(normed: &Tensor, output_head: &Linear) -> Option<Tensor> {
-    draft_head_logits_n(normed, output_head, draft_vocab_env())
+    draft_head_logits_n(normed, output_head, effective_draft_vocab_rows())
 }
 
 /// Like [`draft_head_logits`], with an explicit row count `draft_vocab_n`.
