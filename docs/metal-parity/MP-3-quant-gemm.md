@@ -116,3 +116,7 @@ CUDA kernel added upstream is a new ticket.
 Real-toolchain verification (running the Linux/CUDA build) is tracked
 separately and requires CI access or Linux/CUDA hardware.
 - GPTQ backward GEMM (`grim_fused_dequant_backward_gemm_gptq`, 2/4/8-bit plus the corrected 3-bit extraction) routed from `quantized_matmul_backward_dx`, with a CPU-reference parity test.
+
+## Open end: parallel Metal test flake
+
+`test_metal_gptq_backward_gemm` passes alone and with `--test-threads=1` (whole suite green, 162 tests) but intermittently reads a zero output in the fully parallel run, with the command buffer reporting success. The Metal backend commands run concurrently on the shared `MTLCommandQueue`; `MetalHandle::synchronize` now surfaces command-buffer errors, but this case completes without one. Needs a dedicated investigation (likely shared-context contention in tests).

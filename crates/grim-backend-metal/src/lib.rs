@@ -757,6 +757,12 @@ impl ComputeHandle for MetalHandle {
                 self.command_buffer.commit();
             }
             self.command_buffer.waitUntilCompleted();
+            if self.command_buffer.status() == MTLCommandBufferStatus::Error {
+                return Err(Error::Backend(format!(
+                    "Metal command buffer failed: {:?}",
+                    self.command_buffer.error()
+                )));
+            }
         }
         Ok(())
     }
