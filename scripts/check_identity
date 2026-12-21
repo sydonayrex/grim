@@ -67,7 +67,10 @@ def default_prompts() -> list[dict]:
     return prompts
 
 
-def first_diff(a: list[int], b: list[int]) -> int | None:
+def first_diff(a: list[int], b: list[int], max_tokens: int | None = None) -> int | None:
+    if max_tokens is not None:
+        a = a[:max_tokens]
+        b = b[:max_tokens]
     for i, (x, y) in enumerate(zip(a, b)):
         if x != y:
             return i
@@ -76,18 +79,42 @@ def first_diff(a: list[int], b: list[int]) -> int | None:
     return None
 
 
+def parse_top2_margins(path: Path) -> list[float]:
+    """Parse GRIM_DUMP_TOP2 lines (`sN:tok,top1,top2;...`) into per-token (top1-top2) gaps."""
+    gaps: list[float] = []
+    if not path.exists():
+        return gaps
+    for line in path.read_text().splitlines():
+        if ":" not in line:
+            continue
+        _, body = line.split(":", 1)
+        for item in body.split(";"):
+            item = item.strip()
+            if not item:
+                continue
+            parts = item.split(",")
+            if len(parts) == 3:
+                try:
+                    t1, t2 = float(parts[1]), float(parts[2])
+                    gaps.append(t1 - t2)
+                except ValueError:
+                    continue
+    return gaps
+
+
 def compare_runs(
     ref_runs: list[dict],
     cand_runs: list[dict],
     eps: float = NEAR_TIE_EPS,
     max_diffs: int = MAX_DIFF_PROMPTS,
+    max_tokens: int | None = None,
 ) -> tuple[bool, dict]:
     assert len(ref_runs) == len(cand_runs), "prompt count mismatch"
     diffs = []
     hard = 0
     near = 0
     for ref, cand in zip(ref_runs, cand_runs):
-        pos = first_diff(ref["tokens"], cand["tokens"])
+        pos = first_diff(ref["tokens"], cand["tokens"], max_tokens=max_tokens)
         if pos is None:
             continue
         margins = ref.get("margins", [])
@@ -154,9 +181,11 @@ def run_self_test() -> int:
 
 def run_prompt_cli(bin_path: str, model: str, prompt: str, max_tokens: int, extra_env: dict, out_dir: Path, tag: str) -> dict:
     tok_file = out_dir / f"{tag}.tokens.json"
+    top2_file = out_dir / f"{tag}.top2.txt"
     env = os.environ.copy()
     env.update(extra_env)
     env["GRIM_DUMP_GEN_TOKENS"] = str(tok_file)
+    env["GRIM_DUMP_TOP2"] = str(top2_file)
     cmd = [
         "flock", "/tmp/grim-gpu.lock",
         bin_path, "run", model,
@@ -189,7 +218,19 @@ def run_prompt_cli(bin_path: str, model: str, prompt: str, max_tokens: int, extr
         # Fallback: hash/encode raw stdout bytes when token dump hook is unavailable
         tokens = list(res.stdout.encode("utf-8"))
         margins = []
+    if not margins:
+        margins = parse_top2_margins(top2_file)
     return {"tokens": tokens, "margins": margins}
+
+
+def persist_tokens(out_dir: Path, tag: str, rec: dict) -> None:
+    """Keep a copy of each run's tokens next to the report for cross-pass forensics."""
+    try:
+        keep = out_dir.parent / "identity_tokens"
+        keep.mkdir(exist_ok=True)
+        (keep / f"{tag}.txt").write_text(",".join(str(t) for t in rec["tokens"]))
+    except OSError:
+        pass
 
 
 def main() -> int:
@@ -224,19 +265,23 @@ def main() -> int:
     on_env = parse_env(args.spec_on_env)
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="grim_id_", dir=str(Path(args.out).parent)) as tmp:
+    out_path = Path(args.out)
+    with tempfile.TemporaryDirectory(prefix="grim_id_", dir=str(out_path.parent)) as tmp:
         td = Path(tmp)
         off_a, off_b, on_r = [], [], []
         for p in prompts:
             ra = run_prompt_cli(args.bin, args.model, p["prompt"], args.max_tokens, off_env, td, f"{p['id']}_offA")
             rb = run_prompt_cli(args.bin, args.model, p["prompt"], args.max_tokens, off_env, td, f"{p['id']}_offB")
             rc = run_prompt_cli(args.bin, args.model, p["prompt"], args.max_tokens, on_env, td, f"{p['id']}_on")
+            persist_tokens(out_path.parent, f"{p['id']}_offA", ra)
+            persist_tokens(out_path.parent, f"{p['id']}_offB", rb)
+            persist_tokens(out_path.parent, f"{p['id']}_on", rc)
             off_a.append({"id": p["id"], **ra})
             off_b.append({"id": p["id"], **rb})
             on_r.append({"id": p["id"], **rc})
 
-    rep_ok, rep_report = compare_runs(off_a, off_b, max_diffs=0)
-    id_ok, id_report = compare_runs(off_a, on_r)
+    rep_ok, rep_report = compare_runs(off_a, off_b, max_diffs=0, max_tokens=args.max_tokens)
+    id_ok, id_report = compare_runs(off_a, on_r, max_tokens=args.max_tokens)
     summary = {
         "model": args.model,
         "repeatability": rep_report,

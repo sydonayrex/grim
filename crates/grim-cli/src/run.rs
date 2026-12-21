@@ -3998,7 +3998,7 @@ pub async fn cmd_run(
 
                 let verified_forced =
                     consume_verified_emitted_tokens(is_prefill, emitted, session.emitted_token_ids());
-                if let Some(forced) = verified_forced {
+                let sampled_toks = if let Some(forced) = verified_forced {
                     // A stochastic speculative verify already performed rejection
                     // sampling: its emitted ids (accepted drafts + residual/bonus,
                     // including the single residual token when emitted == 1) are
@@ -4120,6 +4120,43 @@ pub async fn cmd_run(
                         None => cpu_sample()?,
                     }]
                 }
+                ;
+
+                // Near-tie forensics (E1 identity gate): with GRIM_DUMP_TOP2=<path>,
+                // append one line per decode step: the emitted ids plus the top1/top2
+                // logits of the row each token was sampled from. The D2H readback runs
+                // only when the env is set, so benches never pay for it.
+                if let Ok(top2_path) = std::env::var("GRIM_DUMP_TOP2") {
+                    if let Ok(all) = logits.to_vec_f32() {
+                        let vw = vocab.max(1);
+                        let lrows = (all.len() / vw).max(1);
+                        let mut line = format!("s{generated}:");
+                        for (r, t) in sampled_toks.iter().enumerate() {
+                            let row_sel = if use_multi { r } else { lrows - 1 };
+                            let row = &all[row_sel.min(lrows - 1) * vw..][..vw];
+                            let mut top1 = f32::NEG_INFINITY;
+                            let mut top2 = f32::NEG_INFINITY;
+                            for &v in row {
+                                if v > top1 {
+                                    top2 = top1;
+                                    top1 = v;
+                                } else if v > top2 {
+                                    top2 = v;
+                                }
+                            }
+                            line.push_str(&format!("{t},{top1:.6},{top2:.6};"));
+                        }
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&top2_path)
+                        {
+                            use std::io::Write as _;
+                            let _ = writeln!(f, "{line}");
+                        }
+                    }
+                }
+                sampled_toks
             }
         };
 

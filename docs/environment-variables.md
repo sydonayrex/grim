@@ -113,6 +113,7 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_CPU_SAMPLER` | CLI: `set` forces the CPU sampler; server: `1` / `true` forces it | off (GPU sampler eligible) | grim-cli, grim-server |
 | `GRIM_CTX_TOKENS` | integer prompt-pad target for the long-context harness | unset | grim-cli |
 | `GRIM_DEBUG_LOGITS_PATH` | path; final-step logits dumped as raw f32 bytes | unset | grim-cli |
+| `GRIM_DUMP_TOP2` | path; per-step emitted tokens + top1/top2 logits (`sN:tok,top1,top2;...`) for E1 near-tie forensics | unset | grim-cli |
 | `GRIM_DEFAULT_MODEL` | model name string | `default` | grim-cli |
 | `GRIM_DOCTOR_METRICS_URL` | URL for the `/metrics` GPU-verdict probe | `http://127.0.0.1:11434/metrics` | grim-cli |
 | `GRIM_EVAL_MAX_WINDOWS` | integer deterministic prefix cap (recorded in metrics JSON) | unset (uncapped) | grim-cli |
