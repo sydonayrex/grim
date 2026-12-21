@@ -3514,6 +3514,36 @@ impl RocmDevice {
         Ok(Box::new(RocmHandle::new(Some(stream))))
     }
 
+    /// Compute Inkling-2 log-position scaling vector `[seq_len]` on device from
+    /// the graph scalars buffer (`scalars[1] == cache_offset`) so captured
+    /// decode-graph replays match eager `pos_scale` bit-for-bit.
+    pub fn inkling2_pos_scale_from_scalars(
+        &self,
+        scalars_ptr: u64,
+        seq_len: usize,
+        alpha: f32,
+        n_floor: f32,
+    ) -> Result<Box<dyn BackendStorage>> {
+        use grim_tensor::CoreTensorOps;
+        let out_buf = self.zeros(&Shape::new(vec![seq_len]), DType::F32)?;
+        let out_s = asr!(self, out_buf.as_ref())?;
+        let mut sptr = scalars_ptr;
+        let mut optr = out_s.device_ptr.ok_or_else(|| Error::Backend("pos_scale: out ptr".into()))?;
+        let mut sl = seq_len as i32;
+        let mut a = alpha;
+        let mut nf = n_floor;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let _stream = self.launch_compute_kernel(
+            "grim_inkling2_pos_scale",
+            crate::HipDim3::new(seq_len.div_ceil(32) as u32, 1, 1),
+            crate::HipDim3::new(32, 1, 1),
+            &mut [
+                arg(&mut sptr), arg(&mut optr), arg(&mut sl), arg(&mut a), arg(&mut nf),
+            ],
+        )?;
+        Ok(out_buf)
+    }
+
     /// In-place `attn[i] *= sigmoid(gate[i])` on GPU.
     pub fn inkling2_gated_sigmoid_mul_inplace(
         &self,

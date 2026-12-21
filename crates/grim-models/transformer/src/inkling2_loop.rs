@@ -5487,17 +5487,31 @@ impl Inkling2Loop {
         let sinks_dev = layer.sink.forward(q_in_dev)?;
         grim_backend_rocm::trace_capture_state("attn: before gate", rocm0.active_stream());
         let gate_dev = layer.o_gate.forward(q_in_dev)?;
-        let ps_dev = if layer.is_full && !capturing {
-            let ps: Vec<f32> = positions
-                .iter()
-                .map(|&p| {
-                    1.0 + self.cfg.log_scaling_alpha
-                        * (((p as f64 + 1.0) / self.cfg.log_scaling_n_floor as f64)
-                            .max(1.0)
-                            .ln() as f32)
-                })
-                .collect();
-            Some(rocm0.from_cpu(&ps, &Shape::new(vec![seq]), grim_tensor::DType::F32)?)
+        let ps_dev = if layer.is_full {
+            if capturing {
+                let sptr = self.graph_scalars_ptrs[slot.capture_ord.unwrap_or(base_ord).min(1)]
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if sptr == 0 {
+                    return Err(grim_tensor::error::Error::Backend("inkling2 capture: scalars not attached for pos_scale".into()));
+                }
+                Some(rocm0.inkling2_pos_scale_from_scalars(
+                    sptr,
+                    seq,
+                    self.cfg.log_scaling_alpha,
+                    self.cfg.log_scaling_n_floor as f32,
+                )?)
+            } else {
+                let ps: Vec<f32> = positions
+                    .iter()
+                    .map(|&p| {
+                        1.0 + self.cfg.log_scaling_alpha
+                            * (((p as f64 + 1.0) / self.cfg.log_scaling_n_floor as f64)
+                                .max(1.0)
+                                .ln() as f32)
+                    })
+                    .collect();
+                Some(rocm0.from_cpu(&ps, &Shape::new(vec![seq]), grim_tensor::DType::F32)?)
+            }
         } else {
             None
         };

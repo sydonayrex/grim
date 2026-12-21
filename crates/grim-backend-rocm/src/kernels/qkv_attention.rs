@@ -12174,6 +12174,23 @@ extern "C" __global__ void grim_inkling2_l2_clip(
     }
 }
 
+// Compute Inkling-2 log-position scale vector on device from graph scalars
+// (`scalars[1] == cache_offset`) so capture and eager apply identical scaling.
+extern "C" __global__ void grim_inkling2_pos_scale(
+    const int* __restrict__ scalars, // scalars[1] = cache_offset
+    float* __restrict__ out,         // [seq_len]
+    int seq_len,
+    float alpha,
+    float n_floor
+) {
+    const int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= seq_len) return;
+    const double p = (double)(scalars[1] + s) + 1.0;
+    const double ratio = p / (double)n_floor;
+    const double r = (ratio > 1.0) ? ratio : 1.0;
+    out[s] = 1.0f + alpha * (float)log(r);
+}
+
 // In-place attn[i] *= sigmoid(gate[i])
 extern "C" __global__ void grim_inkling2_gated_sigmoid_mul(
     float* __restrict__ attn,
