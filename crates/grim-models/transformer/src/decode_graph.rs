@@ -1761,9 +1761,9 @@ impl LlamaBlock {
             // gate/up/down GEMVs sum in a different order than the M=1
             // kernels, which is the residual M-row variance the soak sees.
             let rowwise_ffn = buffers.batch.max(1) >= 2
-                && !matches!(
+                && matches!(
                     std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                    Ok("0" | "off" | "false")
+                    Ok("1" | "on" | "true")
                 );
             let fused_residual_ffn = self.ffn_norm.kind == NormKind::Rms
                 && dot_fused_ok(dev, hidden)
@@ -3822,9 +3822,9 @@ impl Qwen35Block {
                 // WI-2 rowwise fused QKV (env-gated): per-row M=1 (re-quantize the
                 // normed row, fused GEMV, copy to the output row). Fixed offsets.
                 let rowwise_qkv = buffers.batch.max(1) >= 2
-                    && !matches!(
+                    && matches!(
                         std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                        Ok("0" | "off" | "false")
+                        Ok("1" | "on" | "true")
                     );
                 if rowwise_qkv {
                     let batch = buffers.batch.max(1);
@@ -4040,9 +4040,9 @@ impl Qwen35Block {
                 let nv = buffers.v_buf[layer_idx].shape().dims().last().copied().unwrap_or(0);
                 let rowwise_qkv_attn = buffers.batch.max(1) >= 2
                     && nk == nv
-                    && !matches!(
+                    && matches!(
                         std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                        Ok("0" | "off" | "false")
+                        Ok("1" | "on" | "true")
                     );
                 if rowwise_qkv_attn {
                     let hid = self.hidden_size;
@@ -4884,9 +4884,9 @@ impl Qwen35Block {
                 // (measured 2e-3 vs eager), so wider verify batches use the
                 // batched launch instead.
                 let rowwise_attn2 = buffers.batch == 2
-                    && !matches!(
+                    && matches!(
                         std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                        Ok("0" | "off" | "false")
+                        Ok("1" | "on" | "true")
                     )
                     // Per-op switch for the bisect: disable ONLY this launch
                     // while the other rowwise ops (o_proj etc.) stay on.
@@ -5093,9 +5093,9 @@ impl Qwen35Block {
             // WI-2 rowwise (env-gated): run wo as `batch` M=1 GEMMs so the graph
             // M=2 verify reproduces M=1 bits. Captured copies, fixed row offsets.
             let rowwise = batch >= 2
-                && !matches!(
+                && matches!(
                     std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                    Ok("0" | "off" | "false")
+                    Ok("1" | "on" | "true")
                 );
             if rowwise {
                 let n_q = buffers.attn_out_buf[layer_idx].shape().dims().get(1).copied().unwrap_or(0);
@@ -5905,9 +5905,9 @@ if std::env::var_os("GRIM_FFN_TRACE").is_some() { eprintln!("[ffn-flow] {} layer
         // WI-2 rowwise alpha (env-gated): per-row M=1 GEMMs (scratch + captured
         // copies, fixed offsets) so the graph M=2 verify reproduces M=1 bits.
         let rowwise_alpha = buffers.batch.max(1) >= 2
-            && !matches!(
+            && matches!(
                 std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                Ok("0" | "off" | "false")
+                Ok("1" | "on" | "true")
             );
         let flags = if rowwise_alpha {
             let batch = buffers.batch.max(1);
@@ -6260,9 +6260,9 @@ if std::env::var_os("GRIM_FFN_TRACE").is_some() { eprintln!("[ffn-flow] {} layer
         // with FIXED row offsets (no alloc inside capture); Q4_K is already bit-exact
         // but Q6_K ssm_out is the residual seed. Launch counter fails loud if 0.
         let rowwise = kda_buf.branch.shape().dims().first().copied().unwrap_or(1) >= 2
-            && !matches!(
+            && matches!(
                 std::env::var("GRIM_KDA_ROWWISE_ATTN").as_deref(),
-                Ok("0" | "off" | "false")
+                Ok("1" | "on" | "true")
             );
         if rowwise {
             let rows = kda_buf.branch.shape().dims().first().copied().unwrap_or(1);
