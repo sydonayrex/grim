@@ -1360,7 +1360,7 @@ struct ContiguousIq4nlBank {
     w2_layout: BankLayout,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BankLayout {
     Iq1S,
     Iq3S,
@@ -1379,22 +1379,29 @@ enum BankLayout {
 
 impl BankLayout {
     fn from_storage(s: &grim_tensor::Storage) -> Option<Self> {
-        match s {
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ1S) => Some(Self::Iq1S),
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ3S) => Some(Self::Iq3S),
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ3XXS) => Some(Self::Iq3Xxs),
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2S) => Some(Self::Iq2S),
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2XS) => Some(Self::Iq2Xs),
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2XXS) => Some(Self::Iq2Xxs),
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q2_0) => Some(Self::Q2_0),
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ4NL) => Some(Self::Iq4Nl),
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q80) => Some(Self::Q80),
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q3K) => Some(Self::Q3K),
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q4K) => Some(Self::Q4K),
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q5K) => Some(Self::Q5K),
-            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q6K) => Some(Self::Q6K),
-            _ => None,
+        let layout = match s {
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ1S) => Self::Iq1S,
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ3S) => Self::Iq3S,
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ3XXS) => Self::Iq3Xxs,
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2S) => Self::Iq2S,
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2XS) => Self::Iq2Xs,
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2XXS) => Self::Iq2Xxs,
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q2_0) => Self::Q2_0,
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ4NL) => Self::Iq4Nl,
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q80) => Self::Q80,
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q3K) => Self::Q3K,
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q4K) => Self::Q4K,
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q5K) => Self::Q5K,
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q6K) => Self::Q6K,
+            _ => return None,
+        };
+        if let Ok(dis) = std::env::var("GRIM_BANK_DISABLE") {
+            let tag = format!("{layout:?}").to_ascii_uppercase();
+            if dis.split(',').any(|p| p.trim().eq_ignore_ascii_case("ALL") || p.trim().to_ascii_uppercase() == tag) {
+                return None;
+            }
         }
+        Some(layout)
     }
 
     fn kernel_name(self) -> &'static str {
@@ -1405,7 +1412,13 @@ impl BankLayout {
             Self::Iq2S => "grim_dot4_iq2s_q81_moe_grouped_bank",
             Self::Iq2Xs => "grim_dot4_iq2xs_q81_moe_grouped_bank",
             Self::Iq2Xxs => "grim_dot4_iq2xxs_q81_moe_grouped_bank",
-            Self::Q2_0 => "grim_dot4_q2_0_q81_moe_grouped_bank",
+            Self::Q2_0 => {
+                if std::env::var("GRIM_GSQ_BIAS").as_deref() == Ok("2") {
+                    "grim_dot4_q2_0_bias2_q81_moe_grouped_bank"
+                } else {
+                    "grim_dot4_q2_0_q81_moe_grouped_bank"
+                }
+            }
             Self::Iq4Nl => "grim_dot4_iq4nl_q81_moe_grouped",
             Self::Q80 => "grim_dot4_q80_q81_moe_grouped",
             Self::Q3K => "grim_dot4_q3k_q81_moe_grouped",
@@ -3758,6 +3771,24 @@ impl Inkling2Loop {
                     None
                 }
             }
+        } else if let Ok(dspark_path) = std::env::var("GRIM_INKLING2_DSPARK_GGUF") {
+            match Inkling2MtpHead::load_dspark_gguf_path(
+                device.clone(),
+                &dspark_path,
+                Inkling2MtpConfig::default(),
+            ) {
+                Ok(h) => {
+                    eprintln!(
+                        "[inkling2] Loaded 3-layer DSpark draft head ({} layers) from {dspark_path}",
+                        h.cfg.num_hidden_layers
+                    );
+                    Some(h)
+                }
+                Err(e) => {
+                    eprintln!("[inkling2] WARNING: failed to load DSpark GGUF '{dspark_path}': {e}");
+                    None
+                }
+            }
         } else {
             None
         };
@@ -6074,6 +6105,16 @@ impl Inkling2Loop {
                         self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
                     )?;
                     grouped(cb.w2_layout, h_q81, cb.w2_bank.as_ref(), out_rows, hidden, inter, true, false)?;
+                    if layer_idx == 0 && std::env::var_os("GRIM_L0_MOE_PROBE").is_some() {
+                        if let (Ok(gv), Ok(ov)) = (gu_ref.to_cpu_vec_f32(), out_rows.to_cpu_vec_f32()) {
+                            let gn = gv.iter().map(|v| v * v).sum::<f32>().sqrt();
+                            let on = ov.iter().map(|v| v * v).sum::<f32>().sqrt();
+                            eprintln!(
+                                "[l0-moe-probe] w13={:?} w2={:?} gu_norm={gn:.3} out_rows_norm={on:.3} gu_len={} out_len={} interleaved={interleaved_w13}",
+                                cb.w13_layout, cb.w2_layout, gv.len(), ov.len()
+                            );
+                        }
+                    }
                     Ok(())
                 };
                 let run_grouped_one_tok = |rocm: &grim_backend_rocm::RocmDevice,
@@ -9541,14 +9582,27 @@ fn apply_rope_neox_f32(buf: &mut [f32], seq: usize, n_heads: usize, hd: usize, p
     }
 }
 
+/// DSpark GGUF Markov head (`joint_proj` + `markov_w2` logit delta).
+pub struct Inkling2DsparkMarkov {
+    dflare_norm: Vec<f32>, // [H]
+    markov_w1: Vec<f32>,   // [vocab, rank]
+    joint_proj: Linear,    // [2*H + 2*rank, 3*rank]
+    joint_bias: Vec<f32>,  // [3*rank]
+    markov_w2: Linear,     // [rank, vocab]
+    markov_w2_bias: Vec<f32>, // [vocab]
+    rank: usize,
+    vocab: usize,
+}
+
 /// Inkling-2-Mini 3-layer DFlare MTP speculative draft head (`mtp.safetensors`).
 pub struct Inkling2MtpHead {
     pub cfg: Inkling2MtpConfig,
     pub device: Device,
     fuse_weight: Vec<f32>, // [n_targets, n_targets] (softmax logits per row)
-    mask_embed: Option<Vec<f32>>, // [H]
+    mask_embed: Option<Vec<f32>>, // [H] or [7*H] for DSpark GGUF
     norm: Option<Vec<f32>>, // [H] final RMSNorm before unembed
     markov: Option<Inkling2MarkovHead>,
+    dspark_markov: Option<Inkling2DsparkMarkov>,
     layers: Vec<Inkling2MtpLayer>,
     /// Rows a sliding-window draft layer attends (sliding_window_size + 1).
     swa_window: usize,
@@ -9639,6 +9693,131 @@ impl Inkling2MtpHead {
             mask_embed,
             norm,
             markov,
+            dspark_markov: None,
+            layers,
+            swa_window,
+            prefill_taps: std::sync::Mutex::new(None),
+            norm_dev_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            trace_host: std::sync::Mutex::new(Vec::new()),
+            trace_dev: std::sync::Mutex::new(Vec::new()),
+            kv_cache: std::sync::Mutex::new(Inkling2MtpKvCache {
+                k_ctx: vec![Vec::new(); n_layers],
+                v_ctx: vec![Vec::new(); n_layers],
+                cached_len: 0,
+            }),
+        })
+    }
+
+    /// Load a standalone DSpark GGUF (`dspark-Inkling-2-Mini-Q8_0.gguf`) into
+    /// `Inkling2MtpHead`. The 3 transformer layers, per-layer `ctx_mix`,
+    /// `output_norm`, and `mask_embd` map 1-to-1 onto `Inkling2MtpHead`.
+    pub fn load_dspark_gguf_path(
+        device: Device,
+        path: &str,
+        cfg: Inkling2MtpConfig,
+    ) -> Result<Self> {
+        let gguf = grim_format::tprov::GgufProvider::open(path)
+            .map_err(|e| grim_tensor::error::Error::Backend(format!("dspark gguf open '{path}': {e}")))?;
+        let ws = WeightSource::root(&gguf, device.clone());
+        let h = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let inter = cfg.intermediate_size;
+        let nt = cfg.target_layer_ids.len().max(1);
+
+        // Assemble fuse_weight [nt, nt] from blk.{0..3}.ctx_mix.weight + markov_ctx_mix.weight.
+        let mut fuse_weight = vec![0.0f32; nt * nt];
+        for i in 0..cfg.num_hidden_layers.min(nt) {
+            let key = format!("blk.{i}.ctx_mix");
+            if ws.scoped(&key).has_tensor("weight") {
+                if let Ok(row) = load_f32(&ws.scoped(&key), "weight", &[nt]) {
+                    fuse_weight[i * nt..(i + 1) * nt].copy_from_slice(&row);
+                }
+            }
+        }
+        if nt > cfg.num_hidden_layers && ws.scoped("markov_ctx_mix").has_tensor("weight") {
+            let row_idx = cfg.num_hidden_layers;
+            if let Ok(row) = load_f32(&ws.scoped("markov_ctx_mix"), "weight", &[nt]) {
+                fuse_weight[row_idx * nt..(row_idx + 1) * nt].copy_from_slice(&row);
+            }
+        }
+
+        // mask_embd.weight is [7, h] (GGUF dims (2304, 7)); keep all 7 slots for per-k lookup.
+        let mask_embed = if ws.scoped("mask_embd").has_tensor("weight") {
+            load_f32(&ws.scoped("mask_embd"), "weight", &[7, h]).ok()
+        } else {
+            None
+        };
+        let norm = if ws.scoped("output_norm").has_tensor("weight") {
+            load_f32(&ws.scoped("output_norm"), "weight", &[h]).ok()
+        } else {
+            None
+        };
+        let dspark_markov = if ws.scoped("joint_proj").has_tensor("weight")
+            && ws.scoped("markov_w2").has_tensor("weight")
+            && ws.scoped("markov_w1").has_tensor("weight")
+        {
+            let rank = 256usize;
+            let rnn_in = 2 * h + 2 * rank;
+            let vocab = 200058usize;
+            match (|| -> Result<Inkling2DsparkMarkov> {
+                Ok(Inkling2DsparkMarkov {
+                    dflare_norm: load_f32(&ws.scoped("markov_ctx_norm"), "weight", &[h])?,
+                    markov_w1: load_f32(&ws.scoped("markov_w1"), "weight", &[vocab, rank])?,
+                    joint_proj: Linear::load_shape(&ws.scoped("joint_proj"), [rnn_in, 3 * rank])?,
+                    joint_bias: load_f32(&ws.scoped("joint_proj"), "bias", &[3 * rank])?,
+                    markov_w2: Linear::load_shape(&ws.scoped("markov_w2"), [rank, vocab])?,
+                    markov_w2_bias: load_f32(&ws.scoped("markov_w2"), "bias", &[vocab])?,
+                    rank,
+                    vocab,
+                })
+            })() {
+                Ok(dm) => {
+                    eprintln!("[inkling2] Loaded DSpark Markov head (rank={rank}, vocab={vocab})");
+                    Some(dm)
+                }
+                Err(e) => {
+                    eprintln!("[inkling2] WARNING: failed to load DSpark Markov head: {e}");
+                    None
+                }
+            }
+        } else {
+            eprintln!("[inkling2] WARNING: DSpark GGUF missing joint_proj/markov_w1/markov_w2");
+            None
+        };
+
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for i in 0..cfg.num_hidden_layers {
+            let lws = ws.scoped(&format!("blk.{i}"));
+            layers.push(Inkling2MtpLayer {
+                input_norm: load_f32(&lws.scoped("attn_norm"), "weight", &[h])?,
+                dflare_norm: load_f32(&lws.scoped("ctx_norm"), "weight", &[h])?,
+                post_attn_norm: load_f32(&lws.scoped("ffn_norm"), "weight", &[h])?,
+                q_proj: Linear::load_shape(&lws.scoped("attn_q"), [h, q_dim])?,
+                k_proj: Linear::load_shape(&lws.scoped("attn_k"), [h, kv_dim])?,
+                k_proj_ctx: Linear::load_shape(&lws.scoped("attn_k_ctx"), [h, kv_dim])?,
+                v_proj: Linear::load_shape(&lws.scoped("attn_v"), [h, kv_dim])?,
+                v_proj_ctx: Linear::load_shape(&lws.scoped("attn_v_ctx"), [h, kv_dim])?,
+                o_proj: Linear::load_shape(&lws.scoped("attn_output"), [q_dim, h])?,
+                q_norm: load_f32(&lws.scoped("attn_q_norm"), "weight", &[cfg.head_dim])?,
+                k_norm: load_f32(&lws.scoped("attn_k_norm"), "weight", &[cfg.head_dim])?,
+                k_norm_ctx: load_f32(&lws.scoped("attn_k_ctx_norm"), "weight", &[cfg.head_dim])?,
+                gate_proj: Linear::load_shape(&lws.scoped("ffn_gate"), [h, inter])?,
+                up_proj: Linear::load_shape(&lws.scoped("ffn_up"), [h, inter])?,
+                down_proj: Linear::load_shape(&lws.scoped("ffn_down"), [inter, h])?,
+                swa: i % 2 == 0,
+            });
+        }
+        let n_layers = layers.len();
+        let swa_window = cfg.sliding_window_size + 1;
+        Ok(Self {
+            cfg,
+            device,
+            fuse_weight,
+            mask_embed,
+            norm,
+            markov: None,
+            dspark_markov,
             layers,
             swa_window,
             prefill_taps: std::sync::Mutex::new(None),
@@ -10407,9 +10586,10 @@ impl crate::MtpDepthProvider for Inkling2Loop {
         let block_len = depth + 1;
         let mut block_embeds = Vec::with_capacity(block_len * h);
         block_embeds.extend_from_slice(&emb_0);
-        for _ in 1..block_len {
+        for k in 1..block_len {
             if let Some(ref me) = mtp.mask_embed {
-                block_embeds.extend_from_slice(me);
+                let off = if me.len() >= k * h { (k - 1) * h } else { 0 };
+                block_embeds.extend_from_slice(&me[off..off + h]);
             } else {
                 block_embeds.extend_from_slice(&emb_0);
             }
@@ -10489,6 +10669,72 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                 let next_tok = logits_v
                     .iter()
                     .take(self.cfg.unpadded_vocab_size.min(logits_v.len()))
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i as u32)
+                    .unwrap_or(0);
+                preds.push(next_tok);
+                cur_tok = next_tok;
+            }
+        } else if let Some(ref dm) = mtp.dspark_markov {
+            let nt = mtp.cfg.target_layer_ids.len().min(refs.len());
+            let row_base = 3 * nt;
+            let row = &mtp.fuse_weight[row_base..(row_base + nt).min(mtp.fuse_weight.len())];
+            let max_w = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = row.iter().map(|&v| (v - max_w).exp()).collect();
+            let inv_sum = 1.0 / exps.iter().sum::<f32>().max(1e-12);
+            let mut ctx_m = vec![0.0f32; h];
+            let last_off = (committed.max(1) - 1) * h;
+            for (ti, th) in refs.iter().take(nt).enumerate() {
+                let w = exps.get(ti).copied().unwrap_or(1.0 / nt.max(1) as f32) * inv_sum;
+                for (d, &v) in ctx_m.iter_mut().zip(th[last_off..last_off + h].iter()) {
+                    *d += w * v;
+                }
+            }
+            let f_rnn = rms_norm(&ctx_m, Some(&dm.dflare_norm), mtp.cfg.rms_norm_eps, h);
+            let rank = dm.rank;
+            let rnn_in = 2 * h + 2 * rank;
+            let mut state = vec![0.0f32; rank];
+            for k in 1..block_len {
+                let hidden_i = &draft_hs[k * h..(k + 1) * h];
+                let tid = (cur_tok as usize).min(dm.vocab - 1);
+                let w1_prev = &dm.markov_w1[tid * rank..(tid + 1) * rank];
+                let mut inp = Vec::with_capacity(rnn_in);
+                inp.extend_from_slice(&state);
+                inp.extend_from_slice(w1_prev);
+                inp.extend_from_slice(hidden_i);
+                inp.extend_from_slice(&f_rnn);
+                let mut joint = linear_on_device(&self.device, &dm.joint_proj, &inp, 1, rnn_in);
+                for (g, &b) in joint.iter_mut().zip(dm.joint_bias.iter()) {
+                    *g += b;
+                }
+                let mut markov = vec![0.0f32; rank];
+                for r_i in 0..rank {
+                    let gate = 1.0 / (1.0 + (-joint[r_i]).exp());
+                    let cand = joint[rank + r_i].tanh();
+                    state[r_i] = gate * state[r_i] + (1.0 - gate) * cand;
+                    markov[r_i] = joint[2 * rank + r_i].tanh();
+                }
+                let base_l = linear_on_device(&self.device, &self.unembed, hidden_i, 1, h);
+                let delta_l = linear_on_device(&self.device, &dm.markov_w2, &markov, 1, rank);
+                let vlim = self.cfg.unpadded_vocab_size.min(base_l.len()).min(delta_l.len());
+                let logits_v: Vec<f32> = (0..vlim)
+                    .map(|i| base_l[i] + delta_l[i] + dm.markov_w2_bias.get(i).copied().unwrap_or(0.0))
+                    .collect();
+                if std::env::var_os("GRIM_DRAFT_PROBE").is_some() {
+                    let mut top: Vec<(usize, f32)> =
+                        logits_v.iter().enumerate().map(|(i, &v)| (i, v)).collect();
+                    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    top.truncate(3);
+                    eprintln!(
+                        "[draft-probe] anchor={cur_tok} k={k} top={:?} margin0={:.3} margin1={:.3}",
+                        top.iter().map(|(i, _)| i).collect::<Vec<_>>(),
+                        top[0].1 - top.get(1).map(|x| x.1).unwrap_or(f32::MIN),
+                        top.get(1).map(|x| x.1).unwrap_or(0.0) - top.get(2).map(|x| x.1).unwrap_or(f32::MIN),
+                    );
+                }
+                let next_tok = logits_v
+                    .iter()
                     .enumerate()
                     .max_by(|a, b| a.1.total_cmp(b.1))
                     .map(|(i, _)| i as u32)
