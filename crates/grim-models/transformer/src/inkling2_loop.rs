@@ -910,9 +910,7 @@ impl MessageGate {
         let down_w = self.down_t_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("msg_gate down_t_dev".into()))?;
         let forget_w = self.forget_t_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("msg_gate forget_t_dev".into()))?;
         let gain_w = self.gain_t_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("msg_gate gain_t_dev".into()))?;
-        let (hn, _) = rocm.inkling2_rmsnorm(h, None, seq, dim, eps)?;
-        let (mn, _) = rocm.inkling2_rmsnorm(m, None, seq, dim, eps)?;
-        let (cat, _) = rocm.inkling2_concat_2d(hn.as_ref(), mn.as_ref(), seq, dim)?;
+        let (cat, _) = rocm.inkling2_rmsnorm_pair_concat(h, m, seq, dim, eps)?;
         let g = rocm_linear_f32(rocm, cat.as_ref(), down_w, seq, rank)?;
         let f = rocm_linear_f32(rocm, g.as_ref(), forget_w, seq, dim)?;
         let a = rocm_linear_f32(rocm, g.as_ref(), gain_w, seq, dim)?;
@@ -1364,6 +1362,13 @@ struct ContiguousIq4nlBank {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BankLayout {
+    Iq1S,
+    Iq3S,
+    Iq3Xxs,
+    Iq2S,
+    Iq2Xs,
+    Iq2Xxs,
+    Q2_0,
     Iq4Nl,
     Q80,
     Q3K,
@@ -1375,6 +1380,13 @@ enum BankLayout {
 impl BankLayout {
     fn from_storage(s: &grim_tensor::Storage) -> Option<Self> {
         match s {
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ1S) => Some(Self::Iq1S),
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ3S) => Some(Self::Iq3S),
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ3XXS) => Some(Self::Iq3Xxs),
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2S) => Some(Self::Iq2S),
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2XS) => Some(Self::Iq2Xs),
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2XXS) => Some(Self::Iq2Xxs),
+            grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q2_0) => Some(Self::Q2_0),
             grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ4NL) => Some(Self::Iq4Nl),
             grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q80) => Some(Self::Q80),
             grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::Q3K) => Some(Self::Q3K),
@@ -1387,6 +1399,13 @@ impl BankLayout {
 
     fn kernel_name(self) -> &'static str {
         match self {
+            Self::Iq1S => "grim_dot4_iq1s_q81_moe_grouped_bank",
+            Self::Iq3S => "grim_dot4_iq3s_q81_moe_grouped_bank",
+            Self::Iq3Xxs => "grim_dot4_iq3xxs_q81_moe_grouped_bank",
+            Self::Iq2S => "grim_dot4_iq2s_q81_moe_grouped_bank",
+            Self::Iq2Xs => "grim_dot4_iq2xs_q81_moe_grouped_bank",
+            Self::Iq2Xxs => "grim_dot4_iq2xxs_q81_moe_grouped_bank",
+            Self::Q2_0 => "grim_dot4_q2_0_q81_moe_grouped_bank",
             Self::Iq4Nl => "grim_dot4_iq4nl_q81_moe_grouped",
             Self::Q80 => "grim_dot4_q80_q81_moe_grouped",
             Self::Q3K => "grim_dot4_q3k_q81_moe_grouped",
@@ -5368,18 +5387,21 @@ impl Inkling2Loop {
         } else {
             (None, 0u64)
         };
-        let (k_conv, v_conv) = if layer.is_full {
+        let (k_conv, v_conv, k_clipped) = if layer.is_full {
             let kp_w = layer.k_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("k_conv_proj_dev".into()))?;
             let vp_w = layer.v_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_conv_proj_dev".into()))?;
             let k_taps = rocm_linear_f32(rocm0, k_in_dev.storage().as_ref(), kp_w, seq, nkv * layer.k)?;
             let v_taps = rocm_linear_f32(rocm0, v_in_dev.storage().as_ref(), vp_w, seq, nkv * layer.k)?;
             let (kc, _) = rocm0.inkling2_sconv_dynamic_devseq(k_lin.storage().as_ref(), k_taps.as_ref(), ks_w, k_st, seq, nkv, hd, layer.k, slot.k_sconv_len, sconv_sptr)?;
             let (vc, _) = rocm0.inkling2_sconv_dynamic_devseq(v_lin.storage().as_ref(), v_taps.as_ref(), vs_w, v_st, seq, nkv, hd, layer.k, slot.v_sconv_len, sconv_sptr)?;
-            (kc, vc)
+            (kc, vc, false)
         } else {
-            let (kc, _) = rocm0.inkling2_sconv_static_devseq(k_lin.storage().as_ref(), ks_w, k_st, seq, kv_dim, layer.k, slot.k_sconv_len, sconv_sptr)?;
+            let (kc, _) = rocm0.inkling2_sconv_static_l2_clip_devseq(
+                k_lin.storage().as_ref(), ks_w, k_st, seq, nkv, hd, layer.k, slot.k_sconv_len,
+                self.cfg.qk_l2_clip_threshold, sconv_sptr,
+            )?;
             let (vc, _) = rocm0.inkling2_sconv_static_devseq(v_lin.storage().as_ref(), vs_w, v_st, seq, kv_dim, layer.k, slot.v_sconv_len, sconv_sptr)?;
-            (kc, vc)
+            (kc, vc, true)
         };
         slot.k_sconv_len = (slot.k_sconv_len + seq).min(hist);
         slot.v_sconv_len = (slot.v_sconv_len + seq).min(hist);
@@ -5415,7 +5437,9 @@ impl Inkling2Loop {
             dump_whole(v_st, &dir, &format!("p{p}_l{layer_idx}_ring_v_post_pos{last}"));
         }
 
-        rocm0.inkling2_l2_clip_inplace(k_conv.as_ref(), None, None, self.cfg.qk_l2_clip_threshold, seq, nkv, hd)?;
+        if !k_clipped {
+            rocm0.inkling2_l2_clip_inplace(k_conv.as_ref(), None, None, self.cfg.qk_l2_clip_threshold, seq, nkv, hd)?;
+        }
         let (v_normed, _) = rocm0.inkling2_rmsnorm(v_conv.as_ref(), None, seq * nkv, hd, self.cfg.rms_norm_eps)?;
 
         let window = layer.sliding_window;
@@ -10037,18 +10061,13 @@ impl Inkling2MtpHead {
             if trace_on {
                 self.draft_trace_push(false, &format!("L{li}.o_raw"), &self.draft_to_host(&o_dev));
             }
-            rocm.inkling2_add_inplace(x_dev.storage().as_ref(), o_dev.storage().as_ref(), seq * h)?;
+            let w_pa = self.draft_norm_weight_tensor(&format!("pa{li}"), &layer.post_attn_norm)?;
+            let mn = rocm.inkling2_add_rmsnorm(x_dev.storage().as_ref(), o_dev.storage().as_ref(), Some(w_pa.storage().as_ref()), seq, h, self.cfg.rms_norm_eps)?;
             if sync_on {
                 rocm.synchronize();
             }
             if trace_on {
                 self.draft_trace_push(false, &format!("L{li}.x_attn"), &self.draft_to_host(&x_dev));
-            }
-
-            let w_pa = self.draft_norm_weight_tensor(&format!("pa{li}"), &layer.post_attn_norm)?;
-            let mn = rocm.inkling2_rmsnorm(x_dev.storage().as_ref(), Some(w_pa.storage().as_ref()), seq, h, self.cfg.rms_norm_eps)?;
-            if sync_on {
-                rocm.synchronize();
             }
             let mn_t = self.wrap_box(mn.0, seq, h);
             let gate_dev = layer.gate_proj.forward(&mn_t)?;

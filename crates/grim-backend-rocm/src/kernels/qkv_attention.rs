@@ -12556,6 +12556,176 @@ extern "C" __global__ void grim_inkling2_sconv_static(
     }
 }
 
+// Fused RMSNorm(h) + RMSNorm(m) + Concat2D([hn, mn]) on GPU.
+// Grid: (seq * 2, 1, 1) — blockIdx.y/even-odd: blockIdx.x = s * 2 + (0=h, 1=m).
+// Eliminates 2 intermediate allocations and 2 kernel launches per msg_gate call.
+extern "C" __global__ void grim_inkling2_rmsnorm_pair_concat(
+    const float* __restrict__ h,
+    const float* __restrict__ m,
+    float* __restrict__ out, // [seq, 2 * dim]
+    int seq, int dim, float eps
+) {
+    const int idx = blockIdx.x;
+    if (idx >= seq * 2) return;
+    const int s = idx >> 1;
+    const int which = idx & 1; // 0 = h, 1 = m
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const float* xr = (which == 0 ? h : m) + (long long)s * dim;
+    float* orow = out + (long long)s * (2 * dim) + (long long)which * dim;
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off);
+    __shared__ float s_wave[8];
+    if (lane == 0) s_wave[wave] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        const int nw = blockDim.x >> 5;
+        for (int j = 0; j < nw; ++j) tot += s_wave[j];
+        s_wave[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = s_wave[0];
+    for (int i = tid; i < dim; i += blockDim.x) {
+        orow[i] = xr[i] * inv;
+    }
+}
+
+// Fused add_inplace(a, b) + rmsnorm(a, w) -> out.
+// Updates a[i] += b[i] in-place and writes out[i] = rmsnorm(a, w).
+// Grid: (rows, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void grim_inkling2_add_rmsnorm(
+    float* __restrict__ a,
+    const float* __restrict__ b,
+    const float* __restrict__ w, // nullable
+    float* __restrict__ out,
+    int rows, int dim, float eps
+) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    float* ar = a + (long long)row * dim;
+    const float* br = b + (long long)row * dim;
+    float* orow = out + (long long)row * dim;
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = ar[i] + br[i];
+        ar[i] = v;
+        ss += v * v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off);
+    __shared__ float s_wave[8];
+    if (lane == 0) s_wave[wave] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        const int nw = blockDim.x >> 5;
+        for (int j = 0; j < nw; ++j) tot += s_wave[j];
+        s_wave[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = s_wave[0];
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = ar[i] * inv;
+        if (w != nullptr) v *= w[i];
+        orow[i] = v;
+    }
+}
+
+// Fused static short-conv + per-(token, head) unweighted L2 clip.
+// Grid: (num_heads, 1, 1), Block: (min(head_dim, 128), 1, 1).
+// Eliminates the separate grim_inkling2_l2_clip launch on k_conv.
+extern "C" __global__ void grim_inkling2_sconv_static_l2_clip(
+    const float* __restrict__ x,
+    const float* __restrict__ w_static,
+    float* __restrict__ state,
+    float* __restrict__ out,
+    int seq, int num_heads, int head_dim, int k, int prev_len,
+    float threshold,
+    const int* __restrict__ scalars
+) {
+    const int h = blockIdx.x;
+    if (h >= num_heads) return;
+    const int dim = num_heads * head_dim;
+    const int tid = threadIdx.x;
+    const float norm = rsqrtf((float)k + 1.0f);
+    const int hist = k - 1;
+    const int eff_seq = (scalars != nullptr && scalars[2] >= 0 && scalars[2] < seq) ? scalars[2] : seq;
+    const int new_len = (prev_len + eff_seq < hist) ? (prev_len + eff_seq) : hist;
+
+    // 1. Run static short-conv per channel owned by this thread.
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        const int c = h * head_dim + d;
+        float ring[8];
+        for (int i = 0; i < hist && i < 8; ++i) {
+            ring[i] = (i < prev_len) ? state[(long long)i * dim + c] : 0.0f;
+        }
+        for (int s = 0; s < seq; ++s) {
+            const float cur = x[(long long)s * dim + c];
+            float acc = cur;
+            for (int tap = 0; tap < k; ++tap) {
+                float src = 0.0f;
+                if (tap == 0) {
+                    src = cur;
+                } else if (tap <= s) {
+                    src = x[(long long)(s - tap) * dim + c];
+                } else {
+                    const int back = tap - s;
+                    if (back <= prev_len && back <= hist) {
+                        src = ring[prev_len - back];
+                    }
+                }
+                acc += src * w_static[(long long)tap * dim + c];
+            }
+            out[(long long)s * dim + c] = acc * norm;
+        }
+        for (int i = 0; i < new_len; ++i) {
+            const int age = new_len - 1 - i;
+            float val = 0.0f;
+            if (age < eff_seq) {
+                val = x[(long long)(eff_seq - 1 - age) * dim + c];
+            } else {
+                const int back = age - eff_seq + 1;
+                if (back <= prev_len) val = ring[prev_len - back];
+            }
+            state[(long long)i * dim + c] = val;
+        }
+    }
+
+    // 2. Per-token unweighted L2 clip in-place on out[s, h, :].
+    __shared__ float s_sum[128];
+    for (int s = 0; s < seq; ++s) {
+        float* row_ptr = out + (long long)s * dim + (long long)h * head_dim;
+        float local_sq = 0.0f;
+        for (int d = tid; d < head_dim; d += blockDim.x) {
+            float v = row_ptr[d];
+            local_sq += v * v;
+        }
+        s_sum[tid] = local_sq;
+        __syncthreads();
+        for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+            if (tid < off) s_sum[tid] += s_sum[tid + off];
+            __syncthreads();
+        }
+        const float fac = fminf(threshold / (sqrtf(s_sum[0]) + 1e-6f), 1.0f);
+        if (fac < 1.0f) {
+            for (int d = tid; d < head_dim; d += blockDim.x) {
+                row_ptr[d] *= fac;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Dynamic short-conv on GPU with precomputed taps [seq, heads * k]
 extern "C" __global__ void grim_inkling2_sconv_dynamic(
     const float* __restrict__ x,
