@@ -6428,11 +6428,11 @@ impl Inkling2Loop {
             (copy, None, None)
         } else {
             let nq = if layer.is_full { 3 } else { 1 };
-            let on_dev1 = slot.capture_ord == Some(1);
+            let on_dev1 = slot.capture_ord == Some(1) && self.capture_placement;
             let aq = if on_dev1 {
-                self.attn_queries_dev1[layer_idx].as_deref()
+                self.attn_queries_dev1.get(layer_idx).and_then(|o| o.as_deref())
             } else {
-                self.attn_queries_dev[layer_idx].as_deref()
+                self.attn_queries_dev.get(layer_idx).and_then(|o| o.as_deref())
             }
             .ok_or_else(|| grim_tensor::error::Error::Backend("attn_queries_dev".into()))?;
             let (pooled, _) = rocm0.inkling2_block_attn(
@@ -6617,7 +6617,7 @@ impl Inkling2Loop {
         };
 
         // 5. MLP input pooling + optional msg gate + mlp_norm on GPU 0
-        let on_dev1 = slot.capture_ord == Some(1);
+        let on_dev1 = slot.capture_ord == Some(1) && self.capture_placement;
         let mq = if on_dev1 {
             self.mlp_queries_dev1[layer_idx].as_deref()
         } else {
@@ -7372,6 +7372,9 @@ impl Inkling2Loop {
                                 "inkling2 placement KV seed: {e}"
                             )))?;
                     }
+                    // Ensure async P2P copyBuffer on `dev_ord` finishes reading
+                    // `old` before `old` is dropped and its pages unmapped.
+                    grim_backend_rocm::RocmDevice::shared(dev_ord).synchronize();
                     arena_opt = Some(fresh);
                 }
                 let arena_mut = arena_opt.as_mut().expect("arena");
