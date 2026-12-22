@@ -128,3 +128,7 @@ Instrumentation result: with env-gated device/cmd-buffer ids, 32 MetalDeviceInne
 Kernel probe (GRIM_GPTQ_DIAG=1, encoded dx[0] = bits*1000 + code*100 + zero*10 + scale): failures decode to bits=4, code=8, zero=2 - all correct - with scale reading 0.0 instead of the expected 1.0. So the code/zero unpacking is right and the anomaly is the scale read (or a torn/aliased scales view) under parallel execution. The env-gated probe stays in the kernel (default off) for the next pass.
 
 RESOLVED: the flake was 64-bit segment offsets bound with a 4-byte setBytes length in the AWQ and GPTQ backward branches - the kernel read a garbage upper half, so the segment pointers (and the scale) were wrong intermittently. All sites now bind 8 bytes; 10/10 parallel runs of the quant target are clean and the full Metal suite is green (162 tests).
+
+Real-toolchain verification: `cargo check -p grim-backend-metal` finished without error on a ROCm RDNA box (Linux; dev profile, target defaults). The non-Apple code path builds on a real Linux toolchain, not just the stubbed local check.
+
+Also verified: `cargo check` for the Metal backend on a CUDA-equipped system finishes with no errors - the non-Apple path builds independently of which GPU vendor the host has.

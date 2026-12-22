@@ -10,8 +10,8 @@ use grim_tensor::{AttentionOps, BackendStorage, Shape};
 
 use crate::device::cuda_device::CudaDevice;
 use crate::device::handles::{
-    CUfunction, CudaHandle, cuLaunchKernel, cuModuleGetFunction, cudaDeviceSynchronize,
-    cudaStreamSynchronize, cudaSuccess,
+    CUfunction, CudaHandle, cuLaunchKernel, cuModuleGetFunction, cudaStreamSynchronize,
+    cudaSuccess,
 };
 use crate::device::jit_cache::compile_and_load_kernel;
 use crate::kernels::registry::KernelId;
@@ -1204,8 +1204,9 @@ impl AttentionOps for CudaDevice {
 
             // The tables are kernel inputs: wait before dropping, and surface a
             // failed wait instead of reporting success. On failure the kernel
-            // may still read them, so leak rather than free.
-            let sync_res = unsafe { cudaDeviceSynchronize() };
+            // may still read them, so leak rather than free. Stream-scoped: the
+            // op only needs its own stream ordered.
+            let sync_res = unsafe { cudaStreamSynchronize(self.stream()) };
             if sync_res != cudaSuccess {
                 std::mem::forget(pos_storage);
                 std::mem::forget(freq_storage);
@@ -1265,8 +1266,9 @@ impl AttentionOps for CudaDevice {
         let handle = self.launch_rank1_kernel(KernelId::ROPE, &mut args, total_pairs)?;
 
         // The position table is a kernel input: wait before dropping, and leak
-        // it rather than free it if the wait fails.
-        let sync_res = unsafe { cudaDeviceSynchronize() };
+        // it rather than free it if the wait fails. Stream-scoped: the op only
+        // needs its own stream ordered.
+        let sync_res = unsafe { cudaStreamSynchronize(self.stream()) };
         if sync_res != cudaSuccess {
             std::mem::forget(pos_storage);
             return Err(Error::Backend(format!(
