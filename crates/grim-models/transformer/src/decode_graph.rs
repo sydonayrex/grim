@@ -8159,7 +8159,20 @@ impl Qwen35 {
             return Ok(());
         }
         let batch = (1 + self.mtp_depth()).max(2);
-        let max_batch = batch.max(2);
+        let wide_max = if matches!(
+            std::env::var("GRIM_WIDE_SUFFIX_VERIFY").as_deref(),
+            Ok("1" | "true" | "on" | "TRUE" | "ON")
+        ) {
+            std::env::var("GRIM_TEST_FORCE_SUFFIX_WIDTH")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&w| matches!(w, 16 | 32 | 64))
+                .unwrap_or(16)
+                + 1
+        } else {
+            0
+        };
+        let max_batch = batch.max(wide_max).max(2);
         let kv_cap = std::env::var("GRIM_KV_CACHE_LEN")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -8448,7 +8461,20 @@ impl Qwen35 {
             return Ok(None);
         }
         if graph_slot.is_none() {
-            let max_batch = batch.max(self.mtp_depth() + 1).max(2);
+            let wide_max = if matches!(
+                std::env::var("GRIM_WIDE_SUFFIX_VERIFY").as_deref(),
+                Ok("1" | "true" | "on" | "TRUE" | "ON")
+            ) {
+                std::env::var("GRIM_TEST_FORCE_SUFFIX_WIDTH")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&w| matches!(w, 16 | 32 | 64))
+                    .unwrap_or(16)
+                    + 1
+            } else {
+                0
+            };
+            let max_batch = batch.max(self.mtp_depth() + 1).max(wide_max).max(2);
             let kv_cap = std::env::var("GRIM_KV_CACHE_LEN")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())

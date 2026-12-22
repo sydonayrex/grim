@@ -2756,11 +2756,23 @@ impl RocmDevice {
         // the kernel faulted on the next agent's VA.
         // The split-K scratch is sized by GRIM_SPLITK_MAX_Q_ROWS (default 8);
         // never launch more rows than it can hold.
+        let default_splitk_max: usize = if matches!(
+            std::env::var("GRIM_WIDE_SUFFIX_VERIFY").as_deref(),
+            Ok("1" | "true" | "on" | "TRUE" | "ON")
+        ) {
+            if std::env::var("GRIM_TEST_FORCE_SUFFIX_WIDTH").as_deref() == Ok("64") {
+                64
+            } else {
+                32
+            }
+        } else {
+            8
+        };
         let splitk_max_rows: usize = std::env::var("GRIM_SPLITK_MAX_Q_ROWS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(8)
-            .max(8);
+            .unwrap_or(default_splitk_max)
+            .max(default_splitk_max);
         if seq_len <= splitk_max_rows
             && matches!(
                 std::env::var("GRIM_K8V4_SPLITK_EAGER").as_deref(),

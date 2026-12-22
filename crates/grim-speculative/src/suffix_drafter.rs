@@ -1,9 +1,9 @@
-//! Trigram suffix (prompt-lookup) drafter (astrum P6).
+//! Trigram suffix (prompt-lookup) drafter.
 //!
 //! Indexes a recent token ring by trigram and drafts by finding the longest
-//! suffix of the current tail that also occurred earlier, emitting the tokens
-//! that followed that occurrence. O(1) append; bounded memory (ring + capped
-//! position lists). Default-off integration; usable standalone.
+//! suffix match among retained candidates that also occurred earlier, emitting
+//! the tokens that followed that occurrence. O(1) append; bounded memory (ring
+//! + capped position lists). Default-off integration; usable standalone.
 
 use crate::draft_backbone::DraftBlock;
 use grim_backend_cpu::CpuStorage;
@@ -16,23 +16,13 @@ pub struct SuffixDrafter {
     capacity: usize,
     ring: Vec<u32>,
     total: usize, // total tokens ever appended (ring head == total % capacity when full)
-    // trigram -> ring positions (absolute indices in [total-len, total)); capped.
+    prompt_len: usize, // prompt tokens seeded at request start
+    // trigram -> newest ring positions (absolute indices in [total-len, total)); capped.
     index: HashMap<(u32, u32, u32), Vec<usize>>,
-    // Bounded suffix trie over the same ring, rebuilt lazily on eviction.
-    trie: Vec<TrieNode>,
-    trie_base: usize,
-}
-
-#[derive(Default, Clone)]
-struct TrieNode {
-    children: Vec<(u32, usize)>,
-    /// Absolute end positions of occurrences whose prefix ends at this node.
-    occurrences: Vec<usize>,
 }
 
 const MAX_POS_PER_TRIGRAM: usize = 4;
-const MAX_TRIE_DEPTH: usize = 64;
-const MAX_TRIE_NODES: usize = 16_384;
+pub const MAX_MATCH_DEPTH: usize = 64;
 
 impl SuffixDrafter {
     /// `capacity_tokens`: ring size (recent tokens retained). Default use: 8192.
@@ -42,13 +32,47 @@ impl SuffixDrafter {
             capacity: cap,
             ring: Vec::with_capacity(cap.min(8192)),
             total: 0,
+            prompt_len: 0,
             index: HashMap::new(),
-            trie: vec![TrieNode::default()],
-            trie_base: 0,
         }
     }
 
-    fn ring_len(&self) -> usize {
+    /// Clear ring and trigram index (per-request reset).
+    pub fn reset(&mut self) {
+        self.ring.clear();
+        self.total = 0;
+        self.prompt_len = 0;
+        self.index.clear();
+    }
+
+    /// Seed the ring with prompt tokens at request start (preserved across
+    /// subsequent `sync_from_history` calls).
+    pub fn seed_prompt(&mut self, prompt: &[u32]) {
+        self.reset();
+        self.append(prompt);
+        self.prompt_len = prompt.len();
+    }
+
+    /// Keep the ring synchronized with `generated_history` while preserving any
+    /// prompt tokens seeded via `seed_prompt`.
+    pub fn sync_from_history(&mut self, history: &[u32]) {
+        let gen_len = self.total.saturating_sub(self.prompt_len);
+        if history.len() < gen_len {
+            let prompt_keep = self.prompt_len.min(self.ring.len());
+            let saved_prompt: Vec<u32> = if prompt_keep > 0 && self.total == self.ring.len() {
+                self.ring[..prompt_keep].to_vec()
+            } else {
+                Vec::new()
+            };
+            self.seed_prompt(&saved_prompt);
+        }
+        let gen_len = self.total.saturating_sub(self.prompt_len);
+        if history.len() > gen_len {
+            self.append(&history[gen_len..]);
+        }
+    }
+
+    pub fn ring_len(&self) -> usize {
         self.ring.len()
     }
 
@@ -61,59 +85,10 @@ impl SuffixDrafter {
         if abs < base || abs >= self.total {
             return None;
         }
-        Some(self.ring[abs - base])
-    }
-
-    fn rebuild_trie(&mut self) {
-        self.trie.clear();
-        self.trie.push(TrieNode::default());
-        self.trie_base = self.base_abs();
-        let base = self.trie_base;
-        for start in base..self.total {
-            if self.trie.len() >= MAX_TRIE_NODES {
-                break;
-            }
-            self.insert_suffix(start);
-        }
-    }
-
-    fn insert_suffix(&mut self, start: usize) {
-        let mut node = 0usize;
-        for depth in 1..=MAX_TRIE_DEPTH {
-            let Some(tok) = self.get_abs(start + depth - 1) else {
-                break;
-            };
-            let child = if let Some(pos) = self.trie[node]
-                .children
-                .iter()
-                .position(|(t, _)| *t == tok)
-            {
-                self.trie[node].children[pos].1
-            } else {
-                if self.trie.len() >= MAX_TRIE_NODES {
-                    return;
-                }
-                let idx = self.trie.len();
-                self.trie.push(TrieNode::default());
-                self.trie[node].children.push((tok, idx));
-                idx
-            };
-            let occ = &mut self.trie[child].occurrences;
-            let end = start + depth - 1;
-            if !occ.contains(&end) {
-                if occ.len() >= MAX_POS_PER_TRIGRAM {
-                    occ.remove(0);
-                }
-                occ.push(end);
-            }
-            node = child;
-        }
+        Some(self.ring[abs % self.capacity])
     }
 
     fn push_token(&mut self, tok: u32) {
-        if self.trie_base != self.base_abs() {
-            self.rebuild_trie();
-        }
         if self.ring.len() < self.capacity {
             self.ring.push(tok);
         } else {
@@ -139,110 +114,39 @@ impl SuffixDrafter {
                 v.push(abs_pos);
             }
         }
-        // Incremental trie insertion for the new suffix. Rebuild above keeps
-        // occurrences inside the live ring after eviction.
-        // Every suffix ending at this token grows by one node. Inserting all
-        // active starts keeps the trie incremental without replaying the ring.
-        let earliest = self
-            .base_abs()
-            .max(abs_pos.saturating_sub(MAX_TRIE_DEPTH - 1));
-        for start in earliest..=abs_pos {
-            self.insert_suffix(start);
-        }
     }
 
-    /// Append tokens, updating the trigram index and suffix trie.
+    /// Append tokens, updating the trigram index.
     pub fn append(&mut self, tokens: &[u32]) {
         for &t in tokens {
             self.push_token(t);
         }
     }
 
-    /// Draft up to `max_len` tokens by longest-suffix match (min match `min_match`).
-    /// Returns an empty `DraftBlock` when no match qualifies.
+    /// Draft up to `max_len` tokens by longest suffix match among retained
+    /// candidates (min match `min_match`). Returns `(match_len, block)`.
+    pub fn draft_with_match(&self, min_match: usize, max_len: usize) -> (usize, DraftBlock) {
+        let (match_len, tokens) = self.draft_tokens_with_match(min_match, max_len);
+        (match_len, make_block(tokens))
+    }
+
+    /// Draft up to `max_len` tokens by longest suffix match among retained
+    /// candidates (min match `min_match`). Returns an empty `DraftBlock` when
+    /// no match qualifies.
     pub fn draft(&self, min_match: usize, max_len: usize) -> DraftBlock {
-        let tokens = self.draft_tokens_trie(min_match, max_len);
-        let tokens = if tokens.is_empty() {
-            self.draft_tokens(min_match, max_len)
-        } else {
-            tokens
-        };
-        make_block(tokens)
+        self.draft_with_match(min_match, max_len).1
     }
 
-    /// Longest-match query over the bounded suffix trie. Walking the tail
-    /// forward through the trie is O(match length) rather than the trigram
-    /// index's O(match length × candidates) retry loop.
-    fn draft_tokens_trie(&self, min_match: usize, max_len: usize) -> Vec<u32> {
-        let min_m = min_match.max(3);
-        let tail_len = (min_m + max_len).min(self.ring_len());
-        if tail_len < min_m || self.trie.len() <= 1 {
-            return Vec::new();
-        }
-        let tail_start = self.total - tail_len;
-        let tail: Vec<u32> = (tail_start..self.total)
-            .filter_map(|p| self.get_abs(p))
-            .collect();
-        // The trie stores suffixes in forward order. For each match length m,
-        // walk the suffix `tail[len-m..]`; stop at the first missing edge.
-        for m in 1..=tail.len().min(MAX_TRIE_DEPTH) {
-            let suffix = &tail[tail.len() - m..];
-            let mut node = 0usize;
-            let mut found = true;
-            for &tok in suffix {
-                let Some((_, child)) = self.trie[node]
-                    .children
-                    .iter()
-                    .find(|(t, _)| *t == tok)
-                else {
-                    found = false;
-                    break;
-                };
-                node = *child;
-            }
-            if !found {
-                break;
-            }
-            if m < min_m {
-                continue;
-            }
-            // The candidate must precede the current suffix of length m.
-            let limit = self.total - m;
-            for &cand_end in self.trie[node].occurrences.iter().rev() {
-                if cand_end < self.base_abs() || cand_end >= limit {
-                    continue; // evicted or overlapping the current suffix
-                }
-                let cand_start = cand_end + 1 - m;
-                if cand_start < self.base_abs() {
-                    continue;
-                }
-                let mut out = Vec::new();
-                let mut src = cand_start + m;
-                while out.len() < max_len && src < limit {
-                    match self.get_abs(src) {
-                        Some(t) => out.push(t),
-                        None => break,
-                    }
-                    src += 1;
-                }
-                if !out.is_empty() {
-                    return out;
-                }
-            }
-        }
-        Vec::new()
-    }
-
-    fn draft_tokens(&self, min_match: usize, max_len: usize) -> Vec<u32> {
+    fn draft_tokens_with_match(&self, min_match: usize, max_len: usize) -> (usize, Vec<u32>) {
         let len = self.ring_len();
         let min_m = min_match.max(3);
         if len < min_m {
-            return Vec::new();
+            return (0, Vec::new());
         }
         let base = self.base_abs();
         let end = self.total; // exclusive, current tail end
-        // try longest match lengths first (capped so continuation can exist)
-        let max_match = len.saturating_sub(1).min(min_m.saturating_add(max_len));
+        // Try longest match lengths first among retained trigram candidates.
+        let max_match = len.saturating_sub(1).min(MAX_MATCH_DEPTH);
         for m in (min_m..=max_match).rev() {
             let suffix_start = end - m;
             // trigram key from first 3 of suffix
@@ -282,11 +186,11 @@ impl SuffixDrafter {
                     }
                 }
                 if !out.is_empty() {
-                    return out;
+                    return (m, out);
                 }
             }
         }
-        Vec::new()
+        (0, Vec::new())
     }
 
     fn matches(&self, a_start: usize, b_start: usize, m: usize) -> bool {
@@ -314,7 +218,8 @@ fn make_block(tokens: Vec<u32>) -> DraftBlock {
         Device::Cpu,
     );
     let confidence = vec![1.0f32; tokens.len()];
-    DraftBlock { point_mass: false,
+    DraftBlock {
+        point_mass: false,
         tokens,
         base_logits,
         confidence,
@@ -334,6 +239,15 @@ pub fn wide_suffix_enabled() -> bool {
 /// Bucketed verify widths supported by wide suffix verify, ordered ascending.
 pub const WIDE_SUFFIX_BUCKETS: [usize; 3] = [16, 32, 64];
 
+/// Minimum suffix match length required to trigger wide verify.
+pub const WIDE_SUFFIX_MIN_MATCH: usize = 10;
+
+/// Consecutive `< 50%` rounds before pausing wide suffix drafts.
+pub const WIDE_SUFFIX_PAUSE_AFTER_MISSES: usize = 3;
+
+/// Number of rounds to pause wide suffix drafts after hitting the miss threshold.
+pub const WIDE_SUFFIX_PAUSE_ROUNDS: usize = 16;
+
 /// Round `len` down to the largest bucket `<= min(len, tier_cap)`, or `0` if
 /// `len` is below the minimum bucket.
 pub fn bucket_wide_len(len: usize, tier_cap: usize) -> usize {
@@ -346,23 +260,31 @@ pub fn bucket_wide_len(len: usize, tier_cap: usize) -> usize {
     0
 }
 
-/// Additive-increase, multiplicative-decrease (AIMD) controller for wide
-/// suffix verify length. Shrinks to 0 on non-repeating prompts (no regression).
+/// Additive-increase, step-down (AIMD-style) controller for wide suffix verify
+/// length. Starts and floors at `16` (never `0`). Non-repeating text is gated
+/// out by `match_len >= WIDE_SUFFIX_MIN_MATCH`, and 3 consecutive `< 50%`
+/// rounds pause wide drafts for 16 rounds.
 #[derive(Debug, Clone)]
 pub struct WideSuffixAimd {
     current_len: usize,
     tier_cap: usize,
     add_step: usize,
+    consecutive_misses: usize,
+    pause_remaining: usize,
     /// Optional telemetry: unique experts touched per verify width (MoE, W2).
     pub unique_experts_by_width: HashMap<usize, usize>,
 }
 
 impl WideSuffixAimd {
     pub fn new(tier_cap: usize) -> Self {
+        let cap = tier_cap.min(MAX_MATCH_DEPTH);
+        let floor = WIDE_SUFFIX_BUCKETS[0].min(cap);
         Self {
-            current_len: 0,
-            tier_cap: tier_cap.min(MAX_TRIE_DEPTH),
+            current_len: floor,
+            tier_cap: cap,
             add_step: 16,
+            consecutive_misses: 0,
+            pause_remaining: 0,
             unique_experts_by_width: HashMap::new(),
         }
     }
@@ -375,18 +297,39 @@ impl WideSuffixAimd {
         self.tier_cap
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.pause_remaining > 0
+    }
+
+    pub fn pause_remaining(&self) -> usize {
+        self.pause_remaining
+    }
+
+    /// Decrement pause cooldown by one round if currently paused.
+    pub fn tick_pause(&mut self) {
+        self.pause_remaining = self.pause_remaining.saturating_sub(1);
+    }
+
     /// Observe one verify round's `(accepted, proposed)`.
-    /// - High acceptance (`accepted * 2 >= proposed` and `proposed > 0`):
-    ///   additive increase up to `tier_cap`.
-    /// - Low acceptance or zero match: multiplicative decrease (`/= 2`),
-    ///   collapsing cleanly to `0` once below `add_step`.
+    /// - `>= 75%` accepted: step up (`+16`), clamped to `tier_cap`, reset miss streak.
+    /// - `50..74%` accepted: hold, reset miss streak.
+    /// - `< 50%` accepted: step down (`-16`), floored at `16`; after 3 consecutive
+    ///   low-acceptance rounds, pause wide drafts for 16 rounds.
     pub fn observe(&mut self, accepted: usize, proposed: usize) {
-        if proposed > 0 && accepted * 2 >= proposed {
+        let floor = WIDE_SUFFIX_BUCKETS[0].min(self.tier_cap);
+        if proposed > 0 && accepted * 4 >= proposed * 3 {
             let next = self.current_len.saturating_add(self.add_step);
-            self.current_len = next.min(self.tier_cap);
+            self.current_len = next.min(self.tier_cap).max(floor);
+            self.consecutive_misses = 0;
+        } else if proposed > 0 && accepted * 2 >= proposed {
+            self.consecutive_misses = 0;
         } else {
-            let halved = self.current_len / 2;
-            self.current_len = if halved < self.add_step / 2 { 0 } else { halved };
+            self.current_len = self.current_len.saturating_sub(self.add_step).max(floor);
+            self.consecutive_misses += 1;
+            if self.consecutive_misses >= WIDE_SUFFIX_PAUSE_AFTER_MISSES {
+                self.pause_remaining = WIDE_SUFFIX_PAUSE_ROUNDS;
+                self.consecutive_misses = 0;
+            }
         }
     }
 
@@ -395,39 +338,39 @@ impl WideSuffixAimd {
         self.unique_experts_by_width.insert(width, unique_experts);
     }
 
-    /// Reset to 0 (e.g. new request).
+    /// Reset to initial floor (e.g. new request).
     pub fn reset(&mut self) {
-        self.current_len = 0;
+        self.current_len = WIDE_SUFFIX_BUCKETS[0].min(self.tier_cap);
+        self.consecutive_misses = 0;
+        self.pause_remaining = 0;
         self.unique_experts_by_width.clear();
     }
 }
 
 impl SuffixDrafter {
     /// W1: Propose a bucketed wide suffix match capped by `tier_cap` and the
-    /// AIMD controller's current length budget. Optional `mtp_first_token`
-    /// cascades one MTP draft token ahead of the suffix tail.
+    /// AIMD controller's current length budget. Requires `match_len >=
+    /// WIDE_SUFFIX_MIN_MATCH` (10) and continuation `>= 16`.
     pub fn draft_wide_bucketed(
         &self,
         min_match: usize,
         controller: &WideSuffixAimd,
         mtp_first_token: Option<u32>,
     ) -> DraftBlock {
+        if controller.is_paused() {
+            return make_block(Vec::new());
+        }
         let budget = controller.current_len().min(controller.tier_cap());
-        if budget == 0 {
+        if budget < WIDE_SUFFIX_BUCKETS[0] {
             return make_block(Vec::new());
         }
-        let raw_tokens = {
-            let t = self.draft_tokens_trie(min_match, budget);
-            if t.is_empty() {
-                self.draft_tokens(min_match, budget)
-            } else {
-                t
-            }
-        };
-        if raw_tokens.is_empty() {
+        let effective_min = min_match.max(WIDE_SUFFIX_MIN_MATCH);
+        let (match_len, raw_tokens) = self.draft_tokens_with_match(effective_min, budget);
+        if match_len < WIDE_SUFFIX_MIN_MATCH || raw_tokens.is_empty() {
             return make_block(Vec::new());
         }
-        let mut combined = Vec::with_capacity(raw_tokens.len() + usize::from(mtp_first_token.is_some()));
+        let mut combined =
+            Vec::with_capacity(raw_tokens.len() + usize::from(mtp_first_token.is_some()));
         if let Some(first) = mtp_first_token {
             combined.push(first);
         }
@@ -456,22 +399,56 @@ mod wide_tests {
     }
 
     #[test]
-    fn aimd_grows_on_hits_and_shrinks_to_zero_on_misses() {
-        let mut c = WideSuffixAimd::new(32);
-        assert_eq!(c.current_len(), 0);
-        c.observe(12, 16); // >= 50% hit
+    fn aimd_grows_at_75_holds_at_50_floors_at_16_and_pauses_after_3_misses() {
+        let mut c = WideSuffixAimd::new(64);
         assert_eq!(c.current_len(), 16);
-        c.observe(16, 16);
+        assert!(!c.is_paused());
+
+        // >= 75% steps up
+        c.observe(12, 16);
         assert_eq!(c.current_len(), 32);
-        c.observe(32, 32); // clamped at tier cap
+
+        // 50..74% holds
+        c.observe(16, 32);
         assert_eq!(c.current_len(), 32);
-        // Repeated misses shrink to 0 (no regression on non-repeating prompts).
+
+        // >= 75% steps up again
+        c.observe(24, 32);
+        assert_eq!(c.current_len(), 48);
+
+        // < 50% steps down, floored at 16; 3 consecutive misses pause for 16 rounds
+        c.observe(0, 48);
+        assert_eq!(c.current_len(), 32);
+        assert!(!c.is_paused());
         c.observe(0, 32);
         assert_eq!(c.current_len(), 16);
+        assert!(!c.is_paused());
         c.observe(0, 16);
-        assert_eq!(c.current_len(), 8);
-        c.observe(0, 8);
-        assert_eq!(c.current_len(), 0);
+        assert_eq!(c.current_len(), 16); // floor 16, never 0
+        assert!(c.is_paused());
+        assert_eq!(c.pause_remaining(), WIDE_SUFFIX_PAUSE_ROUNDS);
+    }
+
+    #[test]
+    fn wide_draft_requires_match_len_10() {
+        let mut sfx = SuffixDrafter::new(1024);
+        // Only a 6-token match with a 20-token continuation -> rejected for wide verify
+        let mut seq: Vec<u32> = (1..=6).collect();
+        seq.extend(100..120);
+        seq.extend(1..=6);
+        sfx.append(&seq);
+        let aimd = WideSuffixAimd::new(32);
+        let blk = sfx.draft_wide_bucketed(3, &aimd, None);
+        assert!(blk.is_empty());
+
+        // Now a 10-token match with a 20-token continuation -> accepted at bucket 16
+        let mut sfx2 = SuffixDrafter::new(1024);
+        let mut seq2: Vec<u32> = (1..=10).collect();
+        seq2.extend(200..220);
+        seq2.extend(1..=10);
+        sfx2.append(&seq2);
+        let blk2 = sfx2.draft_wide_bucketed(3, &aimd, None);
+        assert_eq!(blk2.tokens.len(), 16);
     }
 
     #[test]
@@ -481,5 +458,55 @@ mod wide_tests {
         c.record_unique_experts(32, 39);
         assert_eq!(c.unique_experts_by_width.get(&16), Some(&22));
         assert_eq!(c.unique_experts_by_width.get(&32), Some(&39));
+    }
+
+    #[test]
+    fn longest_match_among_retained_candidates() {
+        let mut sfx = SuffixDrafter::new(1024);
+        // Earlier 12-token sequence followed by [90, 91, 92, 93]
+        sfx.append(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 90, 91, 92, 93]);
+        // Short 3-token decoy [10, 11, 12] followed by [77, 78]
+        sfx.append(&[50, 51, 10, 11, 12, 77, 78]);
+        // Current tail repeats the full 12-token sequence
+        sfx.append(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let (match_len, blk) = sfx.draft_with_match(3, 8);
+        assert_eq!(match_len, 12);
+        assert_eq!(blk.tokens, vec![90, 91, 92, 93, 50, 51, 10, 11]);
+    }
+
+    #[test]
+    fn reset_clears_history_and_index() {
+        let mut sfx = SuffixDrafter::new(1024);
+        sfx.append(&[1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3]);
+        let (m, blk) = sfx.draft_with_match(3, 4);
+        assert!(m >= 3 && !blk.is_empty());
+        sfx.reset();
+        let (m2, blk2) = sfx.draft_with_match(3, 4);
+        assert_eq!(m2, 0);
+        assert!(blk2.is_empty());
+    }
+
+    #[test]
+    fn ring_wraparound_reads_exact_tokens() {
+        let mut sfx = SuffixDrafter::new(8);
+        sfx.append(&[1, 2, 3, 4, 10, 20, 30, 99, 42, 10, 20, 30]);
+        let (m, blk) = sfx.draft_with_match(3, 4);
+        assert_eq!(m, 3);
+        assert_eq!(blk.tokens, vec![99, 42]);
+    }
+
+    #[test]
+    fn append_30k_tokens_no_trie_rebuild_cliff() {
+        let mut sfx = SuffixDrafter::new(8192);
+        let t0 = std::time::Instant::now();
+        let toks: Vec<u32> = (0u32..30_000)
+            .map(|i| i.wrapping_mul(2654435761) % 5000)
+            .collect();
+        sfx.append(&toks);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "30k append took too long: {elapsed:?}"
+        );
     }
 }

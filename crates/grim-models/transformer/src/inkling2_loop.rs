@@ -1831,12 +1831,13 @@ where
     Ok(())
 }
 
-/// Graph capture with a K8V4 arena: opt-in until the captured K8V4 attention
-/// is validated end-to-end. Unset keeps the historical f32-only capture.
+/// Graph capture with a K8V4 arena: default ON so every model uses K8V4
+/// apples-to-apples without requiring an env var. Set
+/// `GRIM_INKLING2_K8V4_CAPTURE=0` to opt out.
 fn k8v4_capture_enabled() -> bool {
-    matches!(
+    !matches!(
         std::env::var("GRIM_INKLING2_K8V4_CAPTURE").as_deref(),
-        Ok("1" | "true" | "on")
+        Ok("0" | "false" | "off" | "FALSE" | "OFF")
     )
 }
 

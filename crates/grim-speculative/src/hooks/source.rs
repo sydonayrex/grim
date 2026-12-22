@@ -23,6 +23,11 @@ pub fn pick(pending_mtp_draft: bool, greedy: bool, cost: &VerifyCost) -> DraftSo
         // Suffix drafts have no draft-head logits: greedy-only.
         return DraftSource::Mtp;
     }
+    if crate::suffix_drafter::wide_suffix_enabled() {
+        // v1 rule: let the wide-suffix matcher inspect every greedy step so a
+        // qualifying match (match_len >= 10, continuation >= 16) always wins.
+        return DraftSource::Suffix;
+    }
     if !arbitration_enabled() {
         return if pending_mtp_draft {
             DraftSource::Mtp

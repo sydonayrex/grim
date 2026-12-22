@@ -135,6 +135,18 @@ pub struct FastPathCollector {
     pub kv_format: Option<String>,
     /// True when restricted-vocab tier is active, marking confidence as slice-local.
     pub confidence_slice_local: bool,
+    /// Number of verify rounds served by suffix/prompt-lookup drafting.
+    pub suffix_rounds: u64,
+    /// Total tokens accepted on suffix/prompt-lookup verify rounds.
+    pub suffix_accepted_tokens: u64,
+    /// Number of verify rounds served by MTP drafting.
+    pub mtp_rounds: u64,
+    /// Total tokens accepted on MTP verify rounds.
+    pub mtp_accepted_tokens: u64,
+    /// Maximum verify width observed during this request.
+    pub max_verify_width: usize,
+    /// Number of verify rounds with width >= 16.
+    pub wide_verify_rounds_16plus: u64,
 }
 
 impl FastPathCollector {
@@ -166,6 +178,23 @@ impl FastPathCollector {
         self.record(name, FastPathStatus::OnPartial(reason.into()));
     }
 
+    /// Record one speculative verify round's source, width, and accepted count.
+    pub fn record_verify_round(&mut self, used_suffix: bool, width: usize, accepted: usize) {
+        if used_suffix {
+            self.suffix_rounds += 1;
+            self.suffix_accepted_tokens += accepted as u64;
+        } else {
+            self.mtp_rounds += 1;
+            self.mtp_accepted_tokens += accepted as u64;
+        }
+        if width > self.max_verify_width {
+            self.max_verify_width = width;
+        }
+        if width >= 16 {
+            self.wide_verify_rounds_16plus += 1;
+        }
+    }
+
     /// Render the single structured telemetry line for logs/benchmarks.
     pub fn format_line(&self, request_id: u64) -> String {
         let mut parts: Vec<String> = Vec::with_capacity(self.entries.len() + 6);
@@ -192,6 +221,17 @@ impl FastPathCollector {
         }
         if let Some(d) = self.decode_ms {
             parts.push(format!("decode_ms={d:.2}"));
+        }
+        if self.suffix_rounds > 0 || self.mtp_rounds > 0 {
+            parts.push(format!(
+                "suffix_rounds={} suffix_acc={} mtp_rounds={} mtp_acc={} max_verify_width={} wide_16plus={}",
+                self.suffix_rounds,
+                self.suffix_accepted_tokens,
+                self.mtp_rounds,
+                self.mtp_accepted_tokens,
+                self.max_verify_width,
+                self.wide_verify_rounds_16plus
+            ));
         }
         format!("[fastpath] req={request_id} {}", parts.join(" "))
     }

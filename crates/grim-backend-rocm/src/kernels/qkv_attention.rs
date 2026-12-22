@@ -19700,11 +19700,23 @@ fn get_or_alloc_splitk_scratch(
     // the partial-slot index (`split_id * total_h + g_h`) once a launch ran more
     // rows - a 14-token prefill faulted on the next agent's VA. The pool
     // re-checks `cap` per call, so raising this reallocates at most once.
+    let default_splitk_max: usize = if matches!(
+        std::env::var("GRIM_WIDE_SUFFIX_VERIFY").as_deref(),
+        Ok("1" | "true" | "on" | "TRUE" | "ON")
+    ) {
+        if std::env::var("GRIM_TEST_FORCE_SUFFIX_WIDTH").as_deref() == Ok("64") {
+            64
+        } else {
+            32
+        }
+    } else {
+        8
+    };
     let max_q_rows: usize = std::env::var("GRIM_SPLITK_MAX_Q_ROWS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(8)
-        .max(8);
+        .unwrap_or(default_splitk_max)
+        .max(default_splitk_max);
     let alloc_h = max_q_rows * (num_heads as usize); // rows: max seq_len covered
     let need_out_bytes = SPLIT_K * alloc_h * (head_dim as usize) * std::mem::size_of::<f32>();
     let need_ms_bytes = SPLIT_K * alloc_h * std::mem::size_of::<f32>();
@@ -19776,11 +19788,23 @@ pub fn prewarm_splitk_scratch_ordinal(
     // the partial-slot index (`split_id * total_h + g_h`) once a launch ran more
     // rows - a 14-token prefill faulted on the next agent's VA. The pool
     // re-checks `cap` per call, so raising this reallocates at most once.
+    let default_splitk_max: usize = if matches!(
+        std::env::var("GRIM_WIDE_SUFFIX_VERIFY").as_deref(),
+        Ok("1" | "true" | "on" | "TRUE" | "ON")
+    ) {
+        if std::env::var("GRIM_TEST_FORCE_SUFFIX_WIDTH").as_deref() == Ok("64") {
+            64
+        } else {
+            32
+        }
+    } else {
+        8
+    };
     let max_q_rows: usize = std::env::var("GRIM_SPLITK_MAX_Q_ROWS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(8)
-        .max(8);
+        .unwrap_or(default_splitk_max)
+        .max(default_splitk_max);
     let alloc_h = max_q_rows * (num_heads as usize); // rows: max seq_len covered
     let need_out_bytes = SPLIT_K * alloc_h * (head_dim as usize) * std::mem::size_of::<f32>();
     let need_ms_bytes = SPLIT_K * alloc_h * std::mem::size_of::<f32>();
