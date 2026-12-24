@@ -2378,6 +2378,15 @@ pub struct Inkling2GraphState {
     /// host lens, so no eager trunk forward is ever needed on adopted state.
     pub ring_snap_dev: Vec<Option<(usize, Box<dyn grim_tensor::BackendStorage>)>>,
     pub ring_snap_lens: Vec<(usize, usize, usize, usize)>,
+    /// Pre-replay per-slot sconv lens `(slot, k, v, attn, mlp)`, recorded by
+    /// `inkling2_write_replay_scalars_n` BEFORE the host-side bump. The
+    /// `SconvRollbackBuf` host fields are walk-time values (stale after the
+    /// first replay), so `inkling2_rollback_mn` needs the true pre-window
+    /// lens to rebuild a ring at `keep` rows via `restore_at`.
+    pub pre_replay_lens: Vec<(usize, usize, usize, usize, usize)>,
+    /// Row count of the LAST replay (the captured batch's real rows); bounds
+    /// the `keep` passed to `restore_at` (rec rows recorded per replay).
+    pub last_replay_rows: usize,
     pub ordinal: usize,
 }
 
@@ -7751,6 +7760,8 @@ impl Inkling2Loop {
             mtp_tap0_in_dev: None,
             ring_snap_dev: Vec::new(),
             ring_snap_lens: Vec::new(),
+            pre_replay_lens: Vec::new(),
+            last_replay_rows: 0,
             dbg: if std::env::var_os("GRIM_INKLING2_GRAPH_DBG").is_some() {
                 let mut banks: Vec<Option<std::sync::Arc<grim_backend_rocm::RocmStorage>>> =
                     vec![None; 2];
@@ -8876,6 +8887,24 @@ impl Inkling2Loop {
             }
         }
         let pos = graph.buffers.current_pos;
+        // Record the true pre-replay lens + row count BEFORE the bump: the
+        // `SconvRollbackBuf` host fields are walk-time values, so the rollback
+        // needs these to rebuild a ring at `keep` rows via `restore_at`.
+        gs.pre_replay_lens = gs
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    i,
+                    s.k_sconv_len,
+                    s.v_sconv_len,
+                    s.attn_sconv_len,
+                    s.mlp_sconv_len,
+                )
+            })
+            .collect();
+        gs.last_replay_rows = host_advance.max(1);
         // kv_len covers the whole PADDED block (pos..pos+seq in the captured
         // walk); intra-block causality is the kernel's dist<0 mask, so shorter
         // real steps padded to the captured batch stay exactly correct.
@@ -8940,6 +8969,75 @@ impl Inkling2Loop {
         if gs.ring_snap_dev.is_empty() {
             return false;
         }
+        // EXACT per-row ring rebuild when the replay recorded rollback bufs
+        // (every run_layer_gpu application saves (pre-ring, batch-input rows)
+        // via `SconvRollbackBuf::save_into`; the recorded D2D copies refresh
+        // them at each replay). The wholesale pre-window snapshot below is the
+        // degraded fallback: restoring it leaves the ring phase one row behind
+        // the KV frontier (the committed base row's consumption is lost),
+        // which the next verify window amplifies to garbage (2026-12-24).
+        let exact = !gs.pre_replay_lens.is_empty() && gs.last_replay_rows > 0;
+        if exact {
+            let rec_rows = gs.last_replay_rows;
+            let keep = keep.min(rec_rows);
+            for (si, slot) in gs.slots.iter_mut().enumerate() {
+                let Some(l0) = gs.pre_replay_lens.iter().find(|e| e.0 == si) else {
+                    continue;
+                };
+                let s_dev = grim_backend_rocm::RocmDevice::shared(
+                    slot.capture_ord.unwrap_or(gs.ordinal),
+                );
+                // The rb host fields are walk-time values; the true pre-window
+                // lens come from the last replay's record.
+                for (rb, l) in [
+                    (slot.k_sconv_rb.as_mut(), l0.1),
+                    (slot.v_sconv_rb.as_mut(), l0.2),
+                    (slot.attn_sconv_rb.as_mut(), l0.3),
+                    (slot.mlp_sconv_rb.as_mut(), l0.4),
+                ] {
+                    if let Some(rb) = rb {
+                        rb.old_len = l;
+                        rb.rec_seq = rec_rows;
+                    }
+                }
+                if let (Some(rb), Some(ring)) =
+                    (slot.k_sconv_rb.as_ref(), slot.k_sconv_dev.as_deref())
+                {
+                    if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) {
+                        slot.k_sconv_len = nl;
+                    }
+                }
+                if let (Some(rb), Some(ring)) =
+                    (slot.v_sconv_rb.as_ref(), slot.v_sconv_dev.as_deref())
+                {
+                    if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) {
+                        slot.v_sconv_len = nl;
+                    }
+                }
+                if let (Some(rb), Some(ring)) =
+                    (slot.attn_sconv_rb.as_ref(), slot.attn_sconv_dev.as_deref())
+                {
+                    if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) {
+                        slot.attn_sconv_len = nl;
+                    }
+                }
+                if let (Some(rb), Some(ring)) =
+                    (slot.mlp_sconv_rb.as_ref(), slot.mlp_sconv_dev.as_deref())
+                {
+                    if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) {
+                        slot.mlp_sconv_len = nl;
+                    }
+                }
+                if let Some(a) = slot.gpu_kv.as_mut() {
+                    a.len = Self::inkling2_rollback_len(a.len, target_pos);
+                }
+                slot.pos_cache
+                    .truncate(Self::inkling2_rollback_len(slot.pos_cache.len(), target_pos));
+                slot.k8v4_cache
+                    .truncate(Self::inkling2_rollback_len(slot.k8v4_cache.len(), target_pos));
+            }
+            return true;
+        }
         for (si, slot) in gs.slots.iter_mut().enumerate() {
             for k in 0..4usize {
                 let idx = si * 4 + k;
@@ -8974,8 +9072,7 @@ impl Inkling2Loop {
             slot.pos_cache.truncate(Self::inkling2_rollback_len(slot.pos_cache.len(), target_pos));
             slot.k8v4_cache.truncate(Self::inkling2_rollback_len(slot.k8v4_cache.len(), target_pos));
         }
-        // `keep` is not a length input: the caller only rolls back in the
-        // reject direction (rings restore from snapshots, arenas rewind).
+        // Degraded path ignores `keep` (no per-row history to rebuild from).
         let _ = keep;
         true
     }
@@ -9188,20 +9285,15 @@ impl CausalLm for Inkling2Loop {
         Box::new(grim_core::session::Session::new(self.device.clone()))
     }
 
-    // DELIBERATELY does NOT override `has_recurrent_state` (stays `false`).
-    // Inkling2Loop DOES carry short-conv rings + KV arenas, but the speculative
-    // wrapper's recurrent path can NOT roll this model back exactly yet: the
-    // M=n graph rollback only holds the PRE-WINDOW ring snapshot
-    // (`ring_snap_dev`), while the committed prefix is base+accepted —
-    // restoring it leaves the ring phase one row behind the KV frontier, and
-    // the next verify window produces garbage (measured 2026-12-24: first
-    // reject at base=41 -> next window row0 argmax 0, degenerate output).
-    // Fixing it needs per-row (mid-window) ring snapshots in the capture walk
-    // (batched sconv kernel updates rings once per window, so "after row r"
-    // is not materialized). Until then the wrapper's non-recurrent path is
-    // the honest one: KV-only rollback, rings left in place (the model
-    // tolerates the one-row tail; measured accept 30.6% graph / 42.4% eager,
-    // sane text both arms).
+    /// Inkling2Loop carries per-slot short-conv rings and adopted KV arenas.
+    /// Overriding this is exactness-critical AND safe only since the M=n graph
+    /// rollback rebuilds rings at `keep` rows via `SconvRollbackBuf::restore_at`
+    /// (the replay-refreshed per-row history); the pre-window-only snapshot it
+    /// used before left the ring phase one row behind the KV frontier and the
+    /// next verify window returned garbage (2026-12-24).
+    fn has_recurrent_state(&self) -> bool {
+        true
+    }
 
     fn small_m_flavor(&self) -> Option<grim_core::small_m::ModelFlavor> {
         grim_core::small_m::ModelFlavor::resolve(
