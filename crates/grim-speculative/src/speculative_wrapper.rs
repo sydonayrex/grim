@@ -838,6 +838,33 @@ pub trait SpeculativeVerifier: Send + Sync {
         draft_tokens: &[u32],
         uniform_rands: &[f32],
     ) -> Result<VerificationOutcome>;
+
+    /// Greedy repeat-penalized accept on device logits: row `row_offset+i`'s
+    /// penalized argmax (history per `row_histories[i]`, the same
+    /// `verify_row_history` rule the host applies) decides draft i. On a full
+    /// accept the verifier also picks the bonus row `row_offset + k`. Default:
+    /// unsupported (the caller falls back to the host D2H path).
+    fn verify_greedy_penalized(
+        &self,
+        target_logits: &Tensor,
+        target_row_offset: usize,
+        vocab_size: usize,
+        draft_tokens: &[u32],
+        repeat_penalty: f32,
+        row_histories: &[Vec<u32>],
+    ) -> Result<VerificationOutcome> {
+        let _ = (
+            target_logits,
+            target_row_offset,
+            vocab_size,
+            draft_tokens,
+            repeat_penalty,
+            row_histories,
+        );
+        Err(Error::Unimplemented(
+            "greedy device accept: not supported by this verifier".into(),
+        ))
+    }
 }
 
 impl SpeculativeCausalLm {
@@ -1442,6 +1469,38 @@ impl SpeculativeCausalLm {
                 // an unpenalised row under the CLI default (rp = 1.1).
                 Some(base_tok),
             );
+        }
+        // Greedy rp device route: the penalized accept argmax runs on the
+        // device logits (one small k+2-i32 readback), replacing the
+        // full-window D2H the host branch below pays every step. Histories
+        // are built under the SAME `verify_row_history` rule the host
+        // applies; the kernel's penalise+argmax is bit-for-bit the host rule
+        // at fp32, so accept decisions are identical and only the transport
+        // differs. Any decline (non-RDNA4, vocab over the bitmap limit,
+        // non-ROCm logits) falls through to the host path.
+        if greedy
+            && rp > 1.0
+            && self.gpu_verifier.is_some()
+            && matches!(target_logits.device(), Device::Rocm(_))
+        {
+            let histories: Vec<Vec<u32>> = (0..=draft_tokens.len())
+                .map(|i| verify_row_history(session.generated_history(), base_tok, draft_tokens, i))
+                .collect();
+            if let Some(verifier) = self.gpu_verifier.as_ref() {
+                match verifier.verify_greedy_penalized(
+                    target_logits,
+                    target_row_offset,
+                    vocab_size,
+                    draft_tokens,
+                    rp,
+                    &histories,
+                ) {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(e) => {
+                        tracing::debug!("greedy device accept declined, host fallback: {e}");
+                    }
+                }
+            }
         }
         // The rp > 1 branch below is host math on a D2H/CPU copy, so it serves
         // every device (D1: a CPU-logits model used to skip it and accept on

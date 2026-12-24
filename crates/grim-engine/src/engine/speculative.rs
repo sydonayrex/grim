@@ -519,6 +519,69 @@ impl grim_speculative::speculative_wrapper::SpeculativeVerifier for RocmSpeculat
             emitted_tokens,
         })
     }
+
+    /// Greedy repeat-penalized accept straight on the target logits (the
+    /// wrapper's host path pays a full `[k+1, vocab]` D2H per step; this route
+    /// reads back k+2 i32s). The kernel's penalise+argmax is bit-for-bit the
+    /// host `greedy_accept_penalized` rule at fp32 (unique-id history dedup,
+    /// `x<0 ? x*p : x/p`, ties -> lowest index, NaN never selected), so the
+    /// accept decisions are identical and only the transport differs. On a
+    /// full accept a second one-row launch picks the bonus row
+    /// `row_offset + k` under its own history, matching the host's emitted
+    /// stream shape exactly.
+    fn verify_greedy_penalized(
+        &self,
+        target_logits: &grim_tensor::Tensor,
+        target_row_offset: usize,
+        vocab_size: usize,
+        draft_tokens: &[u32],
+        repeat_penalty: f32,
+        row_histories: &[Vec<u32>],
+    ) -> Result<grim_speculative::speculative_wrapper::VerificationOutcome> {
+        let ordinal = match target_logits.device() {
+            grim_tensor::Device::Rocm(o) => *o as usize,
+            other => {
+                return Err(grim_core::error::Error::Backend(format!(
+                    "greedy accept: non-ROCm target {other:?}"
+                )));
+            }
+        };
+        // Shared singleton: try_new would stand up a fresh device handle per
+        // step (measured ~50ms/step on the greedy route before this swap).
+        let dev = grim_backend_rocm::RocmDevice::shared(ordinal);
+        let k = draft_tokens.len();
+        if k == 0 {
+            return Ok(Default::default());
+        }
+        if row_histories.len() < k {
+            return Err(grim_core::error::Error::Backend(format!(
+                "greedy accept: {} histories for {k} rows",
+                row_histories.len()
+            )));
+        }
+        let logits_s = grim_backend_rocm::device::util::as_rocm(target_logits.storage().as_ref())?;
+        let refs: Vec<&[u32]> = row_histories.iter().map(|h| h.as_slice()).collect();
+        let (accepted, mut emitted) = grim_backend_rocm::device::spec_greedy::launch_spec_greedy_accept_penalized(
+            &dev, logits_s, target_row_offset, vocab_size, draft_tokens, repeat_penalty,
+            &refs[..k],
+        )?;
+        if accepted == k {
+            // Full accept: the host path appends the bonus row's penalized
+            // argmax (row `row_offset + k`, history including every draft).
+            let bonus_hist = &refs[k.min(row_histories.len() - 1)..];
+            let ( _, pick) = grim_backend_rocm::device::spec_greedy::launch_spec_greedy_accept_penalized(
+                &dev, logits_s, target_row_offset + k, vocab_size, &[0u32], repeat_penalty,
+                bonus_hist,
+            )?;
+            if let Some(p) = pick.first() {
+                emitted.push(*p);
+            }
+        }
+        Ok(grim_speculative::speculative_wrapper::VerificationOutcome {
+            accepted_count: accepted,
+            emitted_tokens: emitted,
+        })
+    }
 }
 
 /// Engine-side readout of one packed accept row (WS1 packed ABI).
