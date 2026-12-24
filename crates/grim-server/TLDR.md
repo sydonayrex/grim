@@ -52,6 +52,13 @@ Inherit the root chain (`../../TLDR.md`); this crate narrows it:
   `WWW-Authenticate: Bearer realm="grim"` and an `invalid_request_error` body with code
   `invalid_api_key`. An empty key list installs no auth layer.
 - **Body limit.** Requests are capped at 10 MiB via `DefaultBodyLimit`.
+- **Device sampling is view-tolerant (D2D-first, 2026-12-23).** `sample_on_device`
+  extracts `(device_ptr, bytes)` via `storage_device_span` and calls
+  `sample_logits_on_device_storage_at/_penalty_at` — it accepts plain `RocmStorage`
+  AND the per-row `RocmStorageView`s the engine's batched graph lane emits. Do not
+  route it through `as_rocm`: its strict downcast would silently degrade every
+  view-backed token to the CPU sampler. The CPU fallback gates (constraints, min_p,
+  `GRIM_CPU_SAMPLER`, non-ROCm) are unchanged.
 - **Lifecycle.** `RequestCleanupGuard` lives inside the SSE stream state: on drop it calls
   `Engine::finish_request` exactly once and removes the request's cancel token, sampler
   params, host override, and history/session/turn-boundary entries. `LIVE_CLEANUP_GUARDS`

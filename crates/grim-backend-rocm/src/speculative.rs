@@ -845,12 +845,7 @@ pub fn philox4x32_7(mut ctr: [u32; 4], mut key: [u32; 2]) -> [u32; 4] {
 
 #[inline]
 pub fn philox_uniform_f32(seed: u64, domain_and_pos: u64, idx: u32) -> f32 {
-    let ctr = [
-        domain_and_pos as u32,
-        (domain_and_pos >> 32) as u32,
-        idx,
-        0,
-    ];
+    let ctr = [domain_and_pos as u32, (domain_and_pos >> 32) as u32, idx, 0];
     let key = [seed as u32, (seed >> 32) as u32];
     let out = philox4x32_7(ctr, key);
     ((out[0] >> 8) as f32 + 0.5) * (1.0 / 16_777_216.0)
@@ -893,14 +888,22 @@ pub fn verify_gated_speculative_step(
     }
     let mut resid_sum = 0.0f32;
     for i in 0..p_target.len() {
-        let q = if draft_in_support && i < q_draft.len() { q_draft[i] } else { 0.0 };
+        let q = if draft_in_support && i < q_draft.len() {
+            q_draft[i]
+        } else {
+            0.0
+        };
         resid_sum += (p_target[i] - q).max(0.0);
     }
     let u_res = philox_uniform_f32(seed, PHILOX_DRAW_RESIDUAL | masked_pos, 0) * resid_sum;
     let mut acc = 0.0f32;
     let mut fallback = 0usize;
     for i in 0..p_target.len() {
-        let q = if draft_in_support && i < q_draft.len() { q_draft[i] } else { 0.0 };
+        let q = if draft_in_support && i < q_draft.len() {
+            q_draft[i]
+        } else {
+            0.0
+        };
         let r = (p_target[i] - q).max(0.0);
         if r > 0.0 {
             acc += r;

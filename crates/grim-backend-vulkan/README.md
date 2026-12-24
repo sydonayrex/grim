@@ -12,7 +12,7 @@
 ## Dependency Graph
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': { 'primaryColor': '#2b2d42', 'edgeLabelBackground':'#ffffff', 'tertiaryColor': '#edf2f4'}}}%%
+
 flowchart TD
     subgraph Sibling Dependents
         grim_engine["grim-engine"]

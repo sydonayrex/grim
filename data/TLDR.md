@@ -47,4 +47,7 @@ Inherit the root chain (`../TLDR.md`).
 
 # Child TLDR Index
 
-No child TLDRs.
+data/mtp-prompts/
+    Purpose: frozen 23-prompt greedy identity set for the MTP identity gate (see PROVENANCE.md)
+data/mtp-prompts-kld/
+    Purpose: frozen 128-prompt sampled-KLD set for the MTP quality gate (see PROVENANCE.md)

@@ -311,7 +311,7 @@ pub fn group_runs_by_expert(tokens: &[u32], experts: &[u32]) -> (Vec<u32>, Vec<u
 
 #[cfg(test)]
 mod tests {
-    use super::{group_runs_by_expert, SYNTH_G1_KERNEL_SOURCE};
+    use super::{SYNTH_G1_KERNEL_SOURCE, group_runs_by_expert};
 
     #[test]
     fn group_runs_coalesces_same_expert() {

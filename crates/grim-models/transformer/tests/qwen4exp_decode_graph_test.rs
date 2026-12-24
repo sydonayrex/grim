@@ -170,6 +170,7 @@ fn flash_decode_graph_gdn_10step_parity_and_36layer_ab() -> GrimResult<()> {
             n_v_heads,
             n_k_heads,
             head_dim,
+            1,
             &mut graph_cache,
             &mut graph_state,
         )?;
@@ -259,6 +260,7 @@ fn flash_decode_graph_gdn_10step_parity_and_36layer_ab() -> GrimResult<()> {
                 n_v_heads,
                 n_k_heads,
                 head_dim,
+                1,
                 &mut graph_cache,
                 &mut graph_state,
             )?;

@@ -15,7 +15,14 @@ use crate::{RocmStorage, hipGetDeviceProperties};
 
 // ======== Progress Watchdog ========
 static WATCHDOG_STARTED: OnceLock<()> = OnceLock::new();
-static LAST_PROGRESS_MS: AtomicU64 = AtomicU64::new(0);
+/// Monotonic count of reported ROCm operations.
+///
+/// The launch path bumps this with one relaxed add and nothing else; the
+/// watchdog thread samples it once a second and turns a change into elapsed
+/// time. It used to store a clock reading and take the description lock on
+/// every launch, which put a `SystemTime::now` plus an `RwLock` write under
+/// every eager kernel.
+static PROGRESS_SEQ: AtomicU64 = AtomicU64::new(0);
 static LAST_OP_DESC: std::sync::RwLock<&'static str> = std::sync::RwLock::new("idle");
 static WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
 static LOADING_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -49,11 +56,42 @@ pub fn watchdog_armed() -> bool {
 }
 
 /// Notify the ROCm progress watchdog of an active operation or successful completion.
+///
+/// One relaxed atomic add. This runs on every eager launch (twice per launch
+/// in the stream-bound path), so it must not read the clock and must not take
+/// a lock: the watchdog thread derives elapsed time from the sequence, and the
+/// human-readable description is only maintained when `GRIM_DEBUG` is on.
 pub fn report_rocm_progress(op: &'static str) {
-    LAST_PROGRESS_MS.store(current_epoch_ms(), Ordering::Release);
-    if let Ok(mut desc) = LAST_OP_DESC.write() {
-        *desc = op;
+    report_progress(op, &PROGRESS_SEQ, &LAST_OP_DESC, is_debug_enabled());
+}
+
+/// The per-launch progress body, split out so a test can pin the contract on
+/// private state: the sequence always advances; the description is written
+/// only when the debug diagnostic is enabled.
+fn report_progress(
+    op: &'static str,
+    seq: &AtomicU64,
+    desc: &std::sync::RwLock<&'static str>,
+    debug: bool,
+) {
+    seq.fetch_add(1, Ordering::Relaxed);
+    if debug {
+        if let Ok(mut d) = desc.write() {
+            *d = op;
+        }
     }
+}
+
+/// Current progress sequence (observable for tests / diagnostics).
+pub fn rocm_progress_sequence() -> u64 {
+    PROGRESS_SEQ.load(Ordering::Relaxed)
+}
+
+/// Pure watchdog decision: the timeout fires only when the progress sequence
+/// has not advanced for longer than `timeout_ms`. Split out so the
+/// counter-driven timeout is testable without a thread or a clock.
+fn watchdog_timed_out(ms_since_progress: u64, timeout_ms: u64) -> bool {
+    ms_since_progress > timeout_ms
 }
 
 /// Ensure the background watchdog thread is running.
@@ -76,6 +114,11 @@ pub fn ensure_rocm_watchdog_started() {
             .name("grim-rocm-watchdog".into())
             .spawn(move || {
                 let interval = Duration::from_millis(1000);
+                // The sequence replaces the per-launch clock store: the thread
+                // is the only clock reader. `last_progress_ms` only moves when
+                // the sequence does.
+                let mut last_seq = PROGRESS_SEQ.load(Ordering::Relaxed);
+                let mut last_progress_ms = current_epoch_ms();
                 loop {
                     std::thread::sleep(interval);
 
@@ -84,6 +127,10 @@ pub fn ensure_rocm_watchdog_started() {
                     let force_arm = std::env::var("GRIM_WATCHDOG_STRICT").as_deref() == Ok("1");
 
                     if !is_armed && !force_arm {
+                        // Keep the reference point fresh while disarmed so a
+                        // later arming does not inherit a stale timeout.
+                        last_seq = PROGRESS_SEQ.load(Ordering::Relaxed);
+                        last_progress_ms = current_epoch_ms();
                         continue;
                     }
 
@@ -92,14 +139,19 @@ pub fn ensure_rocm_watchdog_started() {
                     let effective_timeout_secs = base_timeout_secs.max(gib_floor).max(30);
                     let timeout_ms = effective_timeout_secs * 1000;
 
-                    let last = LAST_PROGRESS_MS.load(Ordering::Acquire);
+                    let seq = PROGRESS_SEQ.load(Ordering::Relaxed);
+                    if seq != last_seq {
+                        last_seq = seq;
+                        last_progress_ms = current_epoch_ms();
+                    }
                     let now = current_epoch_ms();
-                    if last > 0 && now.saturating_sub(last) > timeout_ms {
+                    if watchdog_timed_out(now.saturating_sub(last_progress_ms), timeout_ms) {
                         let op = LAST_OP_DESC.read().map(|g| *g).unwrap_or("unknown");
                         eprintln!(
                             "\n=======================================================\n\
                              [ROCM WATCHDOG TIMEOUT] No progress detected for {} seconds!\n\
-                             Last recorded in-flight ROCm operation: {:?}\n\
+                             Last recorded in-flight ROCm operation: {:?} (progress sequence {seq}; \
+                             operation text is tracked only under GRIM_DEBUG)\n\
                              A kernel or runtime call has stalled or deadlocked.\n\
                              (Exit code 101: GPU deadlock / unrecoverable driver stall)\n\
                              =======================================================\n",
@@ -293,7 +345,10 @@ pub fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
 /// Tests should call this instead of `gpu_test_lock()` directly.
 pub fn take_gpu_test_lock_logged() -> std::sync::MutexGuard<'static, ()> {
     let guard = gpu_test_lock();
-    eprintln!("[gpu-lock] acquired by {}", std::thread::current().name().unwrap_or("<unnamed>"));
+    eprintln!(
+        "[gpu-lock] acquired by {}",
+        std::thread::current().name().unwrap_or("<unnamed>")
+    );
     guard
 }
 
@@ -319,7 +374,9 @@ pub fn require_gpu_device() -> Option<crate::RocmDevice> {
     if !gpu_test_enabled() {
         return None;
     }
-    let dev = std::panic::catch_unwind(|| crate::RocmDevice::try_new(0)).ok().and_then(|r| r.ok());
+    let dev = std::panic::catch_unwind(|| crate::RocmDevice::try_new(0))
+        .ok()
+        .and_then(|r| r.ok());
     if dev.is_none() && gpu_require_enabled() {
         panic!(
             "GRIM_REQUIRE_GPU=1: GPU test tier explicitly requested but RocmDevice::try_new(0) failed — \
@@ -489,8 +546,203 @@ pub fn prefill_in_flight() -> bool {
     PREFILL_IN_FLIGHT.load(Ordering::SeqCst)
 }
 
-fn alloc_trace_enabled() -> bool {
-    std::env::var("GRIM_ALLOC_TRACE").is_ok()
+// ── Latched environment knobs ────────────────────────────────────────────────
+
+/// One process-wide latch over a `GRIM_*` environment knob.
+///
+/// Reading the environment takes the process env lock and allocates a
+/// `String`; dispatch code reads the same knobs once per projection. Each knob
+/// is therefore read exactly once per process and cached here. Semantics for a
+/// process that sets its knobs before the first dispatch (every real run and
+/// every test) are unchanged; changing a knob afterwards has no effect.
+///
+/// The `Result<&str, VarError>` shape of [`get`](Self::get) matches
+/// `std::env::var(name).as_deref()`, so call sites keep their existing
+/// `Ok("1")` / `matches!(.., Ok("0" | "off"))` patterns.
+pub(crate) struct EnvKnob {
+    name: &'static str,
+    latch: OnceLock<Option<String>>,
+    /// Test-only override, the same pattern as the `GRIM_KERNEL_TIMES`
+    /// latch: `-1` uses the latch, `0`/`1` force off/on.
+    #[cfg(test)]
+    forced: std::sync::atomic::AtomicI8,
+}
+
+impl EnvKnob {
+    pub(crate) const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            latch: OnceLock::new(),
+            #[cfg(test)]
+            forced: std::sync::atomic::AtomicI8::new(-1),
+        }
+    }
+
+    /// The latched value: `Ok(value)` when the knob is set (any value,
+    /// including the empty string), `Err(NotPresent)` when it is not.
+    #[inline]
+    pub(crate) fn get(&self) -> std::result::Result<&str, std::env::VarError> {
+        #[cfg(test)]
+        match self.forced.load(Ordering::Relaxed) {
+            0 => return Err(std::env::VarError::NotPresent),
+            1 => return Ok("1"),
+            _ => {}
+        }
+        match self.latch.get_or_init(|| read_env(self.name)) {
+            Some(v) => Ok(v.as_str()),
+            None => Err(std::env::VarError::NotPresent),
+        }
+    }
+
+    /// Whether the knob is set (any value), latched like [`get`](Self::get).
+    #[inline]
+    pub(crate) fn is_set(&self) -> bool {
+        self.get().is_ok()
+    }
+
+    /// Force a value for the rest of this test process, or `None` to go back
+    /// to the latch. Test-only, mirroring `KERNEL_TIMES_TEST_OVERRIDE`.
+    #[cfg(test)]
+    pub(crate) fn force_for_test(&self, value: Option<bool>) {
+        self.forced.store(
+            match value {
+                None => -1,
+                Some(false) => 0,
+                Some(true) => 1,
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Whether the latch has been initialised (observable for tests).
+    #[cfg(test)]
+    pub(crate) fn is_initialized(&self) -> bool {
+        self.latch.get().is_some()
+    }
+}
+
+/// The real environment read behind every [`EnvKnob`] - once per knob per
+/// process. Test builds count these reads so a test can prove dispatch does
+/// not re-read the environment.
+fn read_env(name: &'static str) -> Option<String> {
+    #[cfg(test)]
+    count_env_read(name);
+    std::env::var(name).ok()
+}
+
+#[cfg(test)]
+static ENV_READ_COUNTS: std::sync::Mutex<Vec<(&'static str, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn count_env_read(name: &'static str) {
+    if let Ok(mut counts) = ENV_READ_COUNTS.lock() {
+        match counts.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((name, 1)),
+        }
+    }
+}
+
+/// How many times `name` was actually read from the environment since the
+/// last [`reset_env_read_counts`]. Test-only: the whole point of [`EnvKnob`]
+/// is that this stays at most one per process.
+#[cfg(test)]
+pub(crate) fn env_read_count(name: &str) -> usize {
+    ENV_READ_COUNTS
+        .lock()
+        .map(|counts| {
+            counts
+                .iter()
+                .filter(|(n, _)| *n == name)
+                .map(|(_, c)| *c)
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Clear the test-only environment read counts.
+#[cfg(test)]
+pub(crate) fn reset_env_read_counts() {
+    if let Ok(mut counts) = ENV_READ_COUNTS.lock() {
+        counts.clear();
+    }
+}
+
+/// Serialize tests that reset or assert on the shared environment read
+/// counts, so one test's reset cannot race another's assertion.
+#[cfg(test)]
+pub(crate) fn env_read_count_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The `GRIM_*` knobs read on dispatch paths, one latch each.
+///
+/// Every knob is declared exactly once so all read sites share one latch: the
+/// environment is read once per process per knob, not once per site.
+pub(crate) mod knobs {
+    use super::EnvKnob;
+
+    // Allocation diagnostics / policy.
+    pub(crate) static GRIM_ALLOC_TRACE: EnvKnob = EnvKnob::new("GRIM_ALLOC_TRACE");
+    pub(crate) static GRIM_ALLOC_AUDIT: EnvKnob = EnvKnob::new("GRIM_ALLOC_AUDIT");
+    pub(crate) static GRIM_POISON_ALLOC: EnvKnob = EnvKnob::new("GRIM_POISON_ALLOC");
+    pub(crate) static GRIM_ROUTE_COUNTERS: EnvKnob = EnvKnob::new("GRIM_ROUTE_COUNTERS");
+
+    // Quantized dispatch switches.
+    pub(crate) static GRIM_EAGER_Q81_CACHE: EnvKnob = EnvKnob::new("GRIM_EAGER_Q81_CACHE");
+    pub(crate) static GRIM_KQUANT_DEQUANT_PREFILL: EnvKnob =
+        EnvKnob::new("GRIM_KQUANT_DEQUANT_PREFILL");
+    pub(crate) static GRIM_KQUANT_DEQUANT_PREFILL_GFX1200: EnvKnob =
+        EnvKnob::new("GRIM_KQUANT_DEQUANT_PREFILL_GFX1200");
+    pub(crate) static GRIM_Q6K_HEAD_Q81: EnvKnob = EnvKnob::new("GRIM_Q6K_HEAD_Q81");
+    pub(crate) static GRIM_Q6K_HEAD_WMMA: EnvKnob = EnvKnob::new("GRIM_Q6K_HEAD_WMMA");
+    pub(crate) static GRIM_Q6K_DOT4: EnvKnob = EnvKnob::new("GRIM_Q6K_DOT4");
+    pub(crate) static GRIM_Q3K_DOT4: EnvKnob = EnvKnob::new("GRIM_Q3K_DOT4");
+    pub(crate) static GRIM_IQ2XXS_DOT4: EnvKnob = EnvKnob::new("GRIM_IQ2XXS_DOT4");
+    pub(crate) static GRIM_IQ2XS_DOT4: EnvKnob = EnvKnob::new("GRIM_IQ2XS_DOT4");
+    pub(crate) static GRIM_IQ2S_DOT4: EnvKnob = EnvKnob::new("GRIM_IQ2S_DOT4");
+    pub(crate) static GRIM_IQ3XXS_DOT4: EnvKnob = EnvKnob::new("GRIM_IQ3XXS_DOT4");
+    pub(crate) static GRIM_IQ3S_DOT4: EnvKnob = EnvKnob::new("GRIM_IQ3S_DOT4");
+    pub(crate) static GRIM_IQ4NL_DOT4: EnvKnob = EnvKnob::new("GRIM_IQ4NL_DOT4");
+    pub(crate) static GRIM_IQ4XS_DOT4: EnvKnob = EnvKnob::new("GRIM_IQ4XS_DOT4");
+    pub(crate) static GRIM_PQ2_F32ACT: EnvKnob = EnvKnob::new("GRIM_PQ2_F32ACT");
+    pub(crate) static GRIM_FP16_ACT: EnvKnob = EnvKnob::new("GRIM_FP16_ACT");
+    pub(crate) static GRIM_FP16_VERIFY: EnvKnob = EnvKnob::new("GRIM_FP16_VERIFY");
+    pub(crate) static GRIM_WMMA_I8_DOUBLEK: EnvKnob = EnvKnob::new("GRIM_WMMA_I8_DOUBLEK");
+    pub(crate) static GRIM_WMMA_W4A8: EnvKnob = EnvKnob::new("GRIM_WMMA_W4A8");
+    pub(crate) static GRIM_WMMA_IQ_FAST: EnvKnob = EnvKnob::new("GRIM_WMMA_IQ_FAST");
+    /// Default-off gate for the S2 zero-point factorized sudot4 Q2_0 GEMV.
+    pub(crate) static GRIM_STRATA_S2_GEMV: EnvKnob = EnvKnob::new("GRIM_STRATA_S2_GEMV");
+    pub(crate) static GRIM_PREFILL_DOT4_M_MAX: EnvKnob = EnvKnob::new("GRIM_PREFILL_DOT4_M_MAX");
+    /// Default-off gate for the device-side QSA top-k select (WS2a T2.2).
+    pub(crate) static GRIM_QSA_DEVICE_SELECT: EnvKnob = EnvKnob::new("GRIM_QSA_DEVICE_SELECT");
+
+    // GEMM dispatch / diagnostics.
+    pub(crate) static GRIM_GREY_RAVEN_PROLOGUE_V2: EnvKnob =
+        EnvKnob::new("GRIM_GREY_RAVEN_PROLOGUE_V2");
+    pub(crate) static GRIM_GREY_RAVEN_V3: EnvKnob = EnvKnob::new("GRIM_GREY_RAVEN_V3");
+    pub(crate) static GRIM_GREY_RAVEN_V2: EnvKnob = EnvKnob::new("GRIM_GREY_RAVEN_V2");
+    pub(crate) static GRIM_BIG_GEMM_TRACE: EnvKnob = EnvKnob::new("GRIM_BIG_GEMM_TRACE");
+    pub(crate) static GRIM_QMM_TRACE: EnvKnob = EnvKnob::new("GRIM_QMM_TRACE");
+    pub(crate) static GRIM_DEBUG_TOPLOGITS: EnvKnob = EnvKnob::new("GRIM_DEBUG_TOPLOGITS");
+    pub(crate) static GRIM_SPARSE_PROBE: EnvKnob = EnvKnob::new("GRIM_SPARSE_PROBE");
+    pub(crate) static GRIM_SPARSE_PROBE_MAX_CALLS: EnvKnob =
+        EnvKnob::new("GRIM_SPARSE_PROBE_MAX_CALLS");
+
+    // WhiteCrow / u4-lane cache.
+    pub(crate) static GRIM_U4_TRACE: EnvKnob = EnvKnob::new("GRIM_U4_TRACE");
+    pub(crate) static GRIM_U4_RESERVE_MB: EnvKnob = EnvKnob::new("GRIM_U4_RESERVE_MB");
+    pub(crate) static GRIM_U4_REPLACE_SOURCE: EnvKnob = EnvKnob::new("GRIM_U4_REPLACE_SOURCE");
+    pub(crate) static GRIM_OSTQUANT_CACHE: EnvKnob = EnvKnob::new("GRIM_OSTQUANT_CACHE");
+    pub(crate) static GRIM_OSTQUANT_CACHE_DIR: EnvKnob = EnvKnob::new("GRIM_OSTQUANT_CACHE_DIR");
+}
+
+/// Process-latched `GRIM_ALLOC_TRACE` probe: any value (including empty)
+/// enables the trace, exactly as the old `var_os(..).is_some()` did.
+pub(crate) fn alloc_trace_enabled() -> bool {
+    knobs::GRIM_ALLOC_TRACE.is_set()
 }
 
 /// Emit one `[ctx-trace]` line plus a forced backtrace when `target` is a context switch worth naming: the legacy TEMP-DIAG case (anything parking on ordinal 2) and - new in WI-M2 - any switch to a non-zero device while the prefill latch is up.
@@ -693,6 +945,117 @@ mod util_self_tests {
         assert!(!watchdog_armed());
     }
 
+    /// T1.1/T1.2: a knob reads the environment once and keeps the first value.
+    ///
+    /// Uses private knobs on unique variable names so it neither depends on
+    /// nor disturbs the process-wide latches.
+    #[test]
+    fn env_knob_latches_first_value_across_env_changes() {
+        const ON: &str = "GRIM_TEST_ENV_LATCH_ON";
+        let knob = EnvKnob::new(ON);
+        temp_env::with_var(ON, Some("1"), || {
+            assert_eq!(knob.get(), Ok("1"), "first read sees the variable");
+            unsafe { std::env::remove_var(ON) };
+            assert!(
+                std::env::var_os(ON).is_none(),
+                "the variable is really gone"
+            );
+            assert_eq!(
+                knob.get(),
+                Ok("1"),
+                "latched on: removing it later must not disable"
+            );
+        });
+
+        const OFF: &str = "GRIM_TEST_ENV_LATCH_OFF";
+        let knob = EnvKnob::new(OFF);
+        temp_env::with_var_unset(OFF, || {
+            assert_eq!(knob.get(), Err(std::env::VarError::NotPresent));
+            unsafe { std::env::set_var(OFF, "1") };
+            assert_eq!(
+                knob.get(),
+                Err(std::env::VarError::NotPresent),
+                "latched off: setting it later must not enable"
+            );
+        });
+    }
+
+    /// The counting env double: repeated reads through one knob touch the
+    /// environment exactly once.
+    #[test]
+    fn env_knob_reads_the_environment_exactly_once() {
+        let _count_lock = env_read_count_lock();
+        const NAME: &str = "GRIM_TEST_ENV_READ_ONCE";
+        let knob = EnvKnob::new(NAME);
+        reset_env_read_counts();
+        temp_env::with_var(NAME, Some("1"), || {
+            for _ in 0..64 {
+                assert_eq!(knob.get(), Ok("1"));
+            }
+        });
+        assert_eq!(
+            env_read_count(NAME),
+            1,
+            "64 reads through a latched knob must hit the environment once"
+        );
+    }
+
+    /// The test-only override supersedes the latch and can be cleared, the
+    /// same contract as the `GRIM_KERNEL_TIMES` override.
+    #[test]
+    fn env_knob_test_override_supersedes_the_latch() {
+        const NAME: &str = "GRIM_TEST_ENV_OVERRIDE";
+        let knob = EnvKnob::new(NAME);
+        temp_env::with_var(NAME, Some("1"), || {
+            knob.force_for_test(Some(false));
+            assert_eq!(
+                knob.get(),
+                Err(std::env::VarError::NotPresent),
+                "forced off wins over the environment"
+            );
+            knob.force_for_test(Some(true));
+            assert_eq!(knob.get(), Ok("1"), "forced on wins");
+            knob.force_for_test(None);
+            assert_eq!(knob.get(), Ok("1"), "cleared: back on the latch");
+        });
+    }
+
+    /// T1.3/T1.4: the per-launch progress body advances a relaxed counter and
+    /// never touches the description lock unless the debug diagnostic is on.
+    #[test]
+    fn progress_counter_bumps_and_description_is_debug_only() {
+        let seq = AtomicU64::new(0);
+        let desc = std::sync::RwLock::new("idle");
+        report_progress("op-a", &seq, &desc, false);
+        report_progress("op-b", &seq, &desc, false);
+        assert_eq!(
+            seq.load(Ordering::Relaxed),
+            2,
+            "every report advances the counter"
+        );
+        assert_eq!(
+            *desc.read().unwrap(),
+            "idle",
+            "the description must not be written when GRIM_DEBUG is off"
+        );
+        report_progress("op-c", &seq, &desc, true);
+        assert_eq!(
+            *desc.read().unwrap(),
+            "op-c",
+            "debug reports update the description"
+        );
+        assert_eq!(seq.load(Ordering::Relaxed), 3);
+    }
+
+    /// The watchdog timeout is a function of the progress sequence, not of a
+    /// clock value stored by the launch path.
+    #[test]
+    fn watchdog_timeout_is_driven_by_ms_since_progress() {
+        assert!(!watchdog_timed_out(0, 30_000));
+        assert!(!watchdog_timed_out(30_000, 30_000));
+        assert!(watchdog_timed_out(30_001, 30_000));
+    }
+
     #[test]
     fn notify_model_loading_bytes_raises_floor() {
         // fetch_max semantics: a larger load never lowers the recorded floor.
@@ -872,7 +1235,9 @@ mod residency_tests {
             residency_check_raw_ptr("t", ptr, 1).is_ok(),
             "owning device must be accepted"
         );
-        let err = residency_check_raw_ptr("t", ptr, 0).unwrap_err().to_string();
+        let err = residency_check_raw_ptr("t", ptr, 0)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("owning device 1"), "msg: {err}");
         // Null is always fine (optional kernel args).
         assert!(residency_check_raw_ptr("t", 0, 0).is_ok());

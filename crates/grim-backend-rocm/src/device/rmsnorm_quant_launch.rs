@@ -15,59 +15,6 @@ use crate::memory::storage::RocmStorage;
 use crate::{HipDim3, arg};
 
 impl RocmDevice {
-    /// Fused weighted-RMSNorm + int8 q8_1 quantization in one launch
-    /// (decode-shaped: single row, grid (1,1,1), block (32,1,1)).
-    ///
-    /// Writes `out_q81` as packed 36-byte blocks (fp16 `d` LE, fp16 `sum` LE,
-    /// 32 int8 codes) — bit-identical layout to `grim_quantize_q8_1`, so
-    /// `grim_dot4_q80_q81_gemv` consumes it unchanged as A_q81.
-    /// `norm_cache` is an optional fp32 buffer receiving the normalized row
-    /// (pass a storage with `.len() == 0`-free dummy or the real row; a null
-    /// device pointer disables the write).
-    #[allow(clippy::too_many_arguments)]
-    pub fn launch_rmsnorm_quant_i8(
-        &self,
-        x: &RocmStorage,
-        weight: &RocmStorage,
-        eps: f32,
-        k: usize,
-        out_q81: &RocmStorage,
-        norm_cache: Option<&RocmStorage>,
-    ) -> Result<*mut c_void> {
-        let x_ptr = x
-            .device_ptr
-            .ok_or_else(|| Error::Backend("rmsnorm_quant_i8: x has no device ptr".into()))?;
-        let w_ptr = weight
-            .device_ptr
-            .ok_or_else(|| Error::Backend("rmsnorm_quant_i8: weight has no device ptr".into()))?;
-        let out_ptr = out_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("rmsnorm_quant_i8: out_q81 has no device ptr".into()))?;
-        let cache_ptr = norm_cache.and_then(|s| s.device_ptr).unwrap_or(0);
-
-        let grid_dim = HipDim3::new(1, 1, 1);
-        let block_dim = HipDim3::new(32, 1, 1);
-        let mut xptr = x_ptr;
-        let mut wptr = w_ptr;
-        let mut ep = eps;
-        let mut kk = k as i32;
-        let mut optr = out_ptr;
-        let mut cptr = cache_ptr;
-        self.launch_compute_kernel(
-            "grim_rmsnorm_quant_i8",
-            grid_dim,
-            block_dim,
-            &mut [
-                arg(&mut xptr),
-                arg(&mut wptr),
-                arg(&mut ep),
-                arg(&mut kk),
-                arg(&mut optr),
-                arg(&mut cptr),
-            ],
-        )
-    }
-
     /// Task 2.6: fused RMSNorm -> (out_f32, q8_1) dual-output epilogue in one
     /// launch (decode-shaped: single row, block 256). `out_f32` is
     /// byte-identical to standalone `grim_rms_norm_decode`; `out_q81` matches
@@ -81,14 +28,18 @@ impl RocmDevice {
         row_len: usize,
         eps: f32,
     ) -> Result<*mut c_void> {
-        let x_ptr = x.device_ptr
+        let x_ptr = x
+            .device_ptr
             .ok_or_else(|| Error::Backend("rms_norm_quant_q81_dual: x has no device ptr".into()))?;
-        let w_ptr = weight.device_ptr
-            .ok_or_else(|| Error::Backend("rms_norm_quant_q81_dual: weight has no device ptr".into()))?;
-        let o_ptr = out_f32.device_ptr
-            .ok_or_else(|| Error::Backend("rms_norm_quant_q81_dual: out_f32 has no device ptr".into()))?;
-        let q_ptr = out_q81.device_ptr
-            .ok_or_else(|| Error::Backend("rms_norm_quant_q81_dual: out_q81 has no device ptr".into()))?;
+        let w_ptr = weight.device_ptr.ok_or_else(|| {
+            Error::Backend("rms_norm_quant_q81_dual: weight has no device ptr".into())
+        })?;
+        let o_ptr = out_f32.device_ptr.ok_or_else(|| {
+            Error::Backend("rms_norm_quant_q81_dual: out_f32 has no device ptr".into())
+        })?;
+        let q_ptr = out_q81.device_ptr.ok_or_else(|| {
+            Error::Backend("rms_norm_quant_q81_dual: out_q81 has no device ptr".into())
+        })?;
         let rows = (out_f32.shape.elem_count() / row_len.max(1)).max(1);
         let grid_dim = HipDim3::new(rows as u32, 1, 1);
         let block_dim = HipDim3::new(256, 1, 1);
@@ -102,7 +53,14 @@ impl RocmDevice {
             "grim_rms_norm_quant_q81_dual",
             grid_dim,
             block_dim,
-            &mut [arg(&mut xptr), arg(&mut wptr), arg(&mut optr), arg(&mut qptr), arg(&mut kk), arg(&mut ep)],
+            &mut [
+                arg(&mut xptr),
+                arg(&mut wptr),
+                arg(&mut optr),
+                arg(&mut qptr),
+                arg(&mut kk),
+                arg(&mut ep),
+            ],
         )
     }
 
@@ -122,18 +80,24 @@ impl RocmDevice {
         row_len: usize,
         eps: f32,
     ) -> Result<*mut c_void> {
-        let x_ptr = x.device_ptr
-            .ok_or_else(|| Error::Backend("add_rms_norm_quant_q81_dual: x has no device ptr".into()))?;
-        let r_ptr = residual.device_ptr
-            .ok_or_else(|| Error::Backend("add_rms_norm_quant_q81_dual: residual has no device ptr".into()))?;
-        let w_ptr = weight.device_ptr
-            .ok_or_else(|| Error::Backend("add_rms_norm_quant_q81_dual: weight has no device ptr".into()))?;
-        let y_ptr = y_out.device_ptr
-            .ok_or_else(|| Error::Backend("add_rms_norm_quant_q81_dual: y_out has no device ptr".into()))?;
-        let n_ptr = norm_out.device_ptr
-            .ok_or_else(|| Error::Backend("add_rms_norm_quant_q81_dual: norm_out has no device ptr".into()))?;
-        let q_ptr = out_q81.device_ptr
-            .ok_or_else(|| Error::Backend("add_rms_norm_quant_q81_dual: out_q81 has no device ptr".into()))?;
+        let x_ptr = x.device_ptr.ok_or_else(|| {
+            Error::Backend("add_rms_norm_quant_q81_dual: x has no device ptr".into())
+        })?;
+        let r_ptr = residual.device_ptr.ok_or_else(|| {
+            Error::Backend("add_rms_norm_quant_q81_dual: residual has no device ptr".into())
+        })?;
+        let w_ptr = weight.device_ptr.ok_or_else(|| {
+            Error::Backend("add_rms_norm_quant_q81_dual: weight has no device ptr".into())
+        })?;
+        let y_ptr = y_out.device_ptr.ok_or_else(|| {
+            Error::Backend("add_rms_norm_quant_q81_dual: y_out has no device ptr".into())
+        })?;
+        let n_ptr = norm_out.device_ptr.ok_or_else(|| {
+            Error::Backend("add_rms_norm_quant_q81_dual: norm_out has no device ptr".into())
+        })?;
+        let q_ptr = out_q81.device_ptr.ok_or_else(|| {
+            Error::Backend("add_rms_norm_quant_q81_dual: out_q81 has no device ptr".into())
+        })?;
         let rows = (norm_out.shape.elem_count() / row_len.max(1)).max(1);
         let grid_dim = HipDim3::new(rows as u32, 1, 1);
         let block_dim = HipDim3::new(256, 1, 1);
@@ -150,9 +114,14 @@ impl RocmDevice {
             grid_dim,
             block_dim,
             &mut [
-                arg(&mut xptr), arg(&mut rptr), arg(&mut wptr),
-                arg(&mut yptr), arg(&mut nptr), arg(&mut qptr),
-                arg(&mut kk), arg(&mut ep),
+                arg(&mut xptr),
+                arg(&mut rptr),
+                arg(&mut wptr),
+                arg(&mut yptr),
+                arg(&mut nptr),
+                arg(&mut qptr),
+                arg(&mut kk),
+                arg(&mut ep),
             ],
         )
     }
@@ -166,12 +135,15 @@ impl RocmDevice {
         row_len: usize,
         rows: usize,
     ) -> Result<*mut c_void> {
-        let g_ptr = gate.device_ptr
+        let g_ptr = gate
+            .device_ptr
             .ok_or_else(|| Error::Backend("silu_mul_quant_q81: gate has no device ptr".into()))?;
-        let u_ptr = up.device_ptr
+        let u_ptr = up
+            .device_ptr
             .ok_or_else(|| Error::Backend("silu_mul_quant_q81: up has no device ptr".into()))?;
-        let q_ptr = out_q81.device_ptr
-            .ok_or_else(|| Error::Backend("silu_mul_quant_q81: out_q81 has no device ptr".into()))?;
+        let q_ptr = out_q81.device_ptr.ok_or_else(|| {
+            Error::Backend("silu_mul_quant_q81: out_q81 has no device ptr".into())
+        })?;
         let total_blocks = (rows.max(1) * (row_len / 32)) as u32;
         let grid_dim = HipDim3::new(total_blocks.div_ceil(8).max(1), 1, 1);
         let block_dim = HipDim3::new(256, 1, 1);
@@ -184,7 +156,13 @@ impl RocmDevice {
             "grim_silu_mul_quant_q81",
             grid_dim,
             block_dim,
-            &mut [arg(&mut gptr), arg(&mut uptr), arg(&mut qptr), arg(&mut rl), arg(&mut nr)],
+            &mut [
+                arg(&mut gptr),
+                arg(&mut uptr),
+                arg(&mut qptr),
+                arg(&mut rl),
+                arg(&mut nr),
+            ],
         )
     }
 
@@ -197,11 +175,14 @@ impl RocmDevice {
         rows: usize,
         half_cols: usize,
     ) -> Result<*mut c_void> {
-        let s_ptr = src.device_ptr
+        let s_ptr = src
+            .device_ptr
             .ok_or_else(|| Error::Backend("split_2d_halves: src has no device ptr".into()))?;
-        let a_ptr = dst_a.device_ptr
+        let a_ptr = dst_a
+            .device_ptr
             .ok_or_else(|| Error::Backend("split_2d_halves: dst_a has no device ptr".into()))?;
-        let b_ptr = dst_b.device_ptr
+        let b_ptr = dst_b
+            .device_ptr
             .ok_or_else(|| Error::Backend("split_2d_halves: dst_b has no device ptr".into()))?;
         let total = (rows.max(1) * half_cols) as u32;
         let grid_dim = HipDim3::new(total.div_ceil(256).max(1), 1, 1);
@@ -215,7 +196,13 @@ impl RocmDevice {
             "grim_split_2d_halves",
             grid_dim,
             block_dim,
-            &mut [arg(&mut sptr), arg(&mut aptr), arg(&mut bptr), arg(&mut nr), arg(&mut hc)],
+            &mut [
+                arg(&mut sptr),
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut nr),
+                arg(&mut hc),
+            ],
         )
     }
 }

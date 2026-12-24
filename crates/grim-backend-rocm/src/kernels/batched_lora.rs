@@ -461,11 +461,21 @@ pub fn launch_batched_lora_dispatched_storage(
         return Ok(());
     }
 
-    let x_ptr = x.device_ptr.ok_or_else(|| Error::Backend("launch_batched_lora: x has no device ptr".into()))?;
-    let y_ptr = y.device_ptr.ok_or_else(|| Error::Backend("launch_batched_lora: y has no device ptr".into()))?;
-    let inter_ptr = scratch_v.device_ptr.ok_or_else(|| Error::Backend("launch_batched_lora: scratch_v has no device ptr".into()))?;
-    let token_adapter_ptr = d_token_adapter.device_ptr.ok_or_else(|| Error::Backend("launch_batched_lora: d_token_adapter has no device ptr".into()))?;
-    let adapters_ptr = d_adapters.device_ptr.ok_or_else(|| Error::Backend("launch_batched_lora: d_adapters has no device ptr".into()))?;
+    let x_ptr = x
+        .device_ptr
+        .ok_or_else(|| Error::Backend("launch_batched_lora: x has no device ptr".into()))?;
+    let y_ptr = y
+        .device_ptr
+        .ok_or_else(|| Error::Backend("launch_batched_lora: y has no device ptr".into()))?;
+    let inter_ptr = scratch_v
+        .device_ptr
+        .ok_or_else(|| Error::Backend("launch_batched_lora: scratch_v has no device ptr".into()))?;
+    let token_adapter_ptr = d_token_adapter.device_ptr.ok_or_else(|| {
+        Error::Backend("launch_batched_lora: d_token_adapter has no device ptr".into())
+    })?;
+    let adapters_ptr = d_adapters.device_ptr.ok_or_else(|| {
+        Error::Backend("launch_batched_lora: d_adapters has no device ptr".into())
+    })?;
 
     // d_adapters layout:
     // [0]: a_ptrs (*const f32 * num_adapters)

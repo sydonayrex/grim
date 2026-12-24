@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 
-use grim_tensor::backend::ComputeHandle;
+use grim_tensor::backend::{ComputeHandle, MemoryOps};
 use grim_tensor::dtype::DType;
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{ArithType, AttentionOps, BackendStorage, CoreTensorOps, Shape};
@@ -883,7 +883,15 @@ impl AttentionOps for VulkanDevice {
                 }
             }
         }
-        let _ = self.from_cpu(&out_buf, &Shape::new(out_dims), DType::F32)?;
+        // Write the result into the caller's `out` buffer (a discarded staging
+        // copy would leave `out` untouched).
+        if out.dtype() != DType::F32 {
+            return Err(Error::Backend(
+                "mla_absorbed_decode: out must be F32 for the CPU reference path".into(),
+            ));
+        }
+        let staging = self.from_cpu(&out_buf, &Shape::new(out_dims), DType::F32)?;
+        self.copy_slice_into(out, staging.as_ref(), 0, out_buf.len())?;
         Ok(Box::new(grim_tensor::backend::ReadyHandle))
     }
 

@@ -226,8 +226,16 @@ impl RocmDevice {
         let grid_x = ((total as u32) + block_x - 1) / block_x;
         self.launch_compute_kernel(
             "grim_kda_gated_delta_rule_batched",
-            HipDim3 { x: grid_x, y: 1, z: 1 },
-            HipDim3 { x: block_x, y: 1, z: 1 },
+            HipDim3 {
+                x: grid_x,
+                y: 1,
+                z: 1,
+            },
+            HipDim3 {
+                x: block_x,
+                y: 1,
+                z: 1,
+            },
             &mut [
                 arg(&mut conv_ptr),
                 arg(&mut alpha_ptr),
@@ -290,8 +298,16 @@ impl RocmDevice {
         let mut eps_v = eps;
         self.launch_compute_kernel(
             "grim_kda_step_window_raw",
-            HipDim3 { x: num_v as u32, y: 1, z: 1 },
-            HipDim3 { x: head_dim as u32, y: 1, z: 1 },
+            HipDim3 {
+                x: num_v as u32,
+                y: 1,
+                z: 1,
+            },
+            HipDim3 {
+                x: head_dim as u32,
+                y: 1,
+                z: 1,
+            },
             &mut [
                 arg(&mut conv_ptr),
                 arg(&mut alpha_ptr),

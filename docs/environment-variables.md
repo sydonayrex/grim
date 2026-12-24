@@ -1,7 +1,7 @@
 # Debug & Tuning Environment Variables
 
 Full reference for every `GRIM_*` environment variable actually read
-somewhere under `crates/` (124 variables, inventoried 2026-09-24).
+somewhere under `crates/` (161 variables as of 2026-12-23).
 `docs/configuration.md` covers the 27 core runtime knobs plus
 `grim.toml` precedence; this document is the complete debug/tuning
 surface: name, polarity (which values turn it on/off), default, and
@@ -35,14 +35,18 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_ALLOC_NO_POOL` | `set` disables the caching pool (every free is a synchronized real release) | pool enabled | grim-backend-rocm |
 | `GRIM_ALLOC_POOL_CAP_BYTES` | bytes integer | `total_VRAM / 6` | grim-backend-rocm |
 | `GRIM_ALLOC_TRACE` | `set` enables `[ctx-trace]` / `[jit-trace]` / `[launch-done]` / `[alloc-trace]` lines | off | grim-backend-rocm |
+| `GRIM_AQL_SUBMIT` | set and not `0` / `false` / `off` enables native KFD/AQL submission (latched once per process); any failure is counted, logged once and the caller falls back to HIP explicitly | off (HIP path) | grim-backend-rocm |
 | `GRIM_ATTENTION_AUTOTUNE` | `1` / `true` enables flash-decode tile autotuning | off | grim-backend-rocm |
 | `GRIM_AUTOTUNE_CACHE_DIR` | path; tuner JSON persisted per arch | unset (memory only) | grim-backend-rocm |
 | `GRIM_CAPTURE_GRAPH` | backend device flag: `1` / `true` enables; engine scheduler: on unless `0` / `false` / `off` | backend off; scheduler on | grim-backend-rocm, grim-engine |
+| `GRIM_COPY_LEDGER` | `0` / `false` / `off` disables the host copy/sync ledger (latched once per process) | on | grim-backend-rocm |
 | `GRIM_DISABLE_CALIBRATION` | `set` skips the capability micro-benchmark | calibration on | grim-backend-rocm |
 | `GRIM_DOT_GEMV` | on unless `0` / `false` / `off` | on | grim-backend-rocm, grim-models |
 | `GRIM_DOT_GEMV_LEGACY` | `1` / `true` / `on` enables the legacy path | off | grim-backend-rocm |
+| `GRIM_IQ_MMQ_PREFILL` | opt-out since 2026-12-23: unset = AUTO (the measured static m-windows in `mmq_auto_preferred` decide per format/shape); `0` / `false` / `off` = kill switch (dequant+WMMA route; also drops the MMQ source from the JIT TU); `1` = legacy spelling, the shape table still decides. IQ4_NL is statically rejected by the auto table | AUTO | grim-backend-rocm |
+| `GRIM_Q4K_FUSED_GATEUP` | any value except `0` / `false` / `off` opts the PREFILL (rows > 1) fused Q4_K gate/up arm in (`launch_fused_gate_up_q4k_rows`); decode rows == 1 is always fused and unaffected. No A/B record yet | off | grim-models (qwen35), grim-backend-rocm |
 | `GRIM_F16_KV` | any value except `0` / `false` / `off` enables f16 KV arenas (global alloc hint, default off); Qwen35 dense arenas default to f16 unless explicitly `0`/`false`/`off` (validated eager+graph); launchers derive f16-ness from arena storage, never env | off (Qwen35: on) | grim-backend-rocm, grim-models |
-| `GRIM_KV_ARENA` | `f32` / `f16` / `int8` / `int4` / `int2v4` — dense ROCm KV-arena representation (int8/int4 = u8 codes + f32 per-(row,kv_head) scales; **eager path only** — decode-graph capture refuses quantized arenas and falls back to eager); wins over `GRIM_F16_KV`; launchers read the arena dtype, not this var. `int2v4` (asymmetric 2-bit K / 4-bit V) is implemented: 2-bit keys pack four codes per byte (3 used levels, so it is deliberately coarse), values stay 4-bit, and each side carries its own per-(row,kv_head) f32 scale. Requires `head_dim % 4 == 0`; eager path only (the decode graph refuses quantized arenas). | per-model (`GRIM_F16_KV`, Qwen35: f16) | grim-backend-rocm, grim-models |
+| `GRIM_KV_ARENA` | `f32` / `f16` / `int8` / `int4` / `int2v4` — dense ROCm KV-arena representation (int8/int4 = u8 codes + f32 per-(row,kv_head) scales; **eager path only** — decode-graph capture refuses quantized arenas and falls back to eager); wins over `GRIM_F16_KV`; launchers read the arena dtype, not this var. `int2v4` (asymmetric 2-bit K / 4-bit V) is implemented: 2-bit keys pack four codes per byte (3 used levels, so it is deliberately coarse), values stay 4-bit, and each side carries its own per-(row,kv_head) f32 scale. Requires `head_dim % 4 == 0`; eager path only (the decode graph refuses quantized arenas). `int8v4` is accepted as the strata alias of the first-class `k8v4` packed arena (`q8v4` is the other spelling; q8_0 keys + q4_1 values), a packed layout rather than the dense representation this row describes. | per-model (`GRIM_F16_KV`, Qwen35: f16) | grim-backend-rocm, grim-models |
 | `GRIM_KV_ARENA_ROWS` | integer token-row capacity for the KV-eviction ring. Set => the arena stops growing at that many rows: the first `GRIM_KV_SINKS` tokens are pinned as attention sinks and the newest `rows - sinks` live in a ring that overwrites in place, so the KV footprint is decoupled from `GRIM_CONTEXT`. Accepts a comma-separated **per-layer** list (`8192,4096,2048`); layers past the list reuse the last entry, and a `0` entry leaves that layer uncapped. A non-uniform list is not graph-safe (the graph captures one ring) and falls back to eager. Unset / `0` = no eviction (grow with context, the default) | unset (no eviction) | grim-models (qwen35), grim-backend-rocm |
 | `GRIM_KV_SINKS` | integer token rows pinned as attention sinks under `GRIM_KV_ARENA_ROWS`; clamped to `rows - 1` so sinks can never consume the whole ring. Setting it alone does NOT enable eviction | `4` | grim-models (qwen35) |
 | `GRIM_KV_EVICT_MODE` | `curdkv` / `cur_dkv` / `leverage` selects value-guided (leverage-score) survivor selection under `GRIM_KV_ARENA_ROWS`: at the eviction boundary the layer's dense K/V arenas are compacted to the survivor set (pinned sinks + the newest `GRIM_KV_RESIDUAL` tokens + the highest-leverage rows), gathered to the front, and `current_pos` is reset to the retained count. Anything else (or unset) keeps the positional ring. F32/F16 arenas only, and not graph-safe (falls back to eager) | unset (positional) | grim-models (qwen35) |
@@ -62,18 +66,24 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_HSACO_CACHE_DIR` | path to JIT HSACO disk cache | temp `grim_hsaco_cache` | grim-backend-rocm, grim-cli |
 | `GRIM_JIT_CACHE_DIR` | path to compiled HSA code-object cache | `~/.cache/grim/rocm_code_objects` | grim-backend-rocm |
 | `GRIM_KV_QUANT_FORMAT` | `q4khalf` / `q4k` / `q8_0` / `legacy` (also `1` / `2` / `3`) | derived from `quant_bits` | grim-backend-rocm |
+| `GRIM_MOE_EXPERT_RUN` | `1` / `true` / `on` enables the expert-run MoE arm (one weight panel per expert run instead of per routed slot; IQ3_S) | off | grim-backend-rocm |
 | `GRIM_MXFP4_FUSED_GEMM` | `1` / `true` forces on; `0` / `false` / `off` / `no` forces off | arch-confirmed (RDNA4 gfx12x, UDNA gfx13x, CDNA4 gfx95x) | grim-backend-rocm |
 | `GRIM_Q4K_REPRO` | `set` (`=1`) enables Q4K repro diag tests | off | grim-backend-rocm |
+| `GRIM_QSA_DEVICE_SELECT` | `1` / `true` enables device-side QSA selection (host selection otherwise) | off | grim-backend-rocm |
 | `GRIM_Q4K_TILED` | `1` / `true` / `on` enables the tiled Q4K path | off | grim-backend-rocm |
 | `GRIM_RCCL_TOPOLOGY` | `symmetric` / `asymmetric` (test assertion selector) | unset (no assertion) | grim-backend-rocm |
 | `GRIM_ROCM_MANAGED_ALLOCATIONS` | `1` / `true` / `always` forces managed memory; `auto` uses VRAM checks | unset (off) | grim-backend-rocm |
 | `GRIM_ROCM_ORDINAL_OVERRIDE` | ordinal integer (probe + enumerate) | unset (HIP enumerate) | grim-backend-rocm |
 | `GRIM_ROCM_VRAM_BUDGET_BYTES` | bytes integer | 90% of total VRAM | grim-backend-rocm, grim-nn |
+| `GRIM_ROUTE_COUNTERS` | `0` / `false` / `off` disables the per-entry kernel route counter (latched once per process) | on | grim-backend-rocm |
 | `GRIM_ROWS4_MIN_N` | integer N gate for the 4-col-per-thread Q8_0 path; `0` disables | `0` (disabled) | grim-backend-rocm |
 | `GRIM_RUN_GPU_TEST` | `== "1"` enables GPU test bodies | off | grim-backend-rocm, grim-nn |
 | `GRIM_RUN_GPU_TESTS` | `== "1"` (or merely set, in older tests) enables GPU test bodies | off | grim-backend-rocm, grim-backend-tests, grim-backend-vulkan |
 | `GRIM_TP_RANK` | integer rank | `0` | grim-backend-rocm, grim-cli, grim-nn |
 | `GRIM_TP_SIZE` | integer world size; `> 1` enables tensor-parallel | `0` (off) | grim-backend-rocm, grim-cli, grim-core, grim-engine, grim-nn |
+| `GRIM_TRIANGLE_ATTENTION` | `1` / `true` / `on` enables triangle attention (per-position sink+window mask in prefill attention kernels) | off | grim-backend-rocm, grim-models |
+| `GRIM_TRIANGLE_SINK` | integer sink positions kept by the triangle mask | `4` | grim-backend-rocm |
+| `GRIM_TRIANGLE_WINDOW` | integer recent-window width kept by the triangle mask | `256` | grim-backend-rocm |
 | `GRIM_TRACE_FUSED_QKV` | `set` enables fused-QKV trace lines | off | grim-backend-rocm |
 | `GRIM_WAVEFRONT_SIZE` | `32` / `64` | arch-detected | grim-backend-rocm |
 | `GRIM_WMM_MAX_M` | integer | `16384` | grim-backend-rocm |
@@ -94,6 +104,7 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_LFM2_ATTENTION_MODE` | `gdl` / `grave` selects GDL mode | softmax | grim-engine |
 | `GRIM_LFM2_ATTENTION_MODE_LAYERS` | per-layer mode list | unset (uniform mode) | grim-engine |
 | `GRIM_LFM2_MXFP4_QKV` | on unless `0` / `false` / `off` | on | grim-engine |
+| `GRIM_MAX_LOADED_MODELS` | integer idle-model eviction cap (read once at engine construction) | `4` | grim-engine |
 | `GRIM_MEMORY_RESERVE_GB` | integer GB | `2` | grim-engine |
 | `GRIM_RADIX` | on unless `0` / `false` / `off` | on | grim-engine, grim-server |
 | `GRIM_SCYTHE_INFERENCE` | `1` / `true` / `on` enables multi-GPU capability profiling | off | grim-engine |
@@ -101,9 +112,19 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_SCYTHE_SPREAD` | on unless `== "0"` | on | grim-engine |
 | `GRIM_SESSION_GRAPH_SLOTS` | integer `>= 1` | `2` | grim-engine |
 | `GRIM_SESSION_PIN_SECS` | integer seconds of session block pinning | `300` | grim-engine |
+| `GRIM_SNAPSHOT_CHUNK_CADENCE` | integer prefill chunks between recurrent-state snapshots, at least 1 (read once at engine construction) | `4` | grim-engine |
+| `GRIM_SPEC_ACCEPT_LEGACY` | `1` / `true` / `on` keeps the legacy two-read accept path (`al` + `at` D2H) instead of the packed one-D2H accept ABI; kept for GPU A/B only | off (packed ABI) | grim-engine |
 | `GRIM_STEP_TRACE` | `set` enables per-step timing | off | grim-engine |
 | `GRIM_TEST_FREE_DEVICE_BYTES` | bytes integer mock for free-device-memory probes | unset (real probe) | grim-engine |
 | `GRIM_WEIGHT_STREAMING` | `set` marks weight streaming active | off | grim-engine |
+
+Read-once note (WS3): `GRIM_WEIGHT_STREAMING`, `GRIM_AVAILABLE_VRAM`,
+`GRIM_MAX_LOADED_MODELS`, `GRIM_SCYTHE_SPREAD`,
+`GRIM_SNAPSHOT_CHUNK_CADENCE`, `GRIM_KV_WATERMARK_BLOCKS`,
+`GRIM_KV_KEEP_TAIL_BLOCKS` and `GRIM_STEP_TRACE` are resolved exactly once
+into `EngineSettings` when `EngineConfig` is constructed
+(`grim-engine/src/lib.rs`); hot paths consume the resolved values and never
+re-read the process environment.
 
 ## grim-cli
 
@@ -120,7 +141,11 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_GRAVE_GATES` | per-layer `d,e,w` triples separated by `;` | unset (block defaults) | grim-cli, grim-models |
 | `GRIM_GRAVE_TC_INIT` | `1` / `true` seeds distill gates from depth-scaled TC gates | off | grim-cli |
 | `GRIM_KV_CACHE_LEN` | integer KV positions | `4096` | grim-cli, grim-models |
+| `GRIM_LAUNCH_REPORT` | path; writes one JSON launch report for this run (overwrites) | unset (off) | grim-cli |
+| `GRIM_LAUNCH_REPORT_JSONL` | path; appends one JSON line per run - the 5-repeat input to `scripts/gate.py` | unset (off) | grim-cli |
 | `GRIM_MOUSE` | `== "1"` enables TUI mouse capture (disables terminal text selection) | off | grim-cli |
+| `GRIM_PHASE_TRACE` | `set` enables the `[phase-trace]` breakdown and adds the `phases` field (tokenize/queue/prefill/first sample/decode) to the launch report | off | grim-cli |
+| `GRIM_REPORT_ARM` | arm label written into the launch report (`baseline`, `final`, `plain`, ...) | `plain` / `mtp-<mode>` | grim-cli |
 | `GRIM_SCORE_CHUNK_LEN` | integer `64..=32768` | `1024` | grim-cli |
 | `GRIM_SCORE_FILE` | path to text scored for aggregate perplexity | unset | grim-cli |
 | `GRIM_TUI_LOG` | path for the stderr-redirected TUI log | `/tmp/grim-tui.log` | grim-cli |
@@ -167,16 +192,26 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | Variable | Polarity | Default | Owner(s) |
 |---|---|---|---|
 | `GRIM_DBRX_REAL_ROUTING` | `== "1"` enables real softmax top-k routing (ROCm only) | off (fixed ensemble) | grim-models |
-| `GRIM_DECODE_GRAPH` | on unless `0` / `false` / `off` (case variants) | on | grim-models |
+| `GRIM_DECODE_GRAPH` | on unless `0` / `false` / `off` (`no` too, via `GraphEnv`); folded into `GraphPolicy` (`grim_core::graph_policy`) - warns once, kept one phase | on | grim-models |
+| `GRIM_DECODE_GRAPH_M2` | on unless `0` / `false` / `off` / `no`; multi-row verify graph; folded into `GraphPolicy` - warns once, kept one phase | on | grim-core, grim-models, grim-speculative |
 | `GRIM_DELTANET_GDL` | `1` / `true` / `on` opts the DeltaNet base into GDL | off | grim-models |
+| `GRIM_FLASH_DECODE_GRAPH` | `1` / `true` enables the inner GDN fast-decode arm (a sub-arm of block capture, no policy bit of its own); folded into `GraphEnv` - warns once, kept one phase | off | grim-models |
 | `GRIM_FUSED_FFN` | on unless `== "0"` (ROCm Q8_0 gate/up fusion) | on | grim-models |
 | `GRIM_FUSED_QKV` | on unless `== "0"` | on | grim-models |
+| `GRIM_INKLING2_CAPTURE_PLACEMENT` | `1` requests Inkling capture placement (`GraphPolicy::placement`); opt-in this phase, `=0` is the opt-out once Phase 4 adopts it | off | grim-models |
 | `GRIM_LFM2_F32_HEAD` | `== "1"` forces the f32 head table | off (packed Q8_0 path) | grim-models |
 | `GRIM_MOE_CARD_FLOOR_BYTES` | bytes integer; minimum free bytes kept on a card when the usage-weighted tier plan checks each tier against its device | `536870912` (512 MiB) | grim-models |
 | `GRIM_MOE_CHARON` | on unless `== "0"` (per-expert loop reference when off) | on | grim-models |
 | `GRIM_MOE_HEAT_PROFILE` | path to a `HeatProfile` v1 JSON artifact; consumed only with `GRIM_MOE_TIER_PLAN=1`; missing, invalid or dimension-mismatched profiles keep the slot-count placement | unset | grim-models |
 | `GRIM_MOE_TIER_PLAN` | `== "1"` enables the usage-weighted, size-aware expert tier plan from `GRIM_MOE_HEAT_PROFILE` (ignored under capture placement) | off | grim-models |
+| `GRIM_EXFOLD_CALIBRATE` | `1` / `true` / `on` runs load-time ExFold projector calibration | off | grim-models |
+| `GRIM_PREFILL_DEPTH` | integer; during prefill only the first N layers write the shared KV cache (decode always writes all) | unset (all) | grim-models |
+| `GRIM_PREFILL_LAYERS` | integer; during prefill only the first N layers run (POP) | unset (all) | grim-models |
+| `GRIM_MTP_VERIFY_GRAPH` | on unless `0` / `false` / `off` / `no`; folded into `GraphPolicy` - warns once, kept one phase | on | grim-core, grim-speculative |
 | `GRIM_MXFP4_PARITY_DEBUG` | `set` enables the plain-F32 harness-isolation leg | off | grim-models |
+| `GRIM_QSA_KV_F32` | `1` / `true` / `on` forces the dense f32 KV arena at head_dim 256 (debug override) | off | grim-models |
+| `GRIM_QWEN4_DECODE_GRAPH` | on unless `0` / `false` / `off` / `no`; Qwen4 per-layer block graph; folded into `GraphPolicy` - warns once, kept one phase | on | grim-models |
+| `GRIM_QWEN4_VERIFY_GRAPH` | `1` / `true` also captures MTP verify windows of 3..=8 rows (opt-in until Phase 4 measures capture parity against eager) | off | grim-models |
 | `GRIM_RMSNORM_ROPE` | on unless `== "0"` | on | grim-models |
 | `GRIM_ROPE_DEV_BASE` | on unless `== "0"` (device-side RoPE base table) | on | grim-models |
 
@@ -184,7 +219,16 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 
 | Variable | Polarity | Default | Owner(s) |
 |---|---|---|---|
+| `GRIM_MOE_LAYER_QUOTA` | `== "1"` enables the per-layer quota + adaptive LRU/LFU + ForesightSwap expert cache (alias of `GRIM_STRATA_MOE_QUOTA`; either spelling enables) | off | grim-memory |
 | `GRIM_MOE_PIN_TOP` | integer F > 0: pin each layer's top F experts on the primary card (raises the tier plan's hard per-layer floor to F); unset, empty, `0` or non-numeric leaves it off | off | grim-memory |
+| `GRIM_STRATA_MOE_QUOTA` | `== "1"` enables the per-layer quota + adaptive LRU/LFU + ForesightSwap expert cache (strata spelling; alias `GRIM_MOE_LAYER_QUOTA`) | off | grim-memory |
+
+## grim-kvquant
+
+| Variable | Polarity | Default | Owner(s) |
+|---|---|---|---|
+| `GRIM_KV_K8V4` | `1` / `true` (case-insensitive `true`) enables the asymmetric K8/V4 path; alias of `GRIM_STRATA_K8V4` | off | grim-kvquant |
+| `GRIM_STRATA_K8V4` | `1` / `true` enables the asymmetric K8/V4 path (strata spelling; alias `GRIM_KV_K8V4`) | off | grim-kvquant |
 
 ## grim-nn
 
@@ -192,6 +236,7 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 |---|---|---|---|
 | `GRIM_EP_RANK` | integer expert-parallel rank | `0` | grim-nn |
 | `GRIM_EP_SIZE` | integer world size; `> 1` enables expert-parallel | `1` (off) | grim-nn |
+| `GRIM_PLE_CACHE_MB` | integer MiB of DRAM row cache for the offloaded PLE table, clamped `1..=512` and further capped by the host RAM budget | `64` | grim-nn |
 | `GRIM_ROCM_MANAGED_WEIGHTS` | `1` / `true` / `always` forces managed weights; `auto` uses VRAM checks | unset (device memory) | grim-nn |
 
 ## grim-garage

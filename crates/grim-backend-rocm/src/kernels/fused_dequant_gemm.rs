@@ -324,8 +324,7 @@ mod self_tests {
         // pointer: the point of declaration precedes the initializer, so the
         // RHS is the uninitialized inner variable (UB).
         assert!(
-            !s.contains("float* m_ptr = m_ptr + n;")
-                && !s.contains("float* v_ptr = v_ptr + n;"),
+            !s.contains("float* m_ptr = m_ptr + n;") && !s.contains("float* v_ptr = v_ptr + n;"),
             "MADam must not self-shadow its momentum/velocity pointers"
         );
         // Adam: first moment tracks beta1, second moment tracks beta2, and

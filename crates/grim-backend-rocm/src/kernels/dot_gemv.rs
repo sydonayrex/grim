@@ -13576,6 +13576,128 @@ extern "C" __global__ void __launch_bounds__(128, 2) grim_dot4_forest_gemv_rows_
     }
 }
 
+// Strata S2 zero-point factorized + 4x4 byte-transposed sudot4 Q2_0 x Q8_0
+// GEMV (`s2_expert_grouped.cu:268-316`). The (code - 1) zero-point is factored
+// out of each 32-wide half-block dot:
+//     sum_j (code_j - 1) * qy_j = sum_j code_j * qy_j - sum_j qy_j
+// so both terms run as V_DOT4_I32_IU8 (`grim_sdot4`) over 4x4 byte-transposed
+// activations instead of 32 scalar shift/multiply steps. All arithmetic is
+// integer until the d1 * d0 scaling, exactly like grim_dot4_q2_0_q80_gemv, so
+// the result is bit-identical to it (the d1/d0 float expression order is
+// preserved too). Selected by GRIM_STRATA_S2_GEMV=1 in
+// launch_dot4_q2_0_q80_gemv; the default dispatch keeps the scalar kernel.
+extern "C" __global__ void grim_dot4_q2_0_s2_fast_gemv(
+    const unsigned char* __restrict__ A_q80,
+    const unsigned char* __restrict__ B_q20,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    const int col_base = blockIdx.x * 4;
+    const int row      = blockIdx.y;
+    const int lane     = threadIdx.x;
+
+    if (row >= M || col_base >= N) return;
+
+    const int n_x_blocks = K / GRIM_Q2_0_BLOCK_SIZE;   // 64-weight weight blocks
+    const int n_y_blocks = K / GRIM_Q8_0_BLOCK_SIZE;   // 32-weight activation blocks
+
+    const unsigned char* a_row =
+        A_q80 + (long long)row * n_y_blocks * GRIM_Q8_0_BYTES;
+
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const unsigned char* b_col[4];
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        b_col[j] = (j < active_cols)
+                 ? B_q20 + (long long)(col_base + j) * n_x_blocks * GRIM_Q2_0_BYTES
+                 : nullptr;
+    }
+
+    float facc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int blk = lane; blk < n_x_blocks; blk += 32) {
+        // The two Q8_0 activation blocks that pair with this Q2_0 block.
+        const unsigned char* a_blk0 = a_row + (long long)(blk * 2)     * GRIM_Q8_0_BYTES;
+        const unsigned char* a_blk1 = a_row + (long long)(blk * 2 + 1) * GRIM_Q8_0_BYTES;
+
+        float d0[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            d0[j] = (j < active_cols)
+                  ? fp16_to_float_device(((const unsigned short*)(b_col[j] + blk * GRIM_Q2_0_BYTES))[0])
+                  : 0.0f;
+        }
+        float half_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        #pragma unroll
+        for (int half = 0; half < 2; half++) {
+            const unsigned char* a_blk = half == 0 ? a_blk0 : a_blk1;
+            const float d1 = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+            const signed char* qy = (const signed char*)(a_blk + 2);
+
+            // 4x4 byte transpose: act_t[g][p] packs qy[g*16 + b*4 + p] for
+            // b = 0..3, so each grim_sdot4 lanes a weight code byte with the
+            // activation it multiplies. sum_qy rides the same instruction with
+            // a ones operand.
+            int act_t[2][4];
+            int sum_qy = 0;
+            #pragma unroll
+            for (int g = 0; g < 2; g++) {
+                #pragma unroll
+                for (int p = 0; p < 4; p++) {
+                    int packed =
+                        ((int)(unsigned int)(unsigned char)qy[g * 16 + 0 * 4 + p]) |
+                        ((int)(unsigned int)(unsigned char)qy[g * 16 + 1 * 4 + p] << 8) |
+                        ((int)(unsigned int)(unsigned char)qy[g * 16 + 2 * 4 + p] << 16) |
+                        ((int)(unsigned int)(unsigned char)qy[g * 16 + 3 * 4 + p] << 24);
+                    act_t[g][p] = packed;
+                    sum_qy = grim_sdot4(packed, 0x01010101, sum_qy);
+                }
+            }
+
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                if (j >= active_cols) break;
+                const unsigned char* qh =
+                    b_col[j] + blk * GRIM_Q2_0_BYTES + 2 + half * 8;  // 8 bytes = 32 codes
+                // Byte assembly, not a dword cast: the 18-byte block stride
+                // leaves qh only 2-byte aligned.
+                const unsigned int w0 = (unsigned int)qh[0]
+                    | ((unsigned int)qh[1] << 8)
+                    | ((unsigned int)qh[2] << 16)
+                    | ((unsigned int)qh[3] << 24);
+                const unsigned int w1 = (unsigned int)qh[4]
+                    | ((unsigned int)qh[5] << 8)
+                    | ((unsigned int)qh[6] << 16)
+                    | ((unsigned int)qh[7] << 24);
+                int dot_u = 0;
+                #pragma unroll
+                for (int p = 0; p < 4; p++) {
+                    dot_u = grim_sdot4(act_t[0][p], (int)((w0 >> (2 * p)) & 0x03030303u), dot_u);
+                    dot_u = grim_sdot4(act_t[1][p], (int)((w1 >> (2 * p)) & 0x03030303u), dot_u);
+                }
+                half_acc[j] += d1 * (float)(dot_u - sum_qy);
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            facc[j] += d0[j] * half_acc[j];
+        }
+    }
+
+    // Strata s26_tsum<4>: transposed butterfly, bit-identical to 4 x 5-step
+    // __shfl_xor (proved by tests/tsum_and_barrier_oracle.rs).
+    grim_tsum4_wave32(facc[0], facc[1], facc[2], facc[3]);
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int j = 0; j < active_cols; j++)
+            C[(long long)row * N + col_base + j] = facc[j];
+    }
+}
+
 #endif // RDNA3/RDNA4
 
 // SPEED-DOT Phase 2 (9B perf plan Step 2): word-wide-mask variant of
@@ -20496,6 +20618,162 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_q81_moe_grouped(
     if (lane == 0) {
         for (int j = 0; j < active_cols; j++)
             C[(long long)row * N + col_base + j] = facc[j];
+    }
+}
+
+// ─── Expert-run grouped MoE decode GEMV ─────────────────────────────────────
+// Same ABI, lane walk and per-slot C layout as grim_dot4_iq3s_q81_moe_grouped,
+// but only the FIRST slot carrying an expert leads its run: it loads the
+// weight panel once and applies it to every slot of the run, 4 members at a
+// time (the register budget of the existing 4-row kernels). A member's dot
+// order is the grouped kernel's exactly (same sb walk, same l order, same
+// wave reduction), so its row is bitwise the grouped kernel's row.
+// `total_slots` = rows * top_k; `shared_a` maps a slot to its activation row
+// exactly as the grouped kernel does (>1 divide, 1 all-share, 0 per-slot).
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_iq3s_q81_moe_expert_run(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int total_slots, int N, int K, int shared_a)
+{
+    __shared__ uint32_t s_grid[512];
+    #pragma unroll
+    for (int i = threadIdx.x; i < 512; i += 32) {
+        s_grid[i] = IQ3S_GRID[i];
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x;
+    const int col_base = blockIdx.x * 4;
+    const int slot = blockIdx.y;
+    if (slot >= total_slots || col_base >= N) return;
+
+    const int exp = (int)router_experts[slot];
+    // Leader election: a slot that already saw its expert returns; the first
+    // occurrence serves the whole run.
+    for (int s = 0; s < slot; ++s) {
+        if ((int)router_experts[s] == exp) return;
+    }
+    const unsigned char* B_iq3s = (const unsigned char*)B_ptrs[exp];
+
+    const int sub  = lane & 7;
+    const int sl = lane >> 3;
+    const int n_sb = K / 256;
+    const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 110;
+    const unsigned char* b0 = B_iq3s + (long long)col_base * col_stride;
+
+    // Walk the run in chunks of 4 members; a longer run re-reads the panel per
+    // chunk, the same traffic a >4-row window already pays across CTAs.
+    int cursor = slot;
+    while (cursor < total_slots) {
+        int members[4];
+        int nm = 0;
+        int next = total_slots;
+        for (int s = cursor; s < total_slots; ++s) {
+            if ((int)router_experts[s] != exp) continue;
+            if (nm < 4) {
+                members[nm++] = s;
+            } else {
+                next = s;
+                break;
+            }
+        }
+
+        float facc[4][4];
+        #pragma unroll
+        for (int r = 0; r < 4; r++)
+            #pragma unroll
+            for (int j = 0; j < 4; j++) facc[r][j] = 0.0f;
+
+        for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+            const int sb = sb_base + sl;
+            const bool sb_valid = (sb < n_sb);
+            // The weight panel is decoded ONCE for the whole chunk.
+            float db_col[4];
+            uint2 q_col[4];
+            uint32_t signs_col[4];
+            uint8_t qh_col[4];
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                if (sb_valid && j < active_cols) {
+                    const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 110;
+                    const float d = fp16_to_float_device(((const unsigned short*)b_sb)[0]);
+                    const unsigned char* scales = b_sb + 106;
+                    const uint8_t sc = scales[sub / 2];
+                    const int sc_val = (sub & 1) ? (sc >> 4) : (sc & 0x0Fu);
+                    db_col[j] = d * (1.0f + 2.0f * (float)sc_val);
+                    const unsigned char* qs = b_sb + 2;
+                    q_col[j] = ((const uint2*)(qs + sub * 8))[0];
+                    const unsigned char* qh = b_sb + 66;
+                    qh_col[j] = qh[sub];
+                    const unsigned char* signs = b_sb + 74;
+                    signs_col[j] = ((const uint32_t*)(signs + sub * 4))[0];
+                } else {
+                    db_col[j] = 0.0f;
+                    q_col[j] = make_uint2(0u, 0u);
+                    qh_col[j] = 0;
+                    signs_col[j] = 0u;
+                }
+            }
+            // One member at a time: only A is per member.
+            for (int r = 0; r < nm; ++r) {
+                const int s = members[r];
+                const long long a_idx = (shared_a > 1)
+                    ? ((long long)s / (long long)shared_a)
+                    : (shared_a ? 0LL : (long long)s);
+                const unsigned char* a_row = A_q81 + a_idx * a_row_bytes;
+                float d_a = 0.0f;
+                int a4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (sb_valid) {
+                    const unsigned char* a_blk = a_row + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+                    d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+                    __builtin_memcpy(a4, a_blk + 4, 32);
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (j >= active_cols) break;
+                    const uint8_t* q_sub = (const uint8_t*)&q_col[j];
+                    const uint32_t signs32 = signs_col[j];
+                    const uint32_t qh = qh_col[j];
+                    int sumi = 0;
+                    #pragma unroll
+                    for (int l = 0; l < 4; l++) {
+                        const uint32_t idx0 = (uint32_t)q_sub[2 * l + 0] | (((qh >> (2 * l)) & 1u) << 8);
+                        const uint32_t idx1 = (uint32_t)q_sub[2 * l + 1] | (((qh >> (2 * l + 1)) & 1u) << 8);
+                        const uint32_t g0 = s_grid[idx0];
+                        const uint32_t g1 = s_grid[idx1];
+                        const uint32_t sg = (signs32 >> (8 * l)) & 0xFFu;
+                        const int grid_l = grim_iq_negate(g0, grim_iq_sign_bytes(sg));
+                        const int grid_h = grim_iq_negate(g1, grim_iq_sign_bytes(sg >> 4));
+                        sumi = grim_sdot4(a4[2 * l + 0], grid_l, sumi);
+                        sumi = grim_sdot4(a4[2 * l + 1], grid_h, sumi);
+                    }
+                    facc[r][j] += db_col[j] * d_a * (float)sumi;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    facc[r][j] += __shfl_xor(facc[r][j], off);
+            }
+        }
+        if (lane == 0) {
+            for (int r = 0; r < nm; r++) {
+                const int s = members[r];
+                for (int j = 0; j < active_cols; j++)
+                    C[(long long)s * N + col_base + j] = facc[r][j];
+            }
+        }
+        if (next == total_slots) break;
+        cursor = next;
     }
 }
 

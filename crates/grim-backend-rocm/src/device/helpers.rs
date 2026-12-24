@@ -6,11 +6,10 @@ use std::sync::Arc;
 use grim_tensor::error::{Error, Result};
 
 use crate::{
-    HipErrorT, HipMemcpyKind, HiprtcProgram, hipFree, hipMalloc, hipMemcpy,
-    hipMemcpyAsync, hipStreamCreate, hipStreamDestroy, hipStreamSynchronize, hipSuccess,
-    hiprtcAddNameExpression, hiprtcCompileProgram, hiprtcCreateProgram, hiprtcDestroyProgram,
-    hiprtcGetCode, hiprtcGetCodeSize, hiprtcGetLoweredName, hiprtcGetProgramLog,
-    hiprtcGetProgramLogSize,
+    HipErrorT, HipMemcpyKind, HiprtcProgram, hipFree, hipMalloc, hipMemcpy, hipMemcpyAsync,
+    hipStreamCreate, hipStreamDestroy, hipStreamSynchronize, hipSuccess, hiprtcAddNameExpression,
+    hiprtcCompileProgram, hiprtcCreateProgram, hiprtcDestroyProgram, hiprtcGetCode,
+    hiprtcGetCodeSize, hiprtcGetLoweredName, hiprtcGetProgramLog, hiprtcGetProgramLogSize,
 };
 
 /// Convert a raw `HipErrorT` into `Result<()>`. [see: `hipMalloc`, `hipStreamSynchronize`]

@@ -69,6 +69,18 @@ deny warnings, backend gating, shared quant formats, verification before complet
 - **Shared quantization.** Formats and codecs come from `grim-quant`;
   `VulkanCaps::SUPPORTED_QUANT_FORMATS` is the explicit capability list and FP8
   additionally requires device FP8 support.
+- **GPU test gate.** Device tests go through `gpu_test_enabled()` / `gpu_test_skip()`,
+  which accept `GRIM_GPU_TEST`, `GRIM_RUN_GPU_TESTS` and `GRIM_RUN_GPU_TEST`;
+  `GRIM_REQUIRE_GPU=1` turns a skip into a failure. Do not read those env vars directly
+  (`scripts/check-vulkan-gpu-gate.sh` enforces this).
+- **Argmax ties.** The FIRST index wins and NaN is never selected, matching the
+  `grim-tensor` contract and the M=1 greedy sampler.
+- **Readback is dtype-aware.** `to_cpu_vec_f32` converts from the declared arithmetic
+  dtype; packed/quantized storage refuses with an explicit error instead of
+  reinterpreting bytes as f32.
+- **Properties queries are buffer-backed.** `vkGetPhysicalDeviceProperties` writes into
+  a 4 KiB aligned buffer (`ffi::PROPERTIES_QUERY_BYTES`); only the declared 276-byte
+  prefix is read back, and the prefix is never passed to the driver by pointer.
 
 # Work Guidance
 
@@ -88,9 +100,13 @@ deny warnings, backend gating, shared quant formats, verification before complet
 
 - Commands: `cargo build -p grim-backend-vulkan`,
   `cargo test -p grim-backend-vulkan --no-fail-fast`, `cargo fmt --all -- --check`.
-- Evidence status: not run for this TLDR; no pass is claimed. Integration tests live in
-  `tests/` (for example `vulkan_tests`, `vulkan_quant_tests`, `vulkan_catchup_tests`,
-  `vulkan_modern_parity_tests`); record their output in the PR when run.
+- Evidence 2026-12-21: build green; `--lib` 49 passed, 2 ignored. The full suite has
+  exactly one failure, the PRE-EXISTING `test_vulkan_fused_dequant_gemm_nvfp4_parity`
+  (GPU 35.33284 vs CPU 28.5544 at `tests/vulkan_tests.rs:281`), reproduced identically
+  with the session's changes stashed - it is not a regression, and it is an open
+  parity defect. Integration tests live in `tests/` (for example `vulkan_tests`,
+  `vulkan_quant_tests`, `vulkan_catchup_tests`, `vulkan_modern_parity_tests`); record
+  their output in the PR when run.
 
 # Child TLDR Index
 

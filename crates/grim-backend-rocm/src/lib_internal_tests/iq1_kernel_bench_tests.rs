@@ -243,7 +243,14 @@ fn ladder(
     ms: &[usize],
     n: usize,
     k: usize,
-    mut launch: impl FnMut(&crate::RocmStorage, &crate::RocmStorage, &crate::RocmStorage, usize, usize, usize),
+    mut launch: impl FnMut(
+        &crate::RocmStorage,
+        &crate::RocmStorage,
+        &crate::RocmStorage,
+        usize,
+        usize,
+        usize,
+    ),
 ) {
     let (w_box, w_bytes) = upload_weight(dev, scheme, n, k);
     let w = as_rocm(w_box.as_ref());
@@ -469,8 +476,9 @@ fn iq1_kernel_bench_mmq() {
         Ok("1" | "true" | "on")
     ) {
         eprintln!(
-            "[skip] the MMQ engine is opt-in: set GRIM_IQ_MMQ_PREFILL=1 so the TU \
-             contains the grim_mmq_* kernels (source_asm conditionals it)"
+            "[skip] the MMQ engine bench stays explicit: set GRIM_IQ_MMQ_PREFILL=1 \
+             to run it (the TU now contains the grim_mmq_* kernels by default; \
+             this gate only avoids the slow bench arm)"
         );
         return;
     }
@@ -620,7 +628,8 @@ fn iq1_kernel_bench_mmq() {
 }
 
 #[test]
-fn iq1_kernel_bench_backward() {    let Some(dev) = dev_or_skip() else { return };
+fn iq1_kernel_bench_backward() {
+    let Some(dev) = dev_or_skip() else { return };
     let _lock = crate::device::util::gpu_test_lock();
     // dX[m,k] = dY[m,n] @ B[n,k]; every output element walks N, so the cost is
     // m*k*n inner steps - use a narrower N than the forward ladder.
@@ -658,12 +667,7 @@ fn iq1_kernel_bench_backward() {    let Some(dev) = dev_or_skip() else { return 
 /// grim-quant has one AND it produces the engine's block size, else
 /// deterministic fabricated bytes of exactly `block_bytes()` (the stride the
 /// kernel itself computes with).
-fn pack_mmq(
-    fmt: crate::kernels::mmq_rdna::MmqFormat,
-    vals: &[f32],
-    n: usize,
-    k: usize,
-) -> Vec<u8> {
+fn pack_mmq(fmt: crate::kernels::mmq_rdna::MmqFormat, vals: &[f32], n: usize, k: usize) -> Vec<u8> {
     use crate::kernels::mmq_rdna::MmqFormat as F;
     let be = fmt.block_elems();
     let bb = fmt.block_bytes();
@@ -687,9 +691,7 @@ fn pack_mmq(
     for r in 0..n {
         for b in 0..k / be {
             let src = &vals[r * k + b * be..r * k + (b + 1) * be];
-            let q = quant
-                .and_then(|q| q(src).ok())
-                .filter(|v| v.len() == bb);
+            let q = quant.and_then(|q| q(src).ok()).filter(|v| v.len() == bb);
             match q {
                 Some(v) => out.extend_from_slice(&v),
                 None => {
@@ -722,14 +724,17 @@ fn quant_all_formats_mmq_bench() {
         Ok("1" | "true" | "on")
     ) {
         eprintln!(
-            "[skip] the MMQ engine is opt-in: set GRIM_IQ_MMQ_PREFILL=1 so the TU \
-             contains the grim_mmq_* kernels (source_asm conditionals it)"
+            "[skip] the MMQ engine bench stays explicit: set GRIM_IQ_MMQ_PREFILL=1 \
+             to run it (the TU now contains the grim_mmq_* kernels by default; \
+             this gate only avoids the slow bench arm)"
         );
         return;
     }
     let arch = crate::quantization::gcn_arch(&dev.gpu_target);
     let (n, k) = (LADDER_N, LADDER_K);
-    let vals: Vec<f32> = (0..n * k).map(|i| ((i % 251) as f32 - 125.0) / 125.0).collect();
+    let vals: Vec<f32> = (0..n * k)
+        .map(|i| ((i % 251) as f32 - 125.0) / 125.0)
+        .collect();
     for fmt in MmqFormat::ALL {
         if matches!(fmt, MmqFormat::Q5_0 | MmqFormat::Q5_1) {
             eprintln!("[fmt-bench] {:<10} SKIP: no BlockDtype storage", fmt.tag());
@@ -890,8 +895,7 @@ fn decode_gemv_bench() {
             }
             dev.synchronize();
             time_cell(&dev, label, m, n, k, w_bytes, || {
-                dev.linear_decode_into(a, w, o, q81)
-                    .expect("decode launch");
+                dev.linear_decode_into(a, w, o, q81).expect("decode launch");
             });
         }
     }
@@ -958,12 +962,11 @@ fn prefill_selected_kernel_bench() {
                 }
             }
             dev.synchronize();
-            let routes: Vec<String> =
-                crate::device::compute::kernel_infra::kernel_route_snapshot()
-                    .into_iter()
-                    .filter(|(_, c)| *c > 0)
-                    .map(|(name, _)| name)
-                    .collect();
+            let routes: Vec<String> = crate::device::compute::kernel_infra::kernel_route_snapshot()
+                .into_iter()
+                .filter(|(_, c)| *c > 0)
+                .map(|(name, _)| name)
+                .collect();
             eprintln!(
                 "[iq1-bench] {label:<12} m={m:<3} route={}",
                 routes.join("+")
@@ -993,22 +996,65 @@ fn iq_ldstile_tile_bakeoff() {
         (
             KQuantScheme::IQ2S,
             "iq2s",
-            &["", "_t128x16", "_t64x32", "_t64x64", "_kouter_t64x16", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4", "_nonorm"][..],
+            &[
+                "",
+                "_t128x16",
+                "_t64x32",
+                "_t64x64",
+                "_kouter_t64x16",
+                "_kouter_t64x32",
+                "_kouter_t64x64",
+                "_rc2x2",
+                "_rc4x4",
+                "_nonorm",
+            ][..],
         ),
         (
             KQuantScheme::IQ2XS,
             "iq2xs",
-            &["", "_t128x16", "_t64x32", "_t64x64", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4"][..],
+            &[
+                "",
+                "_t128x16",
+                "_t64x32",
+                "_t64x64",
+                "_kouter_t64x32",
+                "_kouter_t64x64",
+                "_rc2x2",
+                "_rc4x4",
+            ][..],
         ),
         (
             KQuantScheme::IQ2XXS,
             "iq2xxs",
-            &["", "_t128x16", "_t64x32", "_t64x64", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4"][..],
+            &[
+                "",
+                "_t128x16",
+                "_t64x32",
+                "_t64x64",
+                "_kouter_t64x32",
+                "_kouter_t64x64",
+                "_rc2x2",
+                "_rc4x4",
+            ][..],
         ),
         (
             KQuantScheme::IQ3XXS,
             "iq3xxs",
-            &["", "_t128x16", "_t64x32", "_t128x32", "_t64x64", "_t96x16", "_t96x32", "_t96x64", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4", "_nonorm"][..],
+            &[
+                "",
+                "_t128x16",
+                "_t64x32",
+                "_t128x32",
+                "_t64x64",
+                "_t96x16",
+                "_t96x32",
+                "_t96x64",
+                "_kouter_t64x32",
+                "_kouter_t64x64",
+                "_rc2x2",
+                "_rc4x4",
+                "_nonorm",
+            ][..],
         ),
     ] {
         let (w_box, w_bytes) = upload_weight(&dev, scheme, n, k);
@@ -1020,20 +1066,12 @@ fn iq_ldstile_tile_bakeoff() {
                 let a = as_rocm(a_box.as_ref());
                 let o_box = alloc_out(&dev, m, n);
                 let o = as_rocm(o_box.as_ref());
-                time_cell(
-                    &dev,
-                    &format!("{fname}{shape}"),
-                    m,
-                    n,
-                    k,
-                    w_bytes,
-                    || {
-                        dev.launch_fused_dequant_gemm_iq_ldstile_for_ab(
-                            &kernel, a, w, None, o, m, n, k,
-                        )
-                        .expect("ldstile bakeoff");
-                    },
-                );
+                time_cell(&dev, &format!("{fname}{shape}"), m, n, k, w_bytes, || {
+                    dev.launch_fused_dequant_gemm_iq_ldstile_for_ab(
+                        &kernel, a, w, None, o, m, n, k,
+                    )
+                    .expect("ldstile bakeoff");
+                });
             }
         }
         // Parity: every tile shape must produce the same output as the
@@ -1172,21 +1210,27 @@ fn u4_lane_mid_m_bench() {
                     .expect("u4 r1");
             });
             for rows in [2usize, 4, 8] {
-                time_cell(&dev, &format!("{label}_u4_r{rows}"), m, n, k, w_bytes, || {
-                    dev.launch_dot8_w4a4_gemv_rows_proto_for_ab(
-                        rows, codes, asc, asum, wq, ws, wz, o, m, n, k,
-                    )
-                    .expect("u4 rows");
-                });
+                time_cell(
+                    &dev,
+                    &format!("{label}_u4_r{rows}"),
+                    m,
+                    n,
+                    k,
+                    w_bytes,
+                    || {
+                        dev.launch_dot8_w4a4_gemv_rows_proto_for_ab(
+                            rows, codes, asc, asum, wq, ws, wz, o, m, n, k,
+                        )
+                        .expect("u4 rows");
+                    },
+                );
             }
             // The r4/r8 kernels must agree with the shipped r2 kernel.
             if m == 8 {
                 let o2_box = alloc_out(&dev, m, n);
                 let o2 = as_rocm(o2_box.as_ref());
-                dev.launch_dot8_w4a4_gemv_rows_r2_for_ab(
-                    codes, asc, asum, wq, ws, wz, o2, m, n, k,
-                )
-                .expect("u4 r2 ref");
+                dev.launch_dot8_w4a4_gemv_rows_r2_for_ab(codes, asc, asum, wq, ws, wz, o2, m, n, k)
+                    .expect("u4 r2 ref");
                 dev.synchronize();
                 let ref_v = o2.to_cpu_vec_f32().expect("r2 readback");
                 for rows in [4usize, 8] {
@@ -1255,10 +1299,20 @@ fn rows_hv_port_bench() {
         }
         // T4: DPP-only wave reduction vs the shfl tree in the same kernel.
         for rows in [4usize, 8] {
-            time_cell(&dev, &format!("iq4nl_hv{rows}_dpp"), m, n, k, w_bytes, || {
-                dev.launch_dot4_iq4nl_q81_gemv_rows_hv_dpp_proto_for_ab(rows, q81, w, o, m, n, k)
+            time_cell(
+                &dev,
+                &format!("iq4nl_hv{rows}_dpp"),
+                m,
+                n,
+                k,
+                w_bytes,
+                || {
+                    dev.launch_dot4_iq4nl_q81_gemv_rows_hv_dpp_proto_for_ab(
+                        rows, q81, w, o, m, n, k,
+                    )
                     .expect("iq4nl hv dpp");
-            });
+                },
+            );
         }
         if m == 8 {
             // The DPP tree pairs lanes exactly like the shfl tree, so the two
@@ -1426,10 +1480,20 @@ fn iq1_backward_split_bench() {
         for split in [1usize, 2, 4, 8] {
             let o_box = alloc_out(&dev, m, k);
             let o = as_rocm(o_box.as_ref());
-            time_cell(&dev, &format!("iq1s_bwd_split{split}"), m, n, k, w_bytes, || {
-                dev.launch_fused_dequant_backward_gemm_iq1s_split_for_ab(split, dy, w, o, m, n, k)
+            time_cell(
+                &dev,
+                &format!("iq1s_bwd_split{split}"),
+                m,
+                n,
+                k,
+                w_bytes,
+                || {
+                    dev.launch_fused_dequant_backward_gemm_iq1s_split_for_ab(
+                        split, dy, w, o, m, n, k,
+                    )
                     .expect("bwd split");
-            });
+                },
+            );
         }
     }
 }
@@ -1531,22 +1595,30 @@ fn q6k_upper_bound_mutation_discriminates() {
         }
     }
     let w_box = dev
-        .from_cpu_bytes(&adv, &Shape::new(vec![n, k]), weight_dtype(KQuantScheme::Q6K))
+        .from_cpu_bytes(
+            &adv,
+            &Shape::new(vec![n, k]),
+            weight_dtype(KQuantScheme::Q6K),
+        )
         .expect("adv weight");
     let w = as_rocm(w_box.as_ref());
     let act = vec![1.0f32; k];
-    let a_box = dev.from_cpu(&act, &Shape::new(vec![1, k]), DType::F32).expect("act");
+    let a_box = dev
+        .from_cpu(&act, &Shape::new(vec![1, k]), DType::F32)
+        .expect("act");
     let a = as_rocm(a_box.as_ref());
     let q81_box = alloc_raw(&dev, (k / 32) * 36);
     let q81 = as_rocm(q81_box.as_ref());
     dev.launch_quantize_q8_1(a, q81, 1, k).expect("q81");
     let o_box = alloc_out(&dev, 1, n);
     let o = as_rocm(o_box.as_ref());
-    dev.launch_dot4_q6k_q81_gemv_for_ab(q81, w, o, 1, n, k).expect("exact");
+    dev.launch_dot4_q6k_q81_gemv_for_ab(q81, w, o, 1, n, k)
+        .expect("exact");
     let b_box = alloc_raw(&dev, n * 2 * 4);
     let b = as_rocm(b_box.as_ref());
     for mut_ctl in [0usize, 2] {
-        dev.launch_q6k_head_bounds_for_ab(q81, w, b, 1, n, k, mut_ctl).expect("bounds");
+        dev.launch_q6k_head_bounds_for_ab(q81, w, b, 1, n, k, mut_ctl)
+            .expect("bounds");
         dev.synchronize();
         let exact = o.to_cpu_vec_f32().expect("exact readback");
         let bd = b.to_cpu_vec_f32().expect("bounds readback");
@@ -1580,10 +1652,12 @@ fn q6k_bounded_pipeline_bench() {
     dev.launch_quantize_q8_1(a, q81, m, k).expect("q81");
     let o_box = alloc_out(&dev, m, n);
     let o = as_rocm(o_box.as_ref());
-    dev.launch_dot4_q6k_q81_gemv_for_ab(q81, w, o, m, n, k).expect("exact");
+    dev.launch_dot4_q6k_q81_gemv_for_ab(q81, w, o, m, n, k)
+        .expect("exact");
     let b_box = alloc_raw(&dev, m * n * 2 * 4);
     let b = as_rocm(b_box.as_ref());
-    dev.launch_q6k_head_bounds_for_ab(q81, w, b, m, n, k, 0).expect("bounds");
+    dev.launch_q6k_head_bounds_for_ab(q81, w, b, m, n, k, 0)
+        .expect("bounds");
     dev.synchronize();
     let exact = o.to_cpu_vec_f32().expect("exact readback");
     let bd = b.to_cpu_vec_f32().expect("bounds readback");
@@ -1593,7 +1667,12 @@ fn q6k_bounded_pipeline_bench() {
         let mut lows: Vec<f32> = (0..n).map(|c| bd[(r * n + c) * 2]).collect();
         lows.sort_by(|x, y| y.partial_cmp(x).unwrap());
         let thr = lows[63];
-        lists.push((0..n).filter(|&c| bd[(r * n + c) * 2 + 1] >= thr).map(|c| c as u32).collect());
+        lists.push(
+            (0..n)
+                .filter(|&c| bd[(r * n + c) * 2 + 1] >= thr)
+                .map(|c| c as u32)
+                .collect(),
+        );
     }
     let nc = lists.iter().map(|v| v.len()).max().unwrap();
     let mut toks = vec![u32::MAX; m * nc];
@@ -1602,7 +1681,14 @@ fn q6k_bounded_pipeline_bench() {
     }
     let tok_bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
     let ct_box = dev
-        .from_cpu_bytes(&tok_bytes, &Shape::new(vec![m * nc]), DType { arith: ArithType::U32, storage: Storage::Native })
+        .from_cpu_bytes(
+            &tok_bytes,
+            &Shape::new(vec![m * nc]),
+            DType {
+                arith: ArithType::U32,
+                storage: Storage::Native,
+            },
+        )
         .expect("cand tok");
     let ct = as_rocm(ct_box.as_ref());
     let cv_box = alloc_out(&dev, m, nc);
@@ -1616,7 +1702,9 @@ fn q6k_bounded_pipeline_bench() {
         &vals[..4],
         &toks[..4],
         exact[toks[0] as usize],
-        exact[(0..n).max_by(|&x, &y| exact[x].partial_cmp(&exact[y]).unwrap()).unwrap()]
+        exact[(0..n)
+            .max_by(|&x, &y| exact[x].partial_cmp(&exact[y]).unwrap())
+            .unwrap()]
     );
     let mut ok = true;
     for r in 0..m {
@@ -1624,24 +1712,38 @@ fn q6k_bounded_pipeline_bench() {
         let (mut best, mut bt) = (f32::NEG_INFINITY, u32::MAX);
         for c in 0..nc {
             let v = vals[r * nc + c];
-            if v > best { best = v; bt = toks[r * nc + c]; }
+            if v > best {
+                best = v;
+                bt = toks[r * nc + c];
+            }
         }
-        let amax = (0..n).max_by(|&x, &y| ex[x].partial_cmp(&ex[y]).unwrap()).unwrap() as u32;
+        let amax = (0..n)
+            .max_by(|&x, &y| ex[x].partial_cmp(&ex[y]).unwrap())
+            .unwrap() as u32;
         // Ties are exact-equal columns in this synthetic bank; compare VALUES,
         // not indices (first-max vs last-max conventions differ).
         let tied = (exact[r * n + bt as usize] - ex[amax as usize]).abs()
             <= 1e-6 * (1.0 + ex[amax as usize].abs());
         ok &= tied;
-        eprintln!("[iq1-bench] q6k_pipeline row {r}: reranked argmax {bt} vs exact {amax} ({})", if tied { "value match" } else { "MISMATCH" });
+        eprintln!(
+            "[iq1-bench] q6k_pipeline row {r}: reranked argmax {bt} vs exact {amax} ({})",
+            if tied { "value match" } else { "MISMATCH" }
+        );
     }
     assert!(ok, "bounded shortlist lost the exact argmax");
-    eprintln!("[iq1-bench] q6k_pipeline: nc={nc} of {n} ({:.1}%)", 100.0 * nc as f64 / n as f64);
+    eprintln!(
+        "[iq1-bench] q6k_pipeline: nc={nc} of {n} ({:.1}%)",
+        100.0 * nc as f64 / n as f64
+    );
     time_cell(&dev, "q6k_exact_only", m, n, k, w_bytes, || {
-        dev.launch_dot4_q6k_q81_gemv_for_ab(q81, w, o, m, n, k).expect("exact");
+        dev.launch_dot4_q6k_q81_gemv_for_ab(q81, w, o, m, n, k)
+            .expect("exact");
     });
     time_cell(&dev, "q6k_bounds_rerank", m, n, k, w_bytes, || {
-        dev.launch_q6k_head_bounds_for_ab(q81, w, b, m, n, k, 0).expect("bounds");
-        dev.launch_q6k_rerank_candidates_for_ab(q81, w, ct, cv, m, n, k, nc).expect("rerank");
+        dev.launch_q6k_head_bounds_for_ab(q81, w, b, m, n, k, 0)
+            .expect("bounds");
+        dev.launch_q6k_rerank_candidates_for_ab(q81, w, ct, cv, m, n, k, nc)
+            .expect("rerank");
     });
 }
 
@@ -1673,19 +1775,22 @@ fn k6_pack_roundtrip() {
             act[r * k + i] = c as f32 * d_exact;
         }
     }
-    let a_box = dev.from_cpu(&act, &Shape::new(vec![rows, k]), DType::F32).expect("act");
+    let a_box = dev
+        .from_cpu(&act, &Shape::new(vec![rows, k]), DType::F32)
+        .expect("act");
     let a = as_rocm(a_box.as_ref());
     let dst_box = MemoryOps::alloc_storage(
         &dev,
         &Shape::new(vec![rows * row_bytes]),
-        DType { arith: ArithType::U8, storage: Storage::Native },
+        DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        },
     )
     .expect("dst alloc");
     let dst = as_rocm(dst_box.as_ref());
-    crate::kernels::qkv_attention::launch_kv_quantize_rows_k6(
-        &dev, a, 0, dst, 0, rows, k, nkv, hd,
-    )
-    .expect("k6 pack");
+    crate::kernels::qkv_attention::launch_kv_quantize_rows_k6(&dev, a, 0, dst, 0, rows, k, nkv, hd)
+        .expect("k6 pack");
     dev.synchronize();
     let bytes: Vec<u8> = dst.copy_to_host().expect("readback");
     let mut worst = 0.0f32;
@@ -1717,7 +1822,10 @@ fn k6_pack_roundtrip() {
         }
     }
     eprintln!("[iq1-bench] k6_roundtrip: worst |dequant - exact| = {worst:.3e} (must be 0)");
-    assert_eq!(worst, 0.0, "6-bit pack/unpack is not exact for in-range codes");
+    assert_eq!(
+        worst, 0.0,
+        "6-bit pack/unpack is not exact for in-range codes"
+    );
 }
 
 /// K6V4 eager attention parity (B4): grim_qkv_attention_k6v4_decode_v2 against
@@ -1732,17 +1840,28 @@ fn k6v4_attention_parity() {
     let nb = hd / 32;
     let k_row_bytes = nkv * nb * 28;
     let v_row_bytes = nkv * nb * 20;
-    let ksrc: Vec<f32> = (0..kv * stride).map(|i| ((i % 23) as f32 - 11.0) * 0.1).collect();
-    let vsrc: Vec<f32> = (0..kv * stride).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
-    let k_src_box = dev.from_cpu(&ksrc, &Shape::new(vec![kv, stride]), DType::F32).unwrap();
-    let v_src_box = dev.from_cpu(&vsrc, &Shape::new(vec![kv, stride]), DType::F32).unwrap();
+    let ksrc: Vec<f32> = (0..kv * stride)
+        .map(|i| ((i % 23) as f32 - 11.0) * 0.1)
+        .collect();
+    let vsrc: Vec<f32> = (0..kv * stride)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+        .collect();
+    let k_src_box = dev
+        .from_cpu(&ksrc, &Shape::new(vec![kv, stride]), DType::F32)
+        .unwrap();
+    let v_src_box = dev
+        .from_cpu(&vsrc, &Shape::new(vec![kv, stride]), DType::F32)
+        .unwrap();
     let k_src = as_rocm(k_src_box.as_ref());
     let v_src = as_rocm(v_src_box.as_ref());
     let alloc_u8 = |bytes: usize| {
         MemoryOps::alloc_storage(
             &dev,
             &Shape::new(vec![bytes]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )
         .expect("arena alloc")
     };
@@ -1758,8 +1877,12 @@ fn k6v4_attention_parity() {
         &dev, v_src, 0, v_arena, 0, kv, stride, nkv, hd,
     )
     .expect("q41 pack");
-    let q: Vec<f32> = (0..nh * hd).map(|i| ((i % 13) as f32 - 6.0) * 0.02).collect();
-    let q_box = dev.from_cpu(&q, &Shape::new(vec![1, nh * hd]), DType::F32).unwrap();
+    let q: Vec<f32> = (0..nh * hd)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.02)
+        .collect();
+    let q_box = dev
+        .from_cpu(&q, &Shape::new(vec![1, nh * hd]), DType::F32)
+        .unwrap();
     let q_st = q_box.as_ref();
     let out_shape = Shape::new(vec![1, nh, hd]);
     let (out_box, _h) = dev
@@ -1778,7 +1901,9 @@ fn k6v4_attention_parity() {
             let h = u16::from_le_bytes([kb[off], kb[off + 1]]);
             let e = ((h >> 10) & 0x1F) as i32;
             let man = (h & 0x3FF) as u32;
-            f32::from_bits((((h as u32) & 0x8000) << 16) | (((e - 15 + 127) as u32) << 23) | (man << 13))
+            f32::from_bits(
+                (((h as u32) & 0x8000) << 16) | (((e - 15 + 127) as u32) << 23) | (man << 13),
+            )
         };
         let bit = 6 * lane;
         let bi = bit / 8;
@@ -1799,13 +1924,17 @@ fn k6v4_attention_parity() {
             let h = u16::from_le_bytes([vb[off], vb[off + 1]]);
             let e = ((h >> 10) & 0x1F) as i32;
             let man = (h & 0x3FF) as u32;
-            f32::from_bits((((h as u32) & 0x8000) << 16) | (((e - 15 + 127) as u32) << 23) | (man << 13))
+            f32::from_bits(
+                (((h as u32) & 0x8000) << 16) | (((e - 15 + 127) as u32) << 23) | (man << 13),
+            )
         };
         let m = {
             let h = u16::from_le_bytes([vb[off + 2], vb[off + 3]]);
             let e = ((h >> 10) & 0x1F) as i32;
             let man = (h & 0x3FF) as u32;
-            f32::from_bits((((h as u32) & 0x8000) << 16) | (((e - 15 + 127) as u32) << 23) | (man << 13))
+            f32::from_bits(
+                (((h as u32) & 0x8000) << 16) | (((e - 15 + 127) as u32) << 23) | (man << 13),
+            )
         };
         let byte = vb[off + 4 + (lane & 15)];
         let nib = if lane < 16 { byte & 0xF } else { byte >> 4 };
@@ -1836,8 +1965,15 @@ fn k6v4_attention_parity() {
             scale = scale.max(acc.abs());
         }
     }
-    eprintln!("[iq1-bench] k6v4_attention parity: maxabs {worst:.3e} maxrel {:.3e}", worst / scale);
-    assert!(worst / scale < 5e-3, "K6V4 eager attention diverges from the host reference: {}", worst / scale);
+    eprintln!(
+        "[iq1-bench] k6v4_attention parity: maxabs {worst:.3e} maxrel {:.3e}",
+        worst / scale
+    );
+    assert!(
+        worst / scale < 5e-3,
+        "K6V4 eager attention diverges from the host reference: {}",
+        worst / scale
+    );
 }
 
 /// K6V4 vs K8V4 eager attention speed at 16k context (B4 speed gate: K6V4
@@ -1874,7 +2010,10 @@ fn k6v4_vs_k8v4_speed_16k() {
             &dev,
             bytes,
             &Shape::new(vec![bytes.len()]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )
         .expect("upload")
     };
@@ -1884,8 +2023,12 @@ fn k6v4_vs_k8v4_speed_16k() {
     let k8 = as_rocm(k8_box.as_ref());
     let k6 = as_rocm(k6_box.as_ref());
     let va = as_rocm(v_box.as_ref());
-    let q: Vec<f32> = (0..nh * hd).map(|i| ((i % 13) as f32 - 6.0) * 0.02).collect();
-    let q_box = dev.from_cpu(&q, &Shape::new(vec![1, nh * hd]), DType::F32).expect("q");
+    let q: Vec<f32> = (0..nh * hd)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.02)
+        .collect();
+    let q_box = dev
+        .from_cpu(&q, &Shape::new(vec![1, nh * hd]), DType::F32)
+        .expect("q");
     let q_st = q_box.as_ref();
     let out_shape = Shape::new(vec![1, nh, hd]);
     let total_bytes = kv * nkv * (k8_head + v_head);
@@ -1911,10 +2054,15 @@ fn k6v4_vs_k8v4_quality() {
     let (nkv, nh, hd, kv) = (2usize, 4usize, 128usize, 37usize);
     let stride = nkv * hd;
     let nb = hd / 32;
-    let ksrc: Vec<f32> = (0..kv * stride).map(|i| ((i % 23) as f32 - 11.0) * 0.1).collect();
-    let vsrc: Vec<f32> = (0..kv * stride).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+    let ksrc: Vec<f32> = (0..kv * stride)
+        .map(|i| ((i % 23) as f32 - 11.0) * 0.1)
+        .collect();
+    let vsrc: Vec<f32> = (0..kv * stride)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+        .collect();
     let up_f32 = |v: &[f32], shape: Vec<usize>| {
-        dev.from_cpu(v, &Shape::new(shape), DType::F32).expect("upload")
+        dev.from_cpu(v, &Shape::new(shape), DType::F32)
+            .expect("upload")
     };
     let k_src_box = up_f32(&ksrc, vec![kv, stride]);
     let v_src_box = up_f32(&vsrc, vec![kv, stride]);
@@ -1924,7 +2072,10 @@ fn k6v4_vs_k8v4_quality() {
         MemoryOps::alloc_storage(
             &dev,
             &Shape::new(vec![bytes]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )
         .expect("arena alloc")
     };
@@ -1934,15 +2085,32 @@ fn k6v4_vs_k8v4_quality() {
     let k6 = as_rocm(k6_box.as_ref());
     let k8 = as_rocm(k8_box.as_ref());
     let va = as_rocm(v_box.as_ref());
-    crate::kernels::qkv_attention::launch_kv_quantize_rows_k6(&dev, k_src, 0, k6, 0, kv, stride, nkv, hd).expect("k6");
-    crate::kernels::qkv_attention::launch_kv_quantize_rows_q81(&dev, k_src, 0, k8, 0, kv, stride, nkv, hd).expect("k8");
-    crate::kernels::qkv_attention::launch_kv_quantize_rows_q41(&dev, v_src, 0, va, 0, kv, stride, nkv, hd).expect("v4");
-    let q: Vec<f32> = (0..nh * hd).map(|i| ((i % 13) as f32 - 6.0) * 0.02).collect();
-    let q_box = dev.from_cpu(&q, &Shape::new(vec![1, nh * hd]), DType::F32).expect("q");
+    crate::kernels::qkv_attention::launch_kv_quantize_rows_k6(
+        &dev, k_src, 0, k6, 0, kv, stride, nkv, hd,
+    )
+    .expect("k6");
+    crate::kernels::qkv_attention::launch_kv_quantize_rows_q81(
+        &dev, k_src, 0, k8, 0, kv, stride, nkv, hd,
+    )
+    .expect("k8");
+    crate::kernels::qkv_attention::launch_kv_quantize_rows_q41(
+        &dev, v_src, 0, va, 0, kv, stride, nkv, hd,
+    )
+    .expect("v4");
+    let q: Vec<f32> = (0..nh * hd)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.02)
+        .collect();
+    let q_box = dev
+        .from_cpu(&q, &Shape::new(vec![1, nh * hd]), DType::F32)
+        .expect("q");
     let q_st = q_box.as_ref();
     let out_shape = Shape::new(vec![1, nh, hd]);
-    let (o6, _) = dev.qkv_attention_k6v4(q_st, k6, va, nkv, kv, (kv - 1) as u32, &out_shape).expect("k6v4");
-    let (o8, _) = dev.qkv_attention_k8v4(q_st, k8, va, nkv, kv, (kv - 1) as u32, &out_shape).expect("k8v4");
+    let (o6, _) = dev
+        .qkv_attention_k6v4(q_st, k6, va, nkv, kv, (kv - 1) as u32, &out_shape)
+        .expect("k6v4");
+    let (o8, _) = dev
+        .qkv_attention_k8v4(q_st, k8, va, nkv, kv, (kv - 1) as u32, &out_shape)
+        .expect("k8v4");
     dev.synchronize();
     let g6 = o6.to_cpu_vec_f32().expect("k6 out");
     let g8 = o8.to_cpu_vec_f32().expect("k8 out");
@@ -1979,9 +2147,18 @@ fn k6v4_vs_k8v4_quality() {
         }
         d / (na.sqrt() * nb2.sqrt())
     };
-    let maxabs = |a: &[f32], b: &[f32]| a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    let maxabs = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
     eprintln!(
         "[iq1-bench] quality: k6v4 cos {:.6} maxabs {:.3e} | k8v4 cos {:.6} maxabs {:.3e} | k6 vs k8 cos {:.6}",
-        cos(&g6, &rf), maxabs(&g6, &rf), cos(&g8, &rf), maxabs(&g8, &rf), cos(&g6, &g8)
+        cos(&g6, &rf),
+        maxabs(&g6, &rf),
+        cos(&g8, &rf),
+        maxabs(&g8, &rf),
+        cos(&g6, &g8)
     );
 }

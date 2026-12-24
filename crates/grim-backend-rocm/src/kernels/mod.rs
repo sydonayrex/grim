@@ -16,6 +16,7 @@ pub mod charon_wmma;
 pub mod comm_fuse;
 pub mod compressed_gemm;
 pub mod compute_kernels;
+/// NEEDS DETERMINATION (2026-12-23 audit) — see kernels/TLDR.md.
 pub mod cross_attention;
 pub mod decode_gemm;
 /// WI-X3: device-side stochastic sampler (`grim_sample_logits_stochastic`) —
@@ -25,16 +26,14 @@ pub mod device_sampler;
 /// (`grim_dot4_q80_q81_gemv` + q8_1 activation quantizer). WMMA wastes 15/16 rows
 /// at M=1; these use one wave per output column with the VOP3 `v_dot4_i32_i8`.
 pub mod dot_gemv;
+pub mod exfold_fold;
 pub mod extend_attention;
 pub mod flash_decode;
-/// Zero-rocBLAS RDNA quantized linear engine: int8-WMMA MMQ at 64x64 / 64x128 /
-/// 128x128 tiles over q8_1 activations, per-format unpack + preference tables.
-pub mod mmq_rdna;
-/// Prism/Bonsai FWHT-1024 (Hadamard) HIP kernels — port of PrismML fwht.cu.
-pub mod fwht;
 pub mod fp8_standalone;
 pub mod fused_dequant_gemm;
 pub mod fused_linear_ce;
+/// Prism/Bonsai FWHT-1024 (Hadamard) HIP kernels — port of PrismML fwht.cu.
+pub mod fwht;
 pub mod gla_kernels;
 pub mod gla_mega_kernel;
 /// GPTQ/EfficientQAT GroupInt fused dequant-GEMM (forward + backward).
@@ -44,29 +43,35 @@ pub mod gptq_gemm;
 pub mod grey_raven;
 /// GreyRaven production GEMM over HW-order tiled weights (E6 closed).
 pub mod grey_raven_gemm;
+/// GreyRook: IQ3_XXS weights decoded to E4M3 for the FP8 WMMA (W=iq3xxs, A=fp8).
+/// NEEDS DETERMINATION (2026-12-23 audit) — see kernels/TLDR.md.
+pub mod grey_rook;
 /// IceRaven: persistent, pair-count-adaptive corvid MoE dispatch (forks the
 /// WhiteRaven MoE math onto a persistent grid).
+/// NEEDS DETERMINATION (2026-12-23 audit) — see kernels/TLDR.md.
 pub mod ice_raven;
-/// GreyRook: IQ3_XXS weights decoded to E4M3 for the FP8 WMMA (W=iq3xxs, A=fp8).
-pub mod grey_rook;
-pub mod iq_dequant;
-pub mod iq_gemm;
 /// Inkling2Loop device-side router top-k histogram (C3 routing record).
 pub mod inkling2_route_hist;
+pub mod iq_dequant;
+pub mod iq_gemm;
 pub mod jit_cache;
 pub mod kv_dequant_attention;
 pub mod kv_lloyd_attention;
 pub mod log_softmax_vjp;
 pub mod marlin_gemm;
 pub mod mla_decode;
+/// Zero-rocBLAS RDNA quantized linear engine: int8-WMMA MMQ at 64x64 / 64x128 /
+/// 128x128 tiles over q8_1 activations, per-format unpack + preference tables.
+pub mod mmq_rdna;
+/// WS2a T2.7: grouped fp32 GEMV for the per-layer small projections
+/// (`grim_fp32_gemv_grouped`), launched from
+/// `device::compute::gemm_launchers::launch_fp32_gemv_grouped`.
+pub mod moe_grouped_run;
 pub mod moe_mega_kernel;
 pub mod mrope;
 pub mod mxfp4_gemm;
 pub mod mxfp_standalone;
 pub mod preshuffled_attention;
-/// PTQ1_0 (GGUF tag 143) ternary decode GEMV: packed trits through an LDS
-/// digit table, exact int8 dot, one fp16 scale per 128 weights.
-pub mod ptq1_0_gemm;
 pub mod q2_0_gemm;
 pub mod q2k_gemm;
 pub mod q3k_gemm;
@@ -75,28 +80,37 @@ pub mod q4k_gemm;
 pub mod q5k_gemm;
 pub mod q6k_gemm;
 pub mod qkv_attention;
+/// WS2a T2.2: device-side QSA top-k selection (`grim_qsa_topk_select`),
+/// launched from `device::attention::attention_ops::launch_qsa_topk_select`.
+pub mod qsa_select;
 pub mod quant_standalone;
 pub mod quant_tiled_gemm;
-pub mod rmsnorm_quant;
+/// NEEDS DETERMINATION (2026-12-23 audit): gated/never A/B-measured in
+/// docs/benchmarks — keep-vs-archive undecided. Some of these lanes are
+/// required if the Bonsai 2.5 ternary 27B model lands in models/. Do not
+/// delete without an owner decision; see src/kernels/TLDR.md.
 pub mod rwkv;
+/// NEEDS DETERMINATION (2026-12-23 audit) — see kernels/TLDR.md.
 pub mod sage_attention;
 /// ScrubJay (WS-B) 5.5 bpw fused dequant + M=1 GEMV over a frozen codebook.
 pub mod scrub_jay;
+/// NEEDS DETERMINATION (2026-12-23 audit) — see kernels/TLDR.md.
 pub mod scythe_persistent;
 pub mod silu_mul_quant;
 pub mod speculative_sampler;
 /// Synthesis G1/G2/G3 (2026-12-08 bakeoff): 8-row no-LDS GEMV, DPP reduce,
 /// expert-dedup mega. Env-gated (`GRIM_SYNTH_G1`), appended at END of TU.
+/// NEEDS DETERMINATION (2026-12-23 audit) — see kernels/TLDR.md.
 pub mod synth_g1;
 /// Plan Phase M task M4: the persistent task ring — the host-side plan, staged
 /// descriptor array, and ONE-launch submit for `op::GEMM` nodes. Device side is
 /// `scythe_persistent::grim_scythe_persistent_dispatch`'s staged prologue.
+/// NEEDS DETERMINATION (2026-12-23 audit) — see kernels/TLDR.md.
 pub mod task_ring;
 /// TreePie (WS-A) 5.0 bpw decode + M=1 GEMV over V_DOT2_F32_F16.
 pub mod tree_pie;
 
-#[cfg(any(test, feature = "gpu-test-shims"))]
-pub mod rho_microbench;
+/// NEEDS DETERMINATION (2026-12-23 audit) — see kernels/TLDR.md.
 pub mod selective_scan;
 pub mod shared_device_fns;
 pub mod source_asm;

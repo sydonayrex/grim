@@ -1,5 +1,6 @@
 //! Core model traits, session state, KV cache abstractions, sampler pipelines, and error types.
 
+pub mod any;
 pub mod architecture;
 pub mod catalog;
 pub mod client;
@@ -7,6 +8,7 @@ pub mod config;
 pub mod disagg_placement;
 pub mod env_config;
 pub mod error;
+pub mod graph_policy;
 pub mod hyperparams;
 pub mod kv_cache;
 pub mod memory_certificate;

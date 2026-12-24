@@ -231,8 +231,7 @@ fn insert_entry(
     remove_entry(state, key);
     let incoming = graph.size_bytes;
     while !state.lru.is_empty()
-        && (state.cache.len() >= max_entries
-            || state.bytes.saturating_add(incoming) > max_bytes)
+        && (state.cache.len() >= max_entries || state.bytes.saturating_add(incoming) > max_bytes)
     {
         let stale = state.lru.remove(0);
         if let Some(g) = state.cache.remove(&stale) {
@@ -782,7 +781,16 @@ impl GraphCaptureManager {
             return Ok(false);
         }
         // Zero means "no address supplied" - nothing to match against.
-        if [old.a_ptr, old.b_ptr, old.out_ptr, new.a_ptr, new.b_ptr, new.out_ptr].contains(&0) {
+        if [
+            old.a_ptr,
+            old.b_ptr,
+            old.out_ptr,
+            new.a_ptr,
+            new.b_ptr,
+            new.out_ptr,
+        ]
+        .contains(&0)
+        {
             return Ok(false);
         }
         let _guard = crate::device::util::DeviceGuard::set(self.ordinal);
@@ -830,8 +838,11 @@ impl GraphCaptureManager {
                 }
                 let slot = *params.kernelParams.add(arg_idx) as *mut usize;
                 *slot = value;
-                let res: HipErrorT =
-                    hipGraphExecKernelNodeSetParams(graph.exec, node, &params as *const _ as *const c_void);
+                let res: HipErrorT = hipGraphExecKernelNodeSetParams(
+                    graph.exec,
+                    node,
+                    &params as *const _ as *const c_void,
+                );
                 if res != hipSuccess {
                     return Err(Error::Backend(format!(
                         "hipGraphExecKernelNodeSetParams failed: {res}"

@@ -170,7 +170,11 @@ fn native_sudot8(a: u32, b: u32, acc: i32) -> i32 {
     let mut out = acc;
     for i in 0..8 {
         let a_signed = nibble(a, i) as i32;
-        let a_signed = if a_signed >= 8 { a_signed - 16 } else { a_signed };
+        let a_signed = if a_signed >= 8 {
+            a_signed - 16
+        } else {
+            a_signed
+        };
         out += a_signed * nibble(b, i) as i32;
     }
     out

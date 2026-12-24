@@ -2903,7 +2903,9 @@ async fn test_request_limits_context_length_and_queue_admission() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["error"]["code"], "context_length_exceeded");
 
@@ -2928,7 +2930,9 @@ async fn test_request_limits_context_length_and_queue_admission() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["error"]["code"], "context_length_exceeded");
 
@@ -2955,7 +2959,9 @@ async fn test_request_limits_context_length_and_queue_admission() {
         .unwrap();
     // Context length is 20, prompt "hello" is 5 bytes -> clamped max_tokens is 15 (runs 15 tokens fast)
     assert_eq!(resp.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["usage"]["completion_tokens"], 15);
 
@@ -2968,21 +2974,35 @@ async fn test_request_limits_context_length_and_queue_admission() {
         Err(r) => r,
     };
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(resp.headers().get("retry-after").and_then(|v| v.to_str().ok()), Some("1"));
-    assert_eq!(saturated.load(Ordering::SeqCst), 3, "refused admission must not leak a count");
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        resp.headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        saturated.load(Ordering::SeqCst),
+        3,
+        "refused admission must not leak a count"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["error"]["code"], "queue_full");
 }
 
 #[tokio::test]
 async fn test_graceful_shutdown_admission_and_drain() {
-    use crate::{AdmissionTicket, SHUTDOWN_REQUESTED, cancel_all_active_requests, register_cancel_token};
+    use crate::{
+        AdmissionTicket, SHUTDOWN_REQUESTED, cancel_all_active_requests, register_cancel_token,
+    };
     use axum::http::StatusCode;
 
     // 1. Admission succeeds normally when not shutting down
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
-    let ticket = AdmissionTicket::try_acquire().expect("admission should succeed when not shutting down");
+    let ticket =
+        AdmissionTicket::try_acquire().expect("admission should succeed when not shutting down");
 
     // 2. Register a cancel token for a dummy request
     let token = register_cancel_token(99999);
@@ -2997,7 +3017,12 @@ async fn test_graceful_shutdown_admission_and_drain() {
         Err(r) => r,
     };
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(resp.headers().get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
+    assert_eq!(
+        resp.headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("5")
+    );
 
     // 5. Active requests get cancelled
     cancel_all_active_requests();
@@ -3107,9 +3132,8 @@ fn test_request_histories_refresh_to_the_aligned_prompt() {
     // tokens. The id path cannot match, the text path matches the first block.
     let incoming_text = b"abcdefghijklmnopqrstuvwx";
     let incoming_ids: Vec<u32> = (20..32).collect();
-    let incoming_tb = grim_scheduler::TokenBytes::from_pieces(
-        incoming_text.chunks(2).map(<[u8]>::to_vec),
-    );
+    let incoming_tb =
+        grim_scheduler::TokenBytes::from_pieces(incoming_text.chunks(2).map(<[u8]>::to_vec));
     let sampler = grim_core::sampler::SamplingParams::default().into_sampler(0);
     // SAFETY: process-wide env; serialized by GLOBAL_TEST_MUTEX in this module.
     unsafe { std::env::set_var("GRIM_TEXTMATCH", "1") };

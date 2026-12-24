@@ -78,6 +78,7 @@ fn make_config(
         disagg_config,
         disagg_orchestrator: None,
         disagg_heartbeat_timeout_ms: 5000,
+        ..EngineConfig::default()
     }
 }
 

@@ -175,10 +175,7 @@ impl MmqFormat {
     pub fn has_min32(self) -> bool {
         matches!(
             self,
-            MmqFormat::Q4_1
-                | MmqFormat::Q5_1
-                | MmqFormat::Q4K
-                | MmqFormat::Q5K
+            MmqFormat::Q4_1 | MmqFormat::Q5_1 | MmqFormat::Q4K | MmqFormat::Q5K
         )
     }
 
@@ -340,7 +337,8 @@ static const signed char grim_mmq_iq4nl[16] = {
 /// HIP for the per-format 16-element unpacker.
 fn unpack_fn(fmt: MmqFormat) -> String {
     let body = match fmt {
-        MmqFormat::Q4_0 => r#"
+        MmqFormat::Q4_0 => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     const unsigned char* qs = blk + 2;
     #pragma unroll
@@ -350,8 +348,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
         out[i] = (signed char)(q - 8);
     }
     *sc = d; *mn = 0.0f;
-"#,
-        MmqFormat::Q4_1 => r#"
+"#
+        }
+        MmqFormat::Q4_1 => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     float m = fp16_to_float_device(((const unsigned short*)blk)[1]);
     const unsigned char* qs = blk + 4;
@@ -361,8 +361,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
         out[i] = (signed char)((e < 16) ? (qs[e] & 0xF) : (qs[e - 16] >> 4));
     }
     *sc = d; *mn = m;
-"#,
-        MmqFormat::Q5_0 => r#"
+"#
+        }
+        MmqFormat::Q5_0 => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     unsigned int qh = grim_mmq_ld_u32(blk + 2);
     const unsigned char* qs = blk + 6;
@@ -373,8 +375,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
         out[i] = (signed char)(q - 16);
     }
     *sc = d; *mn = 0.0f;
-"#,
-        MmqFormat::Q5_1 => r#"
+"#
+        }
+        MmqFormat::Q5_1 => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     float m = fp16_to_float_device(((const unsigned short*)blk)[1]);
     unsigned int qh = grim_mmq_ld_u32(blk + 4);
@@ -386,15 +390,19 @@ fn unpack_fn(fmt: MmqFormat) -> String {
         out[i] = (signed char)q;
     }
     *sc = d; *mn = m;
-"#,
-        MmqFormat::Q8_0 => r#"
+"#
+        }
+        MmqFormat::Q8_0 => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     const signed char* qs = (const signed char*)(blk + 2);
     #pragma unroll
     for (int i = 0; i < 16; ++i) out[i] = qs[in_sb + i];
     *sc = d; *mn = 0.0f;
-"#,
-        MmqFormat::Q2K => r#"
+"#
+        }
+        MmqFormat::Q2K => {
+            r#"
     const unsigned char* scales = blk;
     const unsigned char* qs = blk + 16;
     float d = fp16_to_float_device(((const unsigned short*)(blk + 80))[0]);
@@ -407,8 +415,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     for (int i = 0; i < 16; ++i) out[i] = (signed char)((qs[q_byte + i] >> sh) & 3);
     *sc = d * (float)(scb & 0xF);
     *mn = -dmin * (float)(scb >> 4);
-"#,
-        MmqFormat::Q3K => r#"
+"#
+        }
+        MmqFormat::Q3K => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)(blk + 108))[0]);
     const unsigned int* scw = (const unsigned int*)(blk + 96);
     unsigned int aux0 = scw[0], aux1 = scw[1], tmp = scw[2];
@@ -431,8 +441,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     }
     *sc = d * (float)(sc_byte - 32);
     *mn = 0.0f;
-"#,
-        MmqFormat::Q4K => r#"
+"#
+        }
+        MmqFormat::Q4K => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     float dmin = fp16_to_float_device(((const unsigned short*)blk)[1]);
     const unsigned char* scb = blk + 4;
@@ -458,8 +470,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     }
     *sc = d * (float)sc6;
     *mn = -dmin * (float)mn6;
-"#,
-        MmqFormat::Q5K => r#"
+"#
+        }
+        MmqFormat::Q5K => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     float dmin = fp16_to_float_device(((const unsigned short*)blk)[1]);
     const unsigned char* scb = blk + 4;
@@ -487,8 +501,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     }
     *sc = d * (float)sc6;
     *mn = -dmin * (float)mn6;
-"#,
-        MmqFormat::Q6K => r#"
+"#
+        }
+        MmqFormat::Q6K => {
+            r#"
     const unsigned char* ql = blk;
     const unsigned char* qh = blk + 128;
     const signed char* scs = (const signed char*)(blk + 192);
@@ -507,8 +523,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     }
     *sc = d * (float)scs[n * 8 + (l0 >> 4) + 2 * qtr];
     *mn = 0.0f;
-"#,
-        MmqFormat::IQ4NL => r#"
+"#
+        }
+        MmqFormat::IQ4NL => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     const unsigned char* qs = blk + 2;
     #pragma unroll
@@ -518,8 +536,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
         out[i] = grim_mmq_iq4nl[nib];
     }
     *sc = d; *mn = 0.0f;
-"#,
-        MmqFormat::IQ4XS => r#"
+"#
+        }
+        MmqFormat::IQ4XS => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     unsigned short sch = *(const unsigned short*)(blk + 2);
     const unsigned char* scl = blk + 4;
@@ -536,8 +556,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     }
     *sc = d * (float)(ls - 32);
     *mn = 0.0f;
-"#,
-        MmqFormat::IQ3XXS => r#"
+"#
+        }
+        MmqFormat::IQ3XXS => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     const unsigned char* qs = blk + 2;
     const unsigned char* ss = blk + 66;
@@ -555,8 +577,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     }
     *sc = d * (0.5f + (float)(aux >> 28)) * 0.5f;
     *mn = 0.0f;
-"#,
-        MmqFormat::IQ3S => r#"
+"#
+        }
+        MmqFormat::IQ3S => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     const unsigned char* qs = blk + 2;
     const unsigned char* qh = blk + 66;
@@ -576,8 +600,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     }
     *sc = d * (1.0f + 2.0f * (float)nib);
     *mn = 0.0f;
-"#,
-        MmqFormat::IQ2XXS => r#"
+"#
+        }
+        MmqFormat::IQ2XXS => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     const unsigned char* qs = blk + 16;
     int ib32 = in_sb >> 5;
@@ -595,8 +621,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     }
     *sc = d * (0.5f + (float)(aux32 >> 28)) * 0.25f;
     *mn = 0.0f;
-"#,
-        MmqFormat::IQ2XS => r#"
+"#
+        }
+        MmqFormat::IQ2XS => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     const unsigned char* qs = blk + 2;
     const unsigned char* scs = blk + 66;
@@ -616,8 +644,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     int nib = (l0 < 2) ? (scs[ib32] & 0xF) : (scs[ib32] >> 4);
     *sc = d * (0.5f + (float)nib) * 0.25f;
     *mn = 0.0f;
-"#,
-        MmqFormat::IQ2S => r#"
+"#
+        }
+        MmqFormat::IQ2S => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     const unsigned char* qs = blk + 2;
     const unsigned char* signs = blk + 34;
@@ -638,8 +668,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     int nib = (l0 >= 2) ? (scs[ib32] >> 4) : (scs[ib32] & 0xF);
     *sc = d * (0.5f + (float)nib) * 0.25f;
     *mn = 0.0f;
-"#,
-        MmqFormat::IQ1S => r#"
+"#
+        }
+        MmqFormat::IQ1S => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     const unsigned char* qs = blk + 2;
     const unsigned char* qh = blk + 34;
@@ -657,8 +689,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     }
     *sc = d * (2.0f * ((qh16 >> 12) & 7) + 1.0f) * 0.125f;
     *mn = 0.0f;
-"#,
-        MmqFormat::Pq2_0 | MmqFormat::Q2_0 => r#"
+"#
+        }
+        MmqFormat::Pq2_0 | MmqFormat::Q2_0 => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     const unsigned char* qs = blk + 2;
     #pragma unroll
@@ -669,8 +703,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     }
     // The -1 bias lives in the codes; adding a -d min term too would count it twice.
     *sc = d; *mn = 0.0f;
-"#,
-        MmqFormat::GsqRco3p5 => r#"
+"#
+        }
+        MmqFormat::GsqRco3p5 => {
+            r#"
     float d = fp16_to_float_device(((const unsigned short*)blk)[0]);
     const unsigned char* qs = blk + 2;
     #pragma unroll
@@ -681,8 +717,10 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     }
     // The -2 bias lives in the codes (`{-2,-1,0,+1}` codebook).
     *sc = d; *mn = 0.0f;
-"#,
-        MmqFormat::IQ1M => r#"
+"#
+        }
+        MmqFormat::IQ1M => {
+            r#"
     const unsigned char* qs = blk;
     const unsigned char* qh = blk + 32;
     const unsigned short* sc16 = (const unsigned short*)(blk + 48);
@@ -706,7 +744,8 @@ fn unpack_fn(fmt: MmqFormat) -> String {
     int sc3 = (sc16[ib32 >> 1] >> (6 * (ib32 & 1) + ((l0 >= 2) ? 3 : 0))) & 7;
     *sc = d * (2.0f * (float)sc3 + 1.0f) * 0.125f;
     *mn = 0.0f;
-"#,
+"#
+        }
     };
     format!(
         r#"
@@ -844,7 +883,9 @@ fn wmma_kernel(fmt: MmqFormat, tile_m: usize, tile_n: usize, add_resid: bool) ->
     let nt_width = nt_count * 16;
     let sub16 = fmt.sub_width() == 16;
     let sidecar_decl = if sub16 {
-        format!("__shared__ float sSc2[2][{tile_n}][2];\n    __shared__ float sMin2[2][{tile_n}][2];")
+        format!(
+            "__shared__ float sSc2[2][{tile_n}][2];\n    __shared__ float sMin2[2][{tile_n}][2];"
+        )
     } else {
         format!("__shared__ float sSc2[2][{tile_n}];\n    __shared__ float sMin2[2][{tile_n}];")
     };
@@ -1001,7 +1042,10 @@ fn wmma_kernel(fmt: MmqFormat, tile_m: usize, tile_n: usize, add_resid: bool) ->
             ));
         }
         if fmt.has_min16() {
-            a.push_str(&format!("\n            int (*sSum16)[2] = sSum162[{b}];", b = b));
+            a.push_str(&format!(
+                "\n            int (*sSum16)[2] = sSum162[{b}];",
+                b = b
+            ));
         }
         a
     };
@@ -1512,7 +1556,13 @@ mod tests {
 
     #[test]
     fn wmma_threads_keeps_staging_valid_and_warps_busy() {
-        for (tile_m, tile_n) in [(32usize, 64usize), (32, 128), (64, 64), (64, 128), (128, 128)] {
+        for (tile_m, tile_n) in [
+            (32usize, 64usize),
+            (32, 128),
+            (64, 64),
+            (64, 128),
+            (128, 128),
+        ] {
             let threads = wmma_threads(tile_m, tile_n);
             // Two threads per staged row: A rows and B columns both fit.
             assert!(
@@ -1566,7 +1616,10 @@ mod tests {
                 .split(&format!("grim_mmq_unpack_{tag}("))
                 .nth(1)
                 .unwrap_or_else(|| panic!("no unpack for {tag}"));
-            assert!(unpack.contains("8 * g + dsign"), "{tag} must bake the delta");
+            assert!(
+                unpack.contains("8 * g + dsign"),
+                "{tag} must bake the delta"
+            );
         }
     }
 
@@ -1577,7 +1630,9 @@ mod tests {
         // staging code must use 32-bit words.
         assert!(!src.contains("(const uint4*)ap"));
         assert!(!src.contains("(const uint4*)(ap"));
-        assert!(src.contains("const unsigned int* qp = (const unsigned int*)(ap + 4 + k_half * 16);"));
+        assert!(
+            src.contains("const unsigned int* qp = (const unsigned int*)(ap + 4 + k_half * 16);")
+        );
     }
 
     #[test]
@@ -1591,10 +1646,20 @@ mod tests {
 
     #[test]
     fn m_cut_is_the_last_gemv_winning_m() {
-        let s = [(2, 10.0, 20.0), (4, 10.0, 15.0), (8, 10.0, 9.0), (16, 10.0, 5.0)];
+        let s = [
+            (2, 10.0, 20.0),
+            (4, 10.0, 15.0),
+            (8, 10.0, 9.0),
+            (16, 10.0, 5.0),
+        ];
         assert_eq!(m_cut_from_samples(&s), Some(7));
         // Order independent.
-        let s2 = [(16, 10.0, 5.0), (8, 10.0, 9.0), (2, 10.0, 20.0), (4, 10.0, 15.0)];
+        let s2 = [
+            (16, 10.0, 5.0),
+            (8, 10.0, 9.0),
+            (2, 10.0, 20.0),
+            (4, 10.0, 15.0),
+        ];
         assert_eq!(m_cut_from_samples(&s2), Some(7));
         // MMQ never wins -> no entry.
         assert_eq!(m_cut_from_samples(&[(2, 1.0, 2.0), (8, 1.0, 3.0)]), None);
@@ -1652,9 +1717,15 @@ mod tests {
         assert!(!mmq_auto_preferred(MmqFormat::IQ4XS, 8));
         assert!(mmq_auto_preferred(MmqFormat::IQ4XS, 64));
         assert!(mmq_auto_preferred(MmqFormat::IQ4XS, 256));
-        // IQ4_NL re-measured 2026-12-13: the engine wins at every M, so the
-        // auto table says true everywhere (see mmq_auto_preferred).
-        assert!(mmq_auto_preferred(MmqFormat::IQ4NL, 1024));
+        // IQ4_NL: conflicting evidence resolved to the default route
+        // (2026-12-23 — see the arm comment in mmq_auto_preferred): the
+        // 2026-12-13 sweep said the engine wins everywhere, but the
+        // 2026-12-17 production-entry (m=64: 2.2x loss) and 2026-12-19
+        // bw-compute Table 4 (M=512: 13.59 vs 23.97 TF/s) measurements both
+        // keep the fused-dequant default. Only a seeded mcut crossover may
+        // override (mcut_prefill_route.rs).
+        assert!(!mmq_auto_preferred(MmqFormat::IQ4NL, 1024));
+        assert!(!mmq_auto_preferred(MmqFormat::IQ4NL, 8));
         assert!(mmq_auto_preferred(MmqFormat::IQ1M, 16));
         assert!(!mmq_auto_preferred(MmqFormat::IQ2XS, 8));
         assert!(mmq_auto_preferred(MmqFormat::IQ2XS, 32));
@@ -1739,7 +1810,12 @@ mod tests {
             return;
         }
         std::fs::create_dir_all("/tmp/mmq_snap").unwrap();
-        for f in [MmqFormat::Q4_0, MmqFormat::Q4K, MmqFormat::IQ1S, MmqFormat::Q6K] {
+        for f in [
+            MmqFormat::Q4_0,
+            MmqFormat::Q4K,
+            MmqFormat::IQ1S,
+            MmqFormat::Q6K,
+        ] {
             for t in [64usize, 128] {
                 std::fs::write(
                     format!("/tmp/mmq_snap/{}_64x{t}.hipsrc", f.tag()),
@@ -1940,13 +2016,18 @@ pub fn mmq_auto_preferred(fmt: MmqFormat, m: usize) -> bool {
         // unbounded because the default arm collapses at large m while the
         // engine holds (m=512 unmeasured — the next thing to re-check).
         MmqFormat::IQ4XS => m >= 64,
-        // Re-measured 2026-12-13 (gfx1201, n=16384 k=4096): the fused-dequant
-        // IQ4_NL kernel is the slowest kernel measured (0.038-0.086 TF/s at
-        // M=1..256) while the engine does 1.66 / 6.81 / 8.90 / 26.9 TF/s at
-        // M=8 / 32 / 128 / 512 - it wins at every M. Only consulted by
-        // try_mmq_prefill (m >= 64, GRIM_IQ_MMQ_PREFILL=1), so this does not
-        // move the decode path.
-        MmqFormat::IQ4NL => true,
+        // CONFLICTING EVIDENCE, default keeps the fused-dequant route. The
+        // 2026-12-13 sweep (gfx1201, n=16384 k=4096) measured the fused-dequant
+        // IQ4_NL kernel at 0.038-0.086 TF/s (M=1..256) and the engine winning
+        // at every M (26.9 TF/s @ M=512). The 2026-12-19 production-route sweep
+        // (rocprofv3 through the quantized_matmul entry, bw-compute Table 4)
+        // measured the OPPOSITE at M=512: default 23.97 (best 27.73) vs engine
+        // 13.59 (best 15.97) TF/s - a ~280x disagreement on the default arm
+        // that smells like different routes under the two harnesses. Until that
+        // is resolved, `auto` keeps the default route (status quo when the knob
+        // is off); GRIM_IQ_MMQ_PREFILL=1 still forces the engine for a
+        // re-measurement. Reconcile before touching this arm again.
+        MmqFormat::IQ4NL => false,
         MmqFormat::Pq2_0 => true,
         // M <= 4 keeps dedicated `grim_dot4_q2_0_q80_gemv`; M > 4 routes to MMQ/panel.
         MmqFormat::Q2_0 | MmqFormat::GsqRco3p5 => m > 4,
@@ -1975,11 +2056,7 @@ pub fn mmq_auto_preferred_for_shape(
 
 /// Static GEMV/MMQ crossover (plan §2.3): 8 on RDNA 2, 4 on RDNA 3/4.
 pub fn default_m_cut(arch: GcnArch) -> usize {
-    if matches!(arch, GcnArch::RDNA2) {
-        8
-    } else {
-        4
-    }
+    if matches!(arch, GcnArch::RDNA2) { 8 } else { 4 }
 }
 
 fn mcut_key(gpu_target: &str, fmt: MmqFormat, n: usize, k: usize) -> String {

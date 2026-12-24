@@ -8,8 +8,7 @@ use grim_tensor::{CoreTensorOps, DType, Shape};
 
 #[test]
 fn device_copy_slice_is_device_side() {
-    if std::env::var("GRIM_RUN_GPU_TESTS").unwrap_or_default() != "1" {
-        eprintln!("Skipping GPU test (set GRIM_RUN_GPU_TESTS=1)");
+    if grim_backend_vulkan::gpu_test_skip("set GRIM_GPU_TEST=1") {
         return;
     }
     let dev = VulkanDevice::new();
@@ -45,8 +44,7 @@ fn device_copy_slice_is_device_side() {
 
 #[test]
 fn device_copy_with_add_kernel_roundtrip() {
-    if std::env::var("GRIM_RUN_GPU_TESTS").unwrap_or_default() != "1" {
-        eprintln!("Skipping GPU test (set GRIM_RUN_GPU_TESTS=1)");
+    if grim_backend_vulkan::gpu_test_skip("set GRIM_GPU_TEST=1") {
         return;
     }
     let dev = VulkanDevice::new();

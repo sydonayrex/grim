@@ -666,7 +666,14 @@ impl RocmDevice {
         let mut eps_f = eps;
         let mut total_i = total as i32;
         let rows = total / row_len.max(1);
-        if rows >= 1 && rows <= 1_000_000 && row_len >= 1024 && !matches!(std::env::var("GRIM_RMS_NORM_DECODE").as_deref(), Ok("0" | "false" | "off")) {
+        if rows >= 1
+            && rows <= 1_000_000
+            && row_len >= 1024
+            && !matches!(
+                std::env::var("GRIM_RMS_NORM_DECODE").as_deref(),
+                Ok("0" | "false" | "off")
+            )
+        {
             self.launch_compute_kernel(
                 "grim_rms_norm_decode",
                 crate::HipDim3::new(rows as u32, 1, 1),
@@ -1147,7 +1154,11 @@ impl RocmDevice {
     ) -> Result<()> {
         use crate::device::util::dev_ptr_dyn;
         let total = src.shape().elem_count();
-        if group_len == 0 || total % group_len != 0 || ref_t.shape().elem_count() != total || out.shape().elem_count() != total {
+        if group_len == 0
+            || total % group_len != 0
+            || ref_t.shape().elem_count() != total
+            || out.shape().elem_count() != total
+        {
             return Err(Error::Shape(format!(
                 "rms_match_into: shape mismatch total={total} group_len={group_len} ref={} out={}",
                 ref_t.shape().elem_count(),

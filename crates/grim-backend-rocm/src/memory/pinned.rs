@@ -218,7 +218,6 @@ pub fn stage_h2d_pinned<'a>(ordinal: usize, host: &'a [u8]) -> (*const u8, bool)
     })
 }
 
-
 // Per-ordinal "last staged H2D" event for the pinned stage ring.
 //
 // The ring (`stage_h2d_pinned`) recycles STAGE_RING_SLOTS pinned buffers

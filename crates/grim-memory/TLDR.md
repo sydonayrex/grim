@@ -61,7 +61,21 @@ Inherit the root chain (`../../TLDR.md`); never drop the baseline.
   storage), `GRIM_HYBRID_PREFIX` / `GRIM_HYBRID_PREFIX_POOL`,
   `GRIM_ASTRUM_CONVERSATION_CKPT=1` (default off; `GRIM_RESUME_V2=0` restores pure
   LRU), `GRIM_MOE_*` expert-residency knobs (see `moe_budget`),
+  `GRIM_STRATA_MOE_QUOTA=1` or its alias `GRIM_MOE_LAYER_QUOTA=1` (default off; enables
+  the per-layer quota + adaptive LRU/LFU + ForesightSwap expert cache),
   `GRIM_PREFIX_QUEUE_BYTES`.
+- **KV arena host reference.** `kv_arena` is the CPU twin of the decode-time KV
+  arena: `KvArenaFormat` (`DenseF32`, or `K8V4` - q8_0 key rows of 36 B and q4_1 value
+  rows of 20 B per 32 elements), per-token sizing, `plan_arena` allocation math (the
+  packed layout keeps a 1-row dummy dense mirror unless the debug mirror is on) and
+  `KvPageTable` logical-to-physical gather. The model-side `ArenaKv` enum stores the
+  matching packed K8V4 or dense f32 arenas. Its quantizers are the arena's device
+  round-to-nearest-even semantics, not `grim-kvquant`'s host spill compressor.
+- **Elastic VMM slabs are granularity-aligned.** `ElasticSlabPool` manages
+  weight/state/workspace slab residency through `PhysicalSlabBackend`; the ROCm backend
+  (`RocmVmmSlabBackend`) reserves one stable virtual address per slab and rounds the
+  requested size up to `hipMemGetAllocationGranularity`, so detach/reattach never moves
+  the pointer baked into captured graphs.
 - **Feature.** `rocm-aiter` switches the pool to block-major layout.
 - **Workspace rules.** Edition 2024, MSRV 1.86.0, `[workspace.lints]` deny warnings.
 

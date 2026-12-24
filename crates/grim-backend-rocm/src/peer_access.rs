@@ -16,8 +16,8 @@ use crate::{HipErrorT, hipSuccess};
 // re-declarations drifted between ROCm releases; there is exactly one
 // declaration site now.
 use crate::device::handles::{
-    hipDeviceCanAccessPeer, hipDeviceEnablePeerAccess,
-    hipGetDeviceCount, hipGetDeviceProperties, hipMemcpyPeerAsync,
+    hipDeviceCanAccessPeer, hipDeviceEnablePeerAccess, hipGetDeviceCount, hipGetDeviceProperties,
+    hipMemcpyPeerAsync,
 };
 
 /// Asynchronous Peer-to-Peer copy wrapping hipMemcpyPeerAsync directly (no RCCL feature dependency).
@@ -87,15 +87,17 @@ pub fn boundary_host_sync_count() -> u64 {
 /// Default ON per decode-graph contract, unless explicitly disabled (`GRIM_RING_HANDOFF=0`)
 /// or explicit host bounce requested (`GRIM_P2P_HOST_BOUNCE=1`).
 pub fn ring_handoff_enabled() -> bool {
-    let handoff = std::env::var("GRIM_RING_HANDOFF").ok().map(|v| !matches!(v.as_str(), "0" | "false" | "off"));
+    let handoff = std::env::var("GRIM_RING_HANDOFF")
+        .ok()
+        .map(|v| !matches!(v.as_str(), "0" | "false" | "off"));
     let bounce_on = std::env::var("GRIM_P2P_HOST_BOUNCE")
         .ok()
         .map(|v| v != "0" && v != "false");
     match (handoff, bounce_on) {
         (Some(false), _) => false,
-        (_, Some(true)) => false,   // explicit host bounce wins
-        (Some(true), _) => true,    // explicit handoff
-        (None, _) => true,          // default: ON
+        (_, Some(true)) => false, // explicit host bounce wins
+        (Some(true), _) => true,  // explicit handoff
+        (None, _) => true,        // default: ON
     }
 }
 
@@ -306,10 +308,15 @@ pub fn enable_peer_access(src: i32, dst: i32) -> Result<bool> {
     if src == dst {
         return Ok(true);
     }
-    static GRANTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(i32, i32), bool>>> =
-        std::sync::OnceLock::new();
+    static GRANTED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(i32, i32), bool>>,
+    > = std::sync::OnceLock::new();
     let map = GRANTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Some(&ok) = map.lock().unwrap_or_else(|e| e.into_inner()).get(&(src, dst)) {
+    if let Some(&ok) = map
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(src, dst))
+    {
         return Ok(ok);
     }
     let count = enumerate_devices()?;
@@ -327,7 +334,9 @@ pub fn enable_peer_access(src: i32, dst: i32) -> Result<bool> {
     let _guard = crate::device::util::DeviceGuard::set(src);
     let res = unsafe { hipDeviceEnablePeerAccess(dst, 0) };
     if res == hipSuccess || res == HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED {
-        map.lock().unwrap_or_else(|e| e.into_inner()).insert((src, dst), true);
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((src, dst), true);
         Ok(true)
     } else {
         Err(Error::Backend(format!(

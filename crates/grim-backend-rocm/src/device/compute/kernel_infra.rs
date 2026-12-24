@@ -280,7 +280,10 @@ impl RocmDevice {
         // 4-byte index from the impl's `reduce_out_buf` to the caller's
         // buffer, stream-ordered.
         self.gpu_argmax_ptr_impl(x_ptr, n, None, false)?;
-        let f32_out_guard = self.reduce_out_buf.write().unwrap_or_else(|e| e.into_inner());
+        let f32_out_guard = self
+            .reduce_out_buf
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let out_buf = f32_out_guard
             .as_ref()
             .ok_or_else(|| Error::Backend("argmax out_buf is None".into()))?;
@@ -295,6 +298,33 @@ impl RocmDevice {
                 self.active_stream(),
             );
         }
+        Ok(())
+    }
+
+    /// Capture-safe single-pass argmax (`grim_argmax_f32_u32_single_block`):
+    /// ONE kernel launch, no scratch, no allocation, no sync — legal inside a
+    /// HIP graph capture region (unlike `gpu_argmax_into_dev`, whose
+    /// stage1/stage2 sequence needs host-side `reduce_out_buf` setup between
+    /// launches). Tie-breaking matches `gpu_argmax` (first index wins; NaN
+    /// never selected). `n` must fit one block's grid stride, i.e. any vocab.
+    pub fn gpu_argmax_single_block_into_dev(
+        &self,
+        x_ptr: u64,
+        n: usize,
+        out_ptr: u64,
+    ) -> Result<()> {
+        if n == 0 {
+            return Err(Error::Backend("argmax_single_block: empty row".into()));
+        }
+        let mut xp = x_ptr as *mut c_void;
+        let mut op = out_ptr as *mut c_void;
+        let mut nn = n as i32;
+        let _stream = self.launch_compute_kernel(
+            "grim_argmax_f32_u32_single_block",
+            HipDim3::new(1, 1, 1),
+            HipDim3::new(256, 1, 1),
+            &mut [arg(&mut xp), arg(&mut op), arg(&mut nn)],
+        )?;
         Ok(())
     }
 
@@ -332,7 +362,6 @@ impl RocmDevice {
         explicit_stream: Option<*mut c_void>,
         d2h: bool,
     ) -> Result<u32> {
-
         let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
 
         const BLOCK_SIZE: u32 = 256;
@@ -450,7 +479,9 @@ impl RocmDevice {
                     s,
                 )
             })?;
-            check_hip("gpu_argmax_fused_u64 sync", unsafe { hipStreamSynchronize(s) })?;
+            check_hip("gpu_argmax_fused_u64 sync", unsafe {
+                hipStreamSynchronize(s)
+            })?;
             return Ok((res_u64 & 0xFFFF_FFFF) as u32);
         }
 
@@ -849,7 +880,7 @@ impl RocmDevice {
         // as a "page not present" memory access fault at launch -- not as a launch
         // error, which is what made this so expensive to diagnose.
         let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
-        if std::env::var("GRIM_ALLOC_TRACE").is_ok() {
+        if crate::device::util::alloc_trace_enabled() {
             eprintln!("[jit-trace] compiling entry={}", entry);
         }
         let hash = seahash::hash(source.as_bytes());
@@ -877,10 +908,10 @@ impl RocmDevice {
                     self.ordinal, entry, cache_key
                 );
             }
-        if let Ok(dir) = std::env::var("GRIM_JIT_DUMP") {
-            let path = format!("{dir}/unit_{entry}.hipsrc");
-            let _ = std::fs::write(&path, source);
-        }
+            if let Ok(dir) = std::env::var("GRIM_JIT_DUMP") {
+                let path = format!("{dir}/unit_{entry}.hipsrc");
+                let _ = std::fs::write(&path, source);
+            }
             let (code, lowered) = jit_compile_hsaco(source, entry, &self.gpu_target)?;
             let p = self
                 .hsaco_cache
@@ -1016,7 +1047,7 @@ impl RocmDevice {
         winner: &crate::kernels::tile_picker::TileConfig,
         winner_ms: f64,
     ) {
-        let mut autotuner = self.autotuner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut autotuner = self.autotuner.write().unwrap_or_else(|e| e.into_inner());
         // &'static str keys via the interner — one leak per unique
         // (entry, arch) pair, not per call.
         let arch_leak: &'static str = self.intern_str(&self.gpu_target);
@@ -1055,7 +1086,7 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Option<u32> {
-        let autotuner = self.autotuner.lock().ok()?;
+        let autotuner = self.autotuner.read().ok()?;
         let arch_leak: &'static str = self.intern_str(&self.gpu_target);
         let key = crate::autotune::KernelKey {
             kernel: entry,
@@ -1070,7 +1101,7 @@ impl RocmDevice {
 
     /// Persist the in-memory autotune cache to a JSON file at `path`.
     pub fn save_autotune_cache(&self, path: &std::path::Path) -> Result<()> {
-        let autotuner = self.autotuner.lock().unwrap_or_else(|e| e.into_inner());
+        let autotuner = self.autotuner.read().unwrap_or_else(|e| e.into_inner());
         autotuner.save_to_file(path)
     }
 
@@ -1110,7 +1141,7 @@ impl RocmDevice {
 
         // 1. Hot path: in-memory table hit.
         {
-            let autotuner = self.autotuner.lock().unwrap_or_else(|e| e.into_inner());
+            let autotuner = self.autotuner.read().unwrap_or_else(|e| e.into_inner());
             if let Some(cfg) = autotuner.lookup(key) {
                 return crate::kernels::tile_picker::TileConfig {
                     block_m: 0,
@@ -1187,9 +1218,17 @@ impl RocmDevice {
                 let dims = crate::kernels::tile_picker::ShapeDims::new(64, 2, 64);
                 let shape_class = crate::autotune::ShapeClass::from_m(64);
                 let kernel_source = crate::kernels::source_asm::compute_kernel_source_with_spec(
-                    &spec, entry, shape_class, dims, 0, 1, None,
+                    &spec,
+                    entry,
+                    shape_class,
+                    dims,
+                    0,
+                    1,
+                    None,
                 );
-                let Ok((p, lowered)) = self.jit_compile_or_cache(&kernel_source, entry, Some(&spec)) else {
+                let Ok((p, lowered)) =
+                    self.jit_compile_or_cache(&kernel_source, entry, Some(&spec))
+                else {
                     continue;
                 };
                 let key = format!(
@@ -1209,8 +1248,13 @@ impl RocmDevice {
                     self.hsaco_cache.get_cached_kernel_hashed(&cache_key, hash)
                 {
                     (p, l)
-                } else if let Ok((code, l)) = jit_compile_hsaco(&kernel_source, entry, &self.gpu_target) {
-                    match self.hsaco_cache.cache_kernel(&cache_key, &kernel_source, &code, &l) {
+                } else if let Ok((code, l)) =
+                    jit_compile_hsaco(&kernel_source, entry, &self.gpu_target)
+                {
+                    match self
+                        .hsaco_cache
+                        .cache_kernel(&cache_key, &kernel_source, &code, &l)
+                    {
                         Ok(p) => (p, l),
                         Err(_) => continue,
                     }
@@ -1219,8 +1263,12 @@ impl RocmDevice {
                 };
                 (p, l, cache_key)
             };
-            let Ok(path_c) = std::ffi::CString::new(path.to_str().unwrap_or("")) else { continue };
-            let Ok(entry_c) = std::ffi::CString::new(lowered_name.as_str()) else { continue };
+            let Ok(path_c) = std::ffi::CString::new(path.to_str().unwrap_or("")) else {
+                continue;
+            };
+            let Ok(entry_c) = std::ffi::CString::new(lowered_name.as_str()) else {
+                continue;
+            };
             let mut module_cache = self.module_cache.lock().unwrap_or_else(|e| e.into_inner());
             if module_cache.contains_key(&cache_key) {
                 continue;
@@ -1231,7 +1279,9 @@ impl RocmDevice {
             }
             let mut func: *mut c_void = std::ptr::null_mut();
             if unsafe { hipModuleGetFunction(&mut func, module, entry_c.as_ptr()) } != hipSuccess {
-                unsafe { let _ = hipModuleUnload(module); }
+                unsafe {
+                    let _ = hipModuleUnload(module);
+                }
                 continue;
             }
             module_cache.insert(cache_key, (module, func));
@@ -1286,8 +1336,9 @@ impl RocmDevice {
                     if !self.default_stream.is_null() && !self.is_capturing() {
                         let _ = unsafe { hipStreamSynchronize(self.default_stream) };
                     }
-                    let path_c = CString::new(path.to_string_lossy().as_bytes())
-                        .map_err(|e| Error::Backend(format!("launch_from_source: bad path: {e}")))?;
+                    let path_c = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| {
+                        Error::Backend(format!("launch_from_source: bad path: {e}"))
+                    })?;
                     let mut module: *mut c_void = std::ptr::null_mut();
                     let load_res = unsafe { hipModuleLoad(&mut module, path_c.as_ptr()) };
                     if load_res != hipSuccess {
@@ -1295,10 +1346,7 @@ impl RocmDevice {
                             "launch_from_source: hipModuleLoad failed ({load_res}) for {entry}"
                         )));
                     }
-                    let mut cache = self
-                        .module_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut cache = self.module_cache.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some((existing, _)) = cache.get(&module_key) {
                         // Another thread loaded the same module first; keep it.
                         let existing = *existing;
@@ -1360,10 +1408,8 @@ impl RocmDevice {
     ) -> Result<*mut c_void> {
         // Fast path: a previously resolved hipFunction for this (entry, grid-shape, solution_index) launches directly - no source rebuild, no seahash, no CString, no module-cache walk.
         // Same solution_index is required because different indices map to different on-disk hsaco files (cache_key includes.
-        // SPEED-CEREMONY: the env probe used to run TWICE per launch (~1-3 µs each
-        // on glibc's environ lock) — hoisted to a one-time process static.
-        static ALLOC_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let trace_on = *ALLOC_TRACE.get_or_init(|| std::env::var("GRIM_ALLOC_TRACE").is_ok());
+        // SPEED-CEREMONY: the env probe is latched process-wide (see `alloc_trace_enabled`).
+        let trace_on = crate::device::util::alloc_trace_enabled();
         if trace_on {
             eprintln!("[launch-done] {}", entry);
         }
@@ -1397,6 +1443,36 @@ impl RocmDevice {
                         stream
                     );
                 }
+                // Direct-AQL prototype (GRIM_AQL_SUBMIT=1): an allowlisted
+                // kernel family runs on the native AQL queue instead of HIP.
+                // The bridge drains this stream first and the host waits for
+                // the AQL completion before returning, so cross-queue order
+                // is explicit. The HIP path stays the default and fallback.
+                if !self.is_capturing() {
+                    match crate::device::aql::bridge::try_aql_launch(
+                        entry,
+                        None,
+                        [grid.x, grid.y, grid.z],
+                        [block.x, block.y, block.z],
+                        shared_mem_bytes,
+                        args,
+                        stream,
+                        self.ordinal as usize,
+                    ) {
+                        crate::device::aql::bridge::AqlLaunch::Done => {
+                            self.launch_counter.fetch_add(1, Ordering::Relaxed);
+                            record_kernel_route(entry);
+                            drop(_dev_guard);
+                            return Ok(stream);
+                        }
+                        crate::device::aql::bridge::AqlLaunch::Failed(reason) => {
+                            return Err(Error::Backend(format!(
+                                "AQL dispatch failed after publication: {reason}"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
                 // DIAGNOSTIC (GRIM_KERNEL_TIMES=1): non-serializing per-entry
                 // event timing (D1). Skipped during graph capture.
                 let timed = !self.is_capturing() && kernel_times_enabled();
@@ -1409,6 +1485,9 @@ impl RocmDevice {
                 } else {
                     (0usize, 0usize)
                 };
+                // Any open AQL batch must finish before HIP work resumes:
+                // this kernel may consume its results.
+                crate::device::aql::bridge::flush_pending();
                 let args_ptr = args.as_mut_ptr();
                 trace_capture_state("pre-launch (cached)", stream);
                 let launch_res = check_hip("hipModuleLaunchKernel (cached)", unsafe {
@@ -1633,6 +1712,32 @@ impl RocmDevice {
             );
         }
 
+        if !self.is_capturing() {
+            match crate::device::aql::bridge::try_aql_launch(
+                entry,
+                Some(&path),
+                [grid.x, grid.y, grid.z],
+                [block.x, block.y, block.z],
+                shared_mem_bytes,
+                args,
+                stream,
+                self.ordinal as usize,
+            ) {
+                crate::device::aql::bridge::AqlLaunch::Done => {
+                    self.launch_counter.fetch_add(1, Ordering::Relaxed);
+                    record_kernel_route(entry);
+                    return Ok(stream);
+                }
+                crate::device::aql::bridge::AqlLaunch::Failed(reason) => {
+                    return Err(Error::Backend(format!(
+                        "AQL dispatch failed after publication: {reason}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        // Any open AQL batch must finish before HIP work resumes.
+        crate::device::aql::bridge::flush_pending();
         let args_ptr = args.as_mut_ptr();
         check_hip("hipModuleLaunchKernel", unsafe {
             hipModuleLaunchKernel(
@@ -1793,31 +1898,21 @@ mod entry_memo_tests {
 // 40 times". A journey test that passes because an unrelated kernel incremented
 // a shared total is worse than no test: it reports success for a fallback.
 //
-// The lookup clones an `Arc` out of a shared `RwLock` and the add happens
-// *outside* the lock, so concurrent launches contend only for a read lock -- the
-// same shape as the `resolved_kernel_cache` read the fast path already performs
-// on every launch. Holding a `Mutex` across the add would serialise launches,
-// which is deliberately not what this does.
+// The table below is lock-free: one open-addressed slot array of (leaked name,
+// relaxed count). A repeat launch hashes, probes, compares the name and does
+// one relaxed add -- no `RwLock`, no `HashMap`, no `Arc` clone, no allocation.
+// The previous shape cloned an `Arc` out of a shared `RwLock` on every launch;
+// the map is still there, it is just fixed-size now. Relaxed ordering is
+// correct: increments are independent per launch and a reader only needs
+// eventual visibility, not a total order across kernels.
 //
-// Relaxed ordering is correct: increments are independent per launch and a
-// reader only needs eventual visibility, not a total order across kernels.
-// Journey tests read the value after the launch has completed on the stream, so
-// there is no cross-kernel ordering requirement to establish.
+// `routes_enabled()` is the process-latched diagnostic switch. It defaults on
+// (journey tests and the mcut sweep read the counters), and
+// `GRIM_ROUTE_COUNTERS=0` turns recording into one relaxed branch.
 
-type RouteCounters = std::sync::RwLock<
-    std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicU64>>,
->;
-
-fn route_counters() -> &'static RouteCounters {
-    static COUNTERS: std::sync::OnceLock<RouteCounters> = std::sync::OnceLock::new();
-    COUNTERS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
-}
-
-/// Record one successful launch of `entry`.
-///
-/// Called from the launch path next to the existing `launch_counter` increment,
-/// so it counts *successful* launches only: a failed `hipModuleLaunchKernel`
-/// returns early via `check_hip(...)?` and never reaches here.
+/// Whether load-time kernel prewarm has completed; set by
+/// [`mark_prewarm_complete`] so late `hipModuleLoad` calls can be flagged when
+/// `GRIM_WARN_LATE_MODULE_LOAD=1`.
 static PREWARM_COMPLETE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Mark load-time kernel prewarm complete so late `hipModuleLoad` calls can be
@@ -1826,28 +1921,104 @@ pub fn mark_prewarm_complete() {
     PREWARM_COMPLETE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Process-latched route-counting probe (`GRIM_ROUTE_COUNTERS=0` disables).
+fn routes_enabled() -> bool {
+    route_counting_enabled(&crate::device::util::knobs::GRIM_ROUTE_COUNTERS)
+}
+
+/// The latch policy, split out so a test can pin it on a private knob instead
+/// of mutating the process-wide one (which concurrent tests read).
+fn route_counting_enabled(knob: &crate::device::util::EnvKnob) -> bool {
+    !matches!(knob.get(), Ok("0" | "false" | "off"))
+}
+
+/// One slot of the lock-free route table: a leaked name plus its count.
+struct RouteSlot {
+    name: std::sync::atomic::AtomicPtr<RouteName>,
+    count: std::sync::atomic::AtomicU64,
+}
+
+/// A registered route name. Leaked on first sighting; never removed (a reset
+/// only zeroes counts), so a non-null slot pointer is stable forever.
+struct RouteName {
+    name: String,
+}
+
+impl RouteSlot {
+    const fn new() -> Self {
+        Self {
+            name: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            count: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+const ROUTE_SLOTS: usize = 1024;
+
+static ROUTE_TABLE: [RouteSlot; ROUTE_SLOTS] = [const { RouteSlot::new() }; ROUTE_SLOTS];
+
+/// Registrations that found no free slot (or racing registrations already
+/// counted through the winner). Counted so a full table is never silent.
+static ROUTE_OVERFLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record one successful launch of `entry`.
+///
+/// Called from the launch path next to the existing `launch_counter` increment,
+/// so it counts *successful* launches only: a failed `hipModuleLaunchKernel`
+/// returns early via `check_hip(...)?` and never reaches here.
 pub fn record_kernel_route(entry: &str) {
-    // Fast path: the name is almost always already present, so this is a read
-    // lock plus an atomic add, and no allocation.
-    if let Some(c) = route_counters()
-        .read()
-        .ok()
-        .and_then(|m| m.get(entry).cloned())
-    {
-        c.fetch_add(1, Ordering::Relaxed);
+    record_kernel_route_inner(entry, &ROUTE_TABLE, routes_enabled());
+}
+
+/// The recording body with the table and the switch injected, so a test can
+/// prove both the per-entry counting and the off-branch on a private table
+/// without touching process-global counters that other tests reset.
+fn record_kernel_route_inner(entry: &str, table: &[RouteSlot], enabled: bool) {
+    if !enabled {
         return;
     }
-    // Slow path: first sighting of this name. Allocation happens here and only
-    // here, which is why the map is keyed by `String` rather than by a leaked
-    // `&'static str`.
-    if let Ok(mut m) = route_counters().write() {
-        m.entry(entry.to_string())
-            .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)))
-            .fetch_add(1, Ordering::Relaxed);
+    let hash = seahash::hash(entry.as_bytes()) as usize;
+    for probe in 0..table.len() {
+        let slot = &table[hash.wrapping_add(probe) % table.len()];
+        let name = slot.name.load(Ordering::Acquire);
+        if name.is_null() {
+            // First sighting: allocation happens here and only here.
+            let fresh = Box::into_raw(Box::new(RouteName {
+                name: entry.to_string(),
+            }));
+            match slot.name.compare_exchange(
+                std::ptr::null_mut(),
+                fresh,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    slot.count.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Err(_) => {
+                    // Lost the registration race: drop our copy and count
+                    // against the winner (the slot can never go null again).
+                    // SAFETY: `fresh` came from `Box::into_raw` above and was
+                    // never published, so this reconstitutes its only owner.
+                    unsafe { drop(Box::from_raw(fresh)) };
+                    let name = slot.name.load(Ordering::Acquire);
+                    if !name.is_null() && unsafe { (*name).name == entry } {
+                        slot.count.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
+        // SAFETY: a non-null slot name is a leaked `RouteName` that lives for
+        // the process lifetime (entries are never removed).
+        if unsafe { (*name).name == entry } {
+            slot.count.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     }
-    // A poisoned lock means some other thread panicked while holding it. The
-    // count is a diagnostic, not a correctness surface, so dropping the update
-    // is preferable to propagating a panic into the launch path.
+    ROUTE_OVERFLOW.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Launches recorded for `entry`, or 0 if it has never run.
@@ -1856,11 +2027,23 @@ pub fn record_kernel_route(entry: &str) {
 /// accidentally registered a phantom route would make the next test's "counter
 /// > 0" assertion pass for the wrong reason.
 pub fn rocm_kernel_route_counter(entry: &str) -> u64 {
-    route_counters()
-        .read()
-        .ok()
-        .and_then(|m| m.get(entry).map(|c| c.load(Ordering::Relaxed)))
-        .unwrap_or(0)
+    lookup_route_count(entry, &ROUTE_TABLE)
+}
+
+fn lookup_route_count(entry: &str, table: &[RouteSlot]) -> u64 {
+    let hash = seahash::hash(entry.as_bytes()) as usize;
+    for probe in 0..table.len() {
+        let slot = &table[hash.wrapping_add(probe) % table.len()];
+        let name = slot.name.load(Ordering::Acquire);
+        if name.is_null() {
+            return 0;
+        }
+        // SAFETY: as in the recording path.
+        if unsafe { (*name).name == entry } {
+            return slot.count.load(Ordering::Relaxed);
+        }
+    }
+    0
 }
 
 /// Every recorded route as `(name, count)`, sorted by name.
@@ -1870,8 +2053,9 @@ pub fn rocm_kernel_route_counter(entry: &str) -> u64 {
 /// Per-entry cumulative kernel time for the GRIM_KERNEL_TIMES diagnostic.
 /// (entry -> count, total microseconds). Snapshot returns entries sorted.
 fn kernel_time_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>> {
-    static TIMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>> =
-        std::sync::OnceLock::new();
+    static TIMES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>,
+    > = std::sync::OnceLock::new();
     TIMES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -1942,7 +2126,10 @@ struct KernelTimeEventState {
     max_cap: usize,
     pools: std::collections::HashMap<usize, DeviceEventPool>,
     /// Pending timed launches keyed by `(device_ordinal, stream_ptr)`.
-    pending: std::collections::HashMap<(usize, usize), std::collections::VecDeque<(String, usize, usize)>>,
+    pending: std::collections::HashMap<
+        (usize, usize),
+        std::collections::VecDeque<(String, usize, usize)>,
+    >,
 }
 
 impl KernelTimeEventState {
@@ -2113,9 +2300,7 @@ fn acquire_kernel_time_pair(device: usize) -> (usize, usize) {
     let mut state = kernel_time_event_state()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut acc = kernel_time_map()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut acc = kernel_time_map().lock().unwrap_or_else(|e| e.into_inner());
     let mut ops = HipKernelTimeEventOps;
     state.acquire_pair(device, &mut ops, &mut acc)
 }
@@ -2147,29 +2332,104 @@ pub(crate) fn drain_kernel_time_events(device: Option<usize>) {
     let mut state = kernel_time_event_state()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut acc = kernel_time_map()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut acc = kernel_time_map().lock().unwrap_or_else(|e| e.into_inner());
     let mut ops = HipKernelTimeEventOps;
     state.drain(device, &mut ops, &mut acc);
 }
 
 pub fn kernel_route_snapshot() -> Vec<(String, u64)> {
-    let Ok(m) = route_counters().read() else {
-        return Vec::new();
-    };
-    let mut v: Vec<(String, u64)> = m
+    let mut v: Vec<(String, u64)> = ROUTE_TABLE
         .iter()
-        .map(|(k, c)| (k.clone(), c.load(Ordering::Relaxed)))
+        .filter_map(|slot| {
+            let count = slot.count.load(Ordering::Relaxed);
+            if count == 0 {
+                return None;
+            }
+            let name = slot.name.load(Ordering::Acquire);
+            if name.is_null() {
+                return None;
+            }
+            // SAFETY: a non-null slot name is a leaked `RouteName` that lives
+            // for the process lifetime.
+            Some((unsafe { (*name).name.clone() }, count))
+        })
         .collect();
     v.sort();
     v
 }
 
 /// Clear every counter. For test isolation.
+///
+/// Names stay registered (they are leaked and immutable); zeroing the counts
+/// is what makes [`kernel_route_snapshot`] empty again and keeps a later
+/// re-registration from allocating.
 pub fn reset_kernel_route_counters() {
-    if let Ok(mut m) = route_counters().write() {
-        m.clear();
+    for slot in &ROUTE_TABLE {
+        slot.count.store(0, Ordering::Relaxed);
+    }
+    ROUTE_OVERFLOW.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod route_table_tests {
+    use super::*;
+    use crate::device::util::EnvKnob;
+
+    fn private_table() -> &'static [RouteSlot] {
+        let table: [RouteSlot; ROUTE_SLOTS] = std::array::from_fn(|_| RouteSlot::new());
+        Box::leak(Box::new(table))
+    }
+
+    /// T1.5/T1.6: with the diagnostic off, recording is a branch that changes
+    /// nothing; with it on, one per-entry atomic increments per launch. Runs
+    /// on a private table so it cannot race the process-global counters.
+    #[test]
+    fn recording_is_latched_and_counts_per_entry() {
+        let table = private_table();
+        record_kernel_route_inner("grim_ws1_route_probe", table, false);
+        assert_eq!(
+            lookup_route_count("grim_ws1_route_probe", table),
+            0,
+            "off: recording must not create an entry or move a counter"
+        );
+        record_kernel_route_inner("grim_ws1_route_probe", table, true);
+        record_kernel_route_inner("grim_ws1_route_probe", table, true);
+        record_kernel_route_inner("grim_ws1_route_other", table, true);
+        assert_eq!(lookup_route_count("grim_ws1_route_probe", table), 2);
+        assert_eq!(lookup_route_count("grim_ws1_route_other", table), 1);
+        assert_eq!(lookup_route_count("grim_ws1_route_absent", table), 0);
+    }
+
+    /// The latch policy on a private knob: default on, `0`/`false`/`off` off.
+    #[test]
+    fn route_counting_latch_policy() {
+        let unset = EnvKnob::new("GRIM_TEST_ROUTE_COUNTERS_UNSET");
+        temp_env::with_var_unset("GRIM_TEST_ROUTE_COUNTERS_UNSET", || {
+            assert!(route_counting_enabled(&unset), "unset defaults on");
+        });
+        let off = EnvKnob::new("GRIM_TEST_ROUTE_COUNTERS_OFF");
+        temp_env::with_var("GRIM_TEST_ROUTE_COUNTERS_OFF", Some("0"), || {
+            assert!(!route_counting_enabled(&off));
+        });
+        let on = EnvKnob::new("GRIM_TEST_ROUTE_COUNTERS_ON");
+        temp_env::with_var("GRIM_TEST_ROUTE_COUNTERS_ON", Some("1"), || {
+            assert!(route_counting_enabled(&on));
+        });
+    }
+
+    /// A repeated name reuses one slot: no growth, no re-registration.
+    #[test]
+    fn repeated_recording_reuses_one_slot() {
+        let table = private_table();
+        for _ in 0..1000 {
+            record_kernel_route_inner("grim_ws1_route_repeat", table, true);
+        }
+        assert_eq!(lookup_route_count("grim_ws1_route_repeat", table), 1000);
+        let occupied = table
+            .iter()
+            .filter(|s| !s.name.load(Ordering::Acquire).is_null())
+            .count();
+        assert_eq!(occupied, 1, "one name must occupy exactly one slot");
     }
 }
 
@@ -2215,7 +2475,8 @@ mod kernel_time_tests {
 
     #[test]
     fn d1_pool_no_pair_reused_before_resolved() {
-        let mut state = KernelTimeEventState::new(KERNEL_TIME_POOL_INIT_CAP, KERNEL_TIME_POOL_MAX_CAP);
+        let mut state =
+            KernelTimeEventState::new(KERNEL_TIME_POOL_INIT_CAP, KERNEL_TIME_POOL_MAX_CAP);
         let mut ops = MockEventOps::new();
         let mut acc: HashMap<String, (u64, u64)> = HashMap::new();
 
@@ -2235,7 +2496,11 @@ mod kernel_time_tests {
 
         let pool = state.pools.get(&0).expect("device 0 pool");
         assert_eq!(pool.allocated, 512);
-        assert_eq!(ops.sync_calls.len(), 0, "no sync during non-serializing launches");
+        assert_eq!(
+            ops.sync_calls.len(),
+            0,
+            "no sync during non-serializing launches"
+        );
 
         // Drain device 0: must sync ONCE on the newest ev1 and resolve in launch order.
         state.drain(Some(0), &mut ops, &mut acc);
@@ -2246,7 +2511,11 @@ mod kernel_time_tests {
         }
 
         let pool = state.pools.get(&0).expect("device 0 pool");
-        assert_eq!(pool.free.len(), pool.allocated, "no leaked events after drain");
+        assert_eq!(
+            pool.free.len(),
+            pool.allocated,
+            "no leaked events after drain"
+        );
         assert_eq!(acc.get("__dev0_total__"), Some(&(257, 257 * 10)));
     }
 
@@ -2365,7 +2634,10 @@ mod kernel_time_tests {
         let mut async_best: Option<(u64, u64)> = None;
         for _ in 0..3 {
             drain_kernel_time_events(None);
-            kernel_time_map().lock().unwrap_or_else(|e| e.into_inner()).clear();
+            kernel_time_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             for _ in 0..N_BENCH {
                 let _ = dev.add(a.as_ref(), b.as_ref(), &shape).expect("async add");
             }
@@ -2380,9 +2652,14 @@ mod kernel_time_tests {
             }
 
             drain_kernel_time_events(None);
-            kernel_time_map().lock().unwrap_or_else(|e| e.into_inner()).clear();
+            kernel_time_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             for _ in 0..N_BENCH {
-                let _ = dev.add(a.as_ref(), b.as_ref(), &shape).expect("serialized add");
+                let _ = dev
+                    .add(a.as_ref(), b.as_ref(), &shape)
+                    .expect("serialized add");
                 dev.synchronize();
             }
             let ser_snap = kernel_times_snapshot();
@@ -2397,9 +2674,14 @@ mod kernel_time_tests {
         }
         let ser_us = ser_best.unwrap();
         let async_us = async_best.unwrap();
-        assert!(ser_us.0 >= N_BENCH as u64, "expected at least {N_BENCH} launches, got {}", ser_us.0);
+        assert!(
+            ser_us.0 >= N_BENCH as u64,
+            "expected at least {N_BENCH} launches, got {}",
+            ser_us.0
+        );
         assert_eq!(async_us.0, ser_us.0, "launch count mismatch");
-        let diff_pct = ((async_us.1 as f64 - ser_us.1 as f64).abs() / (ser_us.1.max(1) as f64)) * 100.0;
+        let diff_pct =
+            ((async_us.1 as f64 - ser_us.1 as f64).abs() / (ser_us.1.max(1) as f64)) * 100.0;
         eprintln!(
             "[D1 GPU] serialized={}us async={}us diff={:.2}%",
             ser_us.1, async_us.1, diff_pct
@@ -2424,9 +2706,14 @@ mod kernel_time_tests {
         }
         dev.synchronize();
         {
-            let st = kernel_time_event_state().lock().unwrap_or_else(|e| e.into_inner());
+            let st = kernel_time_event_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let pending_cnt: usize = st.pending.values().map(|q| q.len()).sum();
-            assert_eq!(pending_cnt, 0, "all pending events must be drained on synchronize()");
+            assert_eq!(
+                pending_cnt, 0,
+                "all pending events must be drained on synchronize()"
+            );
             let pool = st.pools.get(&0).expect("device 0 pool");
             assert_eq!(
                 pool.free.len(),
@@ -2444,7 +2731,10 @@ mod kernel_time_tests {
 
         // 4. Timing is skipped during graph capture (`is_capturing()`).
         drain_kernel_time_events(None);
-        kernel_time_map().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        kernel_time_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         dev.begin_graph_capture_force("d1_capture_skip_test")
             .expect("begin_graph_capture_force");
         assert!(dev.is_capturing());
@@ -2452,9 +2742,14 @@ mod kernel_time_tests {
             .add(small.as_ref(), small.as_ref(), &small_shape)
             .expect("captured add");
         {
-            let st = kernel_time_event_state().lock().unwrap_or_else(|e| e.into_inner());
+            let st = kernel_time_event_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let pending_cnt: usize = st.pending.values().map(|q| q.len()).sum();
-            assert_eq!(pending_cnt, 0, "no timing events may be recorded during graph capture");
+            assert_eq!(
+                pending_cnt, 0,
+                "no timing events may be recorded during graph capture"
+            );
         }
         let _ = dev.end_graph_capture("d1_capture_skip_test");
         let cap_snap = kernel_times_snapshot();
@@ -2470,6 +2765,122 @@ mod kernel_time_tests {
 #[cfg(test)]
 mod launch_overhead_tests {
     use super::*;
+
+    /// A cached gfx1201 code object that contains `kernel`, newest first.
+    fn cached_tu_with_kernel(kernel: &str) -> Option<std::path::PathBuf> {
+        use crate::device::aql::hsaco::HsacoImage;
+        let dir = std::env::var("HOME")
+            .ok()
+            .map(|h| std::path::PathBuf::from(h).join(".cache/grim/hsaco_cache"))?;
+        let mut candidates: Vec<(std::time::SystemTime, std::path::PathBuf)> =
+            std::fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    let name = path.file_name()?.to_string_lossy().into_owned();
+                    if name.starts_with("tu_gfx1201_") && name.ends_with(".hsaco") {
+                        let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
+                        Some((mtime, path))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path) in candidates {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if let Ok(image) = HsacoImage::parse(&bytes) {
+                    if image.kernel(kernel).is_ok() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The same `grim_add` launch through HIP and through the native AQL
+    /// queue must produce the same output. GPU-gated.
+    #[test]
+    #[ignore = "GPU test; run with GRIM_GPU_TEST=1, one AQL GPU test per process"]
+    fn aql_add_matches_hip() {
+        if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1") {
+            eprintln!("skipping: GPU test gate off");
+            return;
+        }
+        use crate::device::aql::bridge::AqlLaunch;
+        use crate::device::aql::{AQL_SUBMIT_TEST_OVERRIDE, bridge};
+        use grim_tensor::CoreTensorOps;
+        let dev = RocmDevice::new(0);
+        let _lock = crate::device::util::gpu_test_lock();
+        let n = 1024usize;
+        let shape = Shape::new(vec![n]);
+        let host_a: Vec<f32> = (0..n).map(|i| (i % 17) as f32 - 8.0).collect();
+        let host_b: Vec<f32> = (0..n).map(|i| (i % 13) as f32 * 0.5).collect();
+        let a = dev
+            .from_cpu(&host_a, &shape, dtype_f32())
+            .expect("upload a");
+        let b = dev
+            .from_cpu(&host_b, &shape, dtype_f32())
+            .expect("upload b");
+
+        fn read_f32(s: &dyn grim_tensor::BackendStorage) -> Vec<f32> {
+            let bytes = as_rocm(s)
+                .expect("rocm storage")
+                .copy_to_host()
+                .expect("read back");
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        }
+
+        // HIP reference on the real buffers.
+        let (out_hip, _h) = dev.add(a.as_ref(), b.as_ref(), &shape).expect("hip add");
+        let want = read_f32(out_hip.as_ref());
+
+        // AQL on the same input buffers, separate output.
+        let out_storage =
+            RocmStorage::alloc_gpu(&shape, dtype_f32(), &dev.allocator, 0).expect("alloc out");
+        let mut out_ptr = dev_ptr(&out_storage).expect("out ptr");
+        let mut a_ptr = dev_ptr(as_rocm(a.as_ref()).expect("a storage")).expect("a ptr");
+        let mut b_ptr = dev_ptr(as_rocm(b.as_ref()).expect("b storage")).expect("b ptr");
+        let mut nn = n as i32;
+        let (grid, block) = crate::device::util::linear_launch(n);
+        let tu = cached_tu_with_kernel("grim_add").expect("a cached TU with grim_add");
+        AQL_SUBMIT_TEST_OVERRIDE.store(1, Ordering::Relaxed);
+        let outcome = bridge::try_aql_launch(
+            "grim_add",
+            Some(&tu),
+            [grid.x, grid.y, grid.z],
+            [block.x, block.y, block.z],
+            0,
+            &mut [
+                arg(&mut a_ptr),
+                arg(&mut b_ptr),
+                arg(&mut out_ptr),
+                arg(&mut nn),
+            ],
+            dev.active_stream(),
+            0,
+        );
+        AQL_SUBMIT_TEST_OVERRIDE.store(-1, Ordering::Relaxed);
+        match outcome {
+            AqlLaunch::Done => {}
+            other => panic!("AQL launch did not run: {other:?}"),
+        }
+        let got = read_f32(&out_storage);
+        let max_diff = got
+            .iter()
+            .zip(&want)
+            .map(|(g, w)| (g - w).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "AQL add differs from HIP: max diff {max_diff}"
+        );
+    }
 
     /// Output + route parity for repeated launches through the resolved-kernel
     /// fast path (the path the interning memo serves). GPU-gated.

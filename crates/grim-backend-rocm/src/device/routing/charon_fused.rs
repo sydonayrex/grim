@@ -65,7 +65,7 @@ impl RocmDevice {
         // Plan the launch (wave-aligned block, grid over pairs). Pass the
         // device's real wavefront size (W32 on gfx1036, W64 on CDNA).
         let wave = self.wavefront_size() as u32;
-        let mut tuner_guard = self.autotuner.lock().ok();
+        let mut tuner_guard = self.autotuner.write().ok();
         let plan = crate::kernels::charon::plan_fused_dispatch_with_autotuner(
             assignment,
             wave,

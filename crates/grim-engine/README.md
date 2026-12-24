@@ -78,6 +78,9 @@ fn main() {
 - Hosting tensor-parallel distributed inference configurations where `grim-engine` coordinates multiple GPU processes via RCCL/NCCL.
 - Implementing speculative decoding setups (like DSpark) that require tight coordination between draft head predictions and KV cache block verification.
 - Enforcing KV Cache disaggregation, catching blocks broadcast from Pre-fill nodes over the network.
+- Device-resident decode: the graph decode lanes snapshot logits D2D into
+  engine-owned rings and sample on-device, so a served token moves host-ward as
+  4 bytes, not a full-vocab copy (see `TLDR.md` for the ownership invariant).
 
 ## Edge Cases, Limitations, and Quirks
 - **Strict Speculative Wrapper Rule**: Models are forcefully wrapped in `SpeculativeCausalLm` at registration. Plain autoregressive decoding is treated merely as a fallback strategy if no draft heads are provided.
@@ -85,7 +88,8 @@ fn main() {
 - **Tensor-Parallel Initialization**: If `GRIM_TP_SIZE` > 1, the engine assumes exactly one OS process per rank. The configuration is validated strictly in `Engine::new()` and will hard-fail (panic) on invalid distributed config, avoiding silent mis-sharding.
 
 ## Build Flags, Feature Flags, and Environment Variables
-- **Features**: `default = []`, `rocm-mem`.
+- **Features**: `default = ["rocm"]` (ROCm is the primary GPU target); `cuda` and
+  `metal` are opt-in backend probes.
 - **Environment Variables**:
   - `GRIM_TP_SIZE` / `GRIM_GPUS`: Configures tensor-parallel world size and target ordinals.
   - `GRIM_KV_QUANT`: Triggers KV block quantization (`int8` or `int4`) via Lloyd-Max.

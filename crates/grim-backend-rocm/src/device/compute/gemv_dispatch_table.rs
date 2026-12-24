@@ -32,7 +32,12 @@ pub struct GemvKey {
 }
 
 impl GemvKey {
-    pub fn new(quant: impl Into<String>, arch: impl Into<String>, tokens: u32, n_rows: usize) -> Self {
+    pub fn new(
+        quant: impl Into<String>,
+        arch: impl Into<String>,
+        tokens: u32,
+        n_rows: usize,
+    ) -> Self {
         Self {
             quant: quant.into(),
             arch: arch.into(),
@@ -61,7 +66,10 @@ pub struct GemvTable {
 
 impl GemvTable {
     /// Construct a table (convenience for tests).
-    pub fn from_entries(arch: impl Into<String>, entries: Vec<(GemvKey, GemvVariant, f64)>) -> Self {
+    pub fn from_entries(
+        arch: impl Into<String>,
+        entries: Vec<(GemvKey, GemvVariant, f64)>,
+    ) -> Self {
         Self {
             arch: arch.into(),
             entries: entries

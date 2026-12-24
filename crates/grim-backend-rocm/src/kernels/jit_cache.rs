@@ -78,7 +78,10 @@ pub(crate) fn default_hsaco_cache_dir() -> PathBuf {
     }
     if let Ok(home) = std::env::var("HOME") {
         if !home.is_empty() {
-            return PathBuf::from(home).join(".cache").join("grim").join("hsaco_cache");
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("grim")
+                .join("hsaco_cache");
         }
     }
     std::env::temp_dir().join("grim_hsaco_cache")

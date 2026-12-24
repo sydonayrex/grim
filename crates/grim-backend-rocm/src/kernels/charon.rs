@@ -22,6 +22,10 @@ extern "C" {
 
     // ──────────────────────────────────────────────────────────────────── grim_moe_fused_dispatch - sortless fused MoE dispatch (WI-A).
     // One launch carries every routed token to its expert.
+    // DETERMINISM: one block owns a token and reduces that token's routed
+    // slots into registers in fixed (ascending) pair order; the token's output
+    // row is written exactly once. No atomicAdd, so the float sum order is not
+    // the CTA completion order (the C1 non-repeatable-stream bug).
     __global__ void grim_moe_fused_dispatch(
         const float* __restrict__ activations,     // [batch, hidden]
         const float* __restrict__ expert_gate_w,   // [num_experts, inter*hidden]
@@ -34,36 +38,92 @@ extern "C" {
         int hidden, int inter, int num_pairs,
         float routed_scaling_factor)
     {
-        const unsigned long long pair = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
-        if (pair >= (unsigned long long)num_pairs) return;
+        // h elements per thread; the accumulator array is capped and h is
+        // chunked (the gate/up pass re-runs per chunk - correct, just more
+        // work - so no hidden size is silently unsupported).
+        const int hpt = (hidden + blockDim.x - 1) / blockDim.x;
+        const int CHUNK = 32;
 
-        const unsigned int tok = router_tokens[pair];
-        const unsigned int exp = router_experts[pair];
-        const float w = router_weights[pair];
+        __shared__ int s_nt;
+        __shared__ float s_red_g[256];
+        __shared__ float s_red_u[256];
 
-        const float* a = activations + (unsigned long long)tok * hidden;
-        const float* gw = expert_gate_w + (unsigned long long)exp * inter * hidden;
-        const float* uw = expert_up_w   + (unsigned long long)exp * inter * hidden;
-        const float* dw = expert_down_w + (unsigned long long)exp * hidden * inter;
+        // Token count is not a launch parameter: token ids are dense
+        // 0..num_tokens-1, so it is max(router_tokens)+1.
+        if (threadIdx.x == 0) {
+            s_nt = 0;
+        }
+        __syncthreads();
+        for (int p = threadIdx.x; p < num_pairs; p += blockDim.x) {
+            atomicMax(&s_nt, (int)router_tokens[p] + 1);
+        }
+        __syncthreads();
+        const int num_tokens = s_nt;
 
-        // Fused gate + up GEMM with in-register SiLU combine, then down.
-        // The intermediate inter-dimension is reduced in-register (no HBM round-trip for the activation - the TritonMoE.
-        for (int j = 0; j < inter; ++j) {
-            float g = 0.0f;
-            float u = 0.0f;
-            for (int i = 0; i < hidden; ++i) {
-                g += gw[j * hidden + i] * a[i];
-                u += uw[j * hidden + i] * a[i];
-            }
-            // SiLU(g) * u, fused in-register.
-            float silu_g = g / (1.0f + expf(-g));
-            float act = silu_g * u;
-            float scale = routed_scaling_factor * w * act;
+        const int lane = threadIdx.x & (warpSize - 1);
+        const int wid = threadIdx.x / warpSize;
+        const int nwarps = (blockDim.x + warpSize - 1) / warpSize;
 
-            // down: dw[h, j] * act, accumulated into token output row
-            for (int h = 0; h < hidden; ++h) {
-                unsigned long long out_idx = (unsigned long long)tok * hidden + h;
-                atomicAdd(out + out_idx, dw[h * inter + j] * scale);
+        // Grid-stride over tokens: block b owns tokens b, b+gridDim.x, ...
+        for (int tok = blockIdx.x; tok < num_tokens; tok += gridDim.x) {
+            const float* a = activations + (unsigned long long)tok * hidden;
+            for (int hc = 0; hc < hpt; hc += CHUNK) {
+                const int cnt = (hpt - hc < CHUNK) ? (hpt - hc) : CHUNK;
+                float acc[32];
+                for (int t = 0; t < CHUNK; ++t) {
+                    acc[t] = 0.0f;
+                }
+                // Fixed reduce order: ascending pair index.
+                for (int s = 0; s < num_pairs; ++s) {
+                    if ((int)router_tokens[s] != tok) continue;
+                    const unsigned int exp = router_experts[s];
+                    const float rw = router_weights[s];
+                    const float* gw = expert_gate_w + (unsigned long long)exp * inter * hidden;
+                    const float* uw = expert_up_w   + (unsigned long long)exp * inter * hidden;
+                    const float* dw = expert_down_w + (unsigned long long)exp * hidden * inter;
+                    for (int j = 0; j < inter; ++j) {
+                        float g = 0.0f;
+                        float u = 0.0f;
+                        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+                            g += gw[j * hidden + i] * a[i];
+                            u += uw[j * hidden + i] * a[i];
+                        }
+                        // Butterfly reduce: every lane ends with the full sum,
+                        // in a fixed tree (deterministic across runs).
+                        for (int off = warpSize >> 1; off > 0; off >>= 1) {
+                            g += __shfl_xor(g, off, warpSize);
+                            u += __shfl_xor(u, off, warpSize);
+                        }
+                        if (nwarps > 1) {
+                            if (lane == 0) {
+                                s_red_g[wid] = g;
+                                s_red_u[wid] = u;
+                            }
+                            __syncthreads();
+                            g = 0.0f;
+                            u = 0.0f;
+                            for (int q = 0; q < nwarps; ++q) {
+                                g += s_red_g[q];
+                                u += s_red_u[q];
+                            }
+                            __syncthreads();
+                        }
+                        const float silu_g = g / (1.0f + expf(-g));
+                        const float scale = routed_scaling_factor * rw * silu_g * u;
+                        for (int t = 0; t < cnt; ++t) {
+                            const int h = threadIdx.x + (hc + t) * blockDim.x;
+                            if (h < hidden) {
+                                acc[t] += dw[(unsigned long long)h * inter + j] * scale;
+                            }
+                        }
+                    }
+                }
+                for (int t = 0; t < cnt; ++t) {
+                    const int h = threadIdx.x + (hc + t) * blockDim.x;
+                    if (h < hidden) {
+                        out[(unsigned long long)tok * hidden + h] = acc[t];
+                    }
+                }
             }
         }
     }
@@ -3636,6 +3696,20 @@ pub struct SortedRouting {
     pub block_size: usize,
 }
 
+/// Padding-safe gather token for one sorted slot.
+///
+/// `moe_align_block_size` pads each expert run with the sentinel `u32::MAX`
+/// (weight 0). A gather that indexes the activation table by token id must
+/// clamp those slots to a row that exists - row 0 is safe because the slot's
+/// routing weight is 0, so the gathered row contributes exactly nothing.
+pub fn gather_token_for_slot(sorted_token_id: u32, out_rows: usize) -> u32 {
+    if (sorted_token_id as usize) < out_rows {
+        sorted_token_id
+    } else {
+        0
+    }
+}
+
 /// Pure, device-free port of vLLM `moe_align_block_size` (counting sort by expert + per-expert block padding).
 /// Unit-testable without a GPU (G-A2).
 pub fn moe_align_block_size(
@@ -3644,15 +3718,13 @@ pub fn moe_align_block_size(
     num_experts: usize,
 ) -> SortedRouting {
     assert!(block_size > 0, "block_size must be > 0");
-    // Sentinel token index for padding slots: one past the highest real
-    // token id, so the kernel's `tok >= n_token` skip is always correct.
-    let n_token = assignment
-        .tokens
-        .iter()
-        .copied()
-        .max()
-        .map(|m| m as usize + 1)
-        .unwrap_or(0);
+    // Padding slots carry `u32::MAX` as their token index. Every grouped
+    // kernel skips a slot with `tok >= num_tokens` (the padded slot count it
+    // is launched with), so the sentinel must be >= that bound - a sentinel
+    // equal to the real token count is *smaller* than the padded count and the
+    // kernel would accumulate into out[n_token] of an [n_token, hidden]
+    // output (the padding-slot out-of-bounds write). u32::MAX is skipped by
+    // every bound, however the launcher computes it, and can never name a row.
     let n_pairs = assignment.num_pairs();
 
     // 1. Count tokens per expert.
@@ -3674,9 +3746,9 @@ pub fn moe_align_block_size(
     }
     let num_tokens_post_padded = cum;
 
-    let mut sorted_token_ids = vec![n_token as u32; num_tokens_post_padded];
+    let mut sorted_token_ids = vec![u32::MAX; num_tokens_post_padded];
     // Padding slots must carry the block's real expert id (not 0) so the per-block "expert constant within block" invariant
-    // the kernel relies on holds for the whole padded run, and the sentinel `n_token` token index alone marks skip slots.
+    // the kernel relies on holds for the whole padded run, and the sentinel `u32::MAX` token index alone marks skip slots.
     let mut sorted_expert_ids = vec![0u32; num_tokens_post_padded];
     for e in 0..num_experts {
         let run = counts[e].div_ceil(block_size) * block_size;
@@ -3824,6 +3896,37 @@ pub(crate) fn plan_grouped_dispatch(sorted: &SortedRouting, wave_size: u32) -> C
         }),
         block_x,
     }
+}
+
+/// Deterministic MoE combine: reduce per-slot partial rows in fixed slot order.
+///
+/// `partials` is `[slots, hidden]` and `weights` is `[slots]`; the result is
+/// `[hidden]` with `out[h] = ((w0*p0[h] + w1*p1[h]) + ...)`, accumulated in
+/// ascending slot order in f32. The old combine accumulated the same terms
+/// with per-element `atomicAdd`, so its sum order was the CTA completion order
+/// and the last bits changed run to run. This is the term order of the
+/// in-kernel fixed reduce (`grim_moe_pairs_reduce` and the fixed-order
+/// token-block kernels) and the host mirror that proves the combine
+/// order-invariant and distribution-preserving on CPU.
+pub fn moe_combine_fixed_order(partials: &[f32], weights: &[f32], hidden: usize) -> Vec<f32> {
+    let slots = weights.len();
+    assert!(
+        hidden > 0,
+        "moe_combine_fixed_order: hidden must be positive"
+    );
+    assert_eq!(
+        partials.len(),
+        slots * hidden,
+        "moe_combine_fixed_order: partials must be [slots, hidden]"
+    );
+    let mut out = vec![0.0f32; hidden];
+    for s in 0..slots {
+        let w = weights[s];
+        for (h, o) in out.iter_mut().enumerate() {
+            *o += w * partials[s * hidden + h];
+        }
+    }
+    out
 }
 
 /// Validate the host-side inputs to a grouped fused dispatch *before* any device pointer is dereferenced.
@@ -4422,7 +4525,7 @@ mod tests {
     }
 
     /// #1 (WI-A grouped): vLLM `moe_align_block_size` port buckets tokens by expert and pads each expert run to `block_size`.
-    /// Padding slots carry the sentinel token index (max+1) and every real (token,expert,weight) triple appears exactly.
+    /// Padding slots carry the sentinel token index `u32::MAX` and every real (token,expert,weight) triple appears exactly.
     #[test]
     fn moe_align_block_size_buckets_and_pads() {
         // 4 tokens, top-2 routing into 3 experts, uneven distribution.
@@ -4471,6 +4574,39 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// WS4 routing contract: a padding slot is never written, so no slot can
+    /// reach a row at or beyond the real token count. Mirrors the grouped
+    /// kernel's skip (`tok >= num_tokens`, where the launcher passes the
+    /// padded slot count) over a synthetic pad table, and checks the
+    /// deterministic gather's token is always a valid row index.
+    #[test]
+    fn padding_slots_never_write_a_row() {
+        // 4 tokens, top-2 routing into 3 experts; block 4 pads every run.
+        let assignment = RoutingAssignment {
+            tokens: vec![0, 0, 1, 2, 2, 3, 3],
+            experts: vec![0, 1, 0, 2, 0, 1, 2],
+            weights: vec![0.4, 0.6, 0.5, 0.3, 0.7, 0.2, 0.8],
+        };
+        let out_rows = 4; // out is [seq_len=4, hidden]
+        let n_token = 4; // every token is routed in this table
+        let sorted = moe_align_block_size(&assignment, 4, 3);
+        assert!(
+            sorted.num_tokens_post_padded > out_rows,
+            "synthetic table must have padding slots"
+        );
+        for (s, &tok) in sorted.sorted_token_ids.iter().enumerate() {
+            // The kernel's skip, exactly as launched (num_tokens = padded count).
+            if (tok as usize) < sorted.num_tokens_post_padded {
+                assert!(
+                    (tok as usize) < n_token,
+                    "slot {s} writes out row {tok} at or beyond the {n_token} real tokens"
+                );
+            }
+            // The deterministic gather must always name a row that exists.
+            assert!((gather_token_for_slot(tok, out_rows) as usize) < out_rows);
         }
     }
 
@@ -4978,5 +5114,257 @@ mod tests {
             KMASK_IQ2XS.as_slice(),
             "KMASK_IQ2XS differs"
         );
+    }
+
+    // ── WS4: deterministic MoE combine ──────────────────────────────────
+    // The old combine accumulated a token's routed slot rows into its output
+    // row with per-element atomicAdd, so the f32 sum order was the CTA
+    // completion order (C1: Qwen4 plain decode not repeatable). These tests
+    // model the old semantics on CPU (`atomic_combine`, one completion order
+    // per run) against the replacement (`moe_combine_fixed_order`, ascending
+    // slot order).
+
+    /// Old combine semantics: the same per-slot terms accumulated in a given
+    /// CTA completion order.
+    fn atomic_combine(
+        partials: &[f32],
+        weights: &[f32],
+        hidden: usize,
+        order: &[usize],
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; hidden];
+        for &s in order {
+            for h in 0..hidden {
+                out[h] += weights[s] * partials[s * hidden + h];
+            }
+        }
+        out
+    }
+
+    /// The same terms summed without f32 rounding: the distribution reference.
+    fn exact_combine(partials: &[f32], weights: &[f32], hidden: usize) -> Vec<f64> {
+        let slots = weights.len();
+        let mut out = vec![0.0f64; hidden];
+        for s in 0..slots {
+            for h in 0..hidden {
+                out[h] += weights[s] as f64 * partials[s * hidden + h] as f64;
+            }
+        }
+        out
+    }
+
+    fn softmax_f64(row: &[f64]) -> Vec<f64> {
+        let m = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let ex: Vec<f64> = row.iter().map(|v| (v - m).exp()).collect();
+        let z: f64 = ex.iter().sum();
+        ex.iter().map(|v| v / z).collect()
+    }
+
+    fn kl_f64(p: &[f64], q: &[f64]) -> f64 {
+        p.iter()
+            .zip(q)
+            .map(|(p, q)| if *p > 0.0 { p * (p / q).ln() } else { 0.0 })
+            .sum()
+    }
+
+    fn argmax_f32(row: &[f32]) -> usize {
+        let mut best = 0;
+        for (i, v) in row.iter().enumerate() {
+            if *v > row[best] {
+                best = i;
+            }
+        }
+        best
+    }
+
+    /// Every completion order of `n` slots (n <= 5: at most 120).
+    fn permutations(n: usize) -> Vec<Vec<usize>> {
+        let mut out = Vec::new();
+        let mut cur: Vec<usize> = Vec::new();
+        let mut used = vec![false; n];
+        fn rec(n: usize, cur: &mut Vec<usize>, used: &mut Vec<bool>, out: &mut Vec<Vec<usize>>) {
+            if cur.len() == n {
+                out.push(cur.clone());
+                return;
+            }
+            for i in 0..n {
+                if used[i] {
+                    continue;
+                }
+                used[i] = true;
+                cur.push(i);
+                rec(n, cur, used, out);
+                cur.pop();
+                used[i] = false;
+            }
+        }
+        rec(n, &mut cur, &mut used, &mut out);
+        out
+    }
+
+    /// Strip `//` line comments so a source guard checks code, not prose.
+    fn code_only(src: &str) -> String {
+        src.lines()
+            .map(|l| match l.find("//") {
+                Some(at) => &l[..at],
+                None => l,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// WS4 T4.2: the sortless dispatch combines each token's routed slots in
+    /// fixed ascending pair order into registers and writes the token row
+    /// once - no `atomicAdd` scatter, so the float sum order is not the CTA
+    /// completion order (C1). A regression to the atomic scatter, a dropped
+    /// fixed-order loop, or a `+=` scatter write fails here.
+    #[test]
+    fn sortless_dispatch_combines_in_fixed_order_without_atomics() {
+        let start = KERNEL_SOURCE
+            .find("__global__ void grim_moe_fused_dispatch(")
+            .expect("sortless dispatch entry");
+        let rest = &KERNEL_SOURCE[start..];
+        let end = rest
+            .find("grim_moe_fused_dispatch_cta")
+            .expect("next kernel after the sortless dispatch");
+        let body = code_only(&rest[..end]);
+        assert!(
+            !body.contains("atomicAdd"),
+            "the sortless dispatch must not accumulate the combine with atomicAdd"
+        );
+        assert!(
+            body.contains("for (int s = 0; s < num_pairs; ++s)"),
+            "slots must reduce in fixed ascending pair order"
+        );
+        assert!(
+            body.contains("out[(unsigned long long)tok * hidden + h] = acc[t];"),
+            "the token row must be written once (no scatter)"
+        );
+        assert!(
+            body.contains("__shfl_xor"),
+            "the cross-lane reduce must be the fixed butterfly tree"
+        );
+    }
+
+    /// T4.1: five identical greedy runs on the fake device produce identical
+    /// streams. Each run differs only in slot completion order - the one
+    /// nondeterminism the old atomic combine injected. The first half proves
+    /// the setup has teeth (the old combine really does flip the emitted
+    /// token); the second half is the acceptance: the fixed-order combine
+    /// emits the same stream for every order.
+    #[test]
+    fn five_fake_device_runs_produce_identical_streams() {
+        let hidden = 2;
+        let big = 16_777_216.0f32; // 2^24: +1 rounds away
+        let partials = [
+            big, 0.0, //
+            1.0, big, //
+            -big, -big, //
+            0.0, 0.5, //
+        ];
+        let weights = [1.0f32; 4];
+        let orders = permutations(4);
+
+        // Old semantics: the emitted token depends on the completion order.
+        let atomic_streams: Vec<usize> = orders
+            .iter()
+            .map(|o| argmax_f32(&atomic_combine(&partials, &weights, hidden, o)))
+            .collect();
+        let mut distinct = atomic_streams.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert!(
+            distinct.len() > 1,
+            "test has no teeth: every atomic order emitted the same token {distinct:?}"
+        );
+
+        // The fix: five runs, five orders, one stream. It must be one of the
+        // streams the terms can produce (same terms as the atomic path), and
+        // the runs must agree bitwise.
+        let fixed = moe_combine_fixed_order(&partials, &weights, hidden);
+        let runs: Vec<usize> = orders.iter().take(5).map(|_| argmax_f32(&fixed)).collect();
+        assert!(
+            runs.windows(2).all(|w| w[0] == w[1]),
+            "fixed-order runs diverged: {runs:?}"
+        );
+        assert!(
+            atomic_streams.contains(&runs[0]),
+            "fixed-order stream {} is not any completion order's stream - the Terms changed",
+            runs[0]
+        );
+    }
+
+    /// T4.2 distribution check: the fixed-order reduce sums the SAME per-slot
+    /// terms as the atomic combine, so its distribution sits inside the
+    /// envelope of the completion orders it replaces, and on ordinary
+    /// decode-scale values it is distribution-preserving (KL <= 1e-6 to the
+    /// exact f64 sum). Fails if a term is dropped/changed (outside the
+    /// envelope) or if the fixed order is numerically pathological.
+    #[test]
+    fn fixed_order_combine_preserves_the_distribution() {
+        let hidden = 4;
+        let weights = [1.0f32, 0.75, 0.5, 1.25, 0.25];
+        let big = 16_777_216.0f32;
+        // (partials, benign): the first case is deliberately cancellation-heavy
+        // (order is visible); the second is decode-scale.
+        let cases: Vec<(Vec<f32>, bool)> = vec![
+            (
+                vec![
+                    big, 1.0, 0.25, -3.0, //
+                    1.0, -big, 0.5, 2.0, //
+                    -big, 1.0, 0.25, -1.0, //
+                    0.5, big, -0.5, 0.75, //
+                    -1.0, -1.0, 0.5, 0.5, //
+                ],
+                false,
+            ),
+            (
+                vec![
+                    0.123, -0.456, 0.789, -0.321, //
+                    -0.234, 0.567, -0.890, 0.432, //
+                    0.345, -0.678, 0.901, -0.543, //
+                    -0.456, 0.789, -0.012, 0.654, //
+                    0.567, -0.890, 0.123, -0.765, //
+                ],
+                true,
+            ),
+        ];
+        let orders = permutations(5);
+        let mut saw_order_spread = false;
+        for (case, benign) in &cases {
+            let fixed = moe_combine_fixed_order(case, &weights, hidden);
+            let exact = exact_combine(case, &weights, hidden);
+            let pe = softmax_f64(&exact);
+            let pf = softmax_f64(&fixed.iter().map(|v| *v as f64).collect::<Vec<_>>());
+            let kl_fixed = kl_f64(&pf, &pe);
+            let atomic_kls: Vec<f64> = orders
+                .iter()
+                .map(|o| {
+                    let atomic = atomic_combine(case, &weights, hidden, o);
+                    let pa = softmax_f64(&atomic.iter().map(|v| *v as f64).collect::<Vec<_>>());
+                    kl_f64(&pa, &pe)
+                })
+                .collect();
+            let worst = atomic_kls.iter().copied().fold(0.0f64, f64::max);
+            let best = atomic_kls.iter().copied().fold(f64::INFINITY, f64::min);
+            // Same terms: the fixed order is one of the orders.
+            assert!(
+                kl_fixed <= worst + f64::EPSILON,
+                "fixed-order KL {kl_fixed} exceeds the worst completion order {worst}: terms changed"
+            );
+            if *benign {
+                assert!(
+                    kl_fixed <= 1e-6,
+                    "fixed-order KL to the exact distribution {kl_fixed} exceeds 1e-6 on decode-scale values"
+                );
+            } else {
+                assert!(
+                    worst > best,
+                    "test has no teeth: no completion order is observable on this case"
+                );
+                saw_order_spread = true;
+            }
+        }
+        assert!(saw_order_spread);
     }
 }

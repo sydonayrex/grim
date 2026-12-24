@@ -67,6 +67,8 @@ Inherit the root chain (`../TLDR.md`).
   errors from a peer's uncommitted work),
   `GRIM_GPU_TEST=1 check-verify-sync-stress.sh`, `check-citycrow-gate.sh`,
   `check-262k-synthesis.sh [TOKENS]`, `disk-resume-e2e.sh`,
+  `check-vulkan-gpu-gate.sh` (fails if a Vulkan test reads GPU-test env vars
+  directly instead of using `grim_backend_vulkan::gpu_test_skip`),
   `python3 check_eval_regression.py <baseline.json> <candidate.json>`,
   `python3 check-qwen3vl-clip-mutations.py`,
   `python3 check-qwen3vl-mrope-mutations.py` (both run `cargo test -p
@@ -89,6 +91,11 @@ Inherit the root chain (`../TLDR.md`).
 - Serving helpers: `grim-serve-sandbox.sh --socket-dir ... --ro-bind ... --rw-bind ...
   --gpu all -- <serve command>`; `expect -f tui-smoke.exp [grim-cli]`;
   `eval_structured_ui.sh [--url ...] [--model ...]`.
+- Measurement: `python3 gate.py <repeats.jsonl> [--baseline ARM --candidate ARM]`
+  scores O-gates from launch-report repeats with the median/MAD noise floor
+  `max(1%, 3x MAD)` (stdlib only; `--self-test` needs no data);
+  `smoke-launches.sh <model> [--arm LABEL]` runs one arm and prints the launch
+  report JSON block (`--dry-run` prints the command without touching a model).
 
 # Verification
 

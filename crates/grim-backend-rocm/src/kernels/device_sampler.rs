@@ -309,9 +309,88 @@ extern "C" __global__ void grim_repeat_penalty_apply(
         }
     }
 }
+
+// ── Fused greedy sampler (GRIM_SAMPLER_FUSED) ─────────────────────────────
+// One launch replaces the per-token chain
+//   grim_repeat_penalty_apply -> grim_argmax_stage1 -> grim_argmax_stage2.
+// Single workgroup: the barrier between the two phases is a plain
+// __syncthreads (a grid-wide barrier is not available), and the argmax body
+// is grim_argmax_stage1's scan + tree reduction at gridDim.x == 1
+// (stage2 over one partial is the identity), so the selected index is
+// bit-identical to the chain: lowest index wins a tie, NaN is never selected.
+// The index is invariant to the thread mapping: every element is visited
+// once, each thread keeps its lowest-indexed maximum, and the reduction
+// prefers the lower index on equal values.
+#ifndef GRIM_SAMPLER_BLOCK
+#define GRIM_SAMPLER_BLOCK 1024
+#endif
+
+extern "C" __global__ void grim_sample_greedy_fused(
+    float* __restrict__ logits,                // [vocab], penalized in place
+    const unsigned int* __restrict__ hist_ids, // [hist_len] UNIQUE token ids
+    int hist_len,
+    int vocab_size,
+    float penalty,                           // > 1.0 when hist_len > 0
+    unsigned int* __restrict__ out_idx
+) {
+    __shared__ float s_val[GRIM_SAMPLER_BLOCK];
+    __shared__ int   s_idx[GRIM_SAMPLER_BLOCK];
+
+    const int tid = threadIdx.x;
+    const int block = blockDim.x;
+    const unsigned int vocab_u = (unsigned int)vocab_size;
+
+    // Phase 1: the grim_repeat_penalty_apply body, unchanged.
+    for (int i = tid; i < hist_len; i += block) {
+        const unsigned int u = hist_ids[i];
+        if (u < vocab_u) {
+            const float l = logits[u];
+            logits[u] = (l < 0.0f) ? l * penalty : l / penalty;
+        }
+    }
+    __syncthreads();  // phase 2 must observe every penalized logit
+
+    // Phase 2: the grim_argmax_stage1 body, unchanged, at one workgroup.
+    float max_val = -1e38f;
+    int max_idx = -1;
+    for (int i = tid; i < vocab_size; i += block) {
+        float val = logits[i];
+        if (val != val) continue;  // NaN is never selected
+        if (val > max_val || max_idx == -1) {
+            max_val = val;
+            max_idx = i;
+        }
+    }
+
+    s_val[tid] = max_val;
+    s_idx[tid] = max_idx;
+    __syncthreads();
+
+    for (int s = block / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            const int o = tid + s;
+            bool take = false;
+            if (s_idx[o] != -1) {
+                if (s_idx[tid] == -1) take = true;
+                else if (s_val[o] > s_val[tid]) take = true;
+                else if (s_val[o] == s_val[tid] && s_idx[o] < s_idx[tid]) take = true;
+            }
+            if (take) {
+                s_val[tid] = s_val[o];
+                s_idx[tid] = s_idx[o];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        out_idx[0] = (s_idx[0] >= 0) ? (unsigned int)s_idx[0] : 0u;
+    }
+}
 "#;
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use grim_tensor::dtype::{DType, Storage as DTypeStorage};
 use grim_tensor::{ArithType, ElementwiseOps, Error, Shape};
@@ -327,6 +406,96 @@ use crate::device::util::DeviceGuard;
 /// Block size the kernel is compiled/launched with (must match
 /// `GRIM_SAMPLER_BLOCK` in [`DEVICE_SAMPLER_KERNEL_SOURCE`]).
 const SAMPLER_BLOCK: u32 = 1024;
+
+// ── Fused greedy sampler selection (GRIM_SAMPLER_FUSED) ─────────────────────
+// Default off: the per-token chain (penalty pre-pass -> stage1 -> stage2) is
+// the default and the exact fallback. The flag only redirects the greedy
+// ambient path, where the fused kernel is bit-identical by construction.
+
+/// Why a per-token sampler call took the path it did. [`Self::Fused`] is the
+/// fused kernel; every other variant is the explicit old chain, counted so a
+/// fallback can never be silent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FusedSamplerReason {
+    /// `GRIM_SAMPLER_FUSED=1`, greedy, and the chain's exact semantics are
+    /// reproducible by the fused kernel.
+    Fused,
+    /// `GRIM_SAMPLER_FUSED` unset or not an opt-in value: the chain is the default.
+    Disabled,
+    /// `temperature > 0`: the stochastic chain is out of scope for this fusion.
+    NonGreedy,
+    /// Explicit-stream greedy: the old argmax (`grim_argmax_fused_u64`) breaks
+    /// ties toward the HIGHEST index and can select NaN, while the fused
+    /// kernel reproduces the stage1/stage2 rule (lowest index, NaN never
+    /// selected), so the stream path keeps the chain.
+    StreamTieRule,
+}
+
+/// Process-wide counts of each [`FusedSamplerReason`] for the A/B diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FusedSamplerCounts {
+    pub fused: u64,
+    pub disabled: u64,
+    pub non_greedy: u64,
+    pub stream_tie_rule: u64,
+}
+
+static FUSED_COUNT: AtomicU64 = AtomicU64::new(0);
+static DISABLED_COUNT: AtomicU64 = AtomicU64::new(0);
+static NON_GREEDY_COUNT: AtomicU64 = AtomicU64::new(0);
+static STREAM_TIE_RULE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of the selection counters since process start.
+pub fn fused_sampler_counts() -> FusedSamplerCounts {
+    FusedSamplerCounts {
+        fused: FUSED_COUNT.load(Ordering::Relaxed),
+        disabled: DISABLED_COUNT.load(Ordering::Relaxed),
+        non_greedy: NON_GREEDY_COUNT.load(Ordering::Relaxed),
+        stream_tie_rule: STREAM_TIE_RULE_COUNT.load(Ordering::Relaxed),
+    }
+}
+
+fn fused_sampler_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_SAMPLER_FUSED").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
+/// Which sampler path this call takes, recording the reason in the process
+/// counters. Called once per sampler invocation on both paths.
+pub fn fused_greedy_sampler_decision(greedy: bool, explicit_stream: bool) -> FusedSamplerReason {
+    let reason = if !fused_sampler_enabled() {
+        FusedSamplerReason::Disabled
+    } else if !greedy {
+        FusedSamplerReason::NonGreedy
+    } else if explicit_stream {
+        FusedSamplerReason::StreamTieRule
+    } else {
+        FusedSamplerReason::Fused
+    };
+    let counter = match reason {
+        FusedSamplerReason::Fused => &FUSED_COUNT,
+        FusedSamplerReason::Disabled => &DISABLED_COUNT,
+        FusedSamplerReason::NonGreedy => &NON_GREEDY_COUNT,
+        FusedSamplerReason::StreamTieRule => &STREAM_TIE_RULE_COUNT,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    // One line per process when the flag is on but the chain still runs: the
+    // counters attribute every remaining launch, this makes it visible.
+    if !matches!(
+        reason,
+        FusedSamplerReason::Fused | FusedSamplerReason::Disabled
+    ) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "[sampling] GRIM_SAMPLER_FUSED=1 but the chain runs: first reason {reason:?} (counted)"
+            );
+        }
+    }
+    reason
+}
 
 fn sampler_block_size() -> u32 {
     match std::env::var("GRIM_SAMPLER_BLOCK").as_deref() {
@@ -476,12 +645,30 @@ fn sample_impl(
 /// Validate shape/vocab and return the device pointer, or `None` when the
 /// caller must fall back to CPU sampling (`Ok(None)` contract).
 fn validate_input(logits: &RocmStorage, vocab: usize, temperature: f32, top_p: f32) -> Option<u64> {
+    validate_input_span(
+        logits.device_ptr_u64(),
+        logits.bytes(),
+        vocab,
+        temperature,
+        top_p,
+    )
+}
+
+/// Span-level validation shared by the plain-storage and view-backed entry
+/// points. `ptr` is the base device pointer, `bytes` the logical length.
+fn validate_input_span(
+    ptr: Option<u64>,
+    bytes: usize,
+    vocab: usize,
+    temperature: f32,
+    top_p: f32,
+) -> Option<u64> {
     if vocab == 0 || vocab > MAX_DEVICE_SAMPLER_VOCAB {
         return None;
     }
     // The engine's logits table can be wider than the model vocab; callers
     // slice to the LAST `vocab` entries host-side, so require the tail to fit.
-    if logits.bytes() < vocab * std::mem::size_of::<f32>() {
+    if bytes < vocab * std::mem::size_of::<f32>() {
         return None;
     }
     if !temperature.is_finite() || !top_p.is_finite() || temperature < 0.0 {
@@ -489,11 +676,111 @@ fn validate_input(logits: &RocmStorage, vocab: usize, temperature: f32, top_p: f
     }
     // Offset to the LAST `vocab` entries: the engine's logits table may be wider than the
     // model vocab (65536-wide), and host-side CPU sampling slices the tail - mirror that exactly on device.
-    let tail_offset = logits.bytes() - vocab * std::mem::size_of::<f32>();
-    logits
-        .device_ptr_u64()
-        .filter(|_| logits.device_ptr_is_valid())
-        .map(|base| base + tail_offset as u64)
+    let tail_offset = bytes - vocab * std::mem::size_of::<f32>();
+    ptr.filter(|_| true).map(|base| base + tail_offset as u64)
+}
+
+/// View-backed sampling entry: accepts any backend storage (plain
+/// `RocmStorage` or `RocmStorageView`) and samples the LAST `vocab` entries.
+/// Mirrors [`sample_logits_on_device_at`] contract exactly.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_logits_on_device_storage_at(
+    device: &RocmDevice,
+    logits: &dyn grim_tensor::backend::BackendStorage,
+    vocab: usize,
+    temperature: f32,
+    top_k: i32,
+    top_p: f32,
+    seed: u64,
+    position: u32,
+) -> Result<Option<u32>> {
+    let (ptr, bytes) = storage_device_span(logits)?;
+    let Some(base) = validate_input_span(Some(ptr), bytes, vocab, temperature, top_p) else {
+        return Ok(None);
+    };
+    Ok(Some(sample_impl(
+        device,
+        base,
+        vocab,
+        temperature,
+        top_k,
+        top_p,
+        (seed & 0xffff_ffff) as u32,
+        position,
+        None,
+    )?))
+}
+
+/// View-backed penalty-aware sampling entry (mirrors
+/// [`sample_logits_on_device_with_penalty_at`]).
+#[allow(clippy::too_many_arguments)]
+pub fn sample_logits_on_device_storage_penalty_at(
+    device: &RocmDevice,
+    logits: &dyn grim_tensor::backend::BackendStorage,
+    vocab: usize,
+    temperature: f32,
+    top_k: i32,
+    top_p: f32,
+    seed: u64,
+    position: u32,
+    repeat_penalty: f32,
+    history: &[u32],
+) -> Result<Option<u32>> {
+    let (ptr, bytes) = storage_device_span(logits)?;
+    let Some(base) = validate_input_span(Some(ptr), bytes, vocab, temperature, top_p) else {
+        return Ok(None);
+    };
+    // Same body as `sample_logits_on_device_with_penalty_at`, but seeded
+    // from the span instead of a &RocmStorage (the greedy shortcut uses the
+    // ptr-based argmax entry, not the storage one).
+    if fused_greedy_sampler_decision(temperature <= 0.0, false) == FusedSamplerReason::Fused {
+        return Ok(Some(sample_greedy_fused_on_device(
+            device,
+            base,
+            vocab,
+            history,
+            repeat_penalty,
+        )?));
+    }
+    if repeat_penalty > 1.0 && !history.is_empty() {
+        let mut seen = std::collections::HashSet::with_capacity(history.len().min(1024));
+        let mut uniq = Vec::with_capacity(history.len().min(1024));
+        for &t in history {
+            if seen.insert(t) {
+                uniq.push(t);
+            }
+        }
+        if !uniq.is_empty() {
+            if let Err(e) =
+                apply_repeat_penalty_on_device(device, base, vocab, &uniq, repeat_penalty)
+            {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                static WARNED_PENALTY: AtomicBool = AtomicBool::new(false);
+                if !WARNED_PENALTY.swap(true, Ordering::Relaxed) {
+                    eprintln!("[grim] repeat-penalty pre-pass miss ({e}); CPU fallback");
+                }
+                return Err(e);
+            }
+        }
+    }
+    if temperature <= 0.0 {
+        return Ok(Some(device.gpu_argmax_ptr_on_stream(
+            base,
+            vocab,
+            std::ptr::null_mut(),
+        )?));
+    }
+    Ok(Some(sample_impl(
+        device,
+        base,
+        vocab,
+        temperature,
+        top_k,
+        top_p,
+        (seed & 0xffff_ffff) as u32,
+        position,
+        None,
+    )?))
 }
 
 /// WI-X3: sample one token from a logits row entirely on the GPU.
@@ -525,6 +812,35 @@ pub fn sample_logits_on_device(
 
 /// WI-X3: same as [`sample_logits_on_device`] with the RNG stream position
 /// passed explicitly instead of packed into the high 32 bits of `seed`.
+/// Device pointer + byte length for a storage that may be a plain
+/// `RocmStorage` OR a `RocmStorageView` over one (D2D-first scheduler
+/// logits: the batched lane hands out per-row views sharing one snapshot
+/// slot). This is the seam that keeps view-backed logits on the device
+/// sampler instead of silently degrading to the CPU fallback.
+pub fn storage_device_span(s: &dyn grim_tensor::backend::BackendStorage) -> Result<(u64, usize)> {
+    if let Some(view) = s.as_any().downcast_ref::<crate::RocmStorageView>() {
+        // BackendStorage::device_ptr is Some(parent_base + byte_offset).
+        let ptr = s
+            .device_ptr()
+            .ok_or_else(|| Error::Backend("view has no device ptr".into()))?;
+        // Logits views are always native f32 rows in the scheduler lanes;
+        // the shape accessor lives on the BackendStorage trait.
+        let len = grim_tensor::backend::BackendStorage::shape(view).elem_count()
+            * std::mem::size_of::<f32>();
+        return Ok((ptr, len));
+    }
+    let rs = s
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| Error::Backend("expected RocmStorage or RocmStorageView".into()))?;
+    let ptr = rs
+        .device_ptr_u64()
+        .filter(|_| rs.device_ptr_is_valid())
+        .ok_or_else(|| Error::Backend("storage has no valid device ptr".into()))?;
+    Ok((ptr, rs.bytes()))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn sample_logits_on_device_at(
     device: &RocmDevice,
     logits: &RocmStorage,
@@ -601,6 +917,18 @@ pub fn sample_logits_on_device_with_penalty_at(
     let Some(ptr) = validate_input(logits, vocab, temperature, top_p) else {
         return Ok(None);
     };
+    // GRIM_SAMPLER_FUSED=1 + greedy: one launch replaces the penalty pre-pass
+    // and the two-stage argmax. Every other case records its reason and runs
+    // the chain below unchanged.
+    if fused_greedy_sampler_decision(temperature <= 0.0, false) == FusedSamplerReason::Fused {
+        return Ok(Some(sample_greedy_fused_on_device(
+            device,
+            ptr,
+            vocab,
+            history,
+            repeat_penalty,
+        )?));
+    }
     if repeat_penalty > 1.0 && !history.is_empty() {
         let mut seen = std::collections::HashSet::with_capacity(history.len().min(1024));
         let mut uniq = Vec::with_capacity(history.len().min(1024));
@@ -642,28 +970,36 @@ pub fn sample_logits_on_device_with_penalty_at(
     )?))
 }
 
-/// B1 (PLAN-reduce-d2h-h2d): device-side repeat-penalty pre-pass.
-/// `logits_ptr` must point at the [vocab] f32 tail (same pointer
-/// `validate_input` returns). `hist_ids` must be UNIQUE (host-deduped, mirror
-/// of the CPU HashSet) — duplicates would double-apply. No-op when
-/// `penalty <= 1.0` or `hist_ids` is empty (matches CPU early-out).
-/// Same-stream launch: call BEFORE the sampler kernel, no sync needed.
-pub fn apply_repeat_penalty_on_device(
-    device: &RocmDevice,
-    logits_ptr: u64,
-    vocab: usize,
-    hist_ids: &[u32],
-    penalty: f32,
-) -> Result<()> {
-    if penalty <= 1.0 || hist_ids.is_empty() || vocab == 0 {
-        return Ok(());
+/// Host dedup, mirror of the CPU HashSet: a token repeated in the history is
+/// penalized once (duplicates would double-apply on device).
+fn unique_history(history: &[u32]) -> Vec<u32> {
+    let mut seen = std::collections::HashSet::with_capacity(history.len().min(1024));
+    let mut uniq = Vec::with_capacity(history.len().min(1024));
+    for &t in history {
+        if seen.insert(t) {
+            uniq.push(t);
+        }
     }
-    // Persistent staging buffer, grown on demand (history grows per step).
-    let needed = hist_ids.len();
+    uniq
+}
+
+/// Upload host-deduped history ids into the persistent penalty buffer,
+/// growing it on demand. The returned guard keeps the buffer alive across the
+/// caller's kernel launch (a concurrent growth would otherwise free storage an
+/// in-flight kernel still reads; the growth path also synchronizes first).
+/// Returns a null pointer when there is nothing to penalize.
+fn upload_penalty_history<'a>(
+    device: &'a RocmDevice,
+    hist_ids: &[u32],
+) -> Result<(std::sync::MutexGuard<'a, Option<RocmStorage>>, u64)> {
     let mut guard = match device.penalty_hist_buf.lock() {
         Ok(g) => g,
         Err(e) => e.into_inner(),
     };
+    if hist_ids.is_empty() {
+        return Ok((guard, 0));
+    }
+    let needed = hist_ids.len();
     let cap = guard.as_ref().map(|s| s.bytes() / 4).unwrap_or(0);
     if guard.is_none() || cap < needed {
         let grow = needed.max(64).next_power_of_two();
@@ -683,15 +1019,38 @@ pub fn apply_repeat_penalty_on_device(
             device.ordinal,
         )?);
     }
-    let hist_storage = guard
-        .as_ref()
-        .ok_or_else(|| Error::Backend("sampler hist_storage guard is None".into()))?;
-    // Bit-preserving u32 view as f32 words for the byte-copy upload.
-    // SAFETY: u32/f32 identical size+align; len counted in 4-byte elements.
-    let words: &[f32] =
-        unsafe { std::slice::from_raw_parts(hist_ids.as_ptr() as *const f32, needed) };
-    device.write_f32_into_async(hist_storage, &words[..needed.min(hist_storage.bytes() / 4)])?;
-    let hist_ptr = dev_ptr(hist_storage)?;
+    let hist_ptr = {
+        let hist_storage = guard
+            .as_ref()
+            .ok_or_else(|| Error::Backend("sampler hist_storage guard is None".into()))?;
+        // Bit-preserving u32 view as f32 words for the byte-copy upload.
+        // SAFETY: u32/f32 identical size+align; len counted in 4-byte elements.
+        let words: &[f32] =
+            unsafe { std::slice::from_raw_parts(hist_ids.as_ptr() as *const f32, needed) };
+        device
+            .write_f32_into_async(hist_storage, &words[..needed.min(hist_storage.bytes() / 4)])?;
+        dev_ptr(hist_storage)?
+    };
+    Ok((guard, hist_ptr))
+}
+
+/// B1 (PLAN-reduce-d2h-h2d): device-side repeat-penalty pre-pass.
+/// `logits_ptr` must point at the [vocab] f32 tail (same pointer
+/// `validate_input` returns). `hist_ids` must be UNIQUE (host-deduped, mirror
+/// of the CPU HashSet) — duplicates would double-apply. No-op when
+/// `penalty <= 1.0` or `hist_ids` is empty (matches CPU early-out).
+/// Same-stream launch: call BEFORE the sampler kernel, no sync needed.
+pub fn apply_repeat_penalty_on_device(
+    device: &RocmDevice,
+    logits_ptr: u64,
+    vocab: usize,
+    hist_ids: &[u32],
+    penalty: f32,
+) -> Result<()> {
+    if penalty <= 1.0 || hist_ids.is_empty() || vocab == 0 {
+        return Ok(());
+    }
+    let (_hist_guard, hist_ptr) = upload_penalty_history(device, hist_ids)?;
 
     let _dev_guard = DeviceGuard::set(device.ordinal as i32);
     let mut logits_arg = logits_ptr;
@@ -717,6 +1076,91 @@ pub fn apply_repeat_penalty_on_device(
 // Keep `Error` in scope for future error-path extensions; silence unused warn.
 #[allow(unused)]
 fn _error_type_witness(_: Error) {}
+
+/// Launch the fused greedy sampler (repeat penalty + argmax over the vocab in
+/// one launch) and read back the selected token.
+///
+/// Bit-identical to `grim_repeat_penalty_apply` -> `grim_argmax_stage1` ->
+/// `grim_argmax_stage2`: the kernel applies the same penalty expression to the
+/// same unique ids in place, then runs stage1's scan and tree reduction with a
+/// single workgroup (stage2 over one partial is the identity). The post-call
+/// logits state matches the chain's as well, since the penalty is still
+/// written in place. Ambient stream only: the explicit-stream greedy path
+/// keeps the chain (its old argmax tie rule differs, see
+/// [`FusedSamplerReason::StreamTieRule`]).
+pub fn sample_greedy_fused_on_device(
+    device: &RocmDevice,
+    logits_ptr: u64,
+    vocab: usize,
+    hist_ids: &[u32],
+    penalty: f32,
+) -> Result<u32> {
+    if vocab == 0 {
+        return Err(Error::Backend("fused sampler: empty vocab".into()));
+    }
+    // Below 1.0 the penalty is a no-op, matching the pre-pass early-out.
+    let uniq = unique_history(hist_ids);
+    let hist: &[u32] = if penalty > 1.0 { &uniq } else { &[] };
+    let (_hist_guard, hist_ptr) = upload_penalty_history(device, hist)?;
+
+    let mut buf_guard = match device.sampler_out_buf.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    if buf_guard.is_none() {
+        *buf_guard = Some(RocmStorage::alloc_gpu(
+            &Shape::new(vec![1usize]),
+            DType {
+                arith: ArithType::U32,
+                storage: DTypeStorage::Native,
+            },
+            &device.allocator,
+            device.ordinal,
+        )?);
+    }
+    let out_storage = buf_guard
+        .as_ref()
+        .ok_or_else(|| Error::Backend("fused sampler out_storage guard is None".into()))?;
+    let out_ptr = dev_ptr(out_storage)?;
+
+    let _dev_guard = DeviceGuard::set(device.ordinal as i32);
+    let mut logits_arg = logits_ptr;
+    let mut hist_arg = hist_ptr;
+    let mut len_i = hist.len() as i32;
+    let mut vocab_i = vocab as i32;
+    let mut pen = penalty;
+    let mut out_arg = out_ptr;
+    device.launch_compute_kernel(
+        "grim_sample_greedy_fused",
+        HipDim3::new(1, 1, 1),
+        HipDim3::new(sampler_block_size(), 1, 1),
+        &mut [
+            arg(&mut logits_arg),
+            arg(&mut hist_arg),
+            arg(&mut len_i),
+            arg(&mut vocab_i),
+            arg(&mut pen),
+            arg(&mut out_arg),
+        ],
+    )?;
+
+    let mut host_token: u32 = 0;
+    let stream = device.active_stream();
+    check_hip("grim_sample_greedy_fused D2H", unsafe {
+        crate::memory::storage::count_blocking_d2h();
+        hipMemcpyAsync(
+            &mut host_token as *mut u32 as *mut c_void,
+            out_ptr as *mut c_void,
+            std::mem::size_of::<u32>(),
+            HipMemcpyKind::DeviceToHost,
+            stream,
+        )
+    })?;
+    check_hip("grim_sample_greedy_fused sync", unsafe {
+        hipStreamSynchronize(stream)
+    })?;
+    Ok(host_token)
+}
 
 /// G1 helper: one throwaway launch of a kernel so
 /// `launch_compute_kernel_on_stream` can resolve it (the on-stream fast path
@@ -921,6 +1365,12 @@ pub fn sample_logits_on_device_with_penalty_at_stream(
     let Some(ptr) = validate_input(logits, vocab, temperature, top_p) else {
         return Ok(None);
     };
+    // The fused kernel reproduces the stage1/stage2 tie rule, not this path's
+    // `grim_argmax_fused_u64` rule (highest index, NaN may win), so the
+    // explicit-stream path always keeps the chain. Record the decision anyway
+    // so the A/B can attribute its launches.
+    let stream_reason = fused_greedy_sampler_decision(temperature <= 0.0, true);
+    debug_assert_ne!(stream_reason, FusedSamplerReason::Fused);
     if repeat_penalty > 1.0 && !history.is_empty() {
         let mut seen = std::collections::HashSet::with_capacity(history.len().min(1024));
         let mut uniq = Vec::with_capacity(history.len().min(1024));
@@ -1074,9 +1524,329 @@ impl PinnedLogitsBuf {
     }
 }
 
+/// CPU mirror of `grim_sample_greedy_fused`: same phase order (penalty in
+/// place, barrier, strided scan), same per-thread scan rule and same guarded
+/// tree reduction, executed with the kernel's thread mapping. A change to the
+/// kernel's scan or reduction rule must be mirrored here or the oracle test
+/// fails - that is the point of the duplication, and why it lives only in
+/// test builds.
+#[cfg(test)]
+pub(crate) fn emulate_fused_kernel_cpu(
+    logits: &mut [f32],
+    hist_uniq: &[u32],
+    penalty: f32,
+    block: usize,
+) -> u32 {
+    let vocab = logits.len();
+    // Phase 1: the grim_repeat_penalty_apply body.
+    for &t in hist_uniq {
+        let u = t as usize;
+        if u < vocab {
+            let l = logits[u];
+            logits[u] = if l < 0.0 { l * penalty } else { l / penalty };
+        }
+    }
+    // Phase 2: per-thread scan (grim_argmax_stage1's rule).
+    let mut s_val = vec![-1e38f32; block];
+    let mut s_idx = vec![-1i32; block];
+    for tid in 0..block {
+        let mut max_val = -1e38f32;
+        let mut max_idx: i32 = -1;
+        let mut i = tid;
+        while i < vocab {
+            let val = logits[i];
+            if val != val {
+                i += block;
+                continue; // NaN is never selected
+            }
+            if val > max_val || max_idx == -1 {
+                max_val = val;
+                max_idx = i as i32;
+            }
+            i += block;
+        }
+        s_val[tid] = max_val;
+        s_idx[tid] = max_idx;
+    }
+    // Tree reduction, exactly stage1's guarded rule (lowest index wins).
+    let mut s = block / 2;
+    while s > 0 {
+        for tid in 0..s {
+            let o = tid + s;
+            let mut take = false;
+            if s_idx[o] != -1 {
+                if s_idx[tid] == -1 {
+                    take = true;
+                } else if s_val[o] > s_val[tid] {
+                    take = true;
+                } else if s_val[o] == s_val[tid] && s_idx[o] < s_idx[tid] {
+                    take = true;
+                }
+            }
+            if take {
+                s_val[tid] = s_val[o];
+                s_idx[tid] = s_idx[o];
+            }
+        }
+        s >>= 1;
+    }
+    if s_idx[0] >= 0 { s_idx[0] as u32 } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::sampler_block_size;
+    use super::{
+        FusedSamplerReason, emulate_fused_kernel_cpu, fused_greedy_sampler_decision,
+        fused_sampler_counts, sampler_block_size,
+    };
+    use grim_tensor::apply_repeat_penalty;
+
+    /// The fused greedy sampler must ride in the same aggregate translation
+    /// unit as the chain it replaces: `launch_compute_kernel` resolves names
+    /// only from that TU, so a kernel defined elsewhere is a first-launch
+    /// `hipModuleGetFunction` miss, not a compile error.
+    #[test]
+    fn fused_greedy_kernel_is_in_the_sampler_tu() {
+        let src = format!(
+            "{}{}",
+            super::DEVICE_SAMPLER_KERNEL_SOURCE,
+            super::DEVICE_REPEAT_PENALTY_SOURCE
+        );
+        assert!(
+            src.contains("grim_sample_greedy_fused"),
+            "fused greedy sampler kernel missing from the aggregate sampler TU"
+        );
+    }
+
+    /// The documented tie rule of the chain (`grim_argmax_stage1` ->
+    /// `grim_argmax_stage2`): the lowest index wins, NaN never wins. Mirrors
+    /// `tests/repeat_penalty_parity.rs::cpu_argmax_first`.
+    fn cpu_argmax_first(v: &[f32]) -> u32 {
+        let mut best = 0usize;
+        for (i, &x) in v.iter().enumerate() {
+            if x > v[best] {
+                best = i;
+            }
+        }
+        best as u32
+    }
+
+    /// Host dedup, mirroring the launcher contract (unique ids reach device).
+    fn dedup(history: &[u32]) -> Vec<u32> {
+        let mut seen = std::collections::HashSet::with_capacity(history.len().min(1024));
+        let mut uniq = Vec::with_capacity(history.len().min(1024));
+        for &t in history {
+            if seen.insert(t) {
+                uniq.push(t);
+            }
+        }
+        uniq
+    }
+
+    /// The sequential chain on the CPU: the shared penalty rule
+    /// (`grim_tensor::apply_repeat_penalty`, the one the device pre-pass must
+    /// agree with) followed by the stage1/stage2 argmax rule.
+    fn sequential_chain(base: &[f32], penalty: f32, history: &[u32]) -> (Vec<f32>, u32) {
+        let penalized = apply_repeat_penalty(base, penalty, history);
+        let token = cpu_argmax_first(&penalized);
+        (penalized, token)
+    }
+
+    /// Shape of the synthetic logits: each kind exercises one hazard class.
+    #[derive(Clone, Copy, Debug)]
+    enum LogitsKind {
+        /// Random, with -inf, +inf, NaN and zero at fixed indices.
+        Hazards,
+        /// An exact tie for the maximum at two distant indices.
+        TieAtMax,
+        /// Every index equal: only the tie rule decides.
+        AllEqual,
+        /// Every value negative, with a tie for the maximum among negatives.
+        AllNegative,
+    }
+
+    fn base_logits(kind: LogitsKind, vocab: usize) -> Vec<f32> {
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next = || {
+            state = state
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814F);
+            ((state >> 33) as f32) / (u32::MAX as f32) * 20.0 - 10.0
+        };
+        let mut v: Vec<f32> = (0..vocab).map(|_| next()).collect();
+        match kind {
+            LogitsKind::Hazards => {
+                v[1 % vocab] = f32::NEG_INFINITY;
+                v[3 % vocab] = f32::INFINITY;
+                v[5 % vocab] = f32::NAN;
+                v[7 % vocab] = 0.0;
+            }
+            LogitsKind::TieAtMax => {
+                for x in v.iter_mut() {
+                    *x = x.min(4.0);
+                }
+                v[vocab / 3] = 9.75;
+                v[vocab - 1] = 9.75;
+            }
+            LogitsKind::AllEqual => v.fill(1.5),
+            LogitsKind::AllNegative => {
+                for x in v.iter_mut() {
+                    *x = -x.abs() - 1.0;
+                }
+                v[vocab / 3] = -0.5;
+                v[vocab - 1] = -0.5;
+            }
+        }
+        v
+    }
+
+    /// (kind, vocab, penalty, history) cases: rp=1.0, rp=1.1, ties, negatives,
+    /// NaN/inf indices, duplicate and out-of-range history ids, and vocab
+    /// sizes spanning "smaller than one block" to "larger than one block".
+    fn oracle_cases() -> Vec<(LogitsKind, usize, f32, Vec<u32>)> {
+        use LogitsKind::*;
+        vec![
+            (Hazards, 17, 1.0, vec![0, 3, 3, 16]),
+            (Hazards, 17, 1.1, vec![0, 3, 16, 999]),
+            (Hazards, 1024, 1.1, vec![0, 511, 1023]),
+            (Hazards, 1025, 1.1, vec![1, 1024]),
+            (Hazards, 5000, 1.1, vec![0, 2500, 4999, 12]),
+            (Hazards, 5000, 2.0, vec![7, 7, 7]),
+            // Penalty touches the +inf, NaN, -inf and zero hazard indices.
+            (Hazards, 5000, 1.1, vec![1, 3, 5, 7]),
+            // Longer than one block of history: every thread of phase 1 works.
+            (Hazards, 5000, 1.1, (0..2048u32).collect()),
+            // The production vocabulary.
+            (Hazards, 150_000, 1.1, vec![0, 500, 149_999]),
+            (
+                Hazards,
+                150_000,
+                1.05,
+                (0..4096u32).map(|i| (i * 37) % 150_000).collect(),
+            ),
+            // The documented device-sampler cap.
+            (
+                Hazards,
+                super::MAX_DEVICE_SAMPLER_VOCAB,
+                1.1,
+                vec![1, 3, 5, 7],
+            ),
+            // Exact ties: the lowest index must win, penalized or not.
+            (TieAtMax, 4096, 1.1, vec![]),
+            (TieAtMax, 4096, 1.1, vec![4095]),
+            (TieAtMax, 5000, 1.1, vec![1666, 4999]),
+            (AllEqual, 4096, 1.1, vec![2048]),
+            (AllEqual, 1025, 1.0, vec![0, 1024]),
+            (AllNegative, 5000, 1.1, vec![1666]),
+            (AllNegative, 5000, 2.5, vec![0, 4999]),
+        ]
+    }
+
+    #[test]
+    fn fused_kernel_emulation_matches_sequential_chain() {
+        for (kind, vocab, penalty, history) in oracle_cases() {
+            let base = base_logits(kind, vocab);
+            let uniq = dedup(&history);
+            for block in [256usize, 1024] {
+                let mut fused_logits = base.clone();
+                let fused = emulate_fused_kernel_cpu(&mut fused_logits, &uniq, penalty, block);
+                let (want_logits, want) = sequential_chain(&base, penalty, &history);
+                assert_eq!(
+                    fused,
+                    want,
+                    "token mismatch kind={kind:?} vocab={vocab} p={penalty} block={block} hist={}",
+                    history.len()
+                );
+                for (i, (&g, &w)) in fused_logits.iter().zip(want_logits.iter()).enumerate() {
+                    assert!(
+                        g.to_bits() == w.to_bits(),
+                        "penalized logit mismatch kind={kind:?} vocab={vocab} p={penalty} block={block} [{i}]: got {g} want {w}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_equal_logits_pick_the_lowest_index() {
+        // A tie at every index is the strongest form of the tie rule; a `>=`
+        // scan or a high-index reduction returns vocab-1 here.
+        let vocab = 4096usize;
+        let base = vec![1.5f32; vocab];
+        let mut fused_logits = base.clone();
+        let fused = emulate_fused_kernel_cpu(&mut fused_logits, &[2048], 1.1, 1024);
+        assert_eq!(fused, 0);
+        assert_eq!(
+            fused,
+            cpu_argmax_first(&apply_repeat_penalty(&base, 1.1, &[2048]))
+        );
+    }
+
+    #[test]
+    fn fused_sampler_selection_is_opt_in_and_counted() {
+        temp_env::with_var("GRIM_SAMPLER_FUSED", None::<&str>, || {
+            assert_eq!(
+                fused_greedy_sampler_decision(true, false),
+                FusedSamplerReason::Disabled,
+                "unset flag must keep the chain as the default"
+            );
+        });
+        temp_env::with_var("GRIM_SAMPLER_FUSED", Some("0"), || {
+            assert_eq!(
+                fused_greedy_sampler_decision(true, false),
+                FusedSamplerReason::Disabled
+            );
+        });
+        temp_env::with_var("GRIM_SAMPLER_FUSED", Some("1"), || {
+            let before = fused_sampler_counts();
+            assert_eq!(
+                fused_greedy_sampler_decision(true, false),
+                FusedSamplerReason::Fused
+            );
+            // Non-greedy transforms are not fused: the old chain stays, with
+            // an explicit counted reason instead of a silent fallback.
+            assert_eq!(
+                fused_greedy_sampler_decision(false, false),
+                FusedSamplerReason::NonGreedy
+            );
+            // The explicit-stream greedy path's old argmax (highest index,
+            // NaN may win) cannot be reproduced bit-identically.
+            assert_eq!(
+                fused_greedy_sampler_decision(true, true),
+                FusedSamplerReason::StreamTieRule
+            );
+            let after = fused_sampler_counts();
+            assert_eq!(after.fused - before.fused, 1);
+            assert_eq!(after.non_greedy - before.non_greedy, 1);
+            assert_eq!(after.stream_tie_rule - before.stream_tie_rule, 1);
+            assert_eq!(after.disabled - before.disabled, 0);
+        });
+    }
+
+    /// The fused kernel must preserve the exact phase order (penalty, barrier,
+    /// argmax) and the exact penalty expression. A reordering silently changes
+    /// the result on every token with a penalized argmax.
+    #[test]
+    fn fused_kernel_preserves_phase_order_and_penalty_math() {
+        let src = super::DEVICE_REPEAT_PENALTY_SOURCE;
+        let kernel = src
+            .find("grim_sample_greedy_fused")
+            .expect("fused kernel present");
+        let body = &src[kernel..];
+        let penalty = body
+            .find("logits[u] = (l < 0.0f) ? l * penalty : l / penalty;")
+            .expect("penalty expression");
+        let barrier = body
+            .find("__syncthreads();  // phase 2 must observe every penalized logit")
+            .expect("phase barrier");
+        let scan = body
+            .find("if (val > max_val || max_idx == -1)")
+            .expect("stage1 scan rule");
+        assert!(
+            penalty < barrier && barrier < scan,
+            "fused kernel must be penalty -> barrier -> argmax (got {penalty} {barrier} {scan})"
+        );
+    }
 
     #[test]
     fn sampler_block_size_honors_opt_in_values() {

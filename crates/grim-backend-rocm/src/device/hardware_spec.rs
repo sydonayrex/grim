@@ -82,8 +82,11 @@ impl From<&RocmDevice> for HardwareSpec {
                     let status = crate::peer_access::peer_status(i as i32, j as i32)
                         .unwrap_or(crate::peer_access::P2PStatus::Host);
                     links[i][j] = match status {
-                        crate::peer_access::P2PStatus::P2P | crate::peer_access::P2PStatus::Pcie => {
-                            if crate::peer_access::enable_peer_access(i as i32, j as i32).unwrap_or(false) {
+                        crate::peer_access::P2PStatus::P2P
+                        | crate::peer_access::P2PStatus::Pcie => {
+                            if crate::peer_access::enable_peer_access(i as i32, j as i32)
+                                .unwrap_or(false)
+                            {
                                 LinkType::PeerDirect
                             } else {
                                 LinkType::HostBounce

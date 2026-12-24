@@ -9,8 +9,7 @@ use grim_tensor::{CoreTensorOps, DType, Shape};
 
 #[test]
 fn ring_allreduce_sums_across_inputs_single_gpu() {
-    if std::env::var("GRIM_RUN_GPU_TESTS").unwrap_or_default() != "1" {
-        eprintln!("Skipping GPU test (set GRIM_RUN_GPU_TESTS=1)");
+    if grim_backend_vulkan::gpu_test_skip("set GRIM_GPU_TEST=1") {
         return;
     }
     let dev = VulkanDevice::new();
@@ -31,8 +30,7 @@ fn ring_allreduce_sums_across_inputs_single_gpu() {
 
 #[test]
 fn communicator_multi_gpu_returns_honest_error() {
-    if std::env::var("GRIM_RUN_GPU_TESTS").unwrap_or_default() != "1" {
-        eprintln!("Skipping GPU test (set GRIM_RUN_GPU_TESTS=1)");
+    if grim_backend_vulkan::gpu_test_skip("set GRIM_GPU_TEST=1") {
         return;
     }
     // Attach a multi-GPU communicator (world_size=2) and verify all_reduce

@@ -10,13 +10,15 @@ use grim_nn::WeightSource;
 use grim_tensor::{Device, Shape, Tensor};
 
 fn load_model(device: Device) -> std::result::Result<Inkling2Loop, Box<dyn std::error::Error>> {
-    let ws_root = std::path::Path::new(
-        "/drive/bigfast/grim/models/Inkling2mini/model-00001-of-00001.safetensors",
-    )
-    .to_path_buf();
-    let provider = grim_format::tprov::SafetensorsProvider::open(ws_root.to_str().unwrap())?;
+    // The PRODUCTION .grim (grouped expert banks). The safetensors load routes
+    // the MoE through per-expert D2H router dispatch, which the capture walk
+    // refuses ("not capture-safe; grouped banks required") - a parity gate over
+    // that layout would never reach the graph it is meant to audit.
+    let model_dir = std::path::Path::new("/drive/bigfast/grim/models/Inkling2mini");
+    let grim_path = model_dir.join("Inkling-2-Mini-GSQ-RCO.grim");
+    let provider = grim_format::GrimProvider::open(grim_path.to_str().unwrap())?;
     let ws = WeightSource::root(&provider, device.clone());
-    let raw = std::fs::read_to_string(ws_root.parent().unwrap().join("config.json"))?;
+    let raw = std::fs::read_to_string(model_dir.join("config.json"))?;
     let v: serde_json::Value = serde_json::from_str(&raw)?;
     let cfg = Inkling2LoopConfig::from_hf(&v);
     Ok(Inkling2Loop::load(device, &ws, cfg)?)
@@ -32,6 +34,16 @@ fn ids_tensor(ids: &[u32]) -> Tensor {
 fn pos_tensor(n: usize) -> Tensor {
     grim_backend_cpu::cpu_tensor(
         (0..n).map(|i| i as f32).collect(),
+        Shape::new(vec![n]),
+    )
+}
+
+/// Positions `start..start+n` - a decode step must carry its absolute position,
+/// not `[0]`: the eager reference and the graph otherwise compute different
+/// rows and the parity comparison is vacuous.
+fn pos_tensor_from(start: usize, n: usize) -> Tensor {
+    grim_backend_cpu::cpu_tensor(
+        (start..start + n).map(|i| i as f32).collect(),
         Shape::new(vec![n]),
     )
 }
@@ -100,7 +112,7 @@ fn inkling2_graph_replay_matches_eager() -> std::result::Result<(), Box<dyn std:
         let lg = CausalLm::forward(&model,
                 &mut *sess_b,
                 &ids_tensor(&[tok]),
-                &pos_tensor(vec![prompt.len() as u32 + step as u32].len()),
+                &pos_tensor_from(prompt.len() + step, 1),
                 &[],
             )
             .expect("B decode");

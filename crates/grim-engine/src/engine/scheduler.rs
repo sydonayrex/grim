@@ -10,6 +10,29 @@ fn scheduler_graph_capture_enabled(
     matches!(device, grim_tensor::Device::Rocm(_)) && device_capture_enabled
 }
 
+/// Read-only facts about the KV block pool, captured under one lock at the
+/// start of a tick so per-request decisions do not re-acquire the pool mutex.
+///
+/// Mutations (claim / register / demote / pin) still take the lock: the
+/// session's `PagedKvCache` shares the same mutex, so it can never be held
+/// across a forward pass. The snapshot only covers reads that are stable for
+/// the duration of a tick (attachment state today; more facts as callers
+/// need them).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BlockPoolSnapshot {
+    /// A host/NVMe spill tier is attached, so demote-before-drop does work.
+    has_spill: bool,
+}
+
+impl BlockPoolSnapshot {
+    fn capture(pool: &std::sync::Mutex<KvBlockPool>) -> Self {
+        let guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+        Self {
+            has_spill: guard.has_spill(),
+        }
+    }
+}
+
 /// Identity of a request's captured decode graph.
 ///
 /// A captured graph bakes in the node set it recorded. The resolved LoRA
@@ -51,6 +74,9 @@ impl Engine {
     /// drive the speculative wrapper against the request's session and capture per-request outcomes.
     pub fn tick(&mut self) -> Result<grim_scheduler::SchedulerOutput> {
         let tick_start = Instant::now();
+        // One pool read for the whole tick: the per-request paths below take
+        // this instead of re-locking for facts that cannot change mid-tick.
+        let pool_snapshot = BlockPoolSnapshot::capture(&self.block_pool);
 
         // Background capability profiler tick check (~100ms cadence)
         if let Some(ref profiler) = self.capability_profiler {
@@ -92,7 +118,7 @@ impl Engine {
                 continue;
             }
             let pf_start = Instant::now();
-            let n_prefilled = self.drive_prefill(id)?;
+            let n_prefilled = self.drive_prefill(id, &pool_snapshot)?;
             prefill_tokens_in_tick += n_prefilled;
             prefill_elapsed += pf_start.elapsed();
         }
@@ -157,14 +183,19 @@ impl Engine {
         self.self_tuning_controller.record_itl(itl_ms);
 
         // MIN-3: Apply ALL tuned params, not just max_batched_tokens and
-        // chunked_prefill_size.
-        let tuned_params = self.self_tuning_controller.tune_all();
-        self.scheduler.max_batched_tokens = tuned_params.max_batched_tokens;
-        self.scheduler.chunked_prefill_size = tuned_params.chunked_prefill_size;
-        // Speculative block length and KV compression bit width are stored
-        // on the engine for the speculative wrapper to pick up at decode time.
-        self.tuned_speculative_block_len = tuned_params.speculative_block_len;
-        self.tuned_kv_compression_bit_width = tuned_params.kv_compression_bit_width;
+        // chunked_prefill_size. The controller is control logic on the hot
+        // path: it runs at most once per `TuneCadence::INTERVAL_TICKS` ticks
+        // and only after a tick that carried work, so idle ticks cost nothing.
+        let material = had_prefill || decode_count > 0;
+        if self.config.settings.tune.should_tune(material) {
+            let tuned_params = self.self_tuning_controller.tune_all();
+            self.scheduler.max_batched_tokens = tuned_params.max_batched_tokens;
+            self.scheduler.chunked_prefill_size = tuned_params.chunked_prefill_size;
+            // Speculative block length and KV compression bit width are stored
+            // on the engine for the speculative wrapper to pick up at decode time.
+            self.tuned_speculative_block_len = tuned_params.speculative_block_len;
+            self.tuned_kv_compression_bit_width = tuned_params.kv_compression_bit_width;
+        }
 
         // Accumulate prefill tokens and update prefill tokens/sec EMA
         if prefill_tokens_in_tick > 0 && prefill_elapsed.as_secs_f32() > 0.0 {
@@ -199,9 +230,9 @@ impl Engine {
     /// WI-M2 drift watch (gguf_multigpu_context_plan.md): hold the process-wide prefill latch up for the duration of the pass.
     /// While it is set, ANY HIP context switch to a non-zero device on any thread.
     /// Returns the number of newly prefilled prompt tokens processed in this pass.
-    pub(crate) fn drive_prefill(&mut self, id: u64) -> Result<usize> {
+    pub(crate) fn drive_prefill(&mut self, id: u64, snapshot: &BlockPoolSnapshot) -> Result<usize> {
         grim_backend_rocm::set_prefill_in_flight(true);
-        let outcome = self.drive_prefill_inner(id);
+        let outcome = self.drive_prefill_inner(id, snapshot);
         grim_backend_rocm::set_prefill_in_flight(false);
         // Task 6.2: a completed prefill is a successful GPU step - arm the
         // watchdog so any later stall trips the banner + exit 101. Only ROCm
@@ -236,7 +267,11 @@ impl Engine {
         }
     }
 
-    pub(crate) fn drive_prefill_inner(&mut self, id: u64) -> Result<usize> {
+    pub(crate) fn drive_prefill_inner(
+        &mut self,
+        id: u64,
+        snapshot: &BlockPoolSnapshot,
+    ) -> Result<usize> {
         tracing::debug!(
             "[pin-dbg] prefill req {id} session_recorded={}",
             self.request_session.contains_key(&id)
@@ -291,7 +326,8 @@ impl Engine {
                 if !splits.is_empty() {
                     self.sig_splits += splits.len() as u64;
                 }
-                self.last_session_prompt.insert(sess_hash, full_input.clone());
+                self.last_session_prompt
+                    .insert(sess_hash, full_input.clone());
             }
             let has_lora = self
                 .request_adapters
@@ -314,7 +350,10 @@ impl Engine {
                         let model_fp = {
                             let mut h = std::collections::hash_map::DefaultHasher::new();
                             std::hash::Hash::hash(
-                                self.request_model_ids.get(&id).map(String::as_str).unwrap_or(""),
+                                self.request_model_ids
+                                    .get(&id)
+                                    .map(String::as_str)
+                                    .unwrap_or(""),
                                 &mut h,
                             );
                             std::hash::Hasher::finish(&h)
@@ -402,8 +441,7 @@ impl Engine {
                     .copied();
                 if let Some(block_id) = deepest {
                     let checkpoint = {
-                        let mut pool =
-                            self.block_pool.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut pool = self.block_pool.lock().unwrap_or_else(|e| e.into_inner());
                         pool.checkpoint_for_block(block_id)
                     };
                     if let Some(cp) = checkpoint {
@@ -426,8 +464,8 @@ impl Engine {
                 }
             }
 
-            let seed_ok = skip_tokens >= grim_memory::BLOCK_SIZE
-                && (!hybrid || hybrid_snapshot.is_some());
+            let seed_ok =
+                skip_tokens >= grim_memory::BLOCK_SIZE && (!hybrid || hybrid_snapshot.is_some());
             if seed_ok {
                 debug_assert!(
                     !hybrid || hybrid_snapshot.is_some(),
@@ -536,9 +574,13 @@ impl Engine {
                 if let Some(g) = self.decode_graphs.get(&model_id) {
                     if let Some(model) = self.models.get(&model_id) {
                         let inner_any = grim_core::Model::as_any(model.model.inner_target());
-                        if let Some(gm) = inner_any.downcast_ref::<grim_models_transformer::Qwen35>() {
+                        if let Some(gm) =
+                            inner_any.downcast_ref::<grim_models_transformer::Qwen35>()
+                        {
                             let _ = gm.attach_decode_graph_arenas(session.as_mut(), &g.buffers);
-                        } else if let Some(gm) = inner_any.downcast_ref::<grim_models_transformer::Lfm2>() {
+                        } else if let Some(gm) =
+                            inner_any.downcast_ref::<grim_models_transformer::Lfm2>()
+                        {
                             let _ = gm.attach_decode_graph_arenas(session.as_mut(), &g.buffers);
                         }
                     }
@@ -575,11 +617,7 @@ impl Engine {
                             // Only a block-aligned depth is stored — the KV seed
                             // on admission is block-aligned, so a partial-block
                             // checkpoint could never be paired with it.
-                            let cadence_chunks: usize = std::env::var("GRIM_SNAPSHOT_CHUNK_CADENCE")
-                                .ok()
-                                .and_then(|v| v.parse().ok())
-                                .unwrap_or(4)
-                                .max(1);
+                            let cadence_chunks = self.config.settings.snapshot_chunk_cadence;
                             let at_end = target >= full_input.len();
                             let on_cadence = at_end
                                 || full_input.len() <= 2048
@@ -669,14 +707,14 @@ impl Engine {
                 // checkpoint that can never be restored - skip it instead.
                 if let Some(ref store) = self.disk_prefix_store {
                     if self.model_uses_hybrid_kv(id) {
-                        log::debug!(
-                            "[grim-engine] disk prefix save skipped for hybrid req {id}"
-                        );
+                        log::debug!("[grim-engine] disk prefix save skipped for hybrid req {id}");
                     } else {
                         let mut kv_bytes = Vec::new();
                         let mut num_attn_layers = 0u32;
                         if let Some(session) = self.sessions.get(&id) {
-                            if let (Some(kv), Some(table)) = (session.kv_cache(), session.block_table()) {
+                            if let (Some(kv), Some(table)) =
+                                (session.kv_cache(), session.block_table())
+                            {
                                 num_attn_layers = kv.num_layers() as u32;
                                 for layer in 0..kv.num_layers() {
                                     for &b_id in table {
@@ -694,7 +732,10 @@ impl Engine {
                         let model_fp = {
                             let mut h = std::collections::hash_map::DefaultHasher::new();
                             std::hash::Hash::hash(
-                                self.request_model_ids.get(&id).map(String::as_str).unwrap_or(""),
+                                self.request_model_ids
+                                    .get(&id)
+                                    .map(String::as_str)
+                                    .unwrap_or(""),
                                 &mut h,
                             );
                             std::hash::Hasher::finish(&h)
@@ -800,25 +841,22 @@ impl Engine {
             // WI-HYBRID-ATTENTION-OFFLOAD (Phase 1):
             // Watermark policy: demote only prefix blocks beyond watermark (never the last N blocks).
             // Default keep_tail = 4 blocks (64 tokens).
-            if let Ok(watermark_str) = std::env::var("GRIM_KV_WATERMARK_BLOCKS") {
-                if let Ok(watermark) = watermark_str.parse::<usize>() {
-                    let block_ids: Vec<usize> = self
-                        .sessions
-                        .get(&id)
-                        .and_then(|s| s.block_table())
-                        .map(|t| t.iter().map(|&b| b as usize).collect())
-                        .unwrap_or_default();
-                    if block_ids.len() > watermark {
-                        let keep_tail = std::env::var("GRIM_KV_KEEP_TAIL_BLOCKS")
-                            .ok()
-                            .and_then(|v| v.parse::<usize>().ok())
-                            .unwrap_or(2);
-                        let demote_end = block_ids.len().saturating_sub(keep_tail);
+            if let Some(watermark) = self.config.settings.kv_watermark_blocks {
+                let block_ids: Vec<usize> = self
+                    .sessions
+                    .get(&id)
+                    .and_then(|s| s.block_table())
+                    .map(|t| t.iter().map(|&b| b as usize).collect())
+                    .unwrap_or_default();
+                if block_ids.len() > watermark {
+                    let keep_tail = self.config.settings.kv_keep_tail_blocks;
+                    let demote_end = block_ids.len().saturating_sub(keep_tail);
+                    // No spill tier attached: demote would be a no-op, so the
+                    // snapshot spares the lock entirely (the default path).
+                    if snapshot.has_spill {
                         let mut pool = self.block_pool.lock().unwrap_or_else(|e| e.into_inner());
-                        if pool.has_spill() {
-                            for &bid in &block_ids[..demote_end] {
-                                pool.demote_block(bid);
-                            }
+                        for &bid in &block_ids[..demote_end] {
+                            pool.demote_block(bid);
                         }
                     }
                 }
@@ -885,31 +923,38 @@ impl Engine {
                     .map(|kv| kv.num_layers())
                     .unwrap_or(1)
                     .max(1);
-                for &block_id in &req_blocks {
-                    let already_received = {
-                        let pool = self.block_pool.lock().unwrap_or_else(|e| e.into_inner());
-                        pool.block_is_received(block_id)
-                    };
-                    if already_received {
+                // One lock for the whole request's arrival state instead of
+                // one per block; nothing else touches these blocks between the
+                // read and the fetch loop below.
+                let already_received: Vec<bool> = {
+                    let pool = self.block_pool.lock().unwrap_or_else(|e| e.into_inner());
+                    req_blocks
+                        .iter()
+                        .map(|&block_id| pool.block_is_received(block_id))
+                        .collect()
+                };
+                for (&block_id, &received) in req_blocks.iter().zip(&already_received) {
+                    if received {
                         continue;
                     }
                     let mut fetch_ok = true;
+                    // Layer-0 KV is kept until the end so the data write and
+                    // the received mark share one lock acquire (was three:
+                    // arrival check, layer-0 write, received mark).
+                    let mut layer0: Option<(Vec<f32>, Vec<f32>, usize)> = None;
                     for layer in 0..num_layers {
                         match router.fetch_kv_block(block_id, layer as u32, block_elems) {
                             // V3 wire carries the block's valid token count; storing `block_elems
                             // / elem_per_token` instead would mark every (partially-filled) block as fully valid.
                             Ok((k_data, v_data, num_tokens)) => {
-                                if layer == 0 {
-                                    let mut pool =
-                                        self.block_pool.lock().unwrap_or_else(|e| e.into_inner());
-                                    pool.write_keys(block_id, &k_data, num_tokens);
-                                    pool.write_values(block_id, &v_data);
-                                }
                                 if let Some(session) = self.sessions.get_mut(&id) {
                                     if let Some(kv) = session.kv_mut() {
                                         let _ =
                                             kv.write_layer_block(layer, block_id, &k_data, &v_data);
                                     }
+                                }
+                                if layer == 0 {
+                                    layer0 = Some((k_data, v_data, num_tokens));
                                 }
                             }
                             Err(e) => {
@@ -924,6 +969,10 @@ impl Engine {
                     }
                     {
                         let mut pool = self.block_pool.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((k_data, v_data, num_tokens)) = layer0 {
+                            pool.write_keys(block_id, &k_data, num_tokens);
+                            pool.write_values(block_id, &v_data);
+                        }
                         pool.set_received(block_id, fetch_ok);
                     }
                 }
@@ -1104,16 +1153,74 @@ impl Engine {
         // Returns None when the pool or the captured graph does not exist yet —
         // step_batch's grouping path creates pools on first multi-item batch.
         let bucket = grim_backend_rocm::DecodeBatchBucket::B1;
-        let pool = self.batch_graph_pools.get_mut(&effective)?;
-        if !pool.contains_bucket(bucket) {
+        // Ensure the snapshot ring exists BEFORE borrowing the pool (vocab
+        // comes from the pool buffer's shape; the bucket fixes batch=1).
+        let vocab = {
+            let pool = self.batch_graph_pools.get(&effective)?;
+            if !pool.contains_bucket(bucket) {
+                return None;
+            }
+            pool.get_buffers(bucket)
+                .map(|b| b.head_output.shape().elem_count() / bucket.batch_size())
+                .unwrap_or(0)
+        };
+        if vocab == 0 {
             return None;
         }
-        let logits_storage = pool.replay_batch(bucket, &rocm, &[tid]).ok()?;
+        let slot = match self.b1_logits_snapshot(&rocm, ordinal, vocab) {
+            Ok(slot) => slot,
+            Err(e) => {
+                eprintln!("[b1-graph] ring snapshot alloc failed, falling back to eager: {e}");
+                return None;
+            }
+        };
+        {
+            let pool = self.batch_graph_pools.get_mut(&effective)?;
+            // Replay rewrites the pool buffer; the D2D copy below snapshots
+            // it into the ring slot stream-ordered BEFORE any consumer can
+            // observe it, and before the NEXT replay can overwrite it.
+            let storage: &grim_backend_rocm::RocmStorage =
+                pool.replay_batch(bucket, &rocm, &[tid]).ok()?;
+            use grim_tensor::backend::BackendStorage as _;
+            let src_ptr = storage.device_ptr().unwrap_or(0);
+            let dst_ptr = slot.device_ptr().unwrap_or(0);
+            let nbytes = vocab * std::mem::size_of::<f32>();
+            let _guard = grim_backend_rocm::DeviceGuard::set(ordinal as i32);
+            // SAFETY: pool buffer and ring slot are both live `vocab * 4`-
+            // byte device allocations on this context; the copy is
+            // stream-ordered after the replay and before any consumer.
+            let res = unsafe {
+                grim_backend_rocm::hipMemcpyAsync(
+                    dst_ptr as *mut std::ffi::c_void,
+                    src_ptr as *const std::ffi::c_void,
+                    nbytes,
+                    grim_backend_rocm::HipMemcpyKind::DeviceToDevice,
+                    rocm.active_stream(),
+                )
+            };
+            if res != grim_backend_rocm::hipSuccess {
+                eprintln!("[b1-graph] pool D2D copy failed rc={res}");
+                return None;
+            }
+        }
+        // D2D-first (2026-12-23): the logits stay device-resident. See the
+        // ring docs on Engine (`b1_logits_ring`) for the ownership invariant:
+        // consumers get an Arc of a ring slot, never the pool buffer. The
+        // server's `sample_on_device` consumes this tensor directly (4-byte
+        // token D2H only); CPU fallback paths keep their on-demand D2H in
+        // `cpu_sample_fallback`.
         use grim_tensor::backend::BackendStorage as _;
-        let logits = logits_storage.to_cpu_vec_f32().ok()?;
-        let vocab = logits.len();
-        let logits_tensor =
-            grim_backend_cpu::cpu_tensor(logits, grim_tensor::Shape::new(vec![1, vocab]));
+        let shape = grim_tensor::Shape::new(vec![1, vocab]);
+        let dtype = slot.dtype();
+        let prov = slot.provenance();
+        let storage: std::sync::Arc<dyn grim_tensor::backend::BackendStorage> = slot;
+        let logits_tensor = grim_tensor::Tensor::new(
+            storage,
+            shape,
+            dtype,
+            prov,
+            grim_tensor::Device::Rocm(ordinal),
+        );
         let accepted = self
             .sessions
             .get_mut(&req_id)
@@ -1125,6 +1232,84 @@ impl Engine {
             speculative: false,
             emitted_token_ids: Vec::new(),
         })
+    }
+
+    /// D2D-snapshot a graph-pool logits buffer into the B1 ring, returning
+    /// the slot Arc. Slots are (re)allocated whenever the ring is empty or
+    /// the (ordinal, vocab) shape changed; the ring is engine-lifetime so the
+    /// device allocations are stable across steps.
+    /// Batched-lane ring snapshot: one slot of `need_bytes`, reusing a stable
+    /// slot when size and device match (see `b1_logits_ring` docs for the
+    /// ownership invariant).
+    fn batch_logits_ring_snapshot(
+        &mut self,
+        rocm: &grim_backend_rocm::device::roc_device::RocmDevice,
+        ordinal: usize,
+        need_bytes: usize,
+    ) -> Result<std::sync::Arc<grim_backend_rocm::RocmStorage>> {
+        const RING_DEPTH: usize = 8;
+        let shape_ok = self
+            .batch_logits_ring
+            .first()
+            .is_some_and(|s| s.bytes() >= need_bytes && s.device_ordinal() == ordinal);
+        if self.batch_logits_ring.len() != RING_DEPTH || !shape_ok {
+            let vocab = need_bytes / std::mem::size_of::<f32>();
+            let mut ring = Vec::with_capacity(RING_DEPTH);
+            for _ in 0..RING_DEPTH {
+                ring.push(std::sync::Arc::new(
+                    grim_backend_rocm::RocmStorage::alloc_gpu(
+                        &grim_tensor::Shape::new(vec![vocab]),
+                        grim_tensor::DType {
+                            arith: grim_tensor::ArithType::F32,
+                            storage: grim_tensor::Storage::Native,
+                        },
+                        &rocm.allocator_handle(),
+                        ordinal,
+                    )?,
+                ));
+            }
+            self.batch_logits_ring = ring;
+            self.batch_logits_ring_cursor = 0;
+        }
+        let cursor = self.batch_logits_ring_cursor % RING_DEPTH;
+        self.batch_logits_ring_cursor = self.batch_logits_ring_cursor.wrapping_add(1);
+        Ok(self.batch_logits_ring[cursor].clone())
+    }
+
+    fn b1_logits_snapshot(
+        &mut self,
+        rocm: &grim_backend_rocm::device::roc_device::RocmDevice,
+        ordinal: usize,
+        vocab: usize,
+    ) -> Result<std::sync::Arc<grim_backend_rocm::RocmStorage>> {
+        const RING_DEPTH: usize = 8;
+        let need_bytes = vocab * std::mem::size_of::<f32>();
+        if self.b1_logits_ring.len() != RING_DEPTH
+            || self
+                .b1_logits_ring
+                .first()
+                .is_none_or(|s| s.bytes() < need_bytes || s.device_ordinal() != ordinal)
+        {
+            let mut ring = Vec::with_capacity(RING_DEPTH);
+            for _ in 0..RING_DEPTH {
+                ring.push(std::sync::Arc::new(
+                    grim_backend_rocm::RocmStorage::alloc_gpu(
+                        &grim_tensor::Shape::new(vec![vocab]),
+                        grim_tensor::DType {
+                            arith: grim_tensor::ArithType::F32,
+                            storage: grim_tensor::Storage::Native,
+                        },
+                        &rocm.allocator_handle(),
+                        ordinal,
+                    )?,
+                ));
+            }
+            self.b1_logits_ring = ring;
+            self.b1_logits_ring_cursor = 0;
+        }
+        let cursor = self.b1_logits_ring_cursor % RING_DEPTH;
+        self.b1_logits_ring_cursor = self.b1_logits_ring_cursor.wrapping_add(1);
+        Ok(self.b1_logits_ring[cursor].clone())
     }
 
     /// Get or create persistent GPU buffers for graph-captured decode inputs.
@@ -1191,7 +1376,10 @@ impl Engine {
         &self,
         model_id: &str,
     ) -> Option<grim_core::small_m::SmallMPolicyGuard> {
-        let handle = self.models.get(model_id).and_then(|m| m.small_m_policy.clone())?;
+        let handle = self
+            .models
+            .get(model_id)
+            .and_then(|m| m.small_m_policy.clone())?;
         Some(grim_core::small_m::enter_small_m_policy(&handle))
     }
 
@@ -1283,7 +1471,7 @@ impl Engine {
         positions: &grim_tensor::Tensor,
         capture_key: &str,
     ) -> Result<StepOutcome> {
-        let _step_t0 = if std::env::var("GRIM_STEP_TRACE").is_ok() {
+        let _step_t0 = if self.config.settings.step_trace {
             Some(std::time::Instant::now())
         } else {
             None
@@ -1821,26 +2009,77 @@ impl Engine {
             }
         }
 
-        let pool = self
-            .batch_graph_pools
-            .get_mut(model_id)
-            .ok_or_else(|| Error::Backend("batch pool missing after capture".into()))?;
-        let logits_storage =
-            pool.replay_batch_with_pos(bucket, &rocm, &token_ids, &positions_u32)?;
-        use grim_tensor::backend::BackendStorage as _;
-        let logits = logits_storage.to_cpu_vec_f32()?;
+        // D2D-first (2026-12-23): snapshot the pool logits buffer bsz x vocab
+        // D2D into the engine-owned batch ring, then hand out per-row DEVICE
+        // views (RocmStorageView over the shared slot Arc) — no full-vocab
+        // D2H. The server's `sample_on_device` samples each row's device
+        // tensor directly; `cpu_sample_fallback` remains the gated fallback.
         let vocab = lfm2.cfg.vocab_size;
-        if vocab == 0 || logits.len() != bsz * vocab {
-            return Err(Error::Backend(format!(
-                "batch graph logits len {} != {bsz}*{vocab}",
-                logits.len()
-            )));
+        if vocab == 0 {
+            return Err(Error::Backend("batch graph: zero vocab".into()));
         }
-        for (slot, &oi) in order.iter().enumerate() {
+        let need_bytes = bsz * vocab * std::mem::size_of::<f32>();
+        let slot = self
+            .batch_logits_ring_snapshot(&rocm, ordinal, need_bytes)
+            .map_err(|e| Error::Backend(format!("batch graph logits ring snapshot: {e}")))?;
+        {
+            let pool = self
+                .batch_graph_pools
+                .get_mut(model_id)
+                .ok_or_else(|| Error::Backend("batch pool missing after capture".into()))?;
+            let logits_storage =
+                pool.replay_batch_with_pos(bucket, &rocm, &token_ids, &positions_u32)?;
+            use grim_tensor::backend::BackendStorage as _;
+            if logits_storage.shape().elem_count() != bsz * vocab {
+                return Err(Error::Backend(format!(
+                    "batch graph logits len {} != {bsz}*{vocab}",
+                    logits_storage.shape().elem_count()
+                )));
+            }
+            let src_ptr = logits_storage.device_ptr().ok_or_else(|| {
+                Error::Backend("batch graph logits: pool buffer has no device ptr".into())
+            })?;
+            let dst_ptr = slot.device_ptr().ok_or_else(|| {
+                Error::Backend("batch graph logits: ring slot has no device ptr".into())
+            })?;
+            let _guard = grim_backend_rocm::DeviceGuard::set(ordinal as i32);
+            // SAFETY: pool buffer and ring slot are both live `need_bytes`-
+            // byte device allocations on this context; the copy is
+            // stream-ordered after the replay and before any consumer.
+            let res = unsafe {
+                grim_backend_rocm::hipMemcpyAsync(
+                    dst_ptr as *mut std::ffi::c_void,
+                    src_ptr as *const std::ffi::c_void,
+                    need_bytes,
+                    grim_backend_rocm::HipMemcpyKind::DeviceToDevice,
+                    rocm.active_stream(),
+                )
+            };
+            if res != grim_backend_rocm::hipSuccess {
+                return Err(Error::Backend(format!(
+                    "batch graph logits D2D snapshot: hipMemcpyAsync rc={res}"
+                )));
+            }
+        }
+        for (slot_i, &oi) in order.iter().enumerate() {
             let idx = idxs[oi];
             let (req_id, ..) = items[idx];
-            let row = logits[slot * vocab..(slot + 1) * vocab].to_vec();
-            let t = grim_backend_cpu::cpu_tensor(row, grim_tensor::Shape::new(vec![1, vocab]));
+            let view = grim_backend_rocm::RocmStorageView::from_offset(
+                slot.clone(),
+                slot_i * vocab * std::mem::size_of::<f32>(),
+                vocab * std::mem::size_of::<f32>(),
+                grim_tensor::Shape::new(vec![1, vocab]),
+            )?;
+            let t = grim_tensor::Tensor::new(
+                std::sync::Arc::new(view),
+                grim_tensor::Shape::new(vec![1, vocab]),
+                grim_tensor::DType {
+                    arith: grim_tensor::ArithType::F32,
+                    storage: grim_tensor::Storage::Native,
+                },
+                grim_tensor::QuantProvenance::GrimNative,
+                grim_tensor::Device::Rocm(ordinal),
+            );
             let accepted = self
                 .sessions
                 .get_mut(&req_id)
@@ -2052,6 +2291,40 @@ impl Engine {
                     )));
                 }
 
+                // D2D-first bypass (2026-12-23): when EVERY staged row in the
+                // group is adapter-free (adapter 0 is a no-op delta —
+                // adapters.rs `seg.adapter_id == 0` skips) and its base is a
+                // DEVICE-resident tensor, stacking on the CPU would only pay
+                // a full-vocab D2H per row plus a re-upload. Emit the device
+                // bases directly instead. Rows WITH adapters keep the CPU
+                // stack + apply path unchanged (adapter-only, rare).
+                let all_adapter_free_device = sorted.iter().all(|&i| match &slots[i] {
+                    Slot::Staged { base, adapter, .. } => *adapter == 0 && base.device().is_rocm(),
+                    _ => false,
+                });
+                if all_adapter_free_device {
+                    for &i in &sorted {
+                        if let Slot::Staged {
+                            request_id,
+                            base,
+                            accepted_tokens,
+                            ..
+                        } = &slots[i]
+                        {
+                            slots[i] = Slot::Done(
+                                *request_id,
+                                StepOutcome {
+                                    logits: Some(base.clone()),
+                                    accepted_tokens: *accepted_tokens,
+                                    speculative: false,
+                                    emitted_token_ids: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                    continue;
+                }
+
                 stacked.clear();
                 row_adapters.clear();
                 layout.clear();
@@ -2128,10 +2401,17 @@ mod scheduler_fallback_tests {
     use super::*;
 
     fn tiny_cpu_llama() -> Box<dyn grim_core::model::CausalLm> {
+        tiny_cpu_llama_ctx(32, 32)
+    }
+
+    fn tiny_cpu_llama_ctx(
+        vocab_size: usize,
+        max_seq_len: usize,
+    ) -> Box<dyn grim_core::model::CausalLm> {
         Box::new(grim_models_transformer::Llama::random(
             grim_tensor::Device::Cpu,
             grim_models_transformer::LlamaConfig {
-                vocab_size: 32,
+                vocab_size,
                 hidden_size: 16,
                 num_heads: 2,
                 num_kv_heads: 1,
@@ -2142,10 +2422,89 @@ mod scheduler_fallback_tests {
                 rope_theta: 10000.0,
                 partial_rotary_factor: 1.0,
                 yarn: None,
-                max_seq_len: 32,
+                max_seq_len,
                 ..Default::default()
             },
         ))
+    }
+
+    /// T3.3: the self-tuning controller is control logic on the serving tick,
+    /// so a pass runs at most once per `TuneCadence::INTERVAL_TICKS` ticks (and
+    /// only on ticks that carried work). The knob below snaps to a bound on
+    /// every pass and the controller input alternates sign each tick, so every
+    /// pass flips the applied value - counting flips counts passes.
+    #[test]
+    fn tune_all_runs_at_most_once_per_cadence_interval() {
+        use grim_scheduler::self_tuning::{KnobKind, KnobTuner};
+        // Start away from both tuner bounds so every pass is observable as a
+        // change of the applied value.
+        let mut engine = Engine::new(EngineConfig {
+            max_batched_tokens: 1024,
+            ..EngineConfig::default()
+        });
+        engine.register_model("small", tiny_cpu_llama_ctx(256, 256));
+        engine
+            .enqueue_request(grim_scheduler::Request {
+                id: 1,
+                prompt_tokens: 2,
+                input_ids: Some(vec![3, 5]),
+                max_new_tokens: 64,
+                ..Default::default()
+            })
+            .expect("enqueue");
+        engine.self_tuning_controller.max_batched_tokens = KnobTuner::new_fixed(
+            KnobKind::MaxBatchedTokens,
+            0.0,    // target
+            64.0,   // floor
+            4096.0, // ceiling
+            512.0,  // initial
+            0.1,    // scale step
+        );
+        let mut applied_changes = 0usize;
+        let mut last = engine.scheduler.max_batched_tokens;
+        for _ in 1..=40u32 {
+            // Aim at the opposite bound from wherever the last pass left the
+            // knob, so every pass flips the applied value; ticks without a
+            // pass change nothing.
+            let at_ceiling = engine.scheduler.max_batched_tokens >= 4096;
+            engine.self_tuning_controller.ema_ttft_ms = 500.0;
+            engine
+                .self_tuning_controller
+                .max_batched_tokens
+                .ema_observed = if at_ceiling { 1000.0 } else { -1000.0 };
+            engine.tick().expect("tick");
+            let now = engine.scheduler.max_batched_tokens;
+            if now != last {
+                applied_changes += 1;
+                last = now;
+            }
+        }
+        assert_eq!(
+            applied_changes, 3,
+            "40 working ticks may run the controller at most on ticks 1, 17 and 33; \
+             per-tick tuning applies a change every tick"
+        );
+    }
+
+    /// T3.3: an idle tick carries no new latency sample, so even an elapsed
+    /// cadence interval must not run the controller (the "after a material
+    /// change" half of the rule).
+    #[test]
+    fn tune_all_skips_idle_ticks() {
+        use grim_scheduler::self_tuning::{KnobKind, KnobTuner};
+        let mut engine = Engine::new(EngineConfig::default());
+        engine.self_tuning_controller.max_batched_tokens =
+            KnobTuner::new_fixed(KnobKind::MaxBatchedTokens, 0.0, 64.0, 4096.0, 512.0, 0.1);
+        let initial = engine.scheduler.max_batched_tokens;
+        for tick in 1..=40u32 {
+            engine.self_tuning_controller.ema_ttft_ms =
+                if tick % 2 == 0 { 1000.0 } else { -1000.0 };
+            engine.tick().expect("idle tick");
+        }
+        assert_eq!(
+            engine.scheduler.max_batched_tokens, initial,
+            "no work in any tick: the controller must not run"
+        );
     }
 
     fn prefilled_engine() -> Engine {
@@ -2234,7 +2593,8 @@ mod scheduler_fallback_tests {
             engine.enter_model_small_m_policy("small").is_none(),
             "no policy installed yet"
         );
-        let mut p = grim_core::small_m::SmallMPolicy::seed(grim_core::small_m::ModelFlavor::Inkling2Mini);
+        let mut p =
+            grim_core::small_m::SmallMPolicy::seed(grim_core::small_m::ModelFlavor::Inkling2Mini);
         p.format.dot4 = false;
         let handle = std::sync::Arc::new(grim_core::small_m::SmallMPolicyCell::new(p));
         assert!(engine.install_model_small_m_policy("small", handle));
@@ -2245,6 +2605,21 @@ mod scheduler_fallback_tests {
             assert!(!grim_core::small_m::current_format_params().unwrap().dot4);
         }
         assert!(grim_core::small_m::current_small_m_policy().is_none());
+    }
+
+    /// T3.3: the per-tick snapshot agrees with the pool it summarizes, so a
+    /// decision taken from it (the demote gate) sees the same facts a direct
+    /// lock would - and the default pool has no spill tier to demote into.
+    #[test]
+    fn block_pool_snapshot_matches_the_pool() {
+        let engine = Engine::new(EngineConfig::default());
+        let expected = {
+            let pool = engine.block_pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.has_spill()
+        };
+        let snap = BlockPoolSnapshot::capture(&engine.block_pool);
+        assert_eq!(snap.has_spill, expected);
+        assert!(!snap.has_spill, "no spill manager is attached by default");
     }
 
     /// M6: on a non-ROCm device the graph-capture path must degrade to the

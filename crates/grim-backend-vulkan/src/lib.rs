@@ -2601,6 +2601,53 @@ pub fn compute_utilization(_ordinal: usize) -> Option<u32> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// GPU test gate (shared by this crate's tests).
+// ---------------------------------------------------------------------------
+
+/// Canonical GPU test check. Defaults to `GRIM_GPU_TEST=1`, but also
+/// recognizes the legacy aliases `GRIM_RUN_GPU_TESTS=1` and
+/// `GRIM_RUN_GPU_TEST=1` (same semantics as the ROCm backend).
+pub fn gpu_test_enabled() -> bool {
+    gpu_test_enabled_from(|key| std::env::var(key).ok())
+}
+
+/// Whether the GPU tier was explicitly required (`GRIM_REQUIRE_GPU`).
+pub fn gpu_require_enabled() -> bool {
+    gpu_require_enabled_from(|key| std::env::var(key).ok())
+}
+
+/// Skip helper for GPU-backed tests: returns `true` (skip) when the tier is
+/// disabled, panics when `GRIM_REQUIRE_GPU` forbids skipping.
+pub fn gpu_test_skip(reason: &str) -> bool {
+    gpu_test_skip_with(gpu_test_enabled(), gpu_require_enabled(), reason)
+}
+
+fn env_flag(lookup: impl Fn(&str) -> Option<String>, key: &str) -> bool {
+    lookup(key).is_some_and(|val| val == "1" || val.eq_ignore_ascii_case("true"))
+}
+
+fn gpu_test_enabled_from(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    ["GRIM_GPU_TEST", "GRIM_RUN_GPU_TESTS", "GRIM_RUN_GPU_TEST"]
+        .iter()
+        .any(|key| env_flag(&lookup, key))
+}
+
+fn gpu_require_enabled_from(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    env_flag(lookup, "GRIM_REQUIRE_GPU")
+}
+
+fn gpu_test_skip_with(enabled: bool, required: bool, reason: &str) -> bool {
+    if enabled {
+        return false;
+    }
+    if required {
+        panic!("GPU test required (GRIM_REQUIRE_GPU) but skipped: {reason}");
+    }
+    eprintln!("Skipping GPU test: {reason}");
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3277,7 +3324,7 @@ mod tier_a_semi_parity_tests {
         assert!(ElementwiseOps::div_scalar(&dev, x.as_ref(), 0.0, &Shape::new(vec![3])).is_err());
     }
 
-    /// Device reductions: sum, max, argmax (last-index tie rule).
+    /// Device reductions: sum, max, argmax (first-index tie rule).
     #[test]
     fn vulkan_reductions_match_reference() {
         let dev = dev();
@@ -3288,8 +3335,12 @@ mod tier_a_semi_parity_tests {
         let x = stor(&dev, &data, &[5]);
         assert!((ElementwiseOps::reduce_sum(&dev, x.as_ref()).unwrap() - 10.0).abs() < 1e-5);
         assert_eq!(ElementwiseOps::reduce_max(&dev, x.as_ref()).unwrap(), 5.0);
-        // Tie between idx 1 and 3: LAST index must win.
-        assert_eq!(ElementwiseOps::argmax(&dev, x.as_ref()).unwrap(), 3);
+        // Tie between idx 1 and 3: FIRST index must win (argmax contract).
+        assert_eq!(ElementwiseOps::argmax(&dev, x.as_ref()).unwrap(), 1);
+        // NaN is never selected, even at index 0.
+        let with_nan = vec![f32::NAN, 2.0, 2.0];
+        let nx = stor(&dev, &with_nan, &[3]);
+        assert_eq!(ElementwiseOps::argmax(&dev, nx.as_ref()).unwrap(), 1);
         // Large tensor exercises the strided multi-pass loop (n > 256).
         let big: Vec<f32> = (0..5000).map(|i| ((i % 23) as f32) - 11.0).collect();
         let bx = stor(&dev, &big, &[5000]);
@@ -3314,6 +3365,104 @@ mod tier_a_semi_parity_tests {
         assert!(ElementwiseOps::argmax(&dev, empty.as_ref()).is_err());
     }
 
+    /// Owned downcast hook must not hit the panicking trait default.
+    #[test]
+    fn vulkan_storage_into_any_roundtrip() {
+        let dev = dev();
+        if !context_available() {
+            return;
+        }
+        let x = stor(&dev, &[1.0f32, 2.0], &[2]);
+        let any = BackendStorage::into_any(x);
+        assert!(any.downcast::<crate::storage::VulkanStorage>().is_ok());
+    }
+
+    /// The properties prefix must match the Vulkan spec layout, and the query
+    /// buffer must be larger than the real struct (~824 bytes on 64-bit).
+    #[test]
+    fn properties_prefix_layout_matches_spec() {
+        use crate::ffi::{PROPERTIES_QUERY_BYTES, VkPhysicalDeviceProperties};
+        use std::mem::{offset_of, size_of};
+        assert_eq!(offset_of!(VkPhysicalDeviceProperties, api_version), 0);
+        assert_eq!(offset_of!(VkPhysicalDeviceProperties, driver_version), 4);
+        assert_eq!(offset_of!(VkPhysicalDeviceProperties, vendor_id), 8);
+        assert_eq!(offset_of!(VkPhysicalDeviceProperties, device_id), 12);
+        assert_eq!(offset_of!(VkPhysicalDeviceProperties, device_type), 16);
+        assert_eq!(offset_of!(VkPhysicalDeviceProperties, device_name), 20);
+        assert_eq!(size_of::<VkPhysicalDeviceProperties>(), 276);
+        assert!(
+            PROPERTIES_QUERY_BYTES >= 1024,
+            "query buffer must exceed the real ~824-byte VkPhysicalDeviceProperties"
+        );
+    }
+
+    /// Readback converts from the declared dtype instead of reinterpreting
+    /// bytes as f32, and refuses packed storage explicitly.
+    #[test]
+    fn vulkan_readback_is_dtype_aware() {
+        use grim_tensor::dtype::{ArithType, Storage};
+
+        let dev = dev();
+        if !context_available() {
+            return;
+        }
+        // I64: two elements must convert through i64, not f32 bits.
+        let vals: [i64; 2] = [1, -2];
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let dt = DType {
+            arith: ArithType::I64,
+            storage: Storage::Native,
+        };
+        let s = MemoryOps::from_cpu_bytes(&dev, &bytes, &Shape::new(vec![2]), dt).unwrap();
+        assert_eq!(s.to_cpu_vec_f32().unwrap(), vec![1.0, -2.0]);
+
+        // U32: same rule for the other integer width.
+        let uvals: [u32; 3] = [7, 9, 11];
+        let ubytes: Vec<u8> = uvals.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let udt = DType {
+            arith: ArithType::U32,
+            storage: Storage::Native,
+        };
+        let us = MemoryOps::from_cpu_bytes(&dev, &ubytes, &Shape::new(vec![3]), udt).unwrap();
+        assert_eq!(us.to_cpu_vec_f32().unwrap(), vec![7.0, 9.0, 11.0]);
+    }
+
+    /// selective_scan must consume AND update the recurrent state.
+    #[test]
+    fn vulkan_selective_scan_honors_state() {
+        let dev = dev();
+        if !context_available() {
+            return;
+        }
+        // batch=1, dstate=1, dinner=1, seq=1; x=0 so the output is purely state-driven.
+        let x = stor(&dev, &[0.0f32], &[1]);
+        let a = stor(&dev, &[0.5f32], &[1]);
+        let b = stor(&dev, &[1.0f32], &[1]);
+        let c = stor(&dev, &[1.0f32], &[1]);
+        let d = stor(&dev, &[0.0f32], &[1]);
+        let state = stor(&dev, &[4.0f32], &[1]);
+        let (out, h) = RecurrentOps::selective_scan(
+            &dev,
+            x.as_ref(),
+            a.as_ref(),
+            b.as_ref(),
+            c.as_ref(),
+            d.as_ref(),
+            state.as_ref(),
+            1,
+            1,
+            1,
+            1,
+            &Shape::new(vec![1]),
+        )
+        .unwrap();
+        h.synchronize().unwrap();
+        // h1 = a*h0 + x*b = 2.0; y = c*h1 = 2.0.
+        assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![2.0]);
+        // The state buffer is in/out (ROCm kernel contract): updated to h1.
+        assert_eq!(state.to_cpu_vec_f32().unwrap(), vec![2.0]);
+    }
+
     /// Greedy sampling must route through the device argmax and agree with
     /// the trait's host reference for the greedy condition.
     #[test]
@@ -3327,8 +3476,8 @@ mod tier_a_semi_parity_tests {
         let got =
             grim_tensor::backend::SamplingOps::sample_on_device(&dev, x.as_ref(), 0.0, 1.0, 1, 42)
                 .unwrap();
-        // Tie on 3.5 between idx 1 and 3: last index wins (host contract).
-        assert_eq!(got, 3);
+        // Tie on 3.5 between idx 1 and 3: FIRST index wins (argmax contract).
+        assert_eq!(got, 1);
     }
 
     /// Device transpose: exact row/column swap (shared with the LoRA path).
@@ -3606,6 +3755,9 @@ mod tier_b_complex_tests {
         .unwrap();
         h.synchronize().unwrap();
         assert_eq!(out.shape().dims(), vec![2]);
+        // The result must be written into `out`: one key, softmax=1, so the
+        // output is the latent slice [1, 0].
+        assert_eq!(out.to_cpu_vec_f32().unwrap(), vec![1.0, 0.0]);
     }
 
     #[test]
@@ -3879,5 +4031,34 @@ mod module_tests {
     fn test_device_creation_with_modules() {
         let dev = VulkanDevice::new();
         assert!(!dev.caps().device_name.is_empty());
+    }
+
+    /// GPU test gate: every documented env alias enables the tier.
+    #[test]
+    fn test_gpu_gate_aliases() {
+        for key in ["GRIM_GPU_TEST", "GRIM_RUN_GPU_TESTS", "GRIM_RUN_GPU_TEST"] {
+            assert!(
+                gpu_test_enabled_from(|k| (k == key).then(|| "1".to_string())),
+                "{key}=1 must enable GPU tests"
+            );
+        }
+        assert!(gpu_test_enabled_from(|k| (k == "GRIM_GPU_TEST").then(|| "true".to_string())));
+        assert!(!gpu_test_enabled_from(|_| None));
+        assert!(gpu_require_enabled_from(|k| (k == "GRIM_REQUIRE_GPU").then(|| "1".to_string())));
+        assert!(!gpu_require_enabled_from(|_| None));
+    }
+
+    /// A disabled tier returns "skip" unless a GPU is required.
+    #[test]
+    fn test_gpu_skip_without_require() {
+        assert!(gpu_test_skip_with(false, false, "no Vulkan device"));
+        assert!(!gpu_test_skip_with(true, false, "no Vulkan device"));
+    }
+
+    /// A required GPU tier turns a skip into a failure.
+    #[test]
+    #[should_panic(expected = "GRIM_REQUIRE_GPU")]
+    fn test_gpu_skip_fails_when_required() {
+        gpu_test_skip_with(false, true, "no Vulkan device");
     }
 }

@@ -364,11 +364,7 @@ impl AppState {
                 }
             })
             .unwrap_or(0);
-        if ctx > 0 {
-            ctx as usize
-        } else {
-            8192
-        }
+        if ctx > 0 { ctx as usize } else { 8192 }
     }
 }
 
@@ -708,14 +704,20 @@ fn sample_on_device(
     history: &[u32],
 ) -> std::result::Result<Option<u32>, String> {
     use grim_backend_rocm::{
-        RocmDevice, as_rocm, sample_logits_on_device_at, sample_logits_on_device_with_penalty_at,
+        RocmDevice, sample_logits_on_device_storage_at, sample_logits_on_device_storage_penalty_at,
+        storage_device_span,
     };
 
     let ordinal = t
         .device()
         .ordinal()
         .ok_or_else(|| "sample_on_device: no device ordinal".to_string())?;
-    let storage = as_rocm(&**t.storage())
+    // Span extraction accepts BOTH plain RocmStorage and RocmStorageView
+    // (D2D-first 2026-12-23: the batched scheduler lane hands out per-row
+    // views over a shared snapshot slot; as_rocm's strict downcast would
+    // have silently degraded every such token to the CPU sampler).
+    // Validate the span up-front so a CPU-storage misuse still fails here.
+    let _ = storage_device_span(&**t.storage())
         .map_err(|e| format!("sample_on_device: not a ROCm storage: {e}"))?;
 
     let dev = RocmDevice::shared(ordinal);
@@ -758,9 +760,9 @@ fn sample_on_device(
     // B1: penalty-aware device path first (no-op + legacy equivalent when inactive).
     let penalty = params.repeat_penalty.unwrap_or(1.0);
     if penalty > 1.0 && !history.is_empty() {
-        match sample_logits_on_device_with_penalty_at(
+        match sample_logits_on_device_storage_penalty_at(
             &dev,
-            storage,
+            &**t.storage(),
             vocab_size,
             temperature,
             top_k,
@@ -772,14 +774,16 @@ fn sample_on_device(
         ) {
             Ok(tok) => return Ok(tok),
             Err(e) => {
-                tracing::debug!("[grim-server] penalty sampler miss ({e}); trying legacy device path")
+                tracing::debug!(
+                    "[grim-server] penalty sampler miss ({e}); trying legacy device path"
+                )
             }
         }
     }
 
-    sample_logits_on_device_at(
+    sample_logits_on_device_storage_at(
         &dev,
-        storage,
+        &**t.storage(),
         vocab_size,
         temperature,
         top_k,
@@ -797,27 +801,24 @@ fn sample_next_token(
     request_id: u64,
     step: u64,
     sampler: &dyn grim_core::sampler::Sampler,
-    prompt_tokens: Option<&[u32]>, // Only provided on step 0
+    prompt_tokens: Option<&[u32]>,   // Only provided on step 0
     token_bytes: Option<TokenBytes>, // Only provided on step 0, 1:1 with prompt_tokens
-    generation_reserve: usize,    // Only provided on step 0; text-alignment guard only
+    generation_reserve: usize,       // Only provided on step 0; text-alignment guard only
     vocab_size: usize,
     model_id: Option<String>,
 ) -> std::result::Result<u32, String> {
     if step > 0 {
-        let pending = PENDING_TOKENS
-            .lock()
-            .ok()
-            .and_then(|mut m| {
-                let empty = m.get(&request_id).map_or(true, |q| q.is_empty());
-                if empty {
-                    return None;
-                }
-                let tok = m.get_mut(&request_id)?.pop_front();
-                if m.get(&request_id).map_or(true, |q| q.is_empty()) {
-                    m.remove(&request_id);
-                }
-                tok
-            });
+        let pending = PENDING_TOKENS.lock().ok().and_then(|mut m| {
+            let empty = m.get(&request_id).map_or(true, |q| q.is_empty());
+            if empty {
+                return None;
+            }
+            let tok = m.get_mut(&request_id)?.pop_front();
+            if m.get(&request_id).map_or(true, |q| q.is_empty()) {
+                m.remove(&request_id);
+            }
+            tok
+        });
         if let Some(tok) = pending {
             if let Ok(mut hist) = REQUEST_HISTORIES.lock() {
                 hist.entry(request_id).or_default().push(tok);
@@ -951,20 +952,20 @@ fn sample_next_token(
                 && !has_active_constraint
                 && !min_p_host_only
             {
-                    let params = REQUEST_SAMPLER_PARAMS
-                        .lock()
-                        .ok()
-                        .and_then(|reg| reg.get(&request_id).copied())
-                        .unwrap_or_default();
-                    match sample_on_device(&t, vocab_size, step, params, &history) {
-                        Ok(Some(tok)) => Some(tok.min((vocab_size as u32).saturating_sub(1))),
-                        // Ok(None): unsupported shape/vocab -> CPU fallback contract.
-                        Ok(None) => None,
-                        Err(_e) => None,
-                    }
-                } else {
-                    None
-                };
+                let params = REQUEST_SAMPLER_PARAMS
+                    .lock()
+                    .ok()
+                    .and_then(|reg| reg.get(&request_id).copied())
+                    .unwrap_or_default();
+                match sample_on_device(&t, vocab_size, step, params, &history) {
+                    Ok(Some(tok)) => Some(tok.min((vocab_size as u32).saturating_sub(1))),
+                    // Ok(None): unsupported shape/vocab -> CPU fallback contract.
+                    Ok(None) => None,
+                    Err(_e) => None,
+                }
+            } else {
+                None
+            };
             match device_token {
                 Some(tok) => tok,
                 None => cpu_sample_fallback(&t, sampler, vocab_size, &history)?,
@@ -1013,11 +1014,15 @@ pub struct InferenceStepRequest {
 
 /// Dedicated inference channel sender per AppState.
 static INFERENCE_CHANNELS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, tokio::sync::mpsc::UnboundedSender<InferenceStepRequest>>>,
+    std::sync::Mutex<
+        std::collections::HashMap<usize, tokio::sync::mpsc::UnboundedSender<InferenceStepRequest>>,
+    >,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// Initialize the background inference thread for this AppState instance if not already running.
-pub fn ensure_inference_thread_started(state: Arc<AppState>) -> tokio::sync::mpsc::UnboundedSender<InferenceStepRequest> {
+pub fn ensure_inference_thread_started(
+    state: Arc<AppState>,
+) -> tokio::sync::mpsc::UnboundedSender<InferenceStepRequest> {
     let key = Arc::as_ptr(&state) as usize;
     let mut guard = INFERENCE_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tx) = guard.get(&key) {
@@ -1028,7 +1033,9 @@ pub fn ensure_inference_thread_started(state: Arc<AppState>) -> tokio::sync::mps
     std::thread::Builder::new()
         .name(format!("grim-inf-{key:x}"))
         .spawn(move || {
-            tracing::info!("[grim-server] Dedicated inference worker thread started for state {key:x}");
+            tracing::info!(
+                "[grim-server] Dedicated inference worker thread started for state {key:x}"
+            );
             while let Some(req) = rx.blocking_recv() {
                 let res = {
                     let mut engine = state_worker.lock_engine();
@@ -1046,7 +1053,9 @@ pub fn ensure_inference_thread_started(state: Arc<AppState>) -> tokio::sync::mps
                 };
                 let _ = req.respond_to.send(res);
             }
-            tracing::info!("[grim-server] Dedicated inference worker thread stopped for state {key:x}");
+            tracing::info!(
+                "[grim-server] Dedicated inference worker thread stopped for state {key:x}"
+            );
         })
         .expect("failed to spawn grim-inference thread");
     guard.insert(key, tx.clone());
@@ -1082,7 +1091,8 @@ pub async fn sample_next_token_async(
     if tx.send(req).is_err() {
         return Err("inference worker channel closed".to_string());
     }
-    rx.await.map_err(|_| "inference worker dropped response channel".to_string())?
+    rx.await
+        .map_err(|_| "inference worker dropped response channel".to_string())?
 }
 
 /// Trim the first matched stop sequence from the end of `text`.
@@ -1366,8 +1376,9 @@ fn request_error(code: ErrorCode, message: impl Into<String>) -> serde_json::Val
 fn build_constrained_sampler(
     inner: std::sync::Arc<dyn grim_core::sampler::Sampler>,
     body: &serde_json::Map<String, serde_json::Value>,
-    #[cfg_attr(not(feature = "constrained-gen"), allow(unused_variables))]
-    vocab: Option<std::sync::Arc<[String]>>,
+    #[cfg_attr(not(feature = "constrained-gen"), allow(unused_variables))] vocab: Option<
+        std::sync::Arc<[String]>,
+    >,
 ) -> std::result::Result<std::sync::Arc<dyn grim_core::sampler::Sampler>, String> {
     let Some(rf) = body.get("response_format") else {
         return Ok(inner);
@@ -1632,7 +1643,8 @@ fn ensure_model_available(state: &Arc<AppState>, requested_model: &str) -> Optio
                 Err(e) => {
                     tracing::error!(
                         "[grim-server] Cannot load model '{}': {}",
-                        requested_model, e
+                        requested_model,
+                        e
                     );
                     let mut body = request_error(
                         ErrorCode::InvalidRequest,
@@ -1811,7 +1823,10 @@ fn validate_chat_request(
     if let Some(v) = body_obj.get("stream_options") {
         if !v.is_null() {
             let obj = v.as_object().ok_or_else(|| {
-                param_400("stream_options", "stream_options must be an object".to_string())
+                param_400(
+                    "stream_options",
+                    "stream_options must be an object".to_string(),
+                )
             })?;
             for key in obj.keys() {
                 if key != "include_usage" {
@@ -2384,7 +2399,9 @@ fn render_chat_prompt(
     let remaining = context_limit.saturating_sub(prompt_tokens.len());
     let clamped_max_tokens = max_tokens.min(remaining as u64);
 
-    let total_requested = prompt_tokens.len().saturating_add(clamped_max_tokens as usize);
+    let total_requested = prompt_tokens
+        .len()
+        .saturating_add(clamped_max_tokens as usize);
     if total_requested > 1_000_000 {
         tracing::warn!(
             "[Server] WARNING: prompt ({} tokens) + max_tokens ({}) = {} tokens \
@@ -2779,23 +2796,21 @@ async fn stream_chat_completion(state: Arc<AppState>, parts: ChatRequestParts) -
         }
         let completion = usage_counter.load(Ordering::Relaxed);
         Some(Ok::<_, axum::Error>(
-            axum::response::sse::Event::default()
-                .event("message")
-                .data(
-                    serde_json::json!({
-                        "id": usage_id,
-                        "object": "chat.completion.chunk",
-                        "created": usage_created,
-                        "model": usage_model,
-                        "choices": [],
-                        "usage": {
-                            "prompt_tokens": prompt_token_count,
-                            "completion_tokens": completion,
-                            "total_tokens": prompt_token_count as u64 + completion,
-                        }
-                    })
-                    .to_string(),
-                ),
+            axum::response::sse::Event::default().event("message").data(
+                serde_json::json!({
+                    "id": usage_id,
+                    "object": "chat.completion.chunk",
+                    "created": usage_created,
+                    "model": usage_model,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": prompt_token_count,
+                        "completion_tokens": completion,
+                        "total_tokens": prompt_token_count as u64 + completion,
+                    }
+                })
+                .to_string(),
+            ),
         ))
     })
     .filter_map(|x| async move { x });
@@ -2882,11 +2897,7 @@ async fn non_stream_chat_completion(state: Arc<AppState>, parts: ChatRequestPart
             } else {
                 None
             },
-            if step == 0 {
-                token_bytes.clone()
-            } else {
-                None
-            },
+            if step == 0 { token_bytes.clone() } else { None },
             max_tokens as usize,
             vocab_size,
             Some(requested_model.to_string()),
@@ -4152,10 +4163,7 @@ async fn grim_chat(
                 "eval_duration": chat_start.elapsed().as_nanos() as u64
             });
             let body_str = serde_json::to_string(&ollama_res).unwrap_or_else(|_| "{}".to_string());
-            let mut res = Response::from_parts(
-                parts,
-                Body::from(body_str),
-            );
+            let mut res = Response::from_parts(parts, Body::from(body_str));
             res.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
                 axum::http::HeaderValue::from_static("application/json"),
@@ -4362,10 +4370,7 @@ async fn grim_generate(
                 "eval_duration": elapsed_nanos
             });
             let body_str = serde_json::to_string(&ollama_res).unwrap_or_else(|_| "{}".to_string());
-            let mut res = Response::from_parts(
-                parts,
-                Body::from(body_str),
-            );
+            let mut res = Response::from_parts(parts, Body::from(body_str));
             res.headers_mut().insert(
                 axum::http::header::CONTENT_TYPE,
                 axum::http::HeaderValue::from_static("application/json"),
@@ -4443,7 +4448,10 @@ pub fn build_router_with_auth(state: Arc<AppState>, api_keys: Vec<String>) -> Ro
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/models/load", post(load_model))
-        .route("/v1/models/register", post(routes::models::register_model_route))
+        .route(
+            "/v1/models/register",
+            post(routes::models::register_model_route),
+        )
         .route("/v1/models/unload", post(unload_model))
         .route(
             "/v1/adapters",
@@ -4701,11 +4709,13 @@ pub async fn serve(
                     tracing::info!(
                         "[grim-server] Tip: convert '{}' to a ROCm-tuned .grim for better \
                          performance on this GPU (detected profile: {}):",
-                        name, profile
+                        name,
+                        profile
                     );
                     tracing::info!(
                         "[grim-server]      grim oxidize convert {} --rocml-profile {}",
-                        name, profile
+                        name,
+                        profile
                     );
                 }
             }
@@ -5434,10 +5444,8 @@ mod l4_unit_tests {
                 "failing"
             }
         }
-        let logits = grim_backend_cpu::cpu_tensor(
-            vec![1.0f32, 2.0],
-            grim_tensor::Shape::new(vec![1, 2]),
-        );
+        let logits =
+            grim_backend_cpu::cpu_tensor(vec![1.0f32, 2.0], grim_tensor::Shape::new(vec![1, 2]));
         let err = cpu_sample_fallback(&logits, &FailingSampler, 2, &[]).unwrap_err();
         assert!(
             err.contains("allowed token set is empty"),

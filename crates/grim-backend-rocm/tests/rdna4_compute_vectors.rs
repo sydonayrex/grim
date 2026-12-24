@@ -2690,7 +2690,7 @@ fn suite_kernel_families(dev: &RocmDevice, _info: &DevInfo, rep: &mut Report) {
         eprintln!("[family] mmq done");
     } else if fam("mmq") {
         eprintln!(
-            "[family] mmq skipped: set GRIM_IQ_MMQ_PREFILL=1 (the engine's TU gate) to include it"
+            "[family] mmq skipped: set GRIM_IQ_MMQ_PREFILL=1 to run it (TU includes the engine by default since 2026-12-23; this gate only avoids the slow bench arm)"
         );
     }
 

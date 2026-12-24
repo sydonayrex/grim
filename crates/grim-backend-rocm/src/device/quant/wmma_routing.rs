@@ -257,7 +257,8 @@ impl RocmDevice {
         // K-quant formats with a lane conversion are eligible. The M bound is
         // shared with the q4k arm — one switch, one bound, so the schemes
         // cannot drift apart.
-        if m <= crate::device::quant::dequant_k_quants::lane_gemm_max_m() || b_storage.is_released() {
+        if m <= crate::device::quant::dequant_k_quants::lane_gemm_max_m() || b_storage.is_released()
+        {
             let scheme = if kernel.contains("q4k") {
                 Some(grim_tensor::dtype::KQuantScheme::Q4K)
             } else if kernel.contains("q5k") {

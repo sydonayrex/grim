@@ -168,6 +168,9 @@ pub unsafe fn hipHostUnregister(hostPtr: *mut c_void) -> HipErrorT {
     unsafe { ffi::hipHostUnregister(hostPtr) as HipErrorT }
 }
 pub unsafe fn hipMemset(dst: *mut c_void, value: i32, size_bytes: usize) -> HipErrorT {
+    // Blocking op: order it after any open native AQL batch (correct for
+    // every stream, and it blocks anyway).
+    crate::device::aql::bridge::flush_pending_blocking();
     unsafe { ffi::hipMemset(dst, value, size_bytes) as HipErrorT }
 }
 pub unsafe fn hipMemsetAsync(
@@ -176,6 +179,7 @@ pub unsafe fn hipMemsetAsync(
     size_bytes: usize,
     stream: *mut c_void,
 ) -> HipErrorT {
+    crate::device::aql::bridge::flush_pending_for_stream(stream);
     unsafe { ffi::hipMemsetAsync(dst, value, size_bytes, stream as _) as HipErrorT }
 }
 
@@ -230,8 +234,12 @@ pub unsafe fn hipPointerGetAttributes(
 ) -> HipErrorT {
     unsafe { ffi::hipPointerGetAttributes(attributes as *mut _, ptr) as HipErrorT }
 }
-pub unsafe fn hipMemAdvise(devPtr: *const c_void, count: usize, advice: i32, device: i32)
--> HipErrorT {
+pub unsafe fn hipMemAdvise(
+    devPtr: *const c_void,
+    count: usize,
+    advice: i32,
+    device: i32,
+) -> HipErrorT {
     unsafe { ffi::hipMemAdvise(devPtr, count, advice as _, device) as HipErrorT }
 }
 
@@ -273,9 +281,9 @@ pub unsafe fn hipStreamSynchronize(stream: *mut c_void) -> HipErrorT {
     const HIP_EVENT_DISABLE_TIMING: u32 = 0x02;
 
     match crate::wait_mode::global_wait_mode() {
-        crate::wait_mode::WaitMode::Legacy => {
-            unsafe { ffi::hipStreamSynchronize(stream as _) as HipErrorT }
-        }
+        crate::wait_mode::WaitMode::Legacy => unsafe {
+            ffi::hipStreamSynchronize(stream as _) as HipErrorT
+        },
         crate::wait_mode::WaitMode::Blocking => {
             let mut ev: *mut c_void = std::ptr::null_mut();
             let flags = HIP_EVENT_BLOCKING_SYNC | HIP_EVENT_DISABLE_TIMING;
@@ -343,6 +351,8 @@ pub unsafe fn hipMemcpy(
             kind, count, dst, src
         );
     }
+    // Blocking op: a host wait is the correct ordering for any stream.
+    crate::device::aql::bridge::flush_pending_blocking();
     unsafe { ffi::hipMemcpy(dst, src, count, kind as _) as HipErrorT }
 }
 /// Asynchronous memory copy on a specific stream.
@@ -363,6 +373,7 @@ pub unsafe fn hipMemcpyAsync(
             kind, count, stream, dst, src
         );
     }
+    crate::device::aql::bridge::flush_pending_for_stream(stream);
     crate::device::util::report_rocm_progress("hipMemcpyAsync:in-flight");
     let ret = unsafe { ffi::hipMemcpyAsync(dst, src, count, kind as _, stream as _) as HipErrorT };
     crate::device::util::report_rocm_progress("hipMemcpyAsync:done");
@@ -377,6 +388,7 @@ pub unsafe fn hipMemsetD8Async(
     count: usize,
     stream: *mut c_void,
 ) -> HipErrorT {
+    crate::device::aql::bridge::flush_pending_for_stream(stream);
     unsafe { ffi::hipMemsetD8Async(devPtr, value, count, stream as _) as HipErrorT }
 }
 /// Asynchronous device-to-device copy on a specific stream (capture-safe).
@@ -387,6 +399,7 @@ pub unsafe fn hipMemcpyDtoDAsync(
     count: usize,
     stream: *mut c_void,
 ) -> HipErrorT {
+    crate::device::aql::bridge::flush_pending_for_stream(stream);
     unsafe { ffi::hipMemcpyDtoDAsync(dst, src as _, count, stream as _) as HipErrorT }
 }
 pub unsafe fn hipMemPrefetchAsync(
@@ -406,7 +419,10 @@ pub unsafe fn hipMemcpyPeerAsync(
     count: usize,
     stream: *mut c_void,
 ) -> HipErrorT {
-    unsafe { ffi::hipMemcpyPeerAsync(dst, dstDevice, src, srcDevice, count, stream as _) as HipErrorT }
+    crate::device::aql::bridge::flush_pending_for_stream(stream);
+    unsafe {
+        ffi::hipMemcpyPeerAsync(dst, dstDevice, src, srcDevice, count, stream as _) as HipErrorT
+    }
 }
 
 // ---- graphs ----
@@ -434,6 +450,7 @@ pub unsafe fn hipGraphInstantiate(
     }
 }
 pub unsafe fn hipGraphLaunch(exec: *mut c_void, stream: *mut c_void) -> HipErrorT {
+    crate::device::aql::bridge::flush_pending_for_stream(stream);
     unsafe { ffi::hipGraphLaunch(exec as _, stream as _) as HipErrorT }
 }
 pub unsafe fn hipGraphExecDestroy(exec: *mut c_void) -> HipErrorT {
@@ -475,9 +492,8 @@ pub unsafe fn hipStreamGetCaptureInfo(stream: *mut c_void) -> (HipErrorT, i32) {
     #[cfg(not(target_vendor = "apple"))]
     {
         let mut status: i32 = 0;
-        let err = unsafe {
-            hip_stream_get_capture_info_ffi(stream, &mut status, std::ptr::null_mut())
-        };
+        let err =
+            unsafe { hip_stream_get_capture_info_ffi(stream, &mut status, std::ptr::null_mut()) };
         (err, status)
     }
     #[cfg(target_vendor = "apple")]
@@ -532,9 +548,7 @@ pub unsafe fn hipGraphAddKernelNode(
 /// Per-node parameters of a captured graph's kernel nodes (precheck: what
 /// the decode step actually launches). Returns (node, func) pairs; callers
 /// reverse-map `func` through the device's resolved-kernel cache to names.
-pub unsafe fn hipGraphGetKernelNodes(
-    graph: *mut c_void,
-) -> Vec<(*mut c_void, *mut c_void)> {
+pub unsafe fn hipGraphGetKernelNodes(graph: *mut c_void) -> Vec<(*mut c_void, *mut c_void)> {
     let mut n: usize = 0;
     assert_eq!(
         unsafe { ffi::hipGraphGetNodes(graph as _, std::ptr::null_mut(), &mut n) } as u32,
@@ -576,7 +590,11 @@ pub fn hip_kernel_name(func: *mut c_void) -> Option<String> {
         return None;
     }
     // SAFETY: driver-owned NUL-terminated static string.
-    Some(unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned())
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(p) }
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// Number of nodes in a captured graph (precheck: launches per replay).
@@ -609,7 +627,11 @@ pub unsafe fn hipEventSynchronize(event: *mut c_void) -> HipErrorT {
 pub unsafe fn hipStreamWaitEvent(stream: *mut c_void, event: *mut c_void, flags: u32) -> HipErrorT {
     unsafe { ffi::hipStreamWaitEvent(stream as _, event as _, flags) as HipErrorT }
 }
-pub unsafe fn hipEventElapsedTime(ms: *mut f32, start: *mut c_void, stop: *mut c_void) -> HipErrorT {
+pub unsafe fn hipEventElapsedTime(
+    ms: *mut f32,
+    start: *mut c_void,
+    stop: *mut c_void,
+) -> HipErrorT {
     unsafe { ffi::hipEventElapsedTime(ms, start as _, stop as _) as HipErrorT }
 }
 
@@ -646,6 +668,9 @@ pub unsafe fn hipModuleLaunchKernel(
     args: *mut *mut c_void,
     extra: *mut c_void,
 ) -> HipErrorT {
+    // Single submission funnel: a launch issued while a native AQL batch is
+    // open must not race it. One atomic load when no batch is open.
+    crate::device::aql::bridge::flush_pending_for_stream(stream);
     unsafe {
         ffi::hipModuleLaunchKernel(
             func as _,
@@ -679,7 +704,11 @@ pub unsafe fn hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
 }
 
 // ---- peer access ----
-pub unsafe fn hipDeviceCanAccessPeer(can_access: *mut i32, device: i32, peer_device: i32) -> HipErrorT {
+pub unsafe fn hipDeviceCanAccessPeer(
+    can_access: *mut i32,
+    device: i32,
+    peer_device: i32,
+) -> HipErrorT {
     unsafe { ffi::hipDeviceCanAccessPeer(can_access, device, peer_device) as HipErrorT }
 }
 pub unsafe fn hipDeviceEnablePeerAccess(peer_device: i32, flags: u32) -> HipErrorT {

@@ -2,6 +2,7 @@
 
 pub mod accel_features;
 pub(crate) mod accel_ffi;
+pub mod aql;
 pub mod arch;
 pub mod attention;
 pub mod batch_orchestrator;
@@ -25,8 +26,8 @@ pub mod hardware_spec;
 pub mod helpers;
 pub mod jit_cache;
 pub mod layout;
-pub mod moe_hybrid_exec;
 pub mod mmvq_config;
+pub mod moe_hybrid_exec;
 pub mod parallel_comm;
 pub mod probe;
 pub mod quant;

@@ -671,7 +671,7 @@ impl RocmDevice {
             kv_seq_len.clamp(1, 1 << 16),
         );
         let mut block_override: Option<u32> = None;
-        if let Ok(tuner) = self.autotuner.lock() {
+        if let Ok(tuner) = self.autotuner.read() {
             if let Some(cfg) = tuner.lookup(paged_key) {
                 if cfg.block_dim > 0 {
                     block_override = Some(cfg.block_dim);

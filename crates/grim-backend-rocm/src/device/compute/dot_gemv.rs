@@ -13,6 +13,101 @@ use crate::device::routing::moe_arm;
 use crate::memory::storage::RocmStorage;
 use crate::{HipDim3, arg};
 
+// ── M-row arm geometry ──────────────────────────────────────────────────────
+//
+// The M-row GEMV arms (`rows_rN`, `rows_hvN`) serve a window of `m` rows with
+// one CTA per row group: `grid.y = ceil(m / R)` where R is the arm's rows per
+// CTA. Group `g` covers rows `[g*R, min((g+1)*R, m))`; the kernels clip the
+// last group (`active_rows = min(R, m - row_base)`) and guard rows past the
+// window. The functions below are that index math, shared by the launchers so
+// the CPU oracle in `row_geometry_tests` checks the same expression the
+// launch uses.
+
+/// Number of row groups a window of `m` rows needs at `rows_per_group` rows
+/// per CTA (the launch's `grid.y`).
+pub(crate) fn row_group_grid_y(m: usize, rows_per_group: usize) -> u32 {
+    assert!(rows_per_group > 0, "row group width must be positive");
+    let groups = m.div_ceil(rows_per_group);
+    u32::try_from(groups).unwrap_or(u32::MAX)
+}
+
+/// `(row_base, active_rows)` for group `group`: the first row it serves and
+/// how many rows it serves (0 for a group past the window, which the kernels
+/// return on). Test-only mirror of the kernels' clipping.
+#[cfg(test)]
+pub(crate) fn row_group_bounds(m: usize, rows_per_group: usize, group: usize) -> (usize, usize) {
+    assert!(rows_per_group > 0, "row group width must be positive");
+    let row_base = group * rows_per_group;
+    (row_base, m.saturating_sub(row_base).min(rows_per_group))
+}
+
+/// `grid.x` for the 16-column, 4-wave CTA (`rows_hvN` and `rows_r5`).
+pub(crate) fn col_wave_grid_x(n: usize) -> u32 {
+    u32::try_from(n.div_ceil(16)).unwrap_or(u32::MAX)
+}
+
+/// First column of wave `wave` in block `block_x` (16 columns per block,
+/// 4 per wave). Test-only mirror of the kernel's column map.
+#[cfg(test)]
+pub(crate) fn col_wave_base(block_x: usize, wave: usize) -> usize {
+    block_x * 16 + wave * 4
+}
+
+/// Columns wave `wave` actually writes: `min(4, n - col_base)`, 0 past `n`.
+#[cfg(test)]
+pub(crate) fn col_wave_active(n: usize, col_base: usize) -> usize {
+    n.saturating_sub(col_base).min(4)
+}
+
+/// The IQ2-family row ladder: which weight-reuse arm a window width picks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Iq2RowsArm {
+    /// M=1, or wider than the 8-row arm: the per-row base kernel.
+    Base,
+    R2,
+    R4,
+    R5,
+    R8,
+}
+
+impl Iq2RowsArm {
+    /// Rows per CTA the arm serves (1 for the base kernel).
+    #[cfg(test)]
+    pub(crate) fn rows_per_group(self) -> usize {
+        match self {
+            Iq2RowsArm::Base => 1,
+            Iq2RowsArm::R2 => 2,
+            Iq2RowsArm::R4 => 4,
+            Iq2RowsArm::R5 => 5,
+            Iq2RowsArm::R8 => 8,
+        }
+    }
+}
+
+/// The measured IQ2 ladder (RX 9070 XT, K=5120, ~64 MB weights): `rows_r2` at
+/// M=2, `rows_r4` at M=3..=4, `rows_r5` at M=5, `rows_r8` at M=6..=16, base
+/// above. Pure so a CPU test pins every width.
+pub(crate) fn iq2_rows_arm(m: usize) -> Iq2RowsArm {
+    match m {
+        2 => Iq2RowsArm::R2,
+        3 | 4 => Iq2RowsArm::R4,
+        5 => Iq2RowsArm::R5,
+        6..=16 => Iq2RowsArm::R8,
+        _ => Iq2RowsArm::Base,
+    }
+}
+
+/// The IQ4_XS high-occupancy ladder: `hv2` keeps M=2, `hv4` M=3..=4, `hv8`
+/// wins from M=5 (A/B at N=K=4096, gfx1201, 2026-12-19). `None` = no hv arm.
+pub(crate) fn iq4xs_hv_arm(m: usize) -> Option<usize> {
+    match m {
+        2 => Some(2),
+        3 | 4 => Some(4),
+        _ if m >= 5 => Some(8),
+        _ => None,
+    }
+}
+
 impl RocmDevice {
     /// Launch grim_quantize_q8_1 activation quantizer.
     pub fn launch_quantize_q8_1(
@@ -30,8 +125,7 @@ impl RocmDevice {
         // on "m":1 post-hoc. Slow by design (D2H sync); cap with
         // GRIM_SPARSE_PROBE_MAX_CALLS.
         if std::env::var("GRIM_SPARSE_PROBE").as_deref() == Ok("1") {
-            static CALLS: std::sync::atomic::AtomicUsize =
-                std::sync::atomic::AtomicUsize::new(0);
+            static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let max_calls: usize = std::env::var("GRIM_SPARSE_PROBE_MAX_CALLS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -330,8 +424,15 @@ impl RocmDevice {
         let mut mm = m as i32;
         let mut nn = n as i32;
         let mut kk = k as i32;
+        // Strata S2 fast GEMV (`GRIM_STRATA_S2_GEMV=1`): zero-point factorized
+        // sudot4 path, bit-identical to the scalar kernel (same ABI).
+        let entry = if crate::device::util::knobs::GRIM_STRATA_S2_GEMV.get().ok() == Some("1") {
+            "grim_dot4_q2_0_s2_fast_gemv"
+        } else {
+            "grim_dot4_q2_0_q80_gemv"
+        };
         self.launch_compute_kernel(
-            "grim_dot4_q2_0_q80_gemv",
+            entry,
             grid_dim,
             block_dim,
             &mut [
@@ -373,9 +474,9 @@ impl RocmDevice {
         let b_ptr = b_storage
             .device_ptr
             .ok_or_else(|| Error::Backend("dot4_pq2_0_f32act_gemv: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_pq2_0_f32act_gemv: out has no device ptr".into()))?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_pq2_0_f32act_gemv: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(4);
         let grid_dim = HipDim3::new(grid_x, m as u32, 1);
         let block_dim = HipDim3::new(32, 1, 1);
@@ -539,7 +640,13 @@ impl RocmDevice {
         });
         if let Some(t) = skip_tau {
             return self.launch_dot4_q80_f32act_gemv_skip(
-                act_f32, b_storage, out_storage, m, n, k, t,
+                act_f32,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+                t,
             );
         }
         static V2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -558,11 +665,7 @@ impl RocmDevice {
         let out_ptr = out_storage
             .device_ptr
             .ok_or_else(|| Error::Backend("dot4_q80_f32act_gemv: out has no device ptr".into()))?;
-        let waves4 = v2
-            && matches!(
-                std::env::var("GRIM_DOT4_WAVES").as_deref(),
-                Ok("4")
-            );
+        let waves4 = v2 && matches!(std::env::var("GRIM_DOT4_WAVES").as_deref(), Ok("4"));
         let (grid_dim, block_dim, kname) = if waves4 {
             (
                 HipDim3::new((n as u32).div_ceil(16), m as u32, 1),
@@ -618,12 +721,12 @@ impl RocmDevice {
         let a_ptr = act_f32.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_q80_f32act_gemv_skip: act_f32 has no device ptr".into())
         })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q80_f32act_gemv_skip: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q80_f32act_gemv_skip: out has no device ptr".into()))?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q80_f32act_gemv_skip: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q80_f32act_gemv_skip: out has no device ptr".into())
+        })?;
         let grid_dim = HipDim3::new((n as u32).div_ceil(4), m as u32, 1);
         let block_dim = HipDim3::new(32, 1, 1);
         let mut aptr = a_ptr;
@@ -743,7 +846,9 @@ impl RocmDevice {
     ) -> Result<*mut c_void> {
         // astrum P2: measured dispatch table (default OFF -> Plain = existing heuristics).
         {
-            use crate::device::compute::gemv_dispatch_table::{current_variant, GemvKey, GemvVariant};
+            use crate::device::compute::gemv_dispatch_table::{
+                GemvKey, GemvVariant, current_variant,
+            };
             let key = GemvKey::new("forest", self.gcn_arch(), m as u32, n);
             match current_variant(&key) {
                 GemvVariant::Plain => {} // fall through to existing heuristics
@@ -2747,12 +2852,12 @@ impl RocmDevice {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_iq4nl_q81_gemv_fast: act_q81 has no device ptr".into())
         })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq4nl_q81_gemv_fast: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq4nl_q81_gemv_fast: out has no device ptr".into()))?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq4nl_q81_gemv_fast: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq4nl_q81_gemv_fast: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(4);
         let grid_dim = HipDim3::new(grid_x, m as u32, 1);
         let block_dim = HipDim3::new(32, 1, 1);
@@ -2790,12 +2895,12 @@ impl RocmDevice {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_iq4nl_q81_gemv_prefetch: act_q81 has no device ptr".into())
         })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq4nl_q81_gemv_prefetch: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq4nl_q81_gemv_prefetch: out has no device ptr".into()))?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq4nl_q81_gemv_prefetch: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq4nl_q81_gemv_prefetch: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(4);
         let grid_dim = HipDim3::new(grid_x, m as u32, 1);
         let block_dim = HipDim3::new(32, 1, 1);
@@ -2833,12 +2938,12 @@ impl RocmDevice {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_iq4nl_q81_gemv_col8: act_q81 has no device ptr".into())
         })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq4nl_q81_gemv_col8: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq4nl_q81_gemv_col8: out has no device ptr".into()))?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq4nl_q81_gemv_col8: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq4nl_q81_gemv_col8: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(8);
         let grid_dim = HipDim3::new(grid_x, m as u32, 1);
         let block_dim = HipDim3::new(32, 1, 1);
@@ -2876,12 +2981,12 @@ impl RocmDevice {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_iq4nl_q81_gemv_rows_r2: act_q81 has no device ptr".into())
         })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq4nl_q81_gemv_rows_r2: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq4nl_q81_gemv_rows_r2: out has no device ptr".into()))?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq4nl_q81_gemv_rows_r2: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq4nl_q81_gemv_rows_r2: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(4);
         let grid_y = (m as u32).div_ceil(2);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -3155,7 +3260,13 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
-            act_q81, b_storage, out_storage, m, n, k, 2,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            2,
             "grim_dot4_iq4xs_q81_gemv_rows_hv2",
         )
     }
@@ -3170,7 +3281,13 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
-            act_q81, b_storage, out_storage, m, n, k, 8,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            8,
             "grim_dot4_iq4xs_q81_gemv_rows_hv8",
         )
     }
@@ -3186,7 +3303,13 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
-            act_q81, b_storage, out_storage, m, n, k, 4,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            4,
             "grim_dot4_iq4xs_q81_gemv_rows_hv4",
         )
     }
@@ -3211,11 +3334,18 @@ impl RocmDevice {
             other => {
                 return Err(Error::Backend(format!(
                     "iq4nl hv prototype: rows={other} not in {{2,4,8}}"
-                )))
+                )));
             }
         };
         self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
-            act_q81, b_storage, out_storage, m, n, k, rows, name,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            rows,
+            name,
         )
     }
 
@@ -3238,11 +3368,18 @@ impl RocmDevice {
             other => {
                 return Err(Error::Backend(format!(
                     "iq4nl hv dpp prototype: rows={other} not in {{4,8}}"
-                )))
+                )));
             }
         };
         self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
-            act_q81, b_storage, out_storage, m, n, k, rows, name,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            rows,
+            name,
         )
     }
 
@@ -3265,11 +3402,18 @@ impl RocmDevice {
             other => {
                 return Err(Error::Backend(format!(
                     "q4k hv prototype: rows={other} not in {{2,4,8}}"
-                )))
+                )));
             }
         };
         self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
-            act_q81, b_storage, out_storage, m, n, k, rows, name,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            rows,
+            name,
         )
     }
 
@@ -3288,17 +3432,17 @@ impl RocmDevice {
             k % 256 == 0,
             "iq4xs hv: k must be a multiple of 256 (got {k}); kernel assumes superblock alignment"
         );
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
-            Error::Backend("iq4xs hv: act_q81 has no device ptr".into())
-        })?;
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq4xs hv: act_q81 has no device ptr".into()))?;
         let b_ptr = b_storage
             .device_ptr
             .ok_or_else(|| Error::Backend("iq4xs hv: b has no device ptr".into()))?;
         let out_ptr = out_storage
             .device_ptr
             .ok_or_else(|| Error::Backend("iq4xs hv: out has no device ptr".into()))?;
-        let grid_x = (n as u32).div_ceil(16);
-        let grid_y = (m as u32).div_ceil(rows_per_cta as u32);
+        let grid_x = col_wave_grid_x(n);
+        let grid_y = row_group_grid_y(m, rows_per_cta);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
         let block_dim = HipDim3::new(128, 1, 1);
         let mut aptr = a_ptr;
@@ -3362,16 +3506,16 @@ impl RocmDevice {
             other => {
                 return Err(crate::Error::Backend(format!(
                     "iq4xs rows: unsupported rows_per_cta {other} (wired: 2, 8)"
-                )))
+                )));
             }
         };
         assert!(
             k % 256 == 0,
             "iq4xs rows: k must be a multiple of 256 (got {k}); kernel assumes superblock alignment"
         );
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
-            Error::Backend("iq4xs rows: act_q81 has no device ptr".into())
-        })?;
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq4xs rows: act_q81 has no device ptr".into()))?;
         let b_ptr = b_storage
             .device_ptr
             .ok_or_else(|| Error::Backend("iq4xs rows: b has no device ptr".into()))?;
@@ -3452,38 +3596,44 @@ impl RocmDevice {
         // A/B at N=K=4096, gfx1201 (2026-12-19): hv8 wins from m=5 (one
         // 8-row group: 18.0-18.1 us vs hv4's 20.9-21.3, +16-18%), while at
         // m=3..4 hv4 is still ahead (15.2/14.5 vs hv8 15.9/15.4, +5-6%).
-        // hv2 keeps m=2 (rows_r2/hv2 tie there).
-        if m >= 5 && rows_hv2 && k % 256 == 0 {
-            return self.launch_dot4_iq4xs_q81_gemv_rows_hv8_for_ab(
-                act_q81,
-                b_storage,
-                out_storage,
-                m,
-                n,
-                k,
-            );
-        }
-        if m >= 3 && rows_hv2 && k % 256 == 0 {
-            return self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
-                act_q81,
-                b_storage,
-                out_storage,
-                m,
-                n,
-                k,
-                4,
-                "grim_dot4_iq4xs_q81_gemv_rows_hv4",
-            );
-        }
-        if m >= 2 && rows_hv2 && k % 256 == 0 {
-            return self.launch_dot4_iq4xs_q81_gemv_rows_hv2_for_ab(
-                act_q81,
-                b_storage,
-                out_storage,
-                m,
-                n,
-                k,
-            );
+        // hv2 keeps m=2 (rows_r2/hv2 tie there). The ladder is `iq4xs_hv_arm`,
+        // pinned by `row_geometry_tests`.
+        if rows_hv2 && k % 256 == 0 {
+            match iq4xs_hv_arm(m) {
+                Some(8) => {
+                    return self.launch_dot4_iq4xs_q81_gemv_rows_hv8_for_ab(
+                        act_q81,
+                        b_storage,
+                        out_storage,
+                        m,
+                        n,
+                        k,
+                    );
+                }
+                Some(4) => {
+                    return self.launch_dot4_iq4xs_q81_gemv_rows_hv_with(
+                        act_q81,
+                        b_storage,
+                        out_storage,
+                        m,
+                        n,
+                        k,
+                        4,
+                        "grim_dot4_iq4xs_q81_gemv_rows_hv4",
+                    );
+                }
+                Some(2) => {
+                    return self.launch_dot4_iq4xs_q81_gemv_rows_hv2_for_ab(
+                        act_q81,
+                        b_storage,
+                        out_storage,
+                        m,
+                        n,
+                        k,
+                    );
+                }
+                _ => {}
+            }
         }
         if m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
             return self.launch_dot4_4row_u4_multi_for_ab(
@@ -3522,23 +3672,41 @@ impl RocmDevice {
         // Refused above K=17408 (LDS capacity); falls back to the v2 arm.
         static V3: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let v3 = *V3.get_or_init(|| {
-            matches!(std::env::var("GRIM_IQ4XS_V3").as_deref(), Ok("1" | "true" | "on"))
-                && k <= 17408
+            matches!(
+                std::env::var("GRIM_IQ4XS_V3").as_deref(),
+                Ok("1" | "true" | "on")
+            ) && k <= 17408
                 && k % 256 == 0
         });
         if v3 {
-            return self.launch_dot4_iq4xs_q81_gemv_v3_for_ab(act_q81, b_storage, out_storage, m, n, k);
+            return self.launch_dot4_iq4xs_q81_gemv_v3_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
         }
         // Task 2.2 v4 (opt-in): v2's body on a 128-thread CTA (4 waves, 16
         // columns) with a 4x superblock unroll — no LDS, no barrier. K gate
         // is just the format's alignment requirement.
         static V4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let v4 = *V4.get_or_init(|| {
-            matches!(std::env::var("GRIM_IQ4XS_V4").as_deref(), Ok("1" | "true" | "on"))
-                && k % 256 == 0
+            matches!(
+                std::env::var("GRIM_IQ4XS_V4").as_deref(),
+                Ok("1" | "true" | "on")
+            ) && k % 256 == 0
         });
         if v4 {
-            return self.launch_dot4_iq4xs_q81_gemv_v4_for_ab(act_q81, b_storage, out_storage, m, n, k);
+            return self.launch_dot4_iq4xs_q81_gemv_v4_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
         }
         // v8 is the production arm (ship override 2026-11-03): v7 (word-wide
         // nibble decode) with B-first load ordering. Measured cold-cache on
@@ -3582,16 +3750,19 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        assert!(k <= 17408 && k % 256 == 0, "v3 supports K in (256-multiples, <= 17408)");
+        assert!(
+            k <= 17408 && k % 256 == 0,
+            "v3 supports K in (256-multiples, <= 17408)"
+        );
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_iq4xs_q81_gemv_v3: act_q81 has no device ptr".into())
         })?;
         let b_ptr = b_storage
             .device_ptr
             .ok_or_else(|| Error::Backend("dot4_iq4xs_q81_gemv_v3: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq4xs_q81_gemv_v3: out has no device ptr".into()))?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq4xs_q81_gemv_v3: out has no device ptr".into())
+        })?;
         // v3 geometry: 32 columns per CTA (8 waves x 4), 256 threads.
         let grid_x = (n as u32).div_ceil(32);
         let grid_dim = HipDim3::new(grid_x, m as u32, 1);
@@ -3634,9 +3805,9 @@ impl RocmDevice {
         let b_ptr = b_storage
             .device_ptr
             .ok_or_else(|| Error::Backend("dot4_iq4xs_q81_gemv_v4: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq4xs_q81_gemv_v4: out has no device ptr".into()))?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq4xs_q81_gemv_v4: out has no device ptr".into())
+        })?;
         // v4 geometry: 16 columns per CTA (4 waves x 4), 128 threads.
         let grid_x = (n as u32).div_ceil(16);
         let grid_dim = HipDim3::new(grid_x, m as u32, 1);
@@ -3760,12 +3931,12 @@ impl RocmDevice {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_iq3xxs_q81_gemv_rows_r2: act_q81 has no device ptr".into())
         })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq3xxs_q81_gemv_rows_r2: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq3xxs_q81_gemv_rows_r2: out has no device ptr".into()))?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq3xxs_q81_gemv_rows_r2: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq3xxs_q81_gemv_rows_r2: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(16);
         let grid_y = (m as u32).div_ceil(2);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -3804,12 +3975,12 @@ impl RocmDevice {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_iq3xxs_q81_gemv_rows_r4: act_q81 has no device ptr".into())
         })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq3xxs_q81_gemv_rows_r4: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq3xxs_q81_gemv_rows_r4: out has no device ptr".into()))?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq3xxs_q81_gemv_rows_r4: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq3xxs_q81_gemv_rows_r4: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(16);
         let grid_y = (m as u32).div_ceil(4);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -3848,14 +4019,14 @@ impl RocmDevice {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_iq3xxs_q81_gemv_rows_r5: act_q81 has no device ptr".into())
         })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq3xxs_q81_gemv_rows_r5: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq3xxs_q81_gemv_rows_r5: out has no device ptr".into()))?;
-        let grid_x = (n as u32).div_ceil(16);
-        let grid_y = (m as u32).div_ceil(5);
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq3xxs_q81_gemv_rows_r5: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq3xxs_q81_gemv_rows_r5: out has no device ptr".into())
+        })?;
+        let grid_x = col_wave_grid_x(n);
+        let grid_y = row_group_grid_y(m, 5);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
         let block_dim = HipDim3::new(128, 1, 1);
         let mut aptr = a_ptr;
@@ -3889,11 +4060,32 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         if m == 5 {
-            self.launch_dot4_iq3xxs_q81_gemv_rows_r5_for_ab(act_q81, b_storage, out_storage, m, n, k)
+            self.launch_dot4_iq3xxs_q81_gemv_rows_r5_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            )
         } else if m >= 3 {
-            self.launch_dot4_iq3xxs_q81_gemv_rows_r4_for_ab(act_q81, b_storage, out_storage, m, n, k)
+            self.launch_dot4_iq3xxs_q81_gemv_rows_r4_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            )
         } else if m == 2 {
-            self.launch_dot4_iq3xxs_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k)
+            self.launch_dot4_iq3xxs_q81_gemv_rows_r2_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            )
         } else {
             self.launch_dot4_iq3xxs_q81_gemv_v2_lds_for_ab(act_q81, b_storage, out_storage, m, n, k)
         }
@@ -4048,7 +4240,7 @@ impl RocmDevice {
             _ => {
                 return Err(Error::Backend(format!(
                     "launch_dot4_moe_grouped: unsupported fmt {fmt}"
-                )))
+                )));
             }
         };
         let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
@@ -4061,14 +4253,30 @@ impl RocmDevice {
         let mut n_i = n as i32;
         let mut k_i = k as i32;
         let mut sa_i = if shared_a {
-            if rows > 1 {
-                top_k as i32
-            } else {
-                1i32
-            }
+            if rows > 1 { top_k as i32 } else { 1i32 }
         } else {
             0i32
         };
+        // Expert-run arm (default off): one weight panel per expert run instead
+        // of one per routed slot. Wired for IQ3_S; the GPU parity gate is
+        // tests/moe_expert_run_parity.rs::expert_run_gemv_bitwise_matches_grouped.
+        let expert_run = matches!(
+            std::env::var("GRIM_MOE_EXPERT_RUN").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        if expert_run && fmt == 0 {
+            return self.launch_dot4_moe_expert_run(
+                0,
+                act_q81,
+                b_ptrs,
+                router_experts,
+                out_storage,
+                total_slots,
+                n,
+                k,
+                sa_i,
+            );
+        }
         let grid = HipDim3::new(n.div_ceil(4) as u32, total_slots as u32, 1);
         let block = HipDim3::new(32, 1, 1);
         moe_arm::note_arm(
@@ -4087,6 +4295,63 @@ impl RocmDevice {
                 arg(&mut exp),
                 arg(&mut c),
                 arg(&mut tk_i),
+                arg(&mut n_i),
+                arg(&mut k_i),
+                arg(&mut sa_i),
+            ],
+        )
+    }
+
+    /// Expert-run grouped MoE `dot4` GEMV: the first slot carrying an expert
+    /// loads its weight panel once and applies it to every member slot of the
+    /// run, 4 members at a time. Slot ordering, A-row mapping (`shared_a`,
+    /// resolved by the caller) and the per-slot C layout are the grouped
+    /// kernel's, so a member's row is bitwise its grouped-kernel row.
+    ///
+    /// `fmt`: `0 = IQ3_S` (the only arm wired so far; others return an error,
+    /// never a silent fallback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dot4_moe_expert_run(
+        &self,
+        fmt: i32,
+        act_q81: &RocmStorage,
+        b_ptrs: &RocmStorage,
+        router_experts: &RocmStorage,
+        out_storage: &RocmStorage,
+        total_slots: usize,
+        n: usize,
+        k: usize,
+        shared_a: i32,
+    ) -> Result<*mut c_void> {
+        let entry = match fmt {
+            0 => "grim_dot4_iq3s_q81_moe_expert_run",
+            _ => {
+                return Err(Error::Backend(format!(
+                    "launch_dot4_moe_expert_run: unsupported fmt {fmt}"
+                )));
+            }
+        };
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let mut a = act_q81.device_ptr_checked()? as *mut c_void;
+        let mut b = b_ptrs.device_ptr_checked()? as *mut c_void;
+        let mut exp = router_experts.device_ptr_checked()? as *mut c_void;
+        let mut c = out_storage.device_ptr_checked()? as *mut c_void;
+        let mut slots_i = total_slots as i32;
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let mut sa_i = shared_a;
+        let grid = HipDim3::new(n.div_ceil(4) as u32, total_slots as u32, 1);
+        let block = HipDim3::new(32, 1, 1);
+        self.launch_compute_kernel(
+            entry,
+            grid,
+            block,
+            &mut [
+                arg(&mut a),
+                arg(&mut b),
+                arg(&mut exp),
+                arg(&mut c),
+                arg(&mut slots_i),
                 arg(&mut n_i),
                 arg(&mut k_i),
                 arg(&mut sa_i),
@@ -4145,7 +4410,7 @@ impl RocmDevice {
             _ => {
                 return Err(Error::Backend(format!(
                     "launch_dot4_moe_gate_up_grouped: unsupported fmt {fmt}"
-                )))
+                )));
             }
         };
         let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
@@ -4276,7 +4541,7 @@ impl RocmDevice {
             + (hidden / 32) * 4          // x block scales
             + inter * 4                  // act f32
             + inter                      // act q8 codes
-            + (inter / 32) * 4;          // act block scales
+            + (inter / 32) * 4; // act block scales
         let mut a = activations.device_ptr_checked()? as *mut c_void;
         let mut gw = gate_blob.device_ptr_checked()? as *mut c_void;
         let mut uw = up_blob.device_ptr_checked()? as *mut c_void;
@@ -4327,12 +4592,12 @@ impl RocmDevice {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_iq3s_q81_gemv_rows_r2: act_q81 has no device ptr".into())
         })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq3s_q81_gemv_rows_r2: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq3s_q81_gemv_rows_r2: out has no device ptr".into()))?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq3s_q81_gemv_rows_r2: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq3s_q81_gemv_rows_r2: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(16);
         // rows_r8 was measured against rows_r4 at N=28672 K=5120 for
         // m in {8,16,17,24,32,48,64}: it wins everywhere (1.09x at 17, 1.25x at
@@ -4427,9 +4692,9 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
-            Error::Backend(format!("{kernel}: act_q81 has no device ptr"))
-        })?;
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel}: act_q81 has no device ptr")))?;
         let b_ptr = b_storage
             .device_ptr
             .ok_or_else(|| Error::Backend(format!("{kernel}: b has no device ptr")))?;
@@ -5047,7 +5312,13 @@ impl RocmDevice {
             // legacy window flag explicitly asks for another entry.
             _ => m == 2 && !window_shared,
         };
-        if !force_perrow && !prefer_rows && m >= 2 && m <= 8 && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        if !force_perrow
+            && !prefer_rows
+            && m >= 2
+            && m <= 8
+            && k % 256 == 0
+            && self.gpu_target.starts_with("gfx12")
+        {
             if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                 eprintln!("[q4k-route] window m={m} n={n}");
             }
@@ -5121,14 +5392,7 @@ impl RocmDevice {
             )
         });
         if m >= 8 && q4k_mmq {
-            return self.launch_mmq_q4k_q81_m16n64(
-                act_q81,
-                b_storage,
-                out_storage,
-                m,
-                n,
-                k,
-            );
+            return self.launch_mmq_q4k_q81_m16n64(act_q81, b_storage, out_storage, m, n, k);
         }
         // Small-M policy (T2): resettable; the policy min-m wins over the env.
         if m >= crate::device::compute::small_m_policy::rows_r4_min_m("GRIM_Q4K_ROWS_R2") {
@@ -5274,7 +5538,13 @@ impl RocmDevice {
                 std::env::var("GRIM_Q5K_WINDOW_ROWS").as_deref(),
                 Ok("0" | "false" | "off")
             );
-        if m >= 1 && m <= 8 && !window_multi && !prefer_rows && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        if m >= 1
+            && m <= 8
+            && !window_multi
+            && !prefer_rows
+            && k % 256 == 0
+            && self.gpu_target.starts_with("gfx12")
+        {
             return self.launch_dot4_4row_u4_for_ab(
                 "grim_dot4_q5k_q81_gemv_4row_u4",
                 act_q81,
@@ -5434,15 +5704,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q5k_q81_gemv_rows_r4: act_q81 has no device ptr".into()))?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q5k_q81_gemv_rows_r4: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q5k_q81_gemv_rows_r4: out has no device ptr".into()))?;
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q5k_q81_gemv_rows_r4: act_q81 has no device ptr".into())
+        })?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q5k_q81_gemv_rows_r4: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q5k_q81_gemv_rows_r4: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(4);
         let grid_y = (m as u32).div_ceil(4);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -5478,15 +5748,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q5k_q81_gemv_rows_r2: act_q81 has no device ptr".into()))?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q5k_q81_gemv_rows_r2: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q5k_q81_gemv_rows_r2: out has no device ptr".into()))?;
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q5k_q81_gemv_rows_r2: act_q81 has no device ptr".into())
+        })?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q5k_q81_gemv_rows_r2: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q5k_q81_gemv_rows_r2: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(4);
         let grid_y = (m as u32).div_ceil(2);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -6096,15 +6366,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mmq_q4k_q81_wmma_iu8_m16n64: act_q81 has no device ptr".into()))?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mmq_q4k_q81_wmma_iu8_m16n64: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("mmq_q4k_q81_wmma_iu8_m16n64: out has no device ptr".into()))?;
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
+            Error::Backend("mmq_q4k_q81_wmma_iu8_m16n64: act_q81 has no device ptr".into())
+        })?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("mmq_q4k_q81_wmma_iu8_m16n64: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("mmq_q4k_q81_wmma_iu8_m16n64: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(64);
         let grid_y = (m as u32).div_ceil(16);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -6142,12 +6412,12 @@ impl RocmDevice {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("mmq_q4k_q81_m16n64: act_q81 has no device ptr".into())
         })?;
-        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
-            Error::Backend("mmq_q4k_q81_m16n64: b has no device ptr".into())
-        })?;
-        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
-            Error::Backend("mmq_q4k_q81_m16n64: out has no device ptr".into())
-        })?;
+        let b_ptr = b_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mmq_q4k_q81_m16n64: b has no device ptr".into()))?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("mmq_q4k_q81_m16n64: out has no device ptr".into()))?;
         let grid_x = (n as u32).div_ceil(64);
         let grid_y = (m as u32).div_ceil(16);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -6410,8 +6680,7 @@ impl RocmDevice {
                 k,
             );
         }
-        if m == 2
-            && crate::device::compute::small_m_policy::rows_r2_min_m("GRIM_Q6K_ROWS_R2") <= 2
+        if m == 2 && crate::device::compute::small_m_policy::rows_r2_min_m("GRIM_Q6K_ROWS_R2") <= 2
         {
             static Q6K_R2_V4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let q6k_r2_v4 = *Q6K_R2_V4.get_or_init(|| {
@@ -6612,15 +6881,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q6k_q81_gemv_rows_r2_v4: act_q81 has no device ptr".into()))?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q6k_q81_gemv_rows_r2_v4: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q6k_q81_gemv_rows_r2_v4: out has no device ptr".into()))?;
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q6k_q81_gemv_rows_r2_v4: act_q81 has no device ptr".into())
+        })?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q6k_q81_gemv_rows_r2_v4: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q6k_q81_gemv_rows_r2_v4: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(4);
         let grid_y = (m as u32).div_ceil(2);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -6656,15 +6925,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q6k_q81_gemv_rows_r2: act_q81 has no device ptr".into()))?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q6k_q81_gemv_rows_r2: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q6k_q81_gemv_rows_r2: out has no device ptr".into()))?;
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q6k_q81_gemv_rows_r2: act_q81 has no device ptr".into())
+        })?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q6k_q81_gemv_rows_r2: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q6k_q81_gemv_rows_r2: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(4);
         let grid_y = (m as u32).div_ceil(2);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -6701,15 +6970,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q6k_q81_gemv_rows_r4_v4: act_q81 has no device ptr".into()))?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q6k_q81_gemv_rows_r4_v4: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q6k_q81_gemv_rows_r4_v4: out has no device ptr".into()))?;
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q6k_q81_gemv_rows_r4_v4: act_q81 has no device ptr".into())
+        })?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q6k_q81_gemv_rows_r4_v4: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q6k_q81_gemv_rows_r4_v4: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(4);
         let grid_y = (m as u32).div_ceil(4);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -6744,15 +7013,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q6k_q81_gemv_rows_r4: act_q81 has no device ptr".into()))?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q6k_q81_gemv_rows_r4: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_q6k_q81_gemv_rows_r4: out has no device ptr".into()))?;
+        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q6k_q81_gemv_rows_r4: act_q81 has no device ptr".into())
+        })?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q6k_q81_gemv_rows_r4: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_q6k_q81_gemv_rows_r4: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(4);
         let grid_y = (m as u32).div_ceil(4);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -6851,7 +7120,8 @@ impl RocmDevice {
         // opt-in: it saves ~5.5 ms/step at M=3..5 but is not bitwise.
         let window_multi = crate::device::compute::small_m_policy::mtp_window_mode()
             == grim_core::small_m::MtpWindowMode::Multi;
-        if m >= 2 && m <= 8 && window_multi && k % 256 == 0 && self.gpu_target.starts_with("gfx12") {
+        if m >= 2 && m <= 8 && window_multi && k % 256 == 0 && self.gpu_target.starts_with("gfx12")
+        {
             let grid_dim = HipDim3::new(grid_x, 1, 1);
             let block_dim = HipDim3::new(128, 1, 1);
             let (mut aptr, mut bptr, mut optr) = (a_ptr, b_ptr, out_ptr);
@@ -7019,9 +7289,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no ptr")))?;
-        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
-        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no ptr")))?;
+        let w_ptr = weight
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
+        let o_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
         // Single grid_y=1 launch: each wave reuses the loaded weight super-block across all M rows!
         let grid_dim = HipDim3::new((n as u32).div_ceil(4), 1, 1);
         let block_dim = HipDim3::new(128, 1, 1);
@@ -7031,7 +7307,14 @@ impl RocmDevice {
             kernel_name,
             grid_dim,
             block_dim,
-            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+            &mut [
+                arg(&mut ap),
+                arg(&mut wp),
+                arg(&mut op),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
         )
     }
 
@@ -7051,13 +7334,20 @@ impl RocmDevice {
         k: usize,
         n_cand: usize,
     ) -> Result<()> {
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| Error::Backend("rerank: act_q81 has no ptr".into()))?;
-        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend("rerank: w has no ptr".into()))?;
-        let t_ptr = cand_tok.device_ptr.ok_or_else(|| Error::Backend("rerank: cand_tok has no ptr".into()))?;
-        let v_ptr = cand_val.device_ptr.ok_or_else(|| Error::Backend("rerank: cand_val has no ptr".into()))?;
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend("rerank: act_q81 has no ptr".into()))?;
+        let w_ptr = weight
+            .device_ptr
+            .ok_or_else(|| Error::Backend("rerank: w has no ptr".into()))?;
+        let t_ptr = cand_tok
+            .device_ptr
+            .ok_or_else(|| Error::Backend("rerank: cand_tok has no ptr".into()))?;
+        let v_ptr = cand_val
+            .device_ptr
+            .ok_or_else(|| Error::Backend("rerank: cand_val has no ptr".into()))?;
         let (mut ap, mut wp, mut tp, mut vp) = (a_ptr, w_ptr, t_ptr, v_ptr);
-        let (mut mm, mut nn, mut kk, mut nc) =
-            (m as i32, n as i32, k as i32, n_cand as i32);
+        let (mut mm, mut nn, mut kk, mut nc) = (m as i32, n as i32, k as i32, n_cand as i32);
         self.launch_compute_kernel(
             "grim_q6k_rerank_candidates",
             HipDim3::new((m * n_cand) as u32, 1, 1),
@@ -7135,16 +7425,27 @@ impl RocmDevice {
         k: usize,
     ) -> Result<()> {
         let n_blocks = n.div_ceil(4);
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| Error::Backend("head argmax: act_q81 has no ptr".into()))?;
-        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend("head argmax: w has no ptr".into()))?;
-        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend("head argmax: out has no ptr".into()))?;
-        let c_ptr = cand.device_ptr.ok_or_else(|| Error::Backend("head argmax: cand has no ptr".into()))?;
-        let v_ptr = best_val.device_ptr.ok_or_else(|| Error::Backend("head argmax: best_val has no ptr".into()))?;
-        let t_ptr = best_tok.device_ptr.ok_or_else(|| Error::Backend("head argmax: best_tok has no ptr".into()))?;
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend("head argmax: act_q81 has no ptr".into()))?;
+        let w_ptr = weight
+            .device_ptr
+            .ok_or_else(|| Error::Backend("head argmax: w has no ptr".into()))?;
+        let o_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("head argmax: out has no ptr".into()))?;
+        let c_ptr = cand
+            .device_ptr
+            .ok_or_else(|| Error::Backend("head argmax: cand has no ptr".into()))?;
+        let v_ptr = best_val
+            .device_ptr
+            .ok_or_else(|| Error::Backend("head argmax: best_val has no ptr".into()))?;
+        let t_ptr = best_tok
+            .device_ptr
+            .ok_or_else(|| Error::Backend("head argmax: best_tok has no ptr".into()))?;
         {
             let (mut ap, mut wp, mut op, mut cp) = (a_ptr, w_ptr, o_ptr, c_ptr);
-            let (mut mm, mut nn, mut kk, mut nb) =
-                (m as i32, n as i32, k as i32, n_blocks as i32);
+            let (mut mm, mut nn, mut kk, mut nb) = (m as i32, n as i32, k as i32, n_blocks as i32);
             self.launch_compute_kernel(
                 "grim_q6k_head_shared_argmax",
                 HipDim3::new(n_blocks as u32, 1, 1),
@@ -7182,9 +7483,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no ptr")))?;
-        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
-        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no ptr")))?;
+        let w_ptr = weight
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
+        let o_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
         let grid_dim = HipDim3::new((n as u32).div_ceil(4), m as u32, 1);
         let block_dim = HipDim3::new(128, 1, 1);
         let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
@@ -7193,7 +7500,14 @@ impl RocmDevice {
             kernel_name,
             grid_dim,
             block_dim,
-            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+            &mut [
+                arg(&mut ap),
+                arg(&mut wp),
+                arg(&mut op),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
         )
     }
 
@@ -7207,9 +7521,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no ptr")))?;
-        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
-        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no ptr")))?;
+        let w_ptr = weight
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
+        let o_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
         let grid_dim = HipDim3::new(n as u32, m as u32, 1);
         let block_dim = HipDim3::new(128, 1, 1);
         let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
@@ -7218,7 +7538,14 @@ impl RocmDevice {
             kernel_name,
             grid_dim,
             block_dim,
-            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+            &mut [
+                arg(&mut ap),
+                arg(&mut wp),
+                arg(&mut op),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
         )
     }
 
@@ -7234,9 +7561,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: act has no ptr")))?;
-        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
-        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
+        let a_ptr = act
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: act has no ptr")))?;
+        let w_ptr = weight
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: w has no ptr")))?;
+        let o_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no ptr")))?;
         let grid_dim = HipDim3::new((n as u32).div_ceil(rows_per_cta), m as u32, 1);
         let block_dim = HipDim3::new(threads_per_cta, 1, 1);
         let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
@@ -7245,7 +7578,14 @@ impl RocmDevice {
             kernel_name,
             grid_dim,
             block_dim,
-            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+            &mut [
+                arg(&mut ap),
+                arg(&mut wp),
+                arg(&mut op),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
         )
     }
 
@@ -7258,9 +7598,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act.device_ptr.ok_or_else(|| Error::Backend("fp32_gemv_nt4_m1: act has no ptr".into()))?;
-        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend("fp32_gemv_nt4_m1: w has no ptr".into()))?;
-        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend("fp32_gemv_nt4_m1: out has no ptr".into()))?;
+        let a_ptr = act
+            .device_ptr
+            .ok_or_else(|| Error::Backend("fp32_gemv_nt4_m1: act has no ptr".into()))?;
+        let w_ptr = weight
+            .device_ptr
+            .ok_or_else(|| Error::Backend("fp32_gemv_nt4_m1: w has no ptr".into()))?;
+        let o_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("fp32_gemv_nt4_m1: out has no ptr".into()))?;
         let grid_dim = HipDim3::new((n as u32).div_ceil(4), m as u32, 1);
         let block_dim = HipDim3::new(128, 1, 1);
         let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
@@ -7269,7 +7615,14 @@ impl RocmDevice {
             "grim_fp32_gemv_nt4_m1",
             grid_dim,
             block_dim,
-            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+            &mut [
+                arg(&mut ap),
+                arg(&mut wp),
+                arg(&mut op),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
         )
     }
 
@@ -7282,9 +7635,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = act.device_ptr.ok_or_else(|| Error::Backend("fp32_wmma12_bf16hilo: act has no ptr".into()))?;
-        let w_ptr = weight.device_ptr.ok_or_else(|| Error::Backend("fp32_wmma12_bf16hilo: w has no ptr".into()))?;
-        let o_ptr = out.device_ptr.ok_or_else(|| Error::Backend("fp32_wmma12_bf16hilo: out has no ptr".into()))?;
+        let a_ptr = act
+            .device_ptr
+            .ok_or_else(|| Error::Backend("fp32_wmma12_bf16hilo: act has no ptr".into()))?;
+        let w_ptr = weight
+            .device_ptr
+            .ok_or_else(|| Error::Backend("fp32_wmma12_bf16hilo: w has no ptr".into()))?;
+        let o_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("fp32_wmma12_bf16hilo: out has no ptr".into()))?;
         let grid_dim = HipDim3::new((n as u32).div_ceil(64), (m as u32).div_ceil(16), 1);
         let block_dim = HipDim3::new(128, 1, 1);
         let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
@@ -7293,7 +7652,14 @@ impl RocmDevice {
             "grim_fp32_wmma12_bf16hilo_m16n64",
             grid_dim,
             block_dim,
-            &mut [arg(&mut ap), arg(&mut wp), arg(&mut op), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+            &mut [
+                arg(&mut ap),
+                arg(&mut wp),
+                arg(&mut op),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
         )
     }
 
@@ -7771,13 +8137,27 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_c = a_codes.device_ptr.ok_or_else(|| Error::Backend("a_codes has no dev ptr".into()))?;
-        let a_s = a_scales.device_ptr.ok_or_else(|| Error::Backend("a_scales has no dev ptr".into()))?;
-        let a_sum = a_sums.device_ptr.ok_or_else(|| Error::Backend("a_sums has no dev ptr".into()))?;
-        let b_qw = b_qweight.device_ptr.ok_or_else(|| Error::Backend("b_qweight has no dev ptr".into()))?;
-        let b_sc = b_scales.device_ptr.ok_or_else(|| Error::Backend("b_scales has no dev ptr".into()))?;
-        let b_zr = b_zeros.device_ptr.ok_or_else(|| Error::Backend("b_zeros has no dev ptr".into()))?;
-        let optr = out_storage.device_ptr.ok_or_else(|| Error::Backend("out has no dev ptr".into()))?;
+        let a_c = a_codes
+            .device_ptr
+            .ok_or_else(|| Error::Backend("a_codes has no dev ptr".into()))?;
+        let a_s = a_scales
+            .device_ptr
+            .ok_or_else(|| Error::Backend("a_scales has no dev ptr".into()))?;
+        let a_sum = a_sums
+            .device_ptr
+            .ok_or_else(|| Error::Backend("a_sums has no dev ptr".into()))?;
+        let b_qw = b_qweight
+            .device_ptr
+            .ok_or_else(|| Error::Backend("b_qweight has no dev ptr".into()))?;
+        let b_sc = b_scales
+            .device_ptr
+            .ok_or_else(|| Error::Backend("b_scales has no dev ptr".into()))?;
+        let b_zr = b_zeros
+            .device_ptr
+            .ok_or_else(|| Error::Backend("b_zeros has no dev ptr".into()))?;
+        let optr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("out has no dev ptr".into()))?;
 
         let grid_x = (n as u32).div_ceil(16);
         let grid_y = (m as u32).div_ceil(2);
@@ -7840,21 +8220,31 @@ impl RocmDevice {
             other => {
                 return Err(Error::Backend(format!(
                     "u4 rows prototype: rows={other} not in {{2,4,8}}"
-                )))
+                )));
             }
         };
-        let a_c = a_codes.device_ptr.ok_or_else(|| Error::Backend("a_codes has no dev ptr".into()))?;
-        let a_s = a_scales.device_ptr.ok_or_else(|| Error::Backend("a_scales has no dev ptr".into()))?;
-        let a_sum = a_sums.device_ptr.ok_or_else(|| Error::Backend("a_sums has no dev ptr".into()))?;
-        let b_qw = b_qweight.device_ptr.ok_or_else(|| Error::Backend("b_qweight has no dev ptr".into()))?;
-        let b_sc = b_scales.device_ptr.ok_or_else(|| Error::Backend("b_scales has no dev ptr".into()))?;
-        let b_zr = b_zeros.device_ptr.ok_or_else(|| Error::Backend("b_zeros has no dev ptr".into()))?;
-        let optr = out_storage.device_ptr.ok_or_else(|| Error::Backend("out has no dev ptr".into()))?;
-        let grid_dim = HipDim3::new(
-            (n as u32).div_ceil(16),
-            (m as u32).div_ceil(rows as u32),
-            1,
-        );
+        let a_c = a_codes
+            .device_ptr
+            .ok_or_else(|| Error::Backend("a_codes has no dev ptr".into()))?;
+        let a_s = a_scales
+            .device_ptr
+            .ok_or_else(|| Error::Backend("a_scales has no dev ptr".into()))?;
+        let a_sum = a_sums
+            .device_ptr
+            .ok_or_else(|| Error::Backend("a_sums has no dev ptr".into()))?;
+        let b_qw = b_qweight
+            .device_ptr
+            .ok_or_else(|| Error::Backend("b_qweight has no dev ptr".into()))?;
+        let b_sc = b_scales
+            .device_ptr
+            .ok_or_else(|| Error::Backend("b_scales has no dev ptr".into()))?;
+        let b_zr = b_zeros
+            .device_ptr
+            .ok_or_else(|| Error::Backend("b_zeros has no dev ptr".into()))?;
+        let optr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("out has no dev ptr".into()))?;
+        let grid_dim = HipDim3::new((n as u32).div_ceil(16), (m as u32).div_ceil(rows as u32), 1);
         let block_dim = HipDim3::new(128, 1, 1);
         let mut a_c_ = a_c;
         let mut a_s_ = a_s;
@@ -7915,13 +8305,27 @@ impl RocmDevice {
             Ok("r4") => ("grim_whitecrow_x_gemv_r4", 2, 4),
             _ => ("grim_whitecrow_x_gemv", 4, 1),
         };
-        let a_c = a_codes.device_ptr.ok_or_else(|| Error::Backend("a_codes has no dev ptr".into()))?;
-        let a_s = a_scales.device_ptr.ok_or_else(|| Error::Backend("a_scales has no dev ptr".into()))?;
-        let a_sum = a_sums.device_ptr.ok_or_else(|| Error::Backend("a_sums has no dev ptr".into()))?;
-        let b_qw = b_qweight.device_ptr.ok_or_else(|| Error::Backend("b_qweight has no dev ptr".into()))?;
-        let b_sc = b_scales.device_ptr.ok_or_else(|| Error::Backend("b_scales has no dev ptr".into()))?;
-        let b_zr = b_zeros.device_ptr.ok_or_else(|| Error::Backend("b_zeros has no dev ptr".into()))?;
-        let optr = out_storage.device_ptr.ok_or_else(|| Error::Backend("out has no dev ptr".into()))?;
+        let a_c = a_codes
+            .device_ptr
+            .ok_or_else(|| Error::Backend("a_codes has no dev ptr".into()))?;
+        let a_s = a_scales
+            .device_ptr
+            .ok_or_else(|| Error::Backend("a_scales has no dev ptr".into()))?;
+        let a_sum = a_sums
+            .device_ptr
+            .ok_or_else(|| Error::Backend("a_sums has no dev ptr".into()))?;
+        let b_qw = b_qweight
+            .device_ptr
+            .ok_or_else(|| Error::Backend("b_qweight has no dev ptr".into()))?;
+        let b_sc = b_scales
+            .device_ptr
+            .ok_or_else(|| Error::Backend("b_scales has no dev ptr".into()))?;
+        let b_zr = b_zeros
+            .device_ptr
+            .ok_or_else(|| Error::Backend("b_zeros has no dev ptr".into()))?;
+        let optr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("out has no dev ptr".into()))?;
         let grid_dim = if m >= 128 {
             HipDim3::new(
                 (n as u32).div_ceil((16 * nin) as u32),
@@ -9406,15 +9810,15 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        let a_ptr = a_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("f16_mm_tile_2row_prefetch: a has no device ptr".into()))?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("f16_mm_tile_2row_prefetch: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("f16_mm_tile_2row_prefetch: out has no device ptr".into()))?;
+        let a_ptr = a_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("f16_mm_tile_2row_prefetch: a has no device ptr".into())
+        })?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("f16_mm_tile_2row_prefetch: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("f16_mm_tile_2row_prefetch: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(64);
         let grid_y = (m as u32).div_ceil(2);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -9475,9 +9879,9 @@ impl RocmDevice {
         k: usize,
         kernel_name: &str,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
-            Error::Backend(format!("{kernel_name}: act_q81 has no device ptr"))
-        })?;
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no device ptr")))?;
         let b_ptr = b_storage
             .device_ptr
             .ok_or_else(|| Error::Backend(format!("{kernel_name}: b has no device ptr")))?;
@@ -9502,12 +9906,7 @@ impl RocmDevice {
             &mut n_arg as *mut _ as *mut c_void,
             &mut k_arg as *mut _ as *mut c_void,
         ];
-        self.launch_compute_kernel(
-                kernel_name,
-                grid_dim,
-                block_dim,
-                &mut kernel_args,
-            )
+        self.launch_compute_kernel(kernel_name, grid_dim, block_dim, &mut kernel_args)
     }
 
     /// Launch base IQ2_XXS dot4 GEMV (`grim_dot4_iq2xxs_q81_gemv`).
@@ -9544,12 +9943,12 @@ impl RocmDevice {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_iq2xxs_q81_gemv_rows_r2: act_q81 has no device ptr".into())
         })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq2xxs_q81_gemv_rows_r2: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq2xxs_q81_gemv_rows_r2: out has no device ptr".into()))?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq2xxs_q81_gemv_rows_r2: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq2xxs_q81_gemv_rows_r2: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(4);
         let grid_y = (m as u32).div_ceil(2);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -9570,11 +9969,11 @@ impl RocmDevice {
             &mut k_arg as *mut _ as *mut c_void,
         ];
         self.launch_compute_kernel(
-                "grim_dot4_iq2xxs_q81_gemv_rows_r2",
-                grid_dim,
-                block_dim,
-                &mut kernel_args,
-            )
+            "grim_dot4_iq2xxs_q81_gemv_rows_r2",
+            grid_dim,
+            block_dim,
+            &mut kernel_args,
+        )
     }
 
     /// Shared launcher for the quad-row IQ2 dot4 GEMV kernels:
@@ -9590,20 +9989,16 @@ impl RocmDevice {
         rows_per_group: usize,
         kernel_name: &str,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
-            Error::Backend(format!("{kernel_name}: act_q81 has no device ptr"))
-        })?;
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no device ptr")))?;
         let b_ptr = b_storage
             .device_ptr
             .ok_or_else(|| Error::Backend(format!("{kernel_name}: b has no device ptr")))?;
         let out_ptr = out_storage
             .device_ptr
             .ok_or_else(|| Error::Backend(format!("{kernel_name}: out has no device ptr")))?;
-        let grid_dim = HipDim3::new(
-            (n as u32).div_ceil(16),
-            (m as u32).div_ceil(rows_per_group as u32),
-            1,
-        );
+        let grid_dim = HipDim3::new(col_wave_grid_x(n), row_group_grid_y(m, rows_per_group), 1);
         let block_dim = HipDim3::new(128, 1, 1);
 
         let mut a_arg = a_ptr;
@@ -9634,7 +10029,13 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq2_rows_with(
-            act_q81, b_storage, out_storage, m, n, k, 4,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            4,
             "grim_dot4_iq2xxs_q81_gemv_rows_r4",
         )
     }
@@ -9650,7 +10051,13 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq2_rows_with(
-            act_q81, b_storage, out_storage, m, n, k, 8,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            8,
             "grim_dot4_iq2xxs_q81_gemv_rows_r8",
         )
     }
@@ -9666,7 +10073,13 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq2_rows_with(
-            act_q81, b_storage, out_storage, m, n, k, 5,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            5,
             "grim_dot4_iq2xxs_q81_gemv_rows_r5",
         )
     }
@@ -9684,15 +10097,44 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        match m {
-            2 => self.launch_dot4_iq2xxs_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k),
-            3 | 4 => self.launch_dot4_iq2xxs_q81_gemv_rows_r4_for_ab(act_q81, b_storage, out_storage, m, n, k),
-            5 => self.launch_dot4_iq2xxs_q81_gemv_rows_r5_for_ab(act_q81, b_storage, out_storage, m, n, k),
-            6..=16 => self.launch_dot4_iq2xxs_q81_gemv_rows_r8_for_ab(act_q81, b_storage, out_storage, m, n, k),
-            _ => self.launch_dot4_iq2xxs_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k),
+        match iq2_rows_arm(m) {
+            Iq2RowsArm::R2 => self.launch_dot4_iq2xxs_q81_gemv_rows_r2_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            ),
+            Iq2RowsArm::R4 => self.launch_dot4_iq2xxs_q81_gemv_rows_r4_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            ),
+            Iq2RowsArm::R5 => self.launch_dot4_iq2xxs_q81_gemv_rows_r5_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            ),
+            Iq2RowsArm::R8 => self.launch_dot4_iq2xxs_q81_gemv_rows_r8_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            ),
+            Iq2RowsArm::Base => {
+                self.launch_dot4_iq2xxs_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
+            }
         }
     }
-
 
     fn launch_dot4_iq2xs_q81_gemv_with(
         &self,
@@ -9704,9 +10146,9 @@ impl RocmDevice {
         k: usize,
         kernel_name: &str,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
-            Error::Backend(format!("{kernel_name}: act_q81 has no device ptr"))
-        })?;
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no device ptr")))?;
         let b_ptr = b_storage
             .device_ptr
             .ok_or_else(|| Error::Backend(format!("{kernel_name}: b has no device ptr")))?;
@@ -9731,12 +10173,7 @@ impl RocmDevice {
             &mut n_arg as *mut _ as *mut c_void,
             &mut k_arg as *mut _ as *mut c_void,
         ];
-        self.launch_compute_kernel(
-                kernel_name,
-                grid_dim,
-                block_dim,
-                &mut kernel_args,
-            )
+        self.launch_compute_kernel(kernel_name, grid_dim, block_dim, &mut kernel_args)
     }
 
     /// Launch base IQ2_XS dot4 GEMV (`grim_dot4_iq2xs_q81_gemv`).
@@ -9773,12 +10210,12 @@ impl RocmDevice {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_iq2xs_q81_gemv_rows_r2: act_q81 has no device ptr".into())
         })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq2xs_q81_gemv_rows_r2: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq2xs_q81_gemv_rows_r2: out has no device ptr".into()))?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq2xs_q81_gemv_rows_r2: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq2xs_q81_gemv_rows_r2: out has no device ptr".into())
+        })?;
         let grid_x = (n as u32).div_ceil(16);
         let grid_y = (m as u32).div_ceil(2);
         let grid_dim = HipDim3::new(grid_x, grid_y, 1);
@@ -9799,11 +10236,11 @@ impl RocmDevice {
             &mut k_arg as *mut _ as *mut c_void,
         ];
         self.launch_compute_kernel(
-                "grim_dot4_iq2xs_q81_gemv_rows_r2",
-                grid_dim,
-                block_dim,
-                &mut kernel_args,
-            )
+            "grim_dot4_iq2xs_q81_gemv_rows_r2",
+            grid_dim,
+            block_dim,
+            &mut kernel_args,
+        )
     }
 
     /// Launch IQ2_XS Quad-Row Weight Reuse dot4 GEMV (`grim_dot4_iq2xs_q81_gemv_rows_r4`).
@@ -9817,7 +10254,13 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq2_rows_with(
-            act_q81, b_storage, out_storage, m, n, k, 4,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            4,
             "grim_dot4_iq2xs_q81_gemv_rows_r4",
         )
     }
@@ -9834,7 +10277,13 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq2_rows_with(
-            act_q81, b_storage, out_storage, m, n, k, 5,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            5,
             "grim_dot4_iq2xs_q81_gemv_rows_r5",
         )
     }
@@ -9851,7 +10300,13 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq2_rows_with(
-            act_q81, b_storage, out_storage, m, n, k, 8,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            8,
             "grim_dot4_iq2xs_q81_gemv_rows_r8",
         )
     }
@@ -9869,15 +10324,44 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        match m {
-            2 => self.launch_dot4_iq2xs_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k),
-            3 | 4 => self.launch_dot4_iq2xs_q81_gemv_rows_r4_for_ab(act_q81, b_storage, out_storage, m, n, k),
-            5 => self.launch_dot4_iq2xs_q81_gemv_rows_r5_for_ab(act_q81, b_storage, out_storage, m, n, k),
-            6..=16 => self.launch_dot4_iq2xs_q81_gemv_rows_r8_for_ab(act_q81, b_storage, out_storage, m, n, k),
-            _ => self.launch_dot4_iq2xs_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k),
+        match iq2_rows_arm(m) {
+            Iq2RowsArm::R2 => self.launch_dot4_iq2xs_q81_gemv_rows_r2_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            ),
+            Iq2RowsArm::R4 => self.launch_dot4_iq2xs_q81_gemv_rows_r4_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            ),
+            Iq2RowsArm::R5 => self.launch_dot4_iq2xs_q81_gemv_rows_r5_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            ),
+            Iq2RowsArm::R8 => self.launch_dot4_iq2xs_q81_gemv_rows_r8_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            ),
+            Iq2RowsArm::Base => {
+                self.launch_dot4_iq2xs_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
+            }
         }
     }
-
 
     fn launch_dot4_iq2s_q81_gemv_with(
         &self,
@@ -9889,9 +10373,9 @@ impl RocmDevice {
         k: usize,
         kernel_name: &str,
     ) -> Result<*mut c_void> {
-        let a_ptr = act_q81.device_ptr.ok_or_else(|| {
-            Error::Backend(format!("{kernel_name}: act_q81 has no device ptr"))
-        })?;
+        let a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend(format!("{kernel_name}: act_q81 has no device ptr")))?;
         let b_ptr = b_storage
             .device_ptr
             .ok_or_else(|| Error::Backend(format!("{kernel_name}: b has no device ptr")))?;
@@ -9916,12 +10400,7 @@ impl RocmDevice {
             &mut n_arg as *mut _ as *mut c_void,
             &mut k_arg as *mut _ as *mut c_void,
         ];
-        self.launch_compute_kernel(
-                kernel_name,
-                grid_dim,
-                block_dim,
-                &mut kernel_args,
-            )
+        self.launch_compute_kernel(kernel_name, grid_dim, block_dim, &mut kernel_args)
     }
 
     /// Launch base IQ2_S dot4 GEMV (`grim_dot4_iq2s_q81_gemv`).
@@ -9958,12 +10437,12 @@ impl RocmDevice {
         let a_ptr = act_q81.device_ptr.ok_or_else(|| {
             Error::Backend("dot4_iq2s_q81_gemv_rows_r2: act_q81 has no device ptr".into())
         })?;
-        let b_ptr = b_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq2s_q81_gemv_rows_r2: b has no device ptr".into()))?;
-        let out_ptr = out_storage
-            .device_ptr
-            .ok_or_else(|| Error::Backend("dot4_iq2s_q81_gemv_rows_r2: out has no device ptr".into()))?;
+        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq2s_q81_gemv_rows_r2: b has no device ptr".into())
+        })?;
+        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("dot4_iq2s_q81_gemv_rows_r2: out has no device ptr".into())
+        })?;
         let grid_dim = HipDim3::new((n as u32).div_ceil(16), (m as u32).div_ceil(2), 1);
         let block_dim = HipDim3::new(128, 1, 1);
 
@@ -9982,11 +10461,11 @@ impl RocmDevice {
             &mut k_arg as *mut _ as *mut c_void,
         ];
         self.launch_compute_kernel(
-                "grim_dot4_iq2s_q81_gemv_rows_r2",
-                grid_dim,
-                block_dim,
-                &mut kernel_args,
-            )
+            "grim_dot4_iq2s_q81_gemv_rows_r2",
+            grid_dim,
+            block_dim,
+            &mut kernel_args,
+        )
     }
 
     /// Launch IQ2_S Quad-Row Weight Reuse dot4 GEMV (`grim_dot4_iq2s_q81_gemv_rows_r4`).
@@ -10000,7 +10479,13 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq2_rows_with(
-            act_q81, b_storage, out_storage, m, n, k, 4,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            4,
             "grim_dot4_iq2s_q81_gemv_rows_r4",
         )
     }
@@ -10017,7 +10502,13 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq2_rows_with(
-            act_q81, b_storage, out_storage, m, n, k, 5,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            5,
             "grim_dot4_iq2s_q81_gemv_rows_r5",
         )
     }
@@ -10034,7 +10525,13 @@ impl RocmDevice {
         k: usize,
     ) -> Result<*mut c_void> {
         self.launch_dot4_iq2_rows_with(
-            act_q81, b_storage, out_storage, m, n, k, 8,
+            act_q81,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            8,
             "grim_dot4_iq2s_q81_gemv_rows_r8",
         )
     }
@@ -10052,12 +10549,42 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        match m {
-            2 => self.launch_dot4_iq2s_q81_gemv_rows_r2_for_ab(act_q81, b_storage, out_storage, m, n, k),
-            3 | 4 => self.launch_dot4_iq2s_q81_gemv_rows_r4_for_ab(act_q81, b_storage, out_storage, m, n, k),
-            5 => self.launch_dot4_iq2s_q81_gemv_rows_r5_for_ab(act_q81, b_storage, out_storage, m, n, k),
-            6..=16 => self.launch_dot4_iq2s_q81_gemv_rows_r8_for_ab(act_q81, b_storage, out_storage, m, n, k),
-            _ => self.launch_dot4_iq2s_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k),
+        match iq2_rows_arm(m) {
+            Iq2RowsArm::R2 => self.launch_dot4_iq2s_q81_gemv_rows_r2_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            ),
+            Iq2RowsArm::R4 => self.launch_dot4_iq2s_q81_gemv_rows_r4_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            ),
+            Iq2RowsArm::R5 => self.launch_dot4_iq2s_q81_gemv_rows_r5_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            ),
+            Iq2RowsArm::R8 => self.launch_dot4_iq2s_q81_gemv_rows_r8_for_ab(
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            ),
+            Iq2RowsArm::Base => {
+                self.launch_dot4_iq2s_q81_gemv_for_ab(act_q81, b_storage, out_storage, m, n, k)
+            }
         }
     }
 
@@ -10092,22 +10619,26 @@ impl RocmDevice {
                 "synth_g1: unknown kernel {kernel_name}"
             )));
         }
-        let a_ptr = a_f32.device_ptr.ok_or_else(|| {
-            Error::Backend("synth_g1: activation has no device ptr".into())
-        })?;
-        let b_ptr = b_storage.device_ptr.ok_or_else(|| {
-            Error::Backend("synth_g1: weights have no device ptr".into())
-        })?;
-        let out_ptr = out_storage.device_ptr.ok_or_else(|| {
-            Error::Backend("synth_g1: out has no device ptr".into())
-        })?;
+        let a_ptr = a_f32
+            .device_ptr
+            .ok_or_else(|| Error::Backend("synth_g1: activation has no device ptr".into()))?;
+        let b_ptr = b_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("synth_g1: weights have no device ptr".into()))?;
+        let out_ptr = out_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("synth_g1: out has no device ptr".into()))?;
         if k % 256 != 0 || n % 8 != 0 || m % 4 != 0 {
             return Err(Error::Backend(format!(
                 "synth_g1: contract is k%256==0, n%8==0, m%4==0 (got m={m} n={n} k={k})"
             )));
         }
         let dpp = kernel_name.contains("_dpp");
-        let grid_x = if dpp { n as u32 } else { (n as u32).div_ceil(8) };
+        let grid_x = if dpp {
+            n as u32
+        } else {
+            (n as u32).div_ceil(8)
+        };
         let grid_dim = HipDim3::new(grid_x, 1, 1);
         let block_dim = HipDim3::new(256, 1, 1);
         let mut aptr = a_ptr;
@@ -10323,7 +10854,11 @@ mod whitecrow_x_tests {
     fn x_fragment_order_expands_to_base_whitecrow_order() {
         for seed in 0..16 {
             let codes = lcg_codes(seed);
-            assert_eq!(expand_x_group(&codes), expand_base_group(&codes), "seed {seed}");
+            assert_eq!(
+                expand_x_group(&codes),
+                expand_base_group(&codes),
+                "seed {seed}"
+            );
         }
     }
 
@@ -10350,7 +10885,7 @@ mod whitecrow_x_tests {
 mod wcx_bench {
     use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
 
-    use crate::{as_rocm, RocmDevice};
+    use crate::{RocmDevice, as_rocm};
 
     struct Lcg(u64);
 
@@ -10462,7 +10997,15 @@ mod wcx_bench {
                 b_zr[col * n_groups + g] = (rng.u32() % 16) as u8;
             }
         }
-        Host { k, a_codes, a_scales, a_sums, b_qw, b_sc, b_zr }
+        Host {
+            k,
+            a_codes,
+            a_scales,
+            a_sums,
+            b_qw,
+            b_sc,
+            b_zr,
+        }
     }
 
     /// FP64 host reference for the WhiteCrow expression:
@@ -10541,7 +11084,12 @@ mod wcx_bench {
         let mut worst_l2 = 0f64;
         let mut worst_abs_rel = 0f64;
         for &(m, n, k) in shapes {
-            let h = build(m, n, k, 0xA11CE ^ ((m as u64) << 3) ^ ((n as u64) << 17) ^ (k as u64));
+            let h = build(
+                m,
+                n,
+                k,
+                0xA11CE ^ ((m as u64) << 3) ^ ((n as u64) << 17) ^ (k as u64),
+            );
             let ng = k / 128;
             let wpc = k / 8;
 
@@ -10549,49 +11097,70 @@ mod wcx_bench {
                 &dev,
                 &u32_bytes(&h.a_codes),
                 &Shape::new(vec![m, ng * 16]),
-                DType { arith: ArithType::U32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::U32,
+                    storage: Storage::Native,
+                },
             )
             .unwrap();
             let a_scales_dev = MemoryOps::from_cpu_bytes(
                 &dev,
                 &f32_bytes(&h.a_scales),
                 &Shape::new(vec![m, ng]),
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )
             .unwrap();
             let a_sums_dev = MemoryOps::from_cpu_bytes(
                 &dev,
                 &i32_bytes(&h.a_sums),
                 &Shape::new(vec![m, ng]),
-                DType { arith: ArithType::U32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::U32,
+                    storage: Storage::Native,
+                },
             )
             .unwrap();
             let b_qw_dev = MemoryOps::from_cpu_bytes(
                 &dev,
                 &u32_bytes(&h.b_qw),
                 &Shape::new(vec![n, wpc]),
-                DType { arith: ArithType::U32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::U32,
+                    storage: Storage::Native,
+                },
             )
             .unwrap();
             let b_sc_dev = MemoryOps::from_cpu_bytes(
                 &dev,
                 &u16_bytes(&h.b_sc),
                 &Shape::new(vec![n, ng]),
-                DType { arith: ArithType::BF16, storage: Storage::Native },
+                DType {
+                    arith: ArithType::BF16,
+                    storage: Storage::Native,
+                },
             )
             .unwrap();
             let b_zr_dev = MemoryOps::from_cpu_bytes(
                 &dev,
                 &h.b_zr,
                 &Shape::new(vec![n, ng]),
-                DType { arith: ArithType::U8, storage: Storage::Native },
+                DType {
+                    arith: ArithType::U8,
+                    storage: Storage::Native,
+                },
             )
             .unwrap();
             let y_dev = MemoryOps::from_cpu_bytes(
                 &dev,
                 &vec![0u8; m * n * 4],
                 &Shape::new(vec![m, n]),
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )
             .unwrap();
 
@@ -10603,8 +11172,7 @@ mod wcx_bench {
             let b_zr = as_rocm(&*b_zr_dev).unwrap();
             let y_st = as_rocm(&*y_dev).unwrap();
             let read_out = || -> Vec<f32> {
-                y_st
-                    .copy_to_host()
+                y_st.copy_to_host()
                     .unwrap()
                     .chunks_exact(4)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -10646,7 +11214,10 @@ mod wcx_bench {
                 max_abs <= 1e-5 * ref_max.max(1.0),
                 "M={m} N={n} K={k}: max_abs {max_abs:e} vs ref_max {ref_max:e}"
             );
-            assert!(max_abs_rel <= 1e-4, "M={m} N={n} K={k}: max_abs_rel {max_abs_rel:e}");
+            assert!(
+                max_abs_rel <= 1e-4,
+                "M={m} N={n} K={k}: max_abs_rel {max_abs_rel:e}"
+            );
             worst_l2 = worst_l2.max(rel_l2);
             worst_abs_rel = worst_abs_rel.max(max_abs_rel);
 
@@ -10661,7 +11232,10 @@ mod wcx_bench {
                         } else {
                             (got - want).abs()
                         };
-                        assert!(rel <= 1e-4, "oracle M={m} N={n} K={k} [{r},{c}]: {got} vs {want}");
+                        assert!(
+                            rel <= 1e-4,
+                            "oracle M={m} N={n} K={k} [{r},{c}]: {got} vs {want}"
+                        );
                     }
                 }
             }
@@ -10674,49 +11248,70 @@ mod wcx_bench {
             &dev,
             &u32_bytes(&h.a_codes),
             &Shape::new(vec![1, 16]),
-            DType { arith: ArithType::U32, storage: Storage::Native },
+            DType {
+                arith: ArithType::U32,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let a_scales_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &f32_bytes(&h.a_scales),
             &Shape::new(vec![1, 1]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let a_sums_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &i32_bytes(&h.a_sums),
             &Shape::new(vec![1, 1]),
-            DType { arith: ArithType::U32, storage: Storage::Native },
+            DType {
+                arith: ArithType::U32,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let b_qw_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &u32_bytes(&h.b_qw),
             &Shape::new(vec![16, 16]),
-            DType { arith: ArithType::U32, storage: Storage::Native },
+            DType {
+                arith: ArithType::U32,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let b_sc_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &u16_bytes(&h.b_sc),
             &Shape::new(vec![16, 1]),
-            DType { arith: ArithType::BF16, storage: Storage::Native },
+            DType {
+                arith: ArithType::BF16,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let b_zr_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &h.b_zr,
             &Shape::new(vec![16, 1]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let y_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &vec![0u8; 16 * 4],
             &Shape::new(vec![1, 16]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let err = dev
@@ -10762,49 +11357,70 @@ mod wcx_bench {
             &dev,
             &u32_bytes(&h.a_codes),
             &Shape::new(vec![m, ng * 16]),
-            DType { arith: ArithType::U32, storage: Storage::Native },
+            DType {
+                arith: ArithType::U32,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let a_scales_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &f32_bytes(&h.a_scales),
             &Shape::new(vec![m, ng]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let a_sums_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &i32_bytes(&h.a_sums),
             &Shape::new(vec![m, ng]),
-            DType { arith: ArithType::U32, storage: Storage::Native },
+            DType {
+                arith: ArithType::U32,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let b_qw_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &u32_bytes(&h.b_qw),
             &Shape::new(vec![n, wpc]),
-            DType { arith: ArithType::U32, storage: Storage::Native },
+            DType {
+                arith: ArithType::U32,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let b_sc_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &u16_bytes(&h.b_sc),
             &Shape::new(vec![n, ng]),
-            DType { arith: ArithType::BF16, storage: Storage::Native },
+            DType {
+                arith: ArithType::BF16,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let b_zr_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &h.b_zr,
             &Shape::new(vec![n, ng]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let y_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &vec![0u8; m * n * 4],
             &Shape::new(vec![m, n]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )
         .unwrap();
         let a_c = as_rocm(&*a_codes_dev).unwrap();
@@ -10815,8 +11431,7 @@ mod wcx_bench {
         let b_zr = as_rocm(&*b_zr_dev).unwrap();
         let y_st = as_rocm(&*y_dev).unwrap();
         let read_out = || -> Vec<f32> {
-            y_st
-                .copy_to_host()
+            y_st.copy_to_host()
                 .unwrap()
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -10836,7 +11451,10 @@ mod wcx_bench {
             .unwrap();
         dev.synchronize();
         let x_ref = read_out();
-        assert_ne!(x_ref, v5_ref, "X must be distinguishable from v5 for this gate");
+        assert_ne!(
+            x_ref, v5_ref,
+            "X must be distinguishable from v5 for this gate"
+        );
 
         temp_env::with_var("GRIM_WHITECROW_X", Some("1"), || {
             let prod8 = run(m, &|rows: usize| {
@@ -10917,49 +11535,70 @@ mod wcx_bench {
                     &dev,
                     &u32_bytes(&h.a_codes),
                     &Shape::new(vec![m, ng * 16]),
-                    DType { arith: ArithType::U32, storage: Storage::Native },
+                    DType {
+                        arith: ArithType::U32,
+                        storage: Storage::Native,
+                    },
                 )
                 .expect("a codes");
                 let a_scales_dev = MemoryOps::from_cpu_bytes(
                     &dev,
                     &f32_bytes(&h.a_scales),
                     &Shape::new(vec![m, ng]),
-                    DType { arith: ArithType::F32, storage: Storage::Native },
+                    DType {
+                        arith: ArithType::F32,
+                        storage: Storage::Native,
+                    },
                 )
                 .expect("a scales");
                 let a_sums_dev = MemoryOps::from_cpu_bytes(
                     &dev,
                     &i32_bytes(&h.a_sums),
                     &Shape::new(vec![m, ng]),
-                    DType { arith: ArithType::U32, storage: Storage::Native },
+                    DType {
+                        arith: ArithType::U32,
+                        storage: Storage::Native,
+                    },
                 )
                 .expect("a sums");
                 let b_qw_dev = MemoryOps::from_cpu_bytes(
                     &dev,
                     &u32_bytes(&h.b_qw),
                     &Shape::new(vec![n, wpc]),
-                    DType { arith: ArithType::U32, storage: Storage::Native },
+                    DType {
+                        arith: ArithType::U32,
+                        storage: Storage::Native,
+                    },
                 )
                 .expect("b qw");
                 let b_sc_dev = MemoryOps::from_cpu_bytes(
                     &dev,
                     &u16_bytes(&h.b_sc),
                     &Shape::new(vec![n, ng]),
-                    DType { arith: ArithType::BF16, storage: Storage::Native },
+                    DType {
+                        arith: ArithType::BF16,
+                        storage: Storage::Native,
+                    },
                 )
                 .expect("b sc");
                 let b_zr_dev = MemoryOps::from_cpu_bytes(
                     &dev,
                     &h.b_zr,
                     &Shape::new(vec![n, ng]),
-                    DType { arith: ArithType::U8, storage: Storage::Native },
+                    DType {
+                        arith: ArithType::U8,
+                        storage: Storage::Native,
+                    },
                 )
                 .expect("b zr");
                 let y_dev = MemoryOps::from_cpu_bytes(
                     &dev,
                     &vec![0u8; m * n * 4],
                     &Shape::new(vec![m, n]),
-                    DType { arith: ArithType::F32, storage: Storage::Native },
+                    DType {
+                        arith: ArithType::F32,
+                        storage: Storage::Native,
+                    },
                 )
                 .expect("y");
 
@@ -10972,8 +11611,7 @@ mod wcx_bench {
                 let y_st = as_rocm(&*y_dev).unwrap();
 
                 let read_out = || -> Vec<f32> {
-                    y_st
-                        .copy_to_host()
+                    y_st.copy_to_host()
                         .unwrap()
                         .chunks_exact(4)
                         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -11046,7 +11684,11 @@ mod wcx_bench {
                         num2 += (d as f64) * (d as f64);
                         den2 += (*x as f64) * (*x as f64);
                     }
-                    let rel_l2 = if den2 > 0.0 { (num2 / den2).sqrt() } else { 0.0 };
+                    let rel_l2 = if den2 > 0.0 {
+                        (num2 / den2).sqrt()
+                    } else {
+                        0.0
+                    };
                     // Independent-formula gate: every element against the
                     // FP64 host oracle when the shape is small enough to
                     // afford it.
@@ -11091,5 +11733,157 @@ mod wcx_bench {
                 }
             }
         }
+    }
+}
+
+/// CPU oracle for the M-row arms' index/geometry math (T6a.2).
+///
+/// The parity table (`tests/mtp_row_tiers.rs`) can only run on a GPU, but the
+/// row-group partition it depends on is pure integer math: these tests check
+/// it exhaustively and check that the kernel sources carry the same guards the
+/// launchers compute their grids from.
+#[cfg(test)]
+mod row_geometry_tests {
+    use super::*;
+
+    /// Every row of a window is served by exactly one group, for every arm
+    /// width, and the group count is `ceil(m / R)`. Exhaustive over the widths
+    /// the arms use (2/4/5/8) and the MTP window plus headroom.
+    #[test]
+    fn row_groups_partition_the_window() {
+        for m in 1..=64usize {
+            for r in [2usize, 4, 5, 8] {
+                let groups = row_group_grid_y(m, r) as usize;
+                assert_eq!(groups, m.div_ceil(r), "m={m} r={r}");
+                let mut seen = vec![0usize; m];
+                for g in 0..groups {
+                    let (base, active) = row_group_bounds(m, r, g);
+                    assert_eq!(base, g * r);
+                    assert!(
+                        active >= 1 && active <= r,
+                        "m={m} r={r} g={g} active={active}"
+                    );
+                    for row in base..base + active {
+                        assert!(row < m, "arm served row {row} past m={m}");
+                        seen[row] += 1;
+                    }
+                }
+                assert!(seen.iter().all(|&c| c == 1), "m={m} r={r}: {seen:?}");
+                // A group past the window serves nothing: the kernels return
+                // on `row_base >= M` / the per-row `row < M` guard.
+                let (base, active) = row_group_bounds(m, r, groups);
+                assert!(base >= m);
+                assert_eq!(active, 0);
+            }
+        }
+    }
+
+    /// The 16-column, 4-wave column map (`rows_hvN`, `rows_r5`) covers each
+    /// column of `[0, n)` exactly once, at ragged widths too.
+    #[test]
+    fn col_waves_partition_the_columns() {
+        for n in [1usize, 15, 16, 17, 255, 256, 257, 4096, 5120, 65536] {
+            let mut seen = vec![0usize; n];
+            for block_x in 0..col_wave_grid_x(n) as usize {
+                for wave in 0..4 {
+                    let base = col_wave_base(block_x, wave);
+                    let active = col_wave_active(n, base);
+                    assert!(active <= 4);
+                    for col in base..base + active {
+                        assert!(col < n, "wave wrote column {col} past n={n}");
+                        seen[col] += 1;
+                    }
+                }
+            }
+            assert!(seen.iter().all(|&c| c == 1), "n={n}: {seen:?}");
+        }
+    }
+
+    /// The HIP sources carry the same group math the launchers use: the
+    /// `rows_r5` kernel clips to `active_rows` and the `rows_hvN` macro guards
+    /// each row of the group. A launcher/geometry change that outruns the
+    /// kernel guard would make the parity table read stale rows.
+    #[test]
+    fn kernel_guards_match_the_launcher_geometry() {
+        let src = crate::kernels::dot_gemv::KERNEL_SOURCE;
+
+        let r5 = kernel_body(src, "grim_dot4_iq3xxs_q81_gemv_rows_r5");
+        assert!(r5.contains("const int row_base = blockIdx.y * 5;"), "{r5}");
+        assert!(
+            r5.contains("const int active_rows = (row_base + 5 <= M) ? 5 : (M - row_base);"),
+            "{r5}"
+        );
+        assert!(
+            r5.contains("if (row_base >= M || col_base >= N) return;"),
+            "{r5}"
+        );
+
+        let start = src
+            .find("#define GRIM_ROWS_HV_KERNEL(FNAME, R)")
+            .expect("rows_hv macro definition");
+        let rest = &src[start..];
+        let end = rest
+            .find("#undef GRIM_ROWS_HV_KERNEL")
+            .expect("rows_hv macro end");
+        let hv = &rest[..end];
+        assert!(hv.contains("const int row_base = blockIdx.y * R;"), "{hv}");
+        assert!(hv.contains("const int row = row_base + r;"), "{hv}");
+        assert!(
+            hv.contains("if (row < M)"),
+            "the hv loop must guard each row: {hv}"
+        );
+        assert!(hv.contains("if (row_base >= M) return;"), "{hv}");
+    }
+
+    /// The IQ2 and IQ4_XS arm ladders are pinned: M=2..=5 must reach a true
+    /// M-row arm (never the per-row base), and the 5-row window must reach
+    /// `rows_r5` / `hv8`.
+    #[test]
+    fn m_row_arm_ladders_are_pinned() {
+        use Iq2RowsArm::*;
+        let want = [
+            (1usize, Base),
+            (2, R2),
+            (3, R4),
+            (4, R4),
+            (5, R5),
+            (6, R8),
+            (16, R8),
+            (17, Base),
+        ];
+        for (m, arm) in want {
+            assert_eq!(iq2_rows_arm(m), arm, "m={m}");
+        }
+        for m in 2..=5usize {
+            assert_ne!(
+                iq2_rows_arm(m),
+                Base,
+                "M={m} must not fall back to the per-row kernel"
+            );
+        }
+        assert_eq!(iq4xs_hv_arm(1), None);
+        assert_eq!(iq4xs_hv_arm(2), Some(2));
+        assert_eq!(iq4xs_hv_arm(3), Some(4));
+        assert_eq!(iq4xs_hv_arm(4), Some(4));
+        assert_eq!(iq4xs_hv_arm(5), Some(8));
+        assert_eq!(iq4xs_hv_arm(6), Some(8));
+        assert_eq!(iq4xs_hv_arm(32), Some(8));
+        // The MTP window fits one group at every arm the ladder selects.
+        for m in 2..=5usize {
+            assert_eq!(row_group_grid_y(m, iq2_rows_arm(m).rows_per_group()), 1);
+        }
+    }
+
+    /// Body of `name` in the aggregate kernel source, from its signature to
+    /// the next kernel.
+    fn kernel_body<'a>(src: &'a str, name: &str) -> &'a str {
+        let sig = format!("{name}(");
+        let start = src.find(&sig).unwrap_or_else(|| panic!("{name} not found"));
+        let rest = &src[start..];
+        let end = rest[1..]
+            .find("extern \"C\" __global__")
+            .map(|i| i + 1)
+            .unwrap_or(rest.len());
+        &rest[..end]
     }
 }

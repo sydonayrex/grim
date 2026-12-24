@@ -53,14 +53,23 @@ impl CoreTensorOps for RocmDevice {
         // active stream so zeroing stays stream-ordered instead of blocking the host (the old default-stream hipMemset was a device-wide serialization point).
         let (res, seam_stream) = match self.active_capture_stream() {
             Some(capture_stream) => unsafe {
-                (hipMemsetAsync(dev_ptr_void, 0, storage.bytes, capture_stream), capture_stream)
+                (
+                    hipMemsetAsync(dev_ptr_void, 0, storage.bytes, capture_stream),
+                    capture_stream,
+                )
             },
             None => {
                 let stream = self.active_stream();
-                (unsafe { hipMemsetAsync(dev_ptr_void, 0, storage.bytes, stream) }, stream)
+                (
+                    unsafe { hipMemsetAsync(dev_ptr_void, 0, storage.bytes, stream) },
+                    stream,
+                )
             }
         };
-        crate::device::compute::kernel_infra::trace_capture_state("zeros(memsetAsync)", seam_stream);
+        crate::device::compute::kernel_infra::trace_capture_state(
+            "zeros(memsetAsync)",
+            seam_stream,
+        );
 
         if res != hipSuccess {
             // Free on failure
@@ -150,7 +159,8 @@ impl CoreTensorOps for RocmDevice {
                         &self.allocator,
                         self.ordinal,
                     )?;
-                    let stream = self.launch_f16_dispatch_optimal(a_s, b_s, &out_storage, m, n, k)?;
+                    let stream =
+                        self.launch_f16_dispatch_optimal(a_s, b_s, &out_storage, m, n, k)?;
                     return Ok((
                         Box::new(out_storage),
                         Box::new(RocmHandle::new(Some(stream))),
@@ -526,7 +536,14 @@ impl CoreTensorOps for RocmDevice {
         let mut eps_f = eps;
         let mut total_i = total as i32;
         let rows = total / row_len.max(1);
-        if rows >= 1 && rows <= 4096 && row_len >= 1024 && !matches!(std::env::var("GRIM_RMS_NORM_DECODE").as_deref(), Ok("0" | "false" | "off")) {
+        if rows >= 1
+            && rows <= 4096
+            && row_len >= 1024
+            && !matches!(
+                std::env::var("GRIM_RMS_NORM_DECODE").as_deref(),
+                Ok("0" | "false" | "off")
+            )
+        {
             self.launch_compute_kernel(
                 "grim_rms_norm_decode",
                 crate::HipDim3::new(rows as u32, 1, 1),

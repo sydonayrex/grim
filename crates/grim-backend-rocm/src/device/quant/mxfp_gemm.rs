@@ -60,15 +60,7 @@ impl RocmDevice {
                 k,
             );
         }
-        self.launch_mxfp4_gemm_v1_for_ab(
-            a_storage,
-            b_codes_ptr,
-            b_exps_ptr,
-            out_storage,
-            m,
-            n,
-            k,
-        )
+        self.launch_mxfp4_gemm_v1_for_ab(a_storage, b_codes_ptr, b_exps_ptr, out_storage, m, n, k)
     }
 
     pub fn launch_mxfp4_gemm_v1_for_ab(
@@ -830,7 +822,11 @@ mod nvfp4_rdna4_tests {
         }
         let b_f32 = grim_quant::dequant_nvfp4(&b_packed, n * k).expect("dequant_nvfp4");
         let b_st = dev
-            .from_cpu_bytes(&b_packed, &Shape::new(vec![b_packed.len()]), grim_tensor::DType::U8)
+            .from_cpu_bytes(
+                &b_packed,
+                &Shape::new(vec![b_packed.len()]),
+                grim_tensor::DType::U8,
+            )
             .expect("upload b");
         let b_rocm = b_st.as_any().downcast_ref::<RocmStorage>().unwrap();
 

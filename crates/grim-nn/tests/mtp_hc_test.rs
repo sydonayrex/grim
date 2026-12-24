@@ -21,13 +21,13 @@ fn lcg_vec(seed: u64, n: usize, scale: f32) -> Vec<f32> {
 }
 
 #[test]
-fn mtp_hc_env_flag_defaults_off_and_parses_truthy() {
+fn mtp_hc_env_flag_defaults_on_and_parses_falsy() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var("GRIM_MTP_HC").ok();
     unsafe { std::env::remove_var("GRIM_MTP_HC") };
-    assert!(!mtp_hc_enabled());
-    unsafe { std::env::set_var("GRIM_MTP_HC", "1") };
     assert!(mtp_hc_enabled());
+    unsafe { std::env::set_var("GRIM_MTP_HC", "0") };
+    assert!(!mtp_hc_enabled());
     unsafe {
         match prev {
             Some(v) => std::env::set_var("GRIM_MTP_HC", v),

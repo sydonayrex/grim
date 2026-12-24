@@ -5,10 +5,10 @@
 //! this A/B in two child processes and merges the timings through
 //! `mmq_rdna::record_m_cut_from_samples`.
 
-use crate::memory::storage::RocmStorage;
 use crate::RocmDevice;
-use grim_tensor::dtype::{ArithType, DType, KQuantScheme, Storage};
+use crate::memory::storage::RocmStorage;
 use grim_tensor::Shape;
+use grim_tensor::dtype::{ArithType, DType, KQuantScheme, Storage};
 
 /// Patterned blocks with a finite f16 scale. Content only needs to be finite:
 /// the sweep measures TIME; correctness is gated elsewhere.
@@ -57,9 +57,7 @@ pub fn matmul_output(
         &alloc,
         ord,
     )?;
-    let a_host: Vec<f32> = (0..m * k)
-        .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
-        .collect();
+    let a_host: Vec<f32> = (0..m * k).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
     let a = RocmStorage::copy_from_host(&a_host, &Shape::new(vec![m, k]), DType::F32, &alloc, ord)?;
     let out_shape = Shape::new(vec![m, n]);
     let (out, _handle) =
@@ -99,16 +97,8 @@ pub fn time_matmul(
         &alloc,
         ord,
     )?;
-    let a_host: Vec<f32> = (0..m * k)
-        .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
-        .collect();
-    let a = RocmStorage::copy_from_host(
-        &a_host,
-        &Shape::new(vec![m, k]),
-        DType::F32,
-        &alloc,
-        ord,
-    )?;
+    let a_host: Vec<f32> = (0..m * k).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
+    let a = RocmStorage::copy_from_host(&a_host, &Shape::new(vec![m, k]), DType::F32, &alloc, ord)?;
     let out_shape = Shape::new(vec![m, n]);
 
     let mut samples = Vec::with_capacity(reps);

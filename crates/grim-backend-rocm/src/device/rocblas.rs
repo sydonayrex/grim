@@ -191,7 +191,15 @@ mod apple {
                     ROCBLAS.symbol::<F>(concat!(stringify!($name), "\0").as_bytes())
                 };
                 match sym {
-                    Some(f) => unsafe { f($($arg),*) },
+                    Some(f) => {
+                        // Native AQL work is not ordered by this stream: close
+                        // the open AQL batch before enqueueing rocBLAS work it
+                        // could race with (one atomic load when none is open).
+                        // Closing is cheaper than waiting: the stream-value
+                        // wait is enqueued and the host does not block.
+                        crate::device::aql::bridge::flush_pending();
+                        unsafe { f($($arg),*) }
+                    }
                     None => UNAVAILABLE,
                 }
             }

@@ -67,9 +67,41 @@ Inherit the root chain (`../../../TLDR.md`); this crate narrows it by task:
   and DeltaNet-shaped KDA legs (`solar_open2`, `delta-net-base`); SSM and MLA/sparse
   architectures are ineligible, everything else is ineligible-softmax. Softmax weights, MLA
   latents or SSM state must never route into a GDL recurrence.
+- **Nextn chain scalars ride pinned cells (D2D-first, 2026-12-23).** `NextnDecodeGraph`
+  owns `pinned_pos`/`pinned_tot`/`pinned_tok` pinned cells; per-step scalars are
+  written host-side and async-copied same-stream BEFORE the graph replay (never
+  blocking `hipMemcpy` from stack locals; never freed before the Drop device sync).
+  The draft token argmax runs INSIDE the captured graph tail
+  (`grim_argmax_f32_u32_single_block`) — no per-step D2D clone or eager argmax.
+- **Prefill fused gate/up is rows-parameterized.** `launch_fused_gate_up_q4k_rows`
+  serves rows > 1 (opt-in `GRIM_Q4K_FUSED_GATEUP`); rows == 1 decode is unchanged and
+  must stay byte-identical. The M>1 arm has no A/B record yet.
 - **Decode-graph gate.** `decode_graph_active(device)` is ROCm-only, opt-out via
   `GRIM_DECODE_GRAPH=0/false/off`; the ShortConv step keeps a separate opt-in gate
-  (default-on regressed gfx1201 greedy decode, bisected 2026-09-16).
+  (default-on regressed gfx1201 greedy decode, bisected 2026-09-16). The graph switches
+  themselves are resolved by `grim_core::graph_policy`: `decode_graph_m2_enabled` latches
+  `GraphEnv::from_env().m2`, the Qwen4 GDN fast-decode arm reads `.flash`, and Inkling2
+  capture placement is the `GRIM_INKLING2_CAPTURE_PLACEMENT` policy bit (off by default).
+- **Qwen4 whole-step driver graph.** `DecodeGraphModel for Qwen38FlashNext` (in
+  `decode_graph.rs`) is the driver arm: `get_or_create_decode_graph` refuses before
+  pinning VRAM (`qwen4_step_refusal` -> `WholeStepRefusal`: no-rocm-device,
+  host-qsa-selection, host-ple-injection, warmup-state-advance) and otherwise calls
+  `FullDecodeGraph::new_qwen4` with a `Qwen4GraphGeometry` built purely by
+  `qwen4_graph_geometry` (layers, hidden, heads, conv widths, PLE layers, max_ctx, rows
+  clamped to `MAX_ROWS`; the base pool supplies driver I/O and the Qwen4 arm owns the
+  KV/GDN/PLE state). Capture body: `forward_into_decode_graph` / `replay_into_decode_graph`.
+  While the driver captures, inner block/tail/GDN graphs stand down (nested-graph rule,
+  `block_graph_allowed`). The eager KV seeding hook is still empty - the arenas stay in
+  the session - so an eager fallback always has intact state.
+- **Qwen4 verify capture is opt-in.** `GRIM_QWEN4_VERIFY_GRAPH=1|true` (default off)
+  extends per-layer block-graph capture to MTP verify windows of 3..=8 rows; widths 1
+  and 2 keep their existing defaults. Off until capture parity against eager is
+  measured.
+- **Rowwise arms are an ablation knob.** `GRIM_KDA_ROWWISE_ATTN=1|on|true` (opt-in,
+  batch >= 2 only) runs per-row M=1 GEMV paths for FFN, fused QKV and the attention
+  q/k/v arms instead of the batched M-row GEMMs; the batched kernels sum in a
+  different order, which is the residual M-row variance the soak sees. It is a
+  diagnostic ablation, not a production default; `[rowwise-graph]` lines trace each arm.
 - **Shared and workspace rules.** Quant formats/codecs come from `grim-quant`/`grim-format`,
   never forked. Edition 2024, MSRV 1.86.0, `[lints] workspace = true` - warnings are errors.
 

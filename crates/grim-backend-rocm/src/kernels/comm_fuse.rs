@@ -199,19 +199,15 @@ pub fn launch_comm_fuse_p2p_epilogue(
     n_local: u32,
     n_total: u32,
 ) -> Result<*mut c_void> {
-    let local_ptr = local_out
-        .device_ptr
-        .ok_or_else(|| Error::Backend("comm_fuse_p2p_epilogue: local_out has no device ptr".into()))?;
-    let peer_ptr = peer_out
-        .device_ptr
-        .ok_or_else(|| Error::Backend("comm_fuse_p2p_epilogue: peer_out has no device ptr".into()))?;
+    let local_ptr = local_out.device_ptr.ok_or_else(|| {
+        Error::Backend("comm_fuse_p2p_epilogue: local_out has no device ptr".into())
+    })?;
+    let peer_ptr = peer_out.device_ptr.ok_or_else(|| {
+        Error::Backend("comm_fuse_p2p_epilogue: peer_out has no device ptr".into())
+    })?;
 
     let block_dim = crate::HipDim3::new(16, 16, 1);
-    let grid_dim = crate::HipDim3::new(
-        n_local.div_ceil(16),
-        m.div_ceil(16),
-        1,
-    );
+    let grid_dim = crate::HipDim3::new(n_local.div_ceil(16), m.div_ceil(16), 1);
 
     let mut lp = local_ptr;
     let mut pp = peer_ptr;
@@ -302,10 +298,10 @@ mod tests {
     #[test]
     #[ignore]
     fn test_comm_fuse_p2p_epilogue_gpu_parity() {
-        use crate::device::roc_device::RocmDevice;
         use crate::as_rocm;
-        use grim_tensor::backend::CoreTensorOps;
+        use crate::device::roc_device::RocmDevice;
         use grim_tensor::Shape;
+        use grim_tensor::backend::CoreTensorOps;
 
         let dev = match RocmDevice::try_new(0) {
             Ok(d) => d,
@@ -331,13 +327,26 @@ mod tests {
         let local_shape = Shape::new(vec![m, n_local]);
         let peer_shape = Shape::new(vec![m, n_total]);
 
-        let local_dev = CoreTensorOps::from_cpu(&dev, &local_data, &local_shape, grim_tensor::DType::F32).unwrap();
-        let peer_dev = CoreTensorOps::from_cpu(&dev, &peer_data, &peer_shape, grim_tensor::DType::F32).unwrap();
+        let local_dev =
+            CoreTensorOps::from_cpu(&dev, &local_data, &local_shape, grim_tensor::DType::F32)
+                .unwrap();
+        let peer_dev =
+            CoreTensorOps::from_cpu(&dev, &peer_data, &peer_shape, grim_tensor::DType::F32)
+                .unwrap();
 
         let local_s = as_rocm(local_dev.as_ref()).unwrap();
         let peer_s = as_rocm(peer_dev.as_ref()).unwrap();
 
-        launch_comm_fuse_p2p_epilogue(&dev, local_s, peer_s, col_offset as u32, m as u32, n_local as u32, n_total as u32).unwrap();
+        launch_comm_fuse_p2p_epilogue(
+            &dev,
+            local_s,
+            peer_s,
+            col_offset as u32,
+            m as u32,
+            n_local as u32,
+            n_total as u32,
+        )
+        .unwrap();
         dev.synchronize();
 
         let got = peer_dev.to_cpu_vec_f32().unwrap();

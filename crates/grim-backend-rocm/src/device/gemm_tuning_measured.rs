@@ -60,17 +60,13 @@ fn arith_name(arith: ArithType) -> &'static str {
 
 /// M bucket: exact for m <= 8, else next power-of-two ceiling (>= 8).
 pub fn m_bucket(m: usize) -> usize {
-    if m <= 8 {
-        m
-    } else {
-        m.next_power_of_two()
-    }
+    if m <= 8 { m } else { m.next_power_of_two() }
 }
 
 /// Load a measured table from a JSON file.
 pub fn load_measured_table(path: &str) -> Result<MeasuredTable, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("read measured table {path}: {e}"))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read measured table {path}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("parse measured table {path}: {e}"))
 }
 
@@ -110,9 +106,11 @@ pub fn table_version_guard_str(table: &MeasuredTable, probe_version: &str) -> bo
 /// Compare a table's recorded version against a blaslt probe.
 pub fn table_version_matches_probe(table: &MeasuredTable, probe: &BlasLtProbe) -> bool {
     match probe.version {
-        Some(v) => table_version_guard_str(table, &v.to_string())
+        Some(v) => {
+            table_version_guard_str(table, &v.to_string())
             // also accept the full describe() string for tables recorded that way
-            || table_version_guard_str(table, &probe.describe()),
+            || table_version_guard_str(table, &probe.describe())
+        }
         None => false,
     }
 }

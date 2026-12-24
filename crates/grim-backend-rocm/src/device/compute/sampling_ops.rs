@@ -229,9 +229,9 @@ impl RocmDevice {
         max_path_len: usize,
         vocab_size: usize,
     ) -> Result<*mut std::ffi::c_void> {
-        let cp_ptr = candidate_paths
-            .device_ptr
-            .ok_or_else(|| Error::Backend("tree_verify: candidate_paths has no device ptr".into()))?;
+        let cp_ptr = candidate_paths.device_ptr.ok_or_else(|| {
+            Error::Backend("tree_verify: candidate_paths has no device ptr".into())
+        })?;
         let tl_ptr = target_logits
             .device_ptr
             .ok_or_else(|| Error::Backend("tree_verify: target_logits has no device ptr".into()))?;
@@ -241,9 +241,9 @@ impl RocmDevice {
         let bpi_ptr = best_path_idx
             .device_ptr
             .ok_or_else(|| Error::Backend("tree_verify: best_path_idx has no device ptr".into()))?;
-        let bal_ptr = best_accepted_len
-            .device_ptr
-            .ok_or_else(|| Error::Backend("tree_verify: best_accepted_len has no device ptr".into()))?;
+        let bal_ptr = best_accepted_len.device_ptr.ok_or_else(|| {
+            Error::Backend("tree_verify: best_accepted_len has no device ptr".into())
+        })?;
 
         // One block owns the whole reduction; paths beyond 256 are handled by
         // the caller in multiple launches (the kernel's shared arrays are 256

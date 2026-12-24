@@ -766,10 +766,32 @@ impl RocmDevice {
         act_f32: &RocmStorage,
         fused: &FusedGateUpQ4KWeights,
     ) -> Result<Box<dyn BackendStorage>> {
+        self.launch_fused_gate_up_q4k_rows(act_f32, fused, 1)
+    }
+
+    /// Row-count-parameterized fused Gate/Up projection: output
+    /// `[rows, n_gate + n_up]` (row-major, gate row block then up row block),
+    /// served by the same `grim_wmma_fused_dequant_q4k` kernel the M=1 decode
+    /// wrapper uses — that kernel's `m` is a launch parameter (grid_y =
+    /// m.div_ceil(16)), so this is the same arithmetic, not a new kernel.
+    /// Prefill (rows > 1) callers pass their real row count; the gate/up
+    /// halves of each row are contiguous `[rows, n_gate]` / `[rows, n_up]`
+    /// offsets within the returned storage.
+    pub fn launch_fused_gate_up_q4k_rows(
+        &self,
+        act_f32: &RocmStorage,
+        fused: &FusedGateUpQ4KWeights,
+        rows: usize,
+    ) -> Result<Box<dyn BackendStorage>> {
         let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        if rows == 0 {
+            return Err(Error::Backend(
+                "launch_fused_gate_up_q4k_rows: rows must be >= 1".into(),
+            ));
+        }
         let n_total = fused.n_total();
         let out = RocmStorage::alloc_gpu(
-            &Shape::new(vec![1, n_total]),
+            &Shape::new(vec![rows, n_total]),
             DType {
                 arith: ArithType::F32,
                 storage: DTypeStorage::Native,
@@ -781,7 +803,7 @@ impl RocmDevice {
             act_f32,
             &fused.storage,
             &out,
-            1,
+            rows,
             n_total,
             fused.hidden,
         )?;
@@ -1050,6 +1072,7 @@ impl RocmDevice {
         let mut fuseo: i32 = 1;
         let mut alibi_ptr: u64 = 0;
         let mut has_alibi: i32 = 0;
+        let (mut tri_sink, mut tri_window) = crate::kernels::qkv_attention::triangle_mask_params();
 
         let stream = self.launch_compute_kernel(
             "grim_qkv_attention",
@@ -1076,6 +1099,8 @@ impl RocmDevice {
                 arg(&mut fuseo),
                 arg(&mut alibi_ptr),
                 arg(&mut has_alibi),
+                arg(&mut tri_sink),
+                arg(&mut tri_window),
             ],
         )?;
         let _ = (

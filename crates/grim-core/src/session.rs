@@ -184,6 +184,14 @@ pub trait SessionT: Send {
     }
     fn set_skip_output_projection(&mut self, _skip: bool) {}
 
+    /// Hint to apply sparse verification (sliding window attention, skip non-top-k
+    /// MoE experts) during the target model's forward pass.  Only meaningful
+    /// during speculative verify; ignored during normal decode/prefill.
+    fn sparse_verify(&self) -> bool {
+        false
+    }
+    fn set_sparse_verify(&mut self, _sparse: bool) {}
+
     /// Return full per-position logits for multi-token forwards (e.g. speculative verify).
     /// Default false preserves decode/prefill slicing optimizations.
     fn full_output_logits(&self) -> bool {
@@ -300,6 +308,7 @@ pub struct Inner {
     pub spec_state: Option<Box<dyn std::any::Any + Send>>,
     /// Hint to skip output LM head projection on non-terminal prefill chunks.
     pub skip_output_projection: bool,
+    pub sparse_verify: bool,
     /// Return full per-position logits (e.g. speculative verify). Default false.
     pub full_output_logits: bool,
     /// Greedy/argmax-only sampling mode (temperature <= 0).
@@ -340,6 +349,7 @@ impl Inner {
             emitted_token_ids: Vec::new(),
             spec_state: None,
             skip_output_projection: false,
+            sparse_verify: false,
             full_output_logits: false,
             sampling_greedy: false,
             repeat_penalty: 1.0,
@@ -365,6 +375,7 @@ impl Inner {
             emitted_token_ids: Vec::new(),
             spec_state: None,
             skip_output_projection: false,
+            sparse_verify: false,
             full_output_logits: false,
             sampling_greedy: false,
             repeat_penalty: 1.0,
@@ -506,6 +517,12 @@ impl SessionT for Inner {
     }
     fn set_skip_output_projection(&mut self, skip: bool) {
         self.skip_output_projection = skip;
+    }
+    fn sparse_verify(&self) -> bool {
+        self.sparse_verify
+    }
+    fn set_sparse_verify(&mut self, sparse: bool) {
+        self.sparse_verify = sparse;
     }
     fn full_output_logits(&self) -> bool {
         self.full_output_logits

@@ -51,7 +51,11 @@ pub struct VramLedger {
 
 impl VramLedger {
     pub fn new(card: impl Into<String>, capacity: u64) -> Self {
-        Self { card: card.into(), capacity, entries: BTreeMap::new() }
+        Self {
+            card: card.into(),
+            capacity,
+            entries: BTreeMap::new(),
+        }
     }
 
     /// Charge `bytes` to `name` (accumulates for the same name).

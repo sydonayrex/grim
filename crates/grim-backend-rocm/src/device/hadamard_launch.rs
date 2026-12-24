@@ -96,12 +96,20 @@ pub fn launch_fwht_signed(
 
     let (kernel, grid_dim) = if rows <= FWHT_BLOCK_VARIANT_MAX_ROWS {
         (
-            if f16 { "grim_fwht_block_f16" } else { "grim_fwht_block_f32" },
+            if f16 {
+                "grim_fwht_block_f16"
+            } else {
+                "grim_fwht_block_f32"
+            },
             HipDim3::new(rows as u32, 1, 1),
         )
     } else {
         (
-            if f16 { "grim_fwht_smem_f16" } else { "grim_fwht_smem_f32" },
+            if f16 {
+                "grim_fwht_smem_f16"
+            } else {
+                "grim_fwht_smem_f32"
+            },
             HipDim3::new(rows as u32, 1, 1),
         )
     };
@@ -203,15 +211,22 @@ pub fn launch_fwht_signed_tiled(
         )));
     }
     if n_blk == 0 {
-        return Err(Error::Backend("launch_fwht_signed_tiled: n_blk must be > 0".into()));
+        return Err(Error::Backend(
+            "launch_fwht_signed_tiled: n_blk must be > 0".into(),
+        ));
     }
     if rows == 0 {
-        return Err(Error::Backend("launch_fwht_signed_tiled: rows must be > 0".into()));
+        return Err(Error::Backend(
+            "launch_fwht_signed_tiled: rows must be > 0".into(),
+        ));
     }
     let full_width = n as usize * n_blk as usize;
     if let Some(sg) = signs {
         if sg.dtype != DType::F32 {
-            return Err(Error::Backend(format!("fwht: signs must be f32, got {:?}", sg.dtype)));
+            return Err(Error::Backend(format!(
+                "fwht: signs must be f32, got {:?}",
+                sg.dtype
+            )));
         }
         if sg.shape.elem_count() != full_width {
             return Err(Error::Backend(format!(
@@ -228,7 +243,10 @@ pub fn launch_fwht_signed_tiled(
         )));
     }
     if dst.dtype != DType::F32 {
-        return Err(Error::Backend(format!("fwht: dst must be f32, got {:?}", dst.dtype)));
+        return Err(Error::Backend(format!(
+            "fwht: dst must be f32, got {:?}",
+            dst.dtype
+        )));
     }
     let f16 = if src.dtype == DType::F32 {
         false

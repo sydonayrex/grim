@@ -425,7 +425,9 @@ mod tests {
         for b in 0..n_blocks {
             let off = b * 110;
             for i in 0..108 {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 packed[off + i] = (s >> 33) as u8;
             }
             // Valid normal F16 scale d in [0.001, 0.05] at bytes 108..110

@@ -47,7 +47,17 @@ Inherit the root chain (`../../TLDR.md`); never drop the baseline.
 - **Named profiles.** `named_profile` / `NAMED_PROFILES` define the `GRIM_KV_QUANT`
   vocabulary and mirror `KvModality::policy`: `text-shallow`/`k8v4`, `text-deep`/`k4v2`,
   `q4_hadamard`, `audio`/`k2v2`, `visual`/`k8v16`. They select how a block is packed for
-  storage, not what the model attends over.
+  storage, not what the model attends over. `k8v4` and `text-shallow` are the same
+  profile (8 key bits / 4 value bits, group 64); K8V4 is a first-class format name, not
+  only a policy alias.
+- **Deterministic q4_0 tie-break.** `quantize_q4_0_deterministic_tiebreak` (32-element
+  group) resolves an absmax tie between opposite-sign values in favour of the positive
+  one, so the signed scale - and the packed group - is permutation-invariant;
+  `dequantize_q4_0_deterministic` is its exact inverse. `quantize_k8v4_head` pairs q8_0
+  keys with these q4_0 values.
+- **Env knobs.** `GRIM_KV_K8V4=1` enables the asymmetric K8/V4 path; `GRIM_KV_QUANT` and
+  `KV_ROTATION` select profiles/rotation. `GRIM_STRATA_K8V4` is the strata alias of
+  `GRIM_KV_K8V4` (either accepts `1`/`true`, default off).
 - **Deterministic rotation.** `random_orthogonal_matrix(dim, seed)` uses a seeded LCG and
   Box-Muller, orthogonalized by modified Gram-Schmidt with one reorthogonalization pass;
   no OS randomness. `KV_ROTATION=hadamard256` or `GRIM_KV_QUANT=q4_hadamard` selects the
@@ -66,8 +76,6 @@ Inherit the root chain (`../../TLDR.md`); never drop the baseline.
 - **On-disk bridge.** `KvBlockOnDisk` packages a blob plus bit-widths, rotation flag,
   modality and optional projection rank for `grim-format`; format metadata stays
   abstracted here.
-- **Env knobs.** `GRIM_KV_K8V4=1` enables the asymmetric K8/V4 path; `GRIM_KV_QUANT` and
-  `KV_ROTATION` select profiles/rotation.
 - **Workspace rules.** Edition 2024, MSRV 1.86.0, `[workspace.lints]` deny warnings.
 
 # Work Guidance

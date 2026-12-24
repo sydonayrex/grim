@@ -956,7 +956,7 @@ pub fn qwen4_moe_row_key(
 /// `moe_cache` entry plus its `arm_gate` sibling). `None` means the matrix is
 /// uninstalled for this row or resolves to [`Arm::Unspecified`] (Default).
 pub fn matrix_arm(dev: &crate::RocmDevice, key: &crate::autotune::MoeKernelKey) -> Option<Arm> {
-    let tuner = dev.autotuner.lock().unwrap_or_else(|e| e.into_inner());
+    let tuner = dev.autotuner.read().unwrap_or_else(|e| e.into_inner());
     let arm = Arm::from_u16(tuner.lookup_moe(key)?.arm);
     (arm != Arm::Unspecified).then_some(arm)
 }
@@ -975,7 +975,7 @@ pub fn install_matrix_row(
     abs_err: f32,
     admitted: bool,
 ) -> bool {
-    let mut tuner = dev.autotuner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tuner = dev.autotuner.write().unwrap_or_else(|e| e.into_inner());
     if tuner.lookup_moe_raw(key).is_none() {
         let cfg = crate::autotune::AutotuneConfig {
             arm: arm.as_u16(),
@@ -999,7 +999,8 @@ pub fn install_matrix_row(
 }
 
 /// Print the ring to stderr (diagnostic; never on the hot path).
-pub fn dump() {    for e in entries() {
+pub fn dump() {
+    for e in entries() {
         eprintln!(
             "[arm] seq={} launcher={:?} path={:?} fmt=0x{:04x} m={} arm={:?}",
             e.seq, e.launcher, e.path, e.fmt, e.m, e.arm
@@ -1118,13 +1119,21 @@ mod tests {
     /// within one mode.
     #[test]
     fn graph_key_suffix_tracks_the_guard() {
-        assert_eq!(graph_key_suffix(), "_dec", "unset capture is a decode capture");
-        with_mode(MoeArmMode::Decode, || assert_eq!(graph_key_suffix(), "_dec"));
+        assert_eq!(
+            graph_key_suffix(),
+            "_dec",
+            "unset capture is a decode capture"
+        );
+        with_mode(MoeArmMode::Decode, || {
+            assert_eq!(graph_key_suffix(), "_dec")
+        });
         with_mode(MoeArmMode::Verify, || {
             assert_eq!(graph_key_suffix(), "_ver");
             assert_ne!(graph_key_suffix(), "_dec");
         });
-        with_mode(MoeArmMode::Prefill, || assert_eq!(graph_key_suffix(), "_prf"));
+        with_mode(MoeArmMode::Prefill, || {
+            assert_eq!(graph_key_suffix(), "_prf")
+        });
         assert_eq!(graph_key_suffix(), "_dec");
     }
 

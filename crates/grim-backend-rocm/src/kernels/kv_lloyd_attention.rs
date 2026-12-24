@@ -304,11 +304,8 @@ pub fn launch_kvq_lloyd_flash_decode_rocm(
     // against whatever GPU is ambient in a multi-device process and
     // `hipModuleLoad` fails with 209 (hipErrorNoBinaryForGpu).
     let _dg = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
-    let (hsaco_path, lowered) = dev.jit_compile_or_cache(
-        KERNEL_SOURCE,
-        "grim_kvq_lloyd_flash_decode",
-        None,
-    )?;
+    let (hsaco_path, lowered) =
+        dev.jit_compile_or_cache(KERNEL_SOURCE, "grim_kvq_lloyd_flash_decode", None)?;
     let hsaco_c = std::ffi::CString::new(hsaco_path.to_string_lossy().as_ref())
         .map_err(|e| grim_tensor::Error::Backend(format!("hsaco path: {e}")))?;
     let name_c = std::ffi::CString::new(lowered.as_str())
@@ -321,9 +318,8 @@ pub fn launch_kvq_lloyd_flash_decode_rocm(
             "hipModuleLoad(kvq_lloyd) failed: {rc}"
         )));
     }
-    let rc = unsafe {
-        crate::device::handles::hipModuleGetFunction(&mut func, module, name_c.as_ptr())
-    };
+    let rc =
+        unsafe { crate::device::handles::hipModuleGetFunction(&mut func, module, name_c.as_ptr()) };
     if rc != 0 {
         let _ = unsafe { crate::device::handles::hipModuleUnload(module) };
         return Err(grim_tensor::Error::Backend(format!(
@@ -430,14 +426,12 @@ pub fn launch_kvq_lloyd_pack_rows(
         ));
     }
     // UNIT: f32 source offset is in elements (4 bytes), arena offset in bytes.
-    let mut sptr = src_s
-        .device_ptr
-        .ok_or_else(|| grim_tensor::Error::Backend("kvq_pack_rows: src has no device ptr".into()))?
-        + (src_off as u64) * 4;
-    let mut dptr = dst_s
-        .device_ptr
-        .ok_or_else(|| grim_tensor::Error::Backend("kvq_pack_rows: dst has no device ptr".into()))?
-        + dst_off as u64;
+    let mut sptr = src_s.device_ptr.ok_or_else(|| {
+        grim_tensor::Error::Backend("kvq_pack_rows: src has no device ptr".into())
+    })? + (src_off as u64) * 4;
+    let mut dptr = dst_s.device_ptr.ok_or_else(|| {
+        grim_tensor::Error::Backend("kvq_pack_rows: dst has no device ptr".into())
+    })? + dst_off as u64;
     let mut n_rows_i = n_rows as i32;
     let mut stride_i = kv_stride as i32;
     let mut nkv_i = nkv_heads as i32;

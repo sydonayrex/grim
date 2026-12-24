@@ -1,7 +1,63 @@
 use grim_backend_rocm::memory::hugepage::{
-    compute_cgroup_v2_reclaimable_bytes, compute_host_pin_budget,
-    should_madvise_hugepage_from_proc, should_skip_uma_host_pin,
+    HostPinAction, cgroup_v2_pin_room, compute_cgroup_v2_reclaimable_bytes, compute_host_pin_budget,
+    decide_host_pin, parse_meminfo_host_ram, should_madvise_hugepage_from_proc,
+    should_skip_uma_host_pin,
 };
+
+#[test]
+fn oracle_meminfo_parse_and_two_tier_pin_decision() {
+    let gib = 1024 * 1024 * 1024u64;
+    let meminfo = "MemTotal:       67108864 kB\nMemFree:         1048576 kB\nMemAvailable:   52428800 kB\n";
+    let (total, avail) = parse_meminfo_host_ram(meminfo).expect("both fields present");
+    assert_eq!(total, 64 * gib);
+    assert_eq!(avail, 50 * gib);
+    // A missing MemAvailable must refuse to guess, not default to zero.
+    assert!(parse_meminfo_host_ram("MemTotal: 67108864 kB\n").is_none());
+
+    let budget = compute_host_pin_budget(64 * gib, 50 * gib, None, false);
+    // soft_budget = 50 - 12.8 = 37.2 GiB, hard_budget = 50 - 6.4 = 43.6 GiB.
+    assert_eq!(decide_host_pin(1 * gib, &budget), HostPinAction::Pin);
+    assert_eq!(
+        decide_host_pin(budget.soft_budget_bytes + 1, &budget),
+        HostPinAction::Skip
+    );
+    assert_eq!(
+        decide_host_pin(budget.hard_budget_bytes + 1, &budget),
+        HostPinAction::Refuse
+    );
+    // Boundaries are inclusive on the admitted side.
+    assert_eq!(
+        decide_host_pin(budget.soft_budget_bytes, &budget),
+        HostPinAction::Pin
+    );
+    assert_eq!(
+        decide_host_pin(budget.hard_budget_bytes, &budget),
+        HostPinAction::Skip
+    );
+}
+
+#[test]
+fn oracle_cgroup_v2_pin_room_subtracts_reclaimable_file_cache() {
+    let mib = 1024 * 1024u64;
+    let stat = "\
+anon 104857600
+file 524288000
+inactive_file 209715200
+file_dirty 52428800
+file_writeback 0
+";
+    // reclaimable = 200 MiB - 50 MiB = 150 MiB
+    assert_eq!(compute_cgroup_v2_reclaimable_bytes(stat), 150 * mib);
+    // room = 1024 MiB - (600 MiB - 150 MiB) = 574 MiB
+    let room = cgroup_v2_pin_room(
+        &format!("{}", 1024 * mib),
+        &format!("{}", 600 * mib),
+        stat,
+    );
+    assert_eq!(room, Some(574 * mib));
+    // An unlimited cgroup has no extra constraint.
+    assert_eq!(cgroup_v2_pin_room("max", "12345", stat), None);
+}
 
 #[test]
 fn oracle_buddyinfo_and_thp_guard_prevents_compaction_freeze() {

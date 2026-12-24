@@ -89,15 +89,7 @@ impl VulkanContext {
             if dev.is_null() {
                 continue;
             }
-            let mut props = VkPhysicalDeviceProperties {
-                api_version: 0,
-                driver_version: 0,
-                vendor_id: 0,
-                device_id: 0,
-                device_type: 0,
-                device_name: [0u8; 256],
-            };
-            unsafe { vkGetPhysicalDeviceProperties(dev, &mut props) };
+            let props = query_properties(dev);
             if props.device_type == VK_PHYSICAL_DEVICE_TYPE_CPU {
                 continue;
             }
@@ -249,6 +241,19 @@ fn read_device_name(name: &[u8; 256]) -> String {
     let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
     String::from_utf8_lossy(&name[..end]).into_owned()
 }
+
+/// Query `VkPhysicalDeviceProperties` without under-allocating: the driver
+/// writes the full struct (~824 bytes on 64-bit) into an aligned scratch
+/// buffer, and only the declared prefix is read back.
+fn query_properties(dev: *mut c_void) -> VkPhysicalDeviceProperties {
+    let mut buf = [0u64; VK_PROPERTIES_QUERY_WORDS];
+    unsafe {
+        vkGetPhysicalDeviceProperties(dev, buf.as_mut_ptr() as *mut VkPhysicalDeviceProperties);
+        std::ptr::read(buf.as_ptr() as *const VkPhysicalDeviceProperties)
+    }
+}
+
+const VK_PROPERTIES_QUERY_WORDS: usize = crate::ffi::PROPERTIES_QUERY_BYTES / 8;
 
 impl Drop for VulkanContext {
     fn drop(&mut self) {

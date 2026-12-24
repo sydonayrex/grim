@@ -535,10 +535,13 @@ mod gate_self_tests {
         // `benches/baseline/rocm_perf_baseline.json` parses via the same
         // `from_json` path the manual GPU gate uses, and carries the
         // reproducibility metadata (arch + ROCm version).
-        let table = BaselineTable::load_default_baseline()
-            .expect("committed baseline template must parse");
+        let table =
+            BaselineTable::load_default_baseline().expect("committed baseline template must parse");
         assert_eq!(table.arch(), "gfx1036");
-        assert!(!table.rocm_version().is_empty(), "template must record rocm_version");
+        assert!(
+            !table.rocm_version().is_empty(),
+            "template must record rocm_version"
+        );
         assert_eq!(table.batch(), Some(1));
         assert_eq!(table.prefill_decode(), Some("decode"));
         assert!(table.tok_per_s().is_some_and(|v| v > 0.0));
@@ -552,6 +555,9 @@ mod gate_self_tests {
     #[test]
     fn baseline_rejects_zero_batch() {
         let bad = r#"{"gpu_arch":"gfx1036","rocm_version":"7.x","batch":0,"entries":[]}"#;
-        assert!(BaselineTable::from_json(bad).is_err(), "batch 0 must be rejected");
+        assert!(
+            BaselineTable::from_json(bad).is_err(),
+            "batch 0 must be rejected"
+        );
     }
 }

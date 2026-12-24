@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 
 use grim_tensor::backend::ComputeHandle;
-use grim_tensor::dtype::{DType, QuantProvenance};
+use grim_tensor::dtype::{DType, QuantProvenance, Storage};
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{ArithType, BackendStorage, Shape};
 
@@ -314,26 +314,59 @@ impl BackendStorage for VulkanStorage {
     }
 
     fn to_cpu_vec_f32(&self) -> Result<Vec<f32>> {
-        let raw = self.read_raw_bytes()?;
-        let expected = self
-            .shape
-            .elem_count()
-            .checked_mul(4)
-            .ok_or_else(|| Error::Backend("to_cpu_vec_f32: elem_count overflow".into()))?;
-        if raw.len() < expected {
+        // Packed/quantized storage has no host float readback: dequantize on
+        // the device first. Returning bytes reinterpreted as f32 would be
+        // silent garbage.
+        if !matches!(self.dtype.storage, Storage::Native) {
             return Err(Error::Backend(format!(
-                "to_cpu_vec_f32: read {} bytes, expected at least {}",
-                raw.len(),
-                expected
+                "to_cpu_vec_f32: {:?} storage has no host float readback; dequantize on device first",
+                self.dtype
             )));
         }
-        // Safe byte-to-f32 reinterpretation: no raw pointer cast.
-        // A Vec<u8>'s backing allocation is only 1-byte aligned by Rust guarantees, so casting `raw.as_ptr()` to.
-        Ok(raw
-            .chunks_exact(4)
-            .take(self.shape.elem_count())
-            .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
+        let raw = self.read_raw_bytes()?;
+        let count = self.shape.elem_count();
+        let need = |width: usize| -> Result<usize> {
+            count.checked_mul(width).ok_or_else(|| {
+                Error::Backend("to_cpu_vec_f32: elem_count overflow".into())
+            })
+        };
+        match self.dtype.arith {
+            // BF16 is stored by this backend as a truncated f32 payload
+            // (4 bytes/elem), so the f32 reinterpretation is exact for it.
+            ArithType::F32 | ArithType::BF16 => {
+                let expected = need(4)?;
+                if raw.len() < expected {
+                    return Err(Error::Backend(format!(
+                        "to_cpu_vec_f32: read {} bytes, expected at least {}",
+                        raw.len(),
+                        expected
+                    )));
+                }
+                Ok(raw
+                    .chunks_exact(4)
+                    .take(count)
+                    .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect())
+            }
+            ArithType::U32 => Ok(raw
+                .chunks_exact(4)
+                .take(count)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32)
+                .collect()),
+            ArithType::I64 => Ok(raw
+                .chunks_exact(8)
+                .take(count)
+                .map(|c| {
+                    i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32
+                })
+                .collect()),
+            ArithType::U8 => Ok(raw.iter().take(count).map(|&b| b as f32).collect()),
+            ArithType::F16 => Ok(raw
+                .chunks_exact(2)
+                .take(count)
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect()),
+        }
     }
 
     /// Dtype-aware u32 readback: U32 buffers are chunked straight from bytes (native layout - no f32 reinterpretation garbage),
@@ -367,6 +400,25 @@ impl BackendStorage for VulkanStorage {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+/// IEEE half -> single. Exact for normals, subnormals, inf and NaN payloads.
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = (bits & 0x8000) != 0;
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x3ff) as u32;
+    let v = if exp == 0 {
+        (frac as f32) * 2.0f32.powi(-24)
+    } else if exp == 0x1f {
+        f32::from_bits((frac << 13) | 0x7f80_0000)
+    } else {
+        ((1024 + frac) as f32) * 2.0f32.powi(exp - 25)
+    };
+    if sign { -v } else { v }
 }
 
 /// Allocate a host-visible, host-coherent staging buffer on `device`.

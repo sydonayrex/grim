@@ -12,7 +12,7 @@
 ## Dependency Graph
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': { 'primaryColor': '#2b2d42', 'edgeLabelBackground':'#ffffff', 'tertiaryColor': '#edf2f4'}}}%%
+
 flowchart TD
     subgraph Sibling Dependents
         User["User / Shell / Systemd"]
@@ -81,7 +81,7 @@ flowchart TD
 `grim-cli` produces the `grim-cli` binary (conventionally installed as `grim`; see `docs/howto/install-grim.md`). Subcommands include:
 
 - **`serve`**: Bootstraps the HTTP server with OpenAI- and Ollama-compatible endpoints. `--model <name-or-path>` optionally preloads a model at startup.
-- **`run`**: Runs a single prompt or interactive REPL session from the command line (`--serve` starts the HTTP server with the model preloaded). Interactive multi-turn chat lives here and in the `tui` diagnostics interface — there is no separate `chat` subcommand.
+- **`run`**: Runs a single prompt or interactive REPL session from the command line (`--serve` starts the HTTP server with the model preloaded). Interactive multi-turn chat lives here and in the `tui` diagnostics interface; there is no separate `chat` subcommand.
 - **`pull` / `dl`**: Downloads model checkpoints from Hugging Face or Ollama registries.
 - **`convert`**: One-shot conversion of GGUF, GGML, SafeTensors, or PyTorch weights into optimized `.grim` files. Quantization is part of conversion (`--target-bpw`); there is no separate `quantize` subcommand.
 - **`oxidizer`**: Full evolutionary conversion pipeline (`grim oxidizer convert` runs calibrate → search → write).
@@ -133,9 +133,9 @@ grim train \
 
 ## Build Flags, Feature Flags, and Environment Variables
 
-- `default = ["rocm"]`: ROCm GPU backend enabled by default (via `grim-backend-rocm/rocm` — the native HIP path; the cubecl JIT toolchain is test config, not ship config).
+- `default = ["rocm"]`: ROCm GPU backend enabled by default (via `grim-backend-rocm/rocm`, the native HIP path; the cubecl JIT toolchain is test config, not ship config).
 - `rocm`: Enables the ROCm backend (native HIP).
 - `parity-tests`: Pulls in `grim-backend-rocm/parity-tests` (the second HIP JIT toolchain, cubecl) for parity testing only.
-- `cuda` / `metal` / `vulkan`: Optional GPU backends — off by default; enable with `--features cuda` / `metal` / `vulkan` (`cuda` enables NVIDIA CUDA compilation).
+- `cuda` / `metal` / `vulkan`: Optional GPU backends, off by default; enable with `--features cuda` / `metal` / `vulkan` (`cuda` enables NVIDIA CUDA compilation).
 - `wasm-sandbox`: Enables the WASM plugin sandbox in `grim-plugin`.
 - **Environment variables**: `GRIM_HOST`, `GRIM_PORT`, `GRIM_BACKEND`, `GRIM_CONFIG_PATH`, `GRIM_LOG_DIR`.

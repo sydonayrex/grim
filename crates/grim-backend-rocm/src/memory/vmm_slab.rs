@@ -80,18 +80,15 @@ impl RocmVmmSlabBackend {
             }
         };
 
-        self.slabs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                slab_id,
-                VmmSlabState {
-                    va,
-                    size,
-                    device_id,
-                    handle: Some(handle),
-                },
-            );
+        self.slabs.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            slab_id,
+            VmmSlabState {
+                va,
+                size,
+                device_id,
+                handle: Some(handle),
+            },
+        );
         Ok(va)
     }
 

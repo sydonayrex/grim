@@ -1,7 +1,6 @@
 use crate::{
     AdmissionTicket, AppState, CompletionRequest, REQUEST_ID_COUNTER, REQUEST_SAMPLER_PARAMS,
-    SamplerParams, request_timeout_secs, sample_next_token_async,
-    take_request_sampler_params,
+    SamplerParams, request_timeout_secs, sample_next_token_async, take_request_sampler_params,
 };
 use axum::{
     Json,
@@ -47,9 +46,8 @@ pub(crate) async fn text_completions_route(
             // No tokenizer: each token is one raw prompt byte.
             None => {
                 let ids: Vec<u32> = raw_prompt.bytes().map(|b| b as u32).collect();
-                let tb = grim_scheduler::TokenBytes::from_pieces(
-                    ids.iter().map(|&b| vec![b as u8]),
-                );
+                let tb =
+                    grim_scheduler::TokenBytes::from_pieces(ids.iter().map(|&b| vec![b as u8]));
                 (ids, Some(tb))
             }
         }
@@ -202,8 +200,8 @@ pub(crate) async fn text_completions_route(
                     "finish_reason": "stop"
                 }]
             });
-            let final_str = serde_json::to_string(&final_chunk)
-                .unwrap_or_else(|_| "{}".to_string());
+            let final_str =
+                serde_json::to_string(&final_chunk).unwrap_or_else(|_| "{}".to_string());
             let _ = tx.send(Ok(format!("data: {final_str}\n\n")));
             let _ = tx.send(Ok("data: [DONE]\n\n".to_string()));
         });
@@ -319,7 +317,9 @@ pub(crate) async fn text_completions_route(
             (StatusCode::OK, Json(res)).into_response()
         };
 
-        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), run_completion).await {
+        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), run_completion)
+            .await
+        {
             Ok(resp) => resp,
             Err(_) => {
                 let mut engine = match state.engine.lock() {

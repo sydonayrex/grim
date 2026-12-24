@@ -15,17 +15,43 @@ Grim provides execution and fine-tuning of neural network models without relianc
 - **Vulkan SDK**: Optional, for Vulkan compute execution
 - **macOS SDK**: Metal framework (optional, for Apple Silicon GPU execution)
 
+**Hardware support status.** RDNA4 (gfx1200/gfx1201) is the primary, measured
+target: performance claims in this repository come from those cards. RDNA3
+(gfx11) kernels compile and dispatch but have not been measured on hardware.
+CUDA, Vulkan, and Metal are compatibility backends; the CPU backend is the
+reference oracle. Check your setup with `grim doctor` before loading a model.
+
 ## Quick Start
 
 ```bash
+# 1. Build (artifact: target/release/grim-cli; install it as `grim` per
+#    docs/howto/install-grim.md: cp target/release/grim-cli /usr/local/bin/grim)
 git clone https://github.com/sydonayrex/grim.git
 cd grim
 cargo build --release
-cargo test --workspace
-# Build artifact is `grim-cli`; installing it as `grim` is shown in
-# docs/howto/install-grim.md (cp target/release/grim-cli /usr/local/bin/grim).
-./target/release/grim-cli serve
+
+# 2. Check your GPU is visible before loading anything
+./target/release/grim-cli doctor
+
+# 3. Get a model (pull from the registry, or point at a local GGUF path)
+./target/release/grim-cli pull llama3
+
+# 4. Serve the OpenAI-compatible API
+./target/release/grim-cli serve --port 8080
 ```
+
+Then chat over HTTP:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model":"llama3","messages":[{"role":"user","content":"Hello, world!"}]}'
+```
+
+Local GGUF files in the working directory or `models/` resolve by filename, so
+`--model models/MyModel-Q4_K_M.gguf` works without a registry pull. Run the test
+suite with `cargo test --workspace` (CPU tier; GPU tests are env-gated, see
+`crates/grim-backend-rocm/tests/README.md`).
 
 ## Workspace Map
 
@@ -67,7 +93,7 @@ cargo test --workspace
 |---|---|
 | `crates/` | Workspace crate source implementations. |
 | `dist/` | Distribution installation scripts and systemd service configuration files. |
-| `docs/` | Comprehensive technical documentation and user guides. |
+| `docs/` | Technical documentation: architecture, configuration, CLI reference, howtos, benchmark records. |
 | `mutants.toml` | Mutation testing configuration file for `cargo-mutants`. |
 | `plugins/` | Native and WebAssembly plugin artifacts. |
 | `third-party/` | Vendor-patched third-party dependency source crates. |

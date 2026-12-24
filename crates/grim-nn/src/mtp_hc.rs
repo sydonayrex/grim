@@ -15,16 +15,18 @@ use crate::modules::{
     pick_device_for_tensor, slice_last_row_2d_on_device, Linear, RmsNorm,
 };
 
-/// Returns `true` when `GRIM_MTP_HC` is truthy (`1` or `true`).
+/// Returns `true` when `GRIM_MTP_HC` is enabled. Defaults to `true` (opt-out
+/// via `GRIM_MTP_HC=0|false|off`); the wide-stream HC MTP head is part of
+/// the Qwen4 MTP path and should be active by default.
 #[inline]
 pub fn mtp_hc_enabled() -> bool {
-    std::env::var("GRIM_MTP_HC")
-        .ok()
-        .map(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
+    match std::env::var("GRIM_MTP_HC") {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            !(v == "0" || v == "false" || v == "off")
+        }
+        Err(_) => true,
+    }
 }
 
 /// Separate wide-stream carry buffers (`[1, hc_count * hidden_size]`) for serial

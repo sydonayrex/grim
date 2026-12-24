@@ -42,6 +42,24 @@ fn oracle_per_layer_quota_eliminates_cross_layer_prefill_thrashing() {
         24 * 4,
         "per-layer quota must retain exactly q=4 experts in every early layer"
     );
+
+    // ... and the quota cache keeps q=4 in EVERY layer, not just the early
+    // ones: 48 layers x 4 experts = 192 hits out of 384 lookups (50.0%), the
+    // retention the plan's 70.4% prefill figure comes from. Lookups only
+    // refresh recency, so the pass above does not disturb this count.
+    let mut quota_all_hits = 0usize;
+    for l in 0..num_layers {
+        for e in 0..8 {
+            if quota_cache.lookup(l, e).is_some() {
+                quota_all_hits += 1;
+            }
+        }
+    }
+    assert_eq!(
+        quota_all_hits,
+        num_layers * 4,
+        "per-layer quota must retain exactly q=4 experts per layer across all 48 layers"
+    );
 }
 
 /// Inkling-2-Mini one-card shape: 24 layers x 128 experts, looped core 6..18

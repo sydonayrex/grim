@@ -666,9 +666,7 @@ impl RocmDevice {
         // field for it) and a CU holds at most 2048 threads.
         let spec = self.hardware_spec();
         let threads = (nwaves * 32).max(1);
-        let blocks_per_cu = ((64 * 1024) / smem.max(1))
-            .min(2048 / threads)
-            .clamp(1, 16);
+        let blocks_per_cu = ((64 * 1024) / smem.max(1)).min(2048 / threads).clamp(1, 16);
         let resident = (spec.cu_count.max(1) as usize) * blocks_per_cu;
         let grid = num_pairs.min(resident);
         let mut a = activations.device_ptr_checked()? as *mut c_void;
@@ -756,9 +754,7 @@ impl RocmDevice {
             + ig * 4; // down act sums
         let spec = self.hardware_spec();
         let threads = (nwaves * 32).max(1);
-        let blocks_per_cu = ((64 * 1024) / smem.max(1))
-            .min(2048 / threads)
-            .clamp(1, 16);
+        let blocks_per_cu = ((64 * 1024) / smem.max(1)).min(2048 / threads).clamp(1, 16);
         let resident = (spec.cu_count.max(1) as usize) * blocks_per_cu;
         let grid = num_pairs.min(resident);
         let mut a = activations.device_ptr_checked()? as *mut c_void;

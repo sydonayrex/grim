@@ -388,13 +388,12 @@ mod tests {
         let eps = 1e-6f32;
 
         // Run with default (decode kernel active when row_len >= 1024)
-        let out_decode = run_rms_norm_op(true, &x, &w, &[row_len], eps)
-            .expect("rms_norm decode run");
+        let out_decode =
+            run_rms_norm_op(true, &x, &w, &[row_len], eps).expect("rms_norm decode run");
 
         // Run with fallback stock warp-per-row kernel
         unsafe { std::env::set_var("GRIM_RMS_NORM_DECODE", "0") };
-        let out_stock = run_rms_norm_op(true, &x, &w, &[row_len], eps)
-            .expect("rms_norm stock run");
+        let out_stock = run_rms_norm_op(true, &x, &w, &[row_len], eps).expect("rms_norm stock run");
         unsafe { std::env::remove_var("GRIM_RMS_NORM_DECODE") };
 
         assert_eq!(out_decode.len(), row_len);

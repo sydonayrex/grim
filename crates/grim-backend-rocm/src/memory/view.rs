@@ -117,13 +117,31 @@ impl RocmStorageView {
         #[derive(Debug)]
         struct DummyStorage;
         impl BackendStorage for DummyStorage {
-            fn device_ptr(&self) -> Option<u64> { None }
-            fn shape(&self) -> &Shape { static S: std::sync::OnceLock<Shape> = std::sync::OnceLock::new(); S.get_or_init(|| Shape::new(vec![0])) }
-            fn dtype(&self) -> DType { DType { arith: crate::ArithType::F32, storage: crate::DTypeStorage::Native } }
-            fn provenance(&self) -> QuantProvenance { QuantProvenance::default() }
-            fn device_ordinal(&self) -> u32 { 0 }
-            fn to_cpu_vec_f32(&self) -> Result<Vec<f32>> { Ok(Vec::new()) }
-            fn as_any(&self) -> &dyn std::any::Any { self }
+            fn device_ptr(&self) -> Option<u64> {
+                None
+            }
+            fn shape(&self) -> &Shape {
+                static S: std::sync::OnceLock<Shape> = std::sync::OnceLock::new();
+                S.get_or_init(|| Shape::new(vec![0]))
+            }
+            fn dtype(&self) -> DType {
+                DType {
+                    arith: crate::ArithType::F32,
+                    storage: crate::DTypeStorage::Native,
+                }
+            }
+            fn provenance(&self) -> QuantProvenance {
+                QuantProvenance::default()
+            }
+            fn device_ordinal(&self) -> u32 {
+                0
+            }
+            fn to_cpu_vec_f32(&self) -> Result<Vec<f32>> {
+                Ok(Vec::new())
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
         }
         Self {
             device_ptr: ptr,

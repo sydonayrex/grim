@@ -2,6 +2,7 @@
 pub mod cache_blend;
 /// KVA late-layer prefill skip planner (`GRIM_ASTRUM_KVA_SPLIT`).
 pub mod kva_prefill;
+pub mod prefill_chunk_cap;
 pub use kva_prefill::{KvaSplitPlan, LayerPrefillMode};
 
 /// WI-HYBRID Layer 2: max session-scoped decode-graph slots per model.
@@ -47,21 +48,20 @@ fn session_pin_secs() -> u64 {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(300)
 }
+pub mod loaders;
 pub mod model_loader;
-#[cfg(feature = "metal")]
-pub mod scythe_metal;
-#[cfg(feature = "cuda")]
-pub mod scythe_cuda;
 pub mod packing;
 pub mod pipelines;
 pub mod rope_scaling;
 /// SCYTHE-2 WI-4 + WI-7: C²PLR controller, PlacementCache, ScytheRing.
 pub mod scythe2;
-/// WI-SB3: TTFT/ITL A/B harness — results protocol + WI-INF4 verdict rule.
-pub mod scythe_ab;
+#[cfg(feature = "cuda")]
+pub mod scythe_cuda;
+#[cfg(feature = "metal")]
+pub mod scythe_metal;
 pub mod speculative_loop;
 /// Task 10.6: GPU rejection-sampling verifier wired into speculative decode.
-pub use engine::speculative::{point_mass_q_rows, RocmSpeculativeVerifier};
+pub use engine::speculative::{RocmSpeculativeVerifier, point_mass_q_rows};
 pub mod streaming_forward;
 pub mod tp_layers;
 /// P2: packed-step training driver (varlen grouping + one optimizer step per group).
@@ -128,8 +128,113 @@ fn free_device_memory(device: &grim_tensor::Device) -> Option<u64> {
     }
 }
 
+/// Engine knobs resolved once at startup.
+///
+/// Every field is read from the environment exactly once by
+/// [`EngineSettings::from_env`] (tests use [`EngineSettings::from_lookup`] with
+/// a fake lookup instead of mutating the process env). Hot paths consume the
+/// resolved value from `Engine::config.settings` and never touch the process
+/// environment again. New engine knobs belong here, not in a scattered
+/// `std::env::var` read.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct EngineSettings {
+    /// `GRIM_WEIGHT_STREAMING`: weights stream from host/disk instead of
+    /// staying fully resident.
+    pub weight_streaming: bool,
+    /// `GRIM_AVAILABLE_VRAM`: VRAM budget for streamed weights, in bytes.
+    pub available_vram: Option<usize>,
+    /// `GRIM_MAX_LOADED_MODELS`: idle-model eviction cap (default 4).
+    pub max_loaded_models: usize,
+    /// `GRIM_SCYTHE_SPREAD`: farm placement may use every rank; `=0` clamps
+    /// it to rank 0 (default on).
+    pub scythe_spread: bool,
+    /// `GRIM_SNAPSHOT_CHUNK_CADENCE`: prefill chunks between recurrent-state
+    /// snapshots (default 4, at least 1).
+    pub snapshot_chunk_cadence: usize,
+    /// `GRIM_KV_WATERMARK_BLOCKS`: demote prefix blocks beyond this count
+    /// (unset = never demote).
+    pub kv_watermark_blocks: Option<usize>,
+    /// `GRIM_KV_KEEP_TAIL_BLOCKS`: blocks kept resident at the sequence tail
+    /// when demoting (default 2).
+    pub kv_keep_tail_blocks: usize,
+    /// `GRIM_STEP_TRACE`: per-step timing trace.
+    pub step_trace: bool,
+    /// Self-tuning cadence clock. Runtime bookkeeping, not an operator knob -
+    /// it lives beside the settings because the tick loop owns the cadence.
+    #[serde(skip)]
+    pub(crate) tune: TuneCadence,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl EngineSettings {
+    /// Resolve every knob from the process environment, once, at startup.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Resolve every knob through `lookup`, reading each key exactly once.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let flag = |key: &str| lookup(key).is_some();
+        let num = |key: &str| lookup(key).and_then(|v| v.parse::<usize>().ok());
+        Self {
+            weight_streaming: flag("GRIM_WEIGHT_STREAMING"),
+            available_vram: num("GRIM_AVAILABLE_VRAM"),
+            max_loaded_models: num("GRIM_MAX_LOADED_MODELS").unwrap_or(4),
+            scythe_spread: lookup("GRIM_SCYTHE_SPREAD")
+                .map(|v| v != "0")
+                .unwrap_or(true),
+            snapshot_chunk_cadence: num("GRIM_SNAPSHOT_CHUNK_CADENCE").unwrap_or(4).max(1),
+            kv_watermark_blocks: num("GRIM_KV_WATERMARK_BLOCKS"),
+            kv_keep_tail_blocks: num("GRIM_KV_KEEP_TAIL_BLOCKS").unwrap_or(2),
+            step_trace: flag("GRIM_STEP_TRACE"),
+            tune: TuneCadence::default(),
+        }
+    }
+}
+
+/// Hysteresis clock for the self-tuning controller.
+///
+/// The controller is control logic on the serving tick, so a pass runs at
+/// most once per [`TuneCadence::INTERVAL_TICKS`] ticks, and only on a tick
+/// that carried work (prefill or decode) - an idle tick has no fresh latency
+/// sample to learn from. That is the plan's "at most once per 16 ticks and
+/// after a material change": the interval is the hard floor, the material
+/// flag decides whether the due pass is worth running.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TuneCadence {
+    ticks: u64,
+    last_tune_tick: Option<u64>,
+}
+
+impl TuneCadence {
+    /// N: the minimum number of ticks between two controller passes.
+    pub(crate) const INTERVAL_TICKS: u64 = 16;
+
+    /// Advance one tick and report whether the controller may run now.
+    /// `material` is true when this tick did prefill or decode work.
+    pub(crate) fn should_tune(&mut self, material: bool) -> bool {
+        self.ticks += 1;
+        let interval_elapsed = self
+            .last_tune_tick
+            .is_none_or(|last| self.ticks.saturating_sub(last) >= Self::INTERVAL_TICKS);
+        if interval_elapsed && material {
+            self.last_tune_tick = Some(self.ticks);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Engine configuration.
 pub struct EngineConfig {
+    /// Startup knobs resolved once from the environment (see [`EngineSettings`]).
+    pub settings: EngineSettings,
     pub max_batched_tokens: usize,
     pub max_num_seqs: usize,
     pub block_pool_capacity: usize,
@@ -168,6 +273,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            settings: EngineSettings::from_env(),
             max_batched_tokens: 4096,
             max_num_seqs: 8,
             block_pool_capacity: 1024,
@@ -347,6 +453,20 @@ pub struct Engine {
     /// the set/order captured here is pinned at first capture, and a group is
     /// only replayed when its requests match the pin (otherwise eager).
     batch_bucket_slots: HashMap<(String, u32), Vec<u64>>,
+    /// D2D-first (2026-12-23): the B1 graph-lane logits SNAPSHOT ring. The
+    /// pool's `head_output` buffer is rewritten by every replay, so a bare
+    /// Arc handed to a consumer would be silently overwritten by the next
+    /// step before the server samples it. Each step snapshots D2D into ring
+    /// slot `cursor % 8`; depth 8 far exceeds the consumer window (the server
+    /// samples `last_outcome` before the next engine step returns). Slots
+    /// are allocated lazily per (device, vocab) on first use.
+    b1_logits_ring: Vec<std::sync::Arc<grim_backend_rocm::RocmStorage>>,
+    b1_logits_ring_cursor: usize,
+    /// Same ownership invariant as `b1_logits_ring`, for the BATCHED graph
+    /// lane: one bsz x vocab snapshot slot per step, sliced into per-row
+    /// `RocmStorageView`s sharing the slot Arc.
+    batch_logits_ring: Vec<std::sync::Arc<grim_backend_rocm::RocmStorage>>,
+    batch_logits_ring_cursor: usize,
 }
 /// Persistent GPU buffers for graph-captured decode steps.
 #[derive(Debug)]
@@ -574,6 +694,140 @@ mod tests {
         unsafe {
             std::env::remove_var("GRIM_KV_QUANT");
         }
+    }
+
+    /// T3.1: every knob migrated into `EngineSettings` is read exactly once at
+    /// startup, and consuming the resolved values never re-reads the
+    /// environment.
+    #[test]
+    fn engine_settings_read_each_knob_exactly_once() {
+        use std::cell::RefCell;
+        let reads = RefCell::new(HashMap::<String, usize>::new());
+        let settings = EngineSettings::from_lookup(|key| {
+            *reads.borrow_mut().entry(key.to_string()).or_default() += 1;
+            match key {
+                "GRIM_WEIGHT_STREAMING" => Some("1".into()),
+                "GRIM_AVAILABLE_VRAM" => Some("8192".into()),
+                "GRIM_MAX_LOADED_MODELS" => Some("7".into()),
+                "GRIM_SCYTHE_SPREAD" => Some("0".into()),
+                "GRIM_SNAPSHOT_CHUNK_CADENCE" => Some("3".into()),
+                "GRIM_KV_WATERMARK_BLOCKS" => Some("12".into()),
+                "GRIM_KV_KEEP_TAIL_BLOCKS" => Some("5".into()),
+                "GRIM_STEP_TRACE" => Some("1".into()),
+                _ => None,
+            }
+        });
+        assert!(settings.weight_streaming);
+        assert_eq!(settings.available_vram, Some(8192));
+        assert_eq!(settings.max_loaded_models, 7);
+        assert!(!settings.scythe_spread);
+        assert_eq!(settings.snapshot_chunk_cadence, 3);
+        assert_eq!(settings.kv_watermark_blocks, Some(12));
+        assert_eq!(settings.kv_keep_tail_blocks, 5);
+        assert!(settings.step_trace);
+        let seen = reads.borrow().clone();
+        assert_eq!(
+            seen.len(),
+            8,
+            "every migrated knob goes through the lookup: {seen:?}"
+        );
+        for (key, n) in seen {
+            assert_eq!(n, 1, "{key} must be read exactly once at startup");
+        }
+        // Resolved values are plain data: consuming them again touches nothing.
+        let before = reads.borrow().clone();
+        let _resolved = (
+            settings.weight_streaming,
+            settings.available_vram,
+            settings.max_loaded_models,
+            settings.scythe_spread,
+            settings.snapshot_chunk_cadence,
+            settings.kv_watermark_blocks,
+            settings.kv_keep_tail_blocks,
+            settings.step_trace,
+        );
+        assert_eq!(
+            *reads.borrow(),
+            before,
+            "resolved settings must not re-read the environment"
+        );
+    }
+
+    /// T3.1: an empty environment resolves to the same defaults the scattered
+    /// reads used to produce.
+    #[test]
+    fn engine_settings_defaults_match_the_historical_reads() {
+        let s = EngineSettings::from_lookup(|_| None);
+        assert!(!s.weight_streaming);
+        assert_eq!(s.available_vram, None);
+        assert_eq!(s.max_loaded_models, 4);
+        assert!(s.scythe_spread);
+        assert_eq!(s.snapshot_chunk_cadence, 4);
+        assert_eq!(s.kv_watermark_blocks, None);
+        assert_eq!(s.kv_keep_tail_blocks, 2);
+        assert!(!s.step_trace);
+    }
+
+    /// T3.3: the cadence interval is exactly 16 ticks - the 16th tick after a
+    /// pass is due, the 15th is not.
+    #[test]
+    fn tune_cadence_interval_is_sixteen_ticks() {
+        let mut c = TuneCadence::default();
+        assert!(c.should_tune(true), "first working tick tunes");
+        for _ in 0..15 {
+            assert!(!c.should_tune(true), "the 15 ticks after a pass stay gated");
+        }
+        assert!(c.should_tune(true), "the 16th tick after a pass is due");
+    }
+
+    /// T3.4b: `register_speculative` consumes the resolved settings bundle.
+    /// This fake call site mirrors the pair it forwards to
+    /// `SpeculativeCausalLm::auto` and proves the values arrive from the
+    /// bundle with no environment read.
+    #[test]
+    fn engine_settings_reach_speculative_registration() {
+        let settings = EngineSettings::from_lookup(|k| match k {
+            "GRIM_WEIGHT_STREAMING" => Some("1".into()),
+            "GRIM_AVAILABLE_VRAM" => Some("4096".into()),
+            _ => None,
+        });
+        // Fake call site: the (weight streaming, available VRAM) pair that
+        // register_speculative hands to the wrapper - sourced from the bundle.
+        fn fake_register_speculative(settings: &EngineSettings) -> (bool, Option<usize>) {
+            (settings.weight_streaming, settings.available_vram)
+        }
+        assert_eq!(fake_register_speculative(&settings), (true, Some(4096)));
+    }
+
+    /// T3.4b (real call site): registration must consult the settings bundle,
+    /// not the process environment. With weight streaming on and a zero VRAM
+    /// budget the DSpark draft cannot fit, so registration falls back to the
+    /// plain target. The process env is untouched here: the settings come from
+    /// a fake lookup.
+    #[test]
+    fn register_speculative_uses_engine_settings_not_env() {
+        let mut engine = Engine::new(EngineConfig {
+            settings: EngineSettings::from_lookup(|k| match k {
+                "GRIM_WEIGHT_STREAMING" => Some("1".into()),
+                "GRIM_AVAILABLE_VRAM" => Some("0".into()),
+                _ => None,
+            }),
+            ..EngineConfig::default()
+        });
+        let draft = Arc::new(grim_speculative::TinyDraftBackbone::new(256, 32, 4, 42));
+        let markov = Arc::new(grim_speculative::UniformMarkovHead::new(256, 8, 7));
+        let confidence = Arc::new(grim_speculative::EntropyConfidenceHead);
+        engine.register_with_dspark("spec-settings", small_llama(), draft, markov, confidence);
+        assert_eq!(
+            engine
+                .models
+                .get("spec-settings")
+                .expect("registered")
+                .model
+                .strategy(),
+            Strategy::Plain,
+            "a draft that cannot fit the configured VRAM budget must not be accepted"
+        );
     }
     use grim_models_transformer::{Llama, LlamaConfig};
     use grim_tensor::Device;
@@ -1306,36 +1560,46 @@ mod tests {
 
     #[test]
     fn test_load_grim_with_gguf_sibling() {
-        let dir = tempfile::tempdir().unwrap();
-        let gguf_path = dir.path().join("model.gguf");
-        let grim_path = dir.path().join("model.grim");
+        // The loader's debug-build frames exceed the default 2 MiB test-thread
+        // stack (it passes with RUST_MIN_STACK=4M), so run the load on a
+        // thread with a realistic stack rather than shrinking the workload.
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let gguf_path = dir.path().join("model.gguf");
+                let grim_path = dir.path().join("model.grim");
 
-        write_mock_gguf_for_test(&gguf_path);
+                write_mock_gguf_for_test(&gguf_path);
 
-        // Convert GGUF to GRIM
-        grim_format::convert_to_grim(
-            gguf_path.to_str().unwrap(),
-            grim_path.to_str().unwrap(),
-            "gfx1100",
-            16.0,
-            0,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect("conversion failed");
+                // Convert GGUF to GRIM
+                grim_format::convert_to_grim(
+                    gguf_path.to_str().unwrap(),
+                    grim_path.to_str().unwrap(),
+                    "gfx1100",
+                    16.0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("conversion failed");
 
-        // Verify sibling GGUF is next to it
-        assert!(gguf_path.exists());
-        assert!(grim_path.exists());
+                // Verify sibling GGUF is next to it
+                assert!(gguf_path.exists());
+                assert!(grim_path.exists());
 
-        // Now load the model via load_from_path!
-        let loaded = crate::model_loader::load_from_path(grim_path.to_str().unwrap());
-        assert!(loaded.is_ok(), "failed to load .grim: {:?}", loaded.err());
+                // Now load the model via load_from_path!
+                let loaded = crate::model_loader::load_from_path(grim_path.to_str().unwrap());
+                assert!(loaded.is_ok(), "failed to load .grim: {:?}", loaded.err());
+            })
+            .expect("spawn loader test thread")
+            .join()
+            .expect("loader test thread panicked");
     }
 
     #[test]
@@ -2220,11 +2484,7 @@ mod tests {
                 vec![0.5; 2 * 32],
                 grim_tensor::Shape::new(vec![32, 2]),
             );
-            engine.register_adapter(
-                "tiny",
-                "shared_lora",
-                AdapterHandle::new(10, a, b, 2.0),
-            );
+            engine.register_adapter("tiny", "shared_lora", AdapterHandle::new(10, a, b, 2.0));
             engine
         };
 

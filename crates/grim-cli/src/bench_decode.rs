@@ -138,6 +138,242 @@ pub fn argmax_last_row(flat: &[f32], width: usize) -> u32 {
     best as u32
 }
 
+/// Launches performed since the run's baseline snapshot: the shared device
+/// counter is monotonic, so a saturating subtraction is the delta, and a
+/// counter reset mid-run reports 0 instead of wrapping.
+pub fn launch_delta(shared: usize, initial: usize) -> usize {
+    shared.saturating_sub(initial)
+}
+
+/// One run's launch/throughput report - the per-run JSON object and, appended
+/// one line at a time, the JSONL the O-gate runner (`scripts/gate.py`) reads.
+/// Every field is part of the gate contract: an arm is only comparable when
+/// the binary, commit and tree state that produced it travel with the numbers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LaunchReport {
+    /// Measurement arm label (e.g. `plain`, `mtp`, `baseline`).
+    pub arm: String,
+    /// Model identity (file name or config name).
+    pub model: String,
+    pub prompt_tokens: usize,
+    pub decode_tokens: usize,
+    pub steps: u64,
+    /// Kernel + GEMM launches this run enqueued (shared counter delta).
+    pub total_launches: usize,
+    /// `active` / `eager` / `inactive` / `n/a`.
+    pub graph: String,
+    /// Why the graph did not serve, when known.
+    pub graph_reason: Option<String>,
+    pub tok_per_s: f64,
+    pub ttft_ms: f64,
+    pub prefill_tok_per_s: f64,
+    /// Peak sampled device memory (hipMemGetInfo, total - min free).
+    pub peak_vram_mb: u64,
+    pub binary_sha: String,
+    pub commit: String,
+    pub dirty: bool,
+    /// D12 attribution of the measured spans; present only with
+    /// `GRIM_PHASE_TRACE` set (diagnostic, never an adoption signal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phases: Option<PhaseAttribution>,
+}
+
+impl LaunchReport {
+    /// Canned report for the CPU tests (no model, no device).
+    pub fn for_test() -> Self {
+        Self {
+            arm: "test".into(),
+            model: "test".into(),
+            prompt_tokens: 3,
+            decode_tokens: 5,
+            steps: 5,
+            total_launches: 0,
+            graph: "n/a".into(),
+            graph_reason: Some("test".into()),
+            tok_per_s: 2.0,
+            ttft_ms: 1.0,
+            prefill_tok_per_s: 3000.0,
+            peak_vram_mb: 0,
+            binary_sha: "test".into(),
+            commit: "test".into(),
+            dirty: false,
+            phases: None,
+        }
+    }
+
+    /// Fill `total_launches` from the shared counter and its baseline snapshot.
+    pub fn with_launches(mut self, shared: usize, initial: usize) -> Self {
+        self.total_launches = launch_delta(shared, initial);
+        self
+    }
+
+    /// The JSONL line for this run (no trailing newline).
+    pub fn to_jsonl_line(&self) -> Result<String> {
+        serde_json::to_string(self)
+            .map_err(|e| Error::Config(format!("launch report: serialize: {e}")))
+    }
+}
+
+/// Append one report as a single JSON line. The 5-repeat artifact is JSONL,
+/// not a pretty JSON array, so gate.py can stream repeats and a partial file
+/// still parses line by line.
+pub fn append_report_jsonl(path: &std::path::Path, report: &LaunchReport) -> Result<()> {
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| Error::Config(format!("launch report: open '{}': {e}", path.display())))?;
+    writeln!(f, "{}", report.to_jsonl_line()?)
+        .map_err(|e| Error::Config(format!("launch report: append '{}': {e}", path.display())))
+}
+
+/// Write one report as pretty JSON (the per-run object, overwritten).
+pub fn write_report_json(path: &std::path::Path, report: &LaunchReport) -> Result<()> {
+    let json = serde_json::to_string_pretty(report)
+        .map_err(|e| Error::Config(format!("launch report: serialize: {e}")))?;
+    std::fs::write(path, json)
+        .map_err(|e| Error::Config(format!("launch report: write '{}': {e}", path.display())))
+}
+
+/// sha256 of the running executable, so a report is tied to the exact binary
+/// that produced it (a rebuild between arms otherwise silently mixes them).
+/// A failure is reported in the field, never as a clean-looking empty string.
+pub fn binary_sha256() -> String {
+    let read = std::env::current_exe().and_then(std::fs::read);
+    match read {
+        Ok(bytes) => {
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            format!("{:x}", hasher.finalize())
+        }
+        Err(e) => format!("unavailable: {e}"),
+    }
+}
+
+/// `(commit, dirty)` of the working tree that produced this binary. When git
+/// cannot answer, the report says `unknown` and dirty=true: unknown provenance
+/// must never look clean.
+pub fn git_commit_and_dirty() -> (String, bool) {
+    let git = |args: &[&str]| -> Option<std::process::Output> {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    let commit = git(&["rev-parse", "HEAD"])
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let dirty = git(&["status", "--porcelain"])
+        .map(|o| !o.stdout.is_empty())
+        .unwrap_or(true);
+    (commit, dirty)
+}
+
+/// Peak VRAM tracker: total device bytes minus the minimum free bytes seen.
+/// Samples are taken at prefill end, every 16 decode steps and after decode;
+/// the last sample alone is not the peak because free memory rebounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VramSampler {
+    total_bytes: u64,
+    min_free_bytes: u64,
+    samples: u64,
+}
+
+/// Decode-step cadence for VRAM samples (step 0 is the prefill-end sample).
+pub const VRAM_SAMPLE_EVERY_STEPS: u64 = 16;
+
+impl VramSampler {
+    /// First sample: the caller passes total and currently-free bytes.
+    pub fn new(total_bytes: u64, free_bytes: u64) -> Self {
+        Self {
+            total_bytes,
+            min_free_bytes: free_bytes,
+            samples: 1,
+        }
+    }
+
+    pub fn sample(&mut self, free_bytes: u64) {
+        self.min_free_bytes = self.min_free_bytes.min(free_bytes);
+        self.samples += 1;
+    }
+
+    pub fn peak_bytes(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.min_free_bytes)
+    }
+
+    pub fn peak_mb(&self) -> u64 {
+        self.peak_bytes() / (1024 * 1024)
+    }
+
+    pub fn samples(&self) -> u64 {
+        self.samples
+    }
+
+    pub fn should_sample(step: u64) -> bool {
+        step % VRAM_SAMPLE_EVERY_STEPS == 0
+    }
+}
+
+/// One span of a run's wall clock, as reported by `GRIM_PHASE_TRACE` (D12).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Tokenize,
+    Queue,
+    Prefill,
+    FirstSample,
+    Decode,
+    Other,
+}
+
+/// Per-phase microsecond attribution. `total_us` is conserved: every input
+/// span lands in exactly one field, so a phase cannot silently vanish.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PhaseAttribution {
+    pub tokenize_us: u64,
+    pub queue_us: u64,
+    pub prefill_us: u64,
+    pub first_sample_us: u64,
+    pub decode_us: u64,
+    pub other_us: u64,
+}
+
+impl PhaseAttribution {
+    pub fn total_us(&self) -> u64 {
+        self.tokenize_us
+            + self.queue_us
+            + self.prefill_us
+            + self.first_sample_us
+            + self.decode_us
+            + self.other_us
+    }
+
+    /// TTFT as attributable work: prefill plus the first sample (D2H + argmax).
+    pub fn ttft_us(&self) -> u64 {
+        self.prefill_us + self.first_sample_us
+    }
+}
+
+/// Fold a labelled trace into per-phase totals. Pure: the same trace always
+/// gives the same attribution, which is what makes it testable on CPU.
+pub fn attribute_phases(trace: &[(Phase, u64)]) -> PhaseAttribution {
+    let mut a = PhaseAttribution::default();
+    for &(phase, us) in trace {
+        match phase {
+            Phase::Tokenize => a.tokenize_us += us,
+            Phase::Queue => a.queue_us += us,
+            Phase::Prefill => a.prefill_us += us,
+            Phase::FirstSample => a.first_sample_us += us,
+            Phase::Decode => a.decode_us += us,
+            Phase::Other => a.other_us += us,
+        }
+    }
+    a
+}
+
 fn mtp_mode_label() -> String {
     std::env::var("GRIM_MTP").unwrap_or_else(|_| "off".into())
 }
@@ -409,7 +645,160 @@ pub fn run_decode_bench(
             ledger,
         });
     }
+    if grim_backend_rocm::device::aql::aql_submit_enabled() {
+        let (dispatches, fallbacks) = grim_backend_rocm::device::aql::aql_counters();
+        let (packets, batches, max_batch) =
+            grim_backend_rocm::device::aql::bridge::batch_stats();
+        eprintln!(
+            "[aql] native dispatches={dispatches} fallbacks={fallbacks} \
+             batches={batches} max_batch={max_batch} packets={packets}"
+        );
+    }
     Ok(reports)
+}
+
+#[cfg(test)]
+mod launch_report_tests {
+    use super::*;
+
+    /// The launch total is a DELTA of the process-wide counter against the
+    /// run's baseline snapshot. A fresh `RocmDevice::new(ord)` has its own
+    /// zeroed counter, so the delta against it was always the whole count and
+    /// the printed total was 0; the shared instance is the one kernels
+    /// increment.
+    #[test]
+    fn launch_delta_is_shared_minus_initial() {
+        assert_eq!(launch_delta(100, 40), 60);
+        assert_eq!(launch_delta(0, 0), 0);
+        // A counter reset mid-run never underflows the delta.
+        assert_eq!(launch_delta(40, 100), 0);
+    }
+
+    /// The report's `total_launches` field is exactly that delta - the number
+    /// an arm is compared on - not a raw counter.
+    #[test]
+    fn report_field_carries_the_launch_delta() {
+        let report = LaunchReport::for_test().with_launches(1_234, 1_174);
+        assert_eq!(report.total_launches, 60);
+        let j = serde_json::to_value(&report).unwrap();
+        assert_eq!(j["total_launches"], 60);
+    }
+
+    /// Every field the O-gates read is in the JSON, under its exact name. A
+    /// missing field would make gate.py silently skip a gate.
+    #[test]
+    fn schema_pins_every_gate_field() {
+        let j = serde_json::to_value(LaunchReport::for_test()).unwrap();
+        let obj = j.as_object().unwrap();
+        for key in [
+            "arm",
+            "model",
+            "prompt_tokens",
+            "decode_tokens",
+            "steps",
+            "total_launches",
+            "graph",
+            "graph_reason",
+            "tok_per_s",
+            "ttft_ms",
+            "prefill_tok_per_s",
+            "peak_vram_mb",
+            "binary_sha",
+            "commit",
+            "dirty",
+        ] {
+            assert!(obj.contains_key(key), "report is missing `{key}`");
+        }
+        assert_eq!(obj.len(), 15, "unplanned report field: {obj:?}");
+    }
+
+    /// The 5 repeats are one JSON object per line: two pretty JSON reports in
+    /// one file cannot be parsed back into a median.
+    #[test]
+    fn repeats_append_one_json_object_per_line() {
+        let path = std::env::temp_dir().join(format!(
+            "grim-launch-report-{}-{}.jsonl",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let tps = [40.0, 42.0, 41.0, 43.0, 41.5];
+        for (i, v) in tps.iter().enumerate() {
+            let mut r = LaunchReport::for_test();
+            r.tok_per_s = *v;
+            r.steps = i as u64;
+            append_report_jsonl(&path, &r).unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 5, "one line per repeat");
+        let parsed: Vec<LaunchReport> = lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let mut sorted: Vec<f64> = parsed.iter().map(|r| r.tok_per_s).collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(sorted[2], 41.5, "median of the 5 repeats");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Peak VRAM is total minus the minimum free bytes seen, sampled at
+    /// prefill end, every 16 decode steps and after decode - never the last
+    /// sample alone (free memory can rebound after a spike).
+    #[test]
+    fn vram_sampler_tracks_the_minimum_free_and_cadence() {
+        let mib = 1024 * 1024;
+        // 8 MiB total, sampled at prefill end with 5 MiB free.
+        let mut s = VramSampler::new(8 * mib, 5 * mib);
+        assert_eq!(s.peak_mb(), 3);
+        // A deeper dip is kept...
+        s.sample(4 * mib);
+        assert_eq!(s.peak_mb(), 4);
+        // ...and a rebound does not shrink the peak.
+        s.sample(7 * mib);
+        assert_eq!(s.peak_mb(), 4);
+        assert_eq!(s.samples(), 3);
+        // Every 16th decode step is sampled (0 is the prefill-end sample).
+        assert!(VramSampler::should_sample(0));
+        assert!(VramSampler::should_sample(16));
+        assert!(VramSampler::should_sample(32));
+        assert!(!VramSampler::should_sample(15));
+        assert!(!VramSampler::should_sample(17));
+    }
+
+    /// D12: a synthetic trace attributes every microsecond to exactly one
+    /// phase, and tokenize / queue / prefill / first sample / decode stay
+    /// separate - O4's TTFT is prefill + first sample, not one opaque number.
+    #[test]
+    fn phase_attribution_splits_a_synthetic_trace() {
+        let trace = [
+            (Phase::Tokenize, 120u64),
+            (Phase::Queue, 80),
+            (Phase::Prefill, 4_000),
+            (Phase::FirstSample, 25),
+            (Phase::Decode, 1_000),
+            (Phase::Decode, 1_200),
+        ];
+        let a = attribute_phases(&trace);
+        assert_eq!(a.tokenize_us, 120);
+        assert_eq!(a.queue_us, 80);
+        assert_eq!(a.prefill_us, 4_000);
+        assert_eq!(a.first_sample_us, 25);
+        assert_eq!(a.decode_us, 2_200);
+        assert_eq!(a.other_us, 0);
+        // Nothing is lost or double counted.
+        assert_eq!(a.total_us(), trace.iter().map(|(_, us)| us).sum::<u64>());
+        assert_eq!(a.ttft_us(), 4_025, "prefill + first sample");
+    }
+
+    /// An unlabelled span is conserved in `other_us` rather than dropped.
+    #[test]
+    fn phase_attribution_never_drops_time() {
+        let a = attribute_phases(&[(Phase::Prefill, 10), (Phase::Other, 7)]);
+        assert_eq!(a.prefill_us, 10);
+        assert_eq!(a.other_us, 7);
+        assert_eq!(a.total_us(), 17);
+    }
 }
 
 #[cfg(test)]

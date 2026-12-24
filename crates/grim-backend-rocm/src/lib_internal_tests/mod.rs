@@ -20,9 +20,9 @@ mod fault_probe_tests;
 mod fp8_gemv_hoist_tests;
 #[cfg(test)]
 mod gemm_matmul_tests;
+mod graph_capture_tests;
 #[cfg(test)]
 mod iq1_kernel_bench_tests;
-mod graph_capture_tests;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]

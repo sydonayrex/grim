@@ -12,7 +12,7 @@
 ## Dependency Graph
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': { 'primaryColor': '#2b2d42', 'edgeLabelBackground':'#ffffff', 'tertiaryColor': '#edf2f4'}}}%%
+
 flowchart TD
     subgraph Sibling Dependents
         grim_engine["grim-engine"]
@@ -111,11 +111,10 @@ impl ConsumerFsdpGroup {
     pub fn execute_reduce_scatter_storage(&self, local_full_grad: &RocmStorage, sharded_dst: &mut RocmStorage, stream: u64) -> Result<(), Error>;
 }
 
-/// Fused RoPE + Scatter KV cache blending kernel reference.
-pub fn blend_kv_rope_cpu(cfg: &BlendConfig, k_src: &[f32], v_src: &[f32], k_dst: &mut [f32], v_dst: &mut [f32]) -> Result<(), Error>;
-
-/// Prefill hit compaction partitioning resident expert slots from PCIe cache misses.
-pub fn compact_expert_requests(requested_experts: &[usize], cache_capacity: usize, resident_slots: &[Option<usize>]) -> Result<CompactedExpertSet, Error>;
+/// CPU reference for KV cache blending (RoPE on the divergent tail only).
+/// Kept as the parity oracle for the blend tests; the HIP kernel was
+/// archived to `old/kernels/rocm/` (2026-12-23 audit: no production caller).
+pub fn blend_kv_rope_cpu(cfg: &BlendConfig, k_src: &[f32], v_src: &[f32], k_dst: &mut [f32], v_dst: &mut [f32], base_pos: usize, rope_theta: f32) -> Result<(), Error>;
 ```
 
 ## Usage Example
@@ -151,8 +150,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Primary GPU compute target for training and high-throughput inference on AMD Radeon (RDNA 3/4) and Instinct (CDNA) GPUs.
 - Multi-GPU FSDP parameter sharding during training with real RCCL device collectives and high-speed host staging ring synchronization.
 - Token-sorted grouped fused Charon MoE kernels for AWQ, CompressedTensors W8A8 (Int8/FP8), MXFP4, and IQ-family quantized expert banks.
-- Prefill expert compaction and timeline overlap for offloaded MoE models.
-- Fused KV cache prefix blending computing RoPE only on divergent token tails.
+- Device-resident inference hot path: decode graphs, device-side MoE routing,
+  and sampling keep tokens on the GPU; the host sees a few bytes per step
+  (see `TLDR.md` for the D2D-first contract and its ledger instrument).
 
 ## Edge Cases, Limitations, and Quirks
 

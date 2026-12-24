@@ -28,11 +28,34 @@ impl HugePagePinnedBuffer {
         let (ptr, is_hugepage) = Self::alloc_mmap(size)?;
 
         // Register host memory with HIP for zero-copy DMA access unless UMA unpinned guard is active.
-        let skip_pin = std::env::var("GRIM_UMA_UNPINNED").ok().as_deref() == Some("1")
+        let mut skip_pin = std::env::var("GRIM_UMA_UNPINNED").ok().as_deref() == Some("1")
             && should_skip_uma_host_pin(
                 std::env::var("GRIM_GFX_ARCH").ok().as_deref().unwrap_or(""),
                 true,
             );
+        // Soft/Hard pin budget (`GRIM_STRATA_PIN_BUDGET=1`): pin only what the
+        // OS can spare, decline opportunistic pinning past the soft reserve,
+        // and refuse past the hard reserve instead of starving the page cache.
+        if !skip_pin && std::env::var("GRIM_STRATA_PIN_BUDGET").ok().as_deref() == Some("1") {
+            let arch = std::env::var("GRIM_GFX_ARCH").unwrap_or_default();
+            match host_pin_budget_now(&arch) {
+                Some(budget) => match decide_host_pin(size as u64, &budget) {
+                    HostPinAction::Pin => {}
+                    HostPinAction::Skip => skip_pin = true,
+                    HostPinAction::Refuse => {
+                        return Err(Error::Backend(format!(
+                            "host pin of {size} bytes exceeds the hard pin budget \
+                             ({} bytes free to the OS); free memory or unset \
+                             GRIM_STRATA_PIN_BUDGET",
+                            budget.hard_budget_bytes
+                        )));
+                    }
+                },
+                None => eprintln!(
+                    "[pin-budget] /proc/meminfo unavailable; keeping the default pin policy"
+                ),
+            }
+        }
         let is_registered = if skip_pin {
             false
         } else {
@@ -178,11 +201,7 @@ impl Drop for HugePagePinnedBuffer {
 
 /// Parse `/sys/kernel/mm/transparent_hugepage/enabled` and `/proc/buddyinfo`.
 /// Returns `true` iff THP is NOT `[always]` and order-9/10 free blocks cover >=50% of `bytes`.
-pub fn should_madvise_hugepage_from_proc(
-    thp_enabled: &str,
-    buddyinfo: &str,
-    bytes: usize,
-) -> bool {
+pub fn should_madvise_hugepage_from_proc(thp_enabled: &str, buddyinfo: &str, bytes: usize) -> bool {
     if thp_enabled.contains("[always]") {
         return false;
     }
@@ -261,4 +280,91 @@ pub fn compute_host_pin_budget(
         soft_budget_bytes: effective_avail.saturating_sub(active_soft_res),
         hard_budget_bytes: effective_avail.saturating_sub(hard_reserve),
     }
+}
+
+/// Parse `/proc/meminfo` into `(MemTotal, MemAvailable)` in bytes.
+///
+/// Returns `None` unless both fields are present and numeric: a budget
+/// computed from a missing total would be worse than no budget at all.
+pub fn parse_meminfo_host_ram(meminfo: &str) -> Option<(u64, u64)> {
+    let mut total = None;
+    let mut avail = None;
+    for line in meminfo.lines() {
+        let mut it = line.split_whitespace();
+        match it.next() {
+            Some("MemTotal:") => total = it.next().and_then(|v| v.parse::<u64>().ok()),
+            Some("MemAvailable:") => avail = it.next().and_then(|v| v.parse::<u64>().ok()),
+            _ => {}
+        }
+    }
+    Some((total?.saturating_mul(1024), avail?.saturating_mul(1024)))
+}
+
+/// cgroup v2 room for host pinning: `memory.max - (memory.current - reclaimable)`.
+///
+/// The reclaimable file cache comes from
+/// [`compute_cgroup_v2_reclaimable_bytes`]; the subtraction is grim-core's
+/// [`parse_cgroup_v2_room`](grim_core::memory_certificate::parse_cgroup_v2_room)
+/// so the pin path and the RAM certificate agree on what "room" means.
+pub fn cgroup_v2_pin_room(max_str: &str, current_str: &str, memory_stat: &str) -> Option<u64> {
+    let reclaimable = compute_cgroup_v2_reclaimable_bytes(memory_stat);
+    grim_core::memory_certificate::parse_cgroup_v2_room(max_str, current_str, reclaimable)
+}
+
+/// What to do with a host-pin request of `bytes` under a [`HostPinBudget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPinAction {
+    /// Fits the soft reserve: pin normally.
+    Pin,
+    /// Fits only the hard reserve: opportunistic pinning declines, leaving
+    /// the memory to the OS page cache and compositor.
+    Skip,
+    /// Past the hard reserve: refuse rather than starve the OS.
+    Refuse,
+}
+
+/// Two-tier decision: the soft budget admits, the hard budget is the
+/// refusal floor.
+pub fn decide_host_pin(bytes: u64, budget: &HostPinBudget) -> HostPinAction {
+    if bytes <= budget.soft_budget_bytes {
+        HostPinAction::Pin
+    } else if bytes <= budget.hard_budget_bytes {
+        HostPinAction::Skip
+    } else {
+        HostPinAction::Refuse
+    }
+}
+
+/// This process's cgroup v2 directory, from `/proc/self/cgroup`.
+fn cgroup_v2_dir() -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = text
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(str::trim)?;
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    Some(if rel.is_empty() || rel == "/" {
+        root.to_path_buf()
+    } else {
+        root.join(rel.trim_start_matches('/'))
+    })
+}
+
+/// Live host pin budget from `/proc/meminfo` and cgroup v2.
+///
+/// `None` when `/proc/meminfo` cannot be read or parsed; the caller then
+/// keeps the default pin policy instead of guessing.
+pub fn host_pin_budget_now(gfx_arch: &str) -> Option<HostPinBudget> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let (total, avail) = parse_meminfo_host_ram(&meminfo)?;
+    let cgroup_room = cgroup_v2_dir().and_then(|dir| {
+        let max = std::fs::read_to_string(dir.join("memory.max")).ok()?;
+        let cur = std::fs::read_to_string(dir.join("memory.current")).ok()?;
+        let stat = std::fs::read_to_string(dir.join("memory.stat")).ok()?;
+        cgroup_v2_pin_room(&max, &cur, &stat)
+    });
+    // An integrated APU is the case where pinned host RAM and GPU VRAM are the
+    // same physical memory, so the UMA reserve replaces the soft reserve.
+    let is_uma = should_skip_uma_host_pin(gfx_arch, false);
+    Some(compute_host_pin_budget(total, avail, cgroup_room, is_uma))
 }

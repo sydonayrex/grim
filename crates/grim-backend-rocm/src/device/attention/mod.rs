@@ -95,7 +95,7 @@ mod attention_dispatch_selection_tests {
             arm: 0,
         };
         dev.autotuner
-            .lock()
+            .write()
             .expect("autotuner lock")
             .record(key, cfg)
             .expect("seed autotune cache");
@@ -259,7 +259,11 @@ mod arena_attention_row_tests {
         assert_eq!(win.len(), 2 * nh * hd);
 
         let run_ref = |row: usize, past_rows: usize| -> Vec<f32> {
-            let qr = f32_buf(&dev, &q_host[row * nh * hd..(row + 1) * nh * hd], vec![1, nh * hd]);
+            let qr = f32_buf(
+                &dev,
+                &q_host[row * nh * hd..(row + 1) * nh * hd],
+                vec![1, nh * hd],
+            );
             let outr = zeros(&dev, vec![1, nh * hd]);
             let tot = f32_buf(&dev, &[f32::from_bits(past_rows as u32)], vec![1]);
             launch_qkv_attention_dev_batch(
@@ -295,13 +299,20 @@ mod arena_attention_row_tests {
         for row in 0..2 {
             let r = run_ref(row, past + row);
             let w = &win[row * nh * hd..(row + 1) * nh * hd];
-            let ndiff = w.iter().zip(&r).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let ndiff = w
+                .iter()
+                .zip(&r)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
             let max_abs = w
                 .iter()
                 .zip(&r)
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            eprintln!("[arena-row] row {row}: ndiff={ndiff}/{} max_abs={max_abs:.6e}", w.len());
+            eprintln!(
+                "[arena-row] row {row}: ndiff={ndiff}/{} max_abs={max_abs:.6e}",
+                w.len()
+            );
             assert_eq!(
                 w.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                 r.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),

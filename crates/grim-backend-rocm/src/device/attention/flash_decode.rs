@@ -17,9 +17,7 @@ pub(crate) fn attn_deterministic_from(explicit: Option<&str>, mtp: Option<&str>)
     let explicit_on = explicit
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let mtp_on = mtp
-        .map(|v| !v.eq_ignore_ascii_case("off"))
-        .unwrap_or(false);
+    let mtp_on = mtp.map(|v| !v.eq_ignore_ascii_case("off")).unwrap_or(false);
     explicit_on || mtp_on
 }
 
@@ -33,9 +31,7 @@ pub(crate) fn attn_deterministic_with(
     let explicit_on = explicit
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let mtp_on = mtp
-        .map(|v| !v.eq_ignore_ascii_case("off"))
-        .unwrap_or(false);
+    let mtp_on = mtp.map(|v| !v.eq_ignore_ascii_case("off")).unwrap_or(false);
     match policy {
         Some(det_under_mtp) => explicit_on || (det_under_mtp && mtp_on),
         None => attn_deterministic_from(explicit, mtp),
@@ -489,7 +485,7 @@ impl RocmDevice {
         // Lookup under the lock only: the benchmark below must not hold it,
         // or every other attention call on this device blocks for the whole
         // sweep (it used to keep the guard until the record at the end).
-        let cached = match self.autotuner.lock() {
+        let cached = match self.autotuner.read() {
             Ok(tuner) => tuner.lookup(key).map(|cfg| cfg.tile_kv.max(1) as usize),
             Err(_) => return heuristic,
         };
@@ -565,7 +561,7 @@ impl RocmDevice {
                 arm: 0,
             };
             // Record under a short-lived lock, then persist outside it.
-            if let Ok(mut tuner) = self.autotuner.lock() {
+            if let Ok(mut tuner) = self.autotuner.write() {
                 let _ = tuner.record(key, cfg);
             }
             let _ = self.save_autotune_cache(std::path::Path::new(&format!(
@@ -596,7 +592,7 @@ impl RocmDevice {
         }
         // Double-check under the tuner lock: another thread may have recorded
         // this key between the caller's lookup miss and this sweep.
-        if let Ok(tuner) = self.autotuner.lock() {
+        if let Ok(tuner) = self.autotuner.read() {
             if tuner.lookup(key).is_some() {
                 return None;
             }
@@ -672,7 +668,7 @@ impl RocmDevice {
             split_k: 0,
             arm: 0,
         };
-        if let Ok(mut tuner) = self.autotuner.lock() {
+        if let Ok(mut tuner) = self.autotuner.write() {
             let _ = tuner.record(key, cfg);
         }
         let _ = self.save_autotune_cache(std::path::Path::new(&format!(

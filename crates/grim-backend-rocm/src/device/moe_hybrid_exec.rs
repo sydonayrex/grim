@@ -128,7 +128,10 @@ impl AstrumMoeResidencyConfig {
             .ok()
             .map(|v| {
                 let t = v.trim();
-                !(t.is_empty() || t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
+                !(t.is_empty()
+                    || t == "0"
+                    || t.eq_ignore_ascii_case("false")
+                    || t.eq_ignore_ascii_case("off"))
             })
             .unwrap_or(false);
         Self {
@@ -234,7 +237,6 @@ impl AstrumMoeResidencyState {
         fallback(expert)
     }
 }
-
 
 /// Hybrid MoE execution coordinator for ROCm/HIP devices.
 pub struct MoeHybridExecutor {
@@ -709,7 +711,9 @@ mod tests {
         // no profile => 0
         assert_eq!(st.route_bonus(0, 0), 0.0);
         let mut t = ExpertRouteTrace::new(1, 4);
-        for _ in 0..10 { t.record(0, 1); }
+        for _ in 0..10 {
+            t.record(0, 1);
+        }
         st.trace = Some(t);
         st.rebuild_profile_from_trace();
         assert!(st.route_bonus(0, 1) > 0.0);

@@ -361,9 +361,7 @@ mod tests {
         // (n_bit=3, lane=2 spans bytes 0..1), all-ones, and zero.
         for n_bit in [2u8, 3, 4, 5, 8] {
             let max = (1u32 << n_bit) - 1;
-            let codes: Vec<u32> = (0..17)
-                .map(|i| (i as u32 * 7 + 1) % (max + 1))
-                .collect();
+            let codes: Vec<u32> = (0..17).map(|i| (i as u32 * 7 + 1) % (max + 1)).collect();
             let bytes = pack_msb_nbit(&codes, n_bit);
             for (lane, &want) in codes.iter().enumerate() {
                 let got = decode_msb_nbit(&bytes, 0, lane, n_bit);

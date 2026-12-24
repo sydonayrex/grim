@@ -9,10 +9,7 @@
 //! Gated behind `GRIM_ASTRUM_EXPERT_PREFETCH=1` (default OFF).
 
 pub fn astrum_expert_prefetch_enabled() -> bool {
-    std::env::var("GRIM_ASTRUM_EXPERT_PREFETCH")
-        .ok()
-        .as_deref()
-        == Some("1")
+    std::env::var("GRIM_ASTRUM_EXPERT_PREFETCH").ok().as_deref() == Some("1")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +50,7 @@ impl ExpertPrefetchStream {
         }
         let slot = next_layer & 1;
         staging_ring[slot].clear();
-        for & b in host_expert_payloads {
+        for &b in host_expert_payloads {
             staging_ring[slot].extend_from_slice(b);
         }
         let ticket = PrefetchLayerTicket {

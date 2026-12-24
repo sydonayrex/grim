@@ -14,7 +14,7 @@
 ## Dependency Graph
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': { 'primaryColor': '#2b2d42', 'edgeLabelBackground':'#ffffff', 'tertiaryColor': '#edf2f4'}}}%%
+
 flowchart TD
     subgraph Sibling Dependents
         grim_engine["grim-engine"]
@@ -31,6 +31,8 @@ flowchart TD
         grim_nn["grim-nn"]
         grim_core["grim-core"]
         grim_backend_cpu["grim-backend-cpu"]
+        grim_backend_rocm["grim-backend-rocm"]
+        grim_format["grim-format"]
         grim_models_vision["grim-models/vision"]
         grim_quant["grim-quant"]
     end
@@ -49,6 +51,8 @@ flowchart TD
     grim_models_transformer --> grim_nn
     grim_models_transformer --> grim_core
     grim_models_transformer --> grim_backend_cpu
+    grim_models_transformer --> grim_backend_rocm
+    grim_models_transformer --> grim_format
     grim_models_transformer --> grim_models_vision
     grim_models_transformer --> grim_quant
     grim_models_transformer --> thiserror
@@ -127,6 +131,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Running high-throughput autoregressive inference across standard dense architectures (LLaMA 3, Mistral, Gemma).
 - Serving frontier architectures like Qwen3.8-Flash-Next with hybrid linear attention and auxiliary PLE position-aware N-gram embeddings.
 - Loading sharded SafeTensors parameters with tensor parallelism.
+- Native multi-token prediction (MTP): Qwen3.5/3.8 checkpoints with `nextn.*`
+  draft blocks run a captured one-graph draft step whose argmax executes inside
+  the HIP graph; scalar step inputs move through graph-owned pinned cells, so a
+  drafted token is the only per-step host traffic.
 
 ## Edge Cases, Limitations, and Quirks
 

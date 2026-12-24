@@ -6979,13 +6979,30 @@ mod tests {
     /// existing LDS planes instead of growing the 57,984 B static budget.
     #[test]
     fn gdn_inv_arm_source_is_complete() {
-        let src = gdn_chunk64_inv_kernel_source();
-        for name in ["grim_gdn_chunk64_inv_t", "grim_gdn_chunk64_fwd_wmma12_inv"] {
-            assert!(src.contains(name), "inv arm missing {name}");
+        // The default NORM/COLSPLIT dimensions stamp their own entry-point
+        // suffixes (`..._inv_nbatch`, `..._inv_cs2`), so the inv arm's plain
+        // names only exist in its isolated composition. Test that composition
+        // - the same assertions, on the same chunk length, without depending
+        // on which dimensions happen to be on by default.
+        let ch = crate::device::device_recurrent::gdn_chunk_len();
+        let mut src = gdn_inv_t_source(ch);
+        src.push_str(&gdn_fwd_source(
+            ch,
+            GdnArm {
+                inv: true,
+                ..GdnArm::default()
+            },
+        ));
+        for name in [
+            format!("grim_gdn_chunk{ch}_inv_t"),
+            format!("grim_gdn_chunk{ch}_fwd_wmma12_inv"),
+        ] {
+            assert!(src.contains(&name), "inv arm missing {name}");
         }
-        assert!(src.contains("float tT[2016]"), "T must be packed");
+        let packed_t = format!("float tT[{}]", ch * (ch - 1) / 2);
+        assert!(src.contains(&packed_t), "T must be packed");
         assert!(
-            src.contains("_Float16 p16[64][64]") && src.contains("float tT[2016]"),
+            src.contains(&format!("_Float16 p16[{ch}][{ch}]")) && src.contains(&packed_t),
             "T must share p16's storage"
         );
         assert!(
@@ -7175,4 +7192,66 @@ mod tests {
         assert!(OTHER_KERNEL_SOURCE.contains("grim_argmax_stage1"));
         assert!(OTHER_KERNEL_SOURCE.contains("grim_argmax_stage2"));
     }
+
+    #[test]
+    fn test_argmax_single_pass_presence() {
+        assert!(ARGMAX_SINGLE_PASS_SOURCE.contains("grim_argmax_f32_u32_single_block"));
+    }
 }
+
+/// Capture-safe single-pass argmax: ONE block reduces the whole row in-kernel
+/// and writes the token id (u32) straight to `out`. HIP-graph capturable by
+/// construction — no scratch buffer, no second launch, no host code (the
+/// stage1/stage2 pair needs a host-side scratch alloc + two launches, which is
+/// why neither may appear inside a capture region). Ties: first index wins,
+/// matching `grim_argmax_stage1` / the M=1 greedy sampler; NaN never selected.
+/// Sized for the draft-head vocab row (~150k floats = one 256-thread block
+/// grid-striding ~600 elems/lane — the whole-row read is microseconds).
+pub const ARGMAX_SINGLE_PASS_SOURCE: &str = r#"
+extern "C" __global__ void grim_argmax_f32_u32_single_block(
+    const float* __restrict__ x,
+    unsigned int* __restrict__ out_idx,
+    int n
+) {
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+
+    float max_val = -1e38f;
+    int max_idx = -1;
+    for (int i = tid; i < n; i += stride) {
+        float val = x[i];
+        if (val != val) continue; // NaN is never selected
+        if (val > max_val || max_idx == -1) {
+            max_val = val;
+            max_idx = i;
+        }
+    }
+
+    __shared__ float s_val[256];
+    __shared__ int   s_idx[256];
+    s_val[tid] = max_val;
+    s_idx[tid] = max_idx;
+    __syncthreads();
+
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            const int o = tid + s;
+            bool take = false;
+            if (s_idx[o] != -1) {
+                if (s_idx[tid] == -1) take = true;
+                else if (s_val[o] > s_val[tid]) take = true;
+                else if (s_val[o] == s_val[tid] && s_idx[o] < s_idx[tid]) take = true;
+            }
+            if (take) {
+                s_val[tid] = s_val[o];
+                s_idx[tid] = s_idx[o];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        out_idx[0] = (s_idx[0] >= 0) ? (unsigned int)s_idx[0] : 0u;
+    }
+}
+"#;

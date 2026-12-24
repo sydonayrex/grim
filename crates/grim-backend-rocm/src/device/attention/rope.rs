@@ -106,7 +106,9 @@ impl RocmDevice {
                                 / (2.0 * cfg.base.ln())
                         };
                         let low = corr(y.beta_fast).floor().max(0.0);
-                        let high = corr(y.beta_slow).ceil().min((rotary_dim.saturating_sub(1)) as f32);
+                        let high = corr(y.beta_slow)
+                            .ceil()
+                            .min((rotary_dim.saturating_sub(1)) as f32);
                         let t = (i as f32 - low) / (high - low).max(0.001);
                         let ramp = 1.0 - t.clamp(0.0, 1.0);
                         (freq / y.factor) * (1.0 - ramp) + freq * ramp
@@ -199,11 +201,14 @@ impl RocmDevice {
                 .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let entry = cache.entry((self.ordinal, positions.len())).or_insert((0, 0));
+            let entry = cache
+                .entry((self.ordinal, positions.len()))
+                .or_insert((0, 0));
             if entry.1 < positions.len() {
                 if entry.0 != 0 {
                     unsafe {
-                        let _ = hipFreeAsync(entry.0 as *mut std::ffi::c_void, self.active_stream());
+                        let _ =
+                            hipFreeAsync(entry.0 as *mut std::ffi::c_void, self.active_stream());
                     }
                 }
                 let new_cap = positions.len().next_power_of_two().max(64);
@@ -471,14 +476,22 @@ impl RocmDevice {
         }
         let d = dim as i32;
         let half = d / 2;
-        let rotary_dim = if cfg.rotary_dim > 0 { cfg.rotary_dim } else { dim } as i32;
+        let rotary_dim = if cfg.rotary_dim > 0 {
+            cfg.rotary_dim
+        } else {
+            dim
+        } as i32;
         let use_wide = std::env::var("GRIM_FUSED_QK_ROPE")
             .map(|v| v == "1")
             .unwrap_or(false)
             || d != 64
             || rotary_dim != d;
         if use_wide {
-            if !matches!(d, 64 | 128 | 256) || rotary_dim <= 0 || rotary_dim > d || (rotary_dim % 2 != 0) {
+            if !matches!(d, 64 | 128 | 256)
+                || rotary_dim <= 0
+                || rotary_dim > d
+                || (rotary_dim % 2 != 0)
+            {
                 return Err(Error::Backend(format!(
                     "qk_rope_dev_base_into wide path requires head_dim in {{64,128,256}} and even rotary_dim <= d, got d={d}, rotary_dim={rotary_dim}"
                 )));

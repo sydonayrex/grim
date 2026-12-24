@@ -66,6 +66,13 @@ pub struct Qwen38GdnDeviceCache {
     /// Additional per-row `[conv, ssm]` copies for rows `1..seq_len-1` of a
     /// multi-row MTP verify window (`extra_rows[row - 1]`), lazily allocated.
     pub extra_rows: Vec<(Tensor, Tensor)>,
+    /// Leading window rows the HOST `save_window_row` has written this window
+    /// (`row < rows_saved` is available). Allocation is not a save: under graph
+    /// replay the host save does not run, so `extra_rows` may hold stale rows
+    /// from an older window and must not satisfy a commit. Row 0 starts a new
+    /// window and resets the mark. A `Cell` because `save_window_row` holds an
+    /// immutable borrow of the cache's state buffers at the call site.
+    pub(crate) rows_saved: std::cell::Cell<usize>,
 }
 
 impl Qwen38GdnDeviceCache {
@@ -106,10 +113,14 @@ impl Qwen38GdnDeviceCache {
     }
 
     /// Copies `cache.{conv,ssm}_state` into slot `row` (`0` -> `base_row`,
-    /// `row >= 1` -> `extra_rows[row - 1]`). Stream-ordered.
+    /// `row >= 1` -> `extra_rows[row - 1]`). Stream-ordered. On success the
+    /// host-save mark advances, which is what `has_window_row` reports.
     pub(crate) fn save_window_row(cache: &Qwen38GdnDeviceCache, row: usize) -> Result<()> {
         if row == 0 {
-            return Self::save_base_row(cache);
+            if Self::save_base_row(cache)? {
+                mark_window_row_saved(&cache.rows_saved, row);
+            }
+            return Ok(());
         }
         let Some((conv_r, ssm_r)) = cache.extra_rows.get(row - 1) else {
             return Ok(());
@@ -132,16 +143,14 @@ impl Qwen38GdnDeviceCache {
             0,
             cache.ssm_state.shape().elem_count() * 4,
         )?;
+        mark_window_row_saved(&cache.rows_saved, row);
         Ok(())
     }
 
-    /// True when slot `row` is allocated and available for `restore_window_row`.
+    /// True when slot `row` was WRITTEN by this window's host save and is
+    /// available for `restore_window_row`. Allocation alone is not enough.
     pub(crate) fn has_window_row(cache: &Qwen38GdnDeviceCache, row: usize) -> bool {
-        if row == 0 {
-            cache.base_row.is_some()
-        } else {
-            cache.extra_rows.len() >= row
-        }
+        row < cache.rows_saved.get()
     }
 
     /// Restores `cache.{conv,ssm}_state` from slot `row`.
@@ -173,16 +182,17 @@ impl Qwen38GdnDeviceCache {
     }
 
     /// Copies `cache.{conv,ssm}_state` into `cache.base_row` (stream-ordered).
-    /// No-op when the cache has no base-row slot.
-    pub(crate) fn save_base_row(cache: &Qwen38GdnDeviceCache) -> Result<()> {
+    /// Returns false when the cache has no base-row slot or no live device, so
+    /// the caller knows no copy was issued and must not mark the row saved.
+    pub(crate) fn save_base_row(cache: &Qwen38GdnDeviceCache) -> Result<bool> {
         let Some((conv0, ssm0)) = cache.base_row.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(ord) = cache.conv_state.device().ordinal() else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) else {
-            return Ok(());
+            return Ok(false);
         };
         rocm.launch_memcpy_d2d(
             as_rocm_storage(conv0, "base_row conv")?,
@@ -196,7 +206,7 @@ impl Qwen38GdnDeviceCache {
             0,
             cache.ssm_state.shape().elem_count() * 4,
         )?;
-        Ok(())
+        Ok(true)
     }
 
     /// Inverse of [`Self::save_base_row`]: makes the base-row copy the live state.
@@ -326,7 +336,20 @@ impl Qwen38GdnDeviceCache {
             acc_buf,
             base_row,
             extra_rows: Vec::new(),
+            rows_saved: std::cell::Cell::new(0),
         })
+    }
+}
+
+/// Record that the host `save_window_row` wrote `row`. Rows are saved in
+/// window order, so the mark is a leading count: an out-of-order save never
+/// claims the rows before it. Row 0 starts a new window and resets the mark.
+fn mark_window_row_saved(rows_saved: &std::cell::Cell<usize>, row: usize) {
+    if row == 0 {
+        rows_saved.set(0);
+    }
+    if row <= rows_saved.get() {
+        rows_saved.set(row + 1);
     }
 }
 
@@ -631,4 +654,53 @@ pub fn gdn_sequence_on_device(
         QuantProvenance::default(),
         qkv.device().clone(),
     ))
+}
+
+#[cfg(test)]
+mod window_row_tests {
+    use super::*;
+
+    fn cpu_cache() -> Qwen38GdnDeviceCache {
+        Qwen38GdnDeviceCache::new(&Device::Cpu, 4, 2, 1, 2).expect("cpu cache")
+    }
+
+    /// WS2b contract: an allocated slot is not a saved row. Under graph replay
+    /// the host `save_window_row` does not run, so `extra_rows` can hold rows
+    /// from an older window; `has_window_row` must report what this window's
+    /// host saves wrote, not what happens to be allocated.
+    #[test]
+    fn allocated_extra_row_is_not_a_saved_row() {
+        let mut cache = cpu_cache();
+        cache.extra_rows.push((
+            cpu_tensor(vec![0.0; 4], Shape::new(vec![4, 1])),
+            cpu_tensor(vec![0.0; 4], Shape::new(vec![1, 2, 2])),
+        ));
+        assert!(
+            !Qwen38GdnDeviceCache::has_window_row(&cache, 1),
+            "an allocated slot with no host save must decline the commit"
+        );
+    }
+
+    /// The save mark is a leading count: in-order saves are visible, an
+    /// out-of-order save never claims the rows before it, and row 0 starts a
+    /// new window.
+    #[test]
+    fn saved_rows_are_a_leading_count_reset_by_row_zero() {
+        let cache = cpu_cache();
+        assert!(!Qwen38GdnDeviceCache::has_window_row(&cache, 0));
+        mark_window_row_saved(&cache.rows_saved, 0);
+        assert_eq!(cache.rows_saved.get(), 1);
+        assert!(Qwen38GdnDeviceCache::has_window_row(&cache, 0));
+        assert!(!Qwen38GdnDeviceCache::has_window_row(&cache, 1));
+        mark_window_row_saved(&cache.rows_saved, 1);
+        assert!(Qwen38GdnDeviceCache::has_window_row(&cache, 1));
+        // Out of order: row 3 must not claim rows 2.
+        mark_window_row_saved(&cache.rows_saved, 3);
+        assert_eq!(cache.rows_saved.get(), 2);
+        assert!(!Qwen38GdnDeviceCache::has_window_row(&cache, 2));
+        // A new window saves row 0 first and resets the mark.
+        mark_window_row_saved(&cache.rows_saved, 0);
+        assert_eq!(cache.rows_saved.get(), 1);
+        assert!(!Qwen38GdnDeviceCache::has_window_row(&cache, 1));
+    }
 }

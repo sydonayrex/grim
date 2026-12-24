@@ -4,9 +4,10 @@
 model-facing trait family (`Model`, `CausalLm`, `Encoder`, `DiffusionModel`, ...), the
 per-request `Session`, the `KvCache` and `Sampler` contracts, the single error type, the
 architecture/hyperparameter metadata tables, memory-certificate and admission math,
-small-M dispatch policy, model catalog/download helpers, canonical path resolution and
-`RuntimeEnv` configuration. It is a library only; concrete models, backends, the
-scheduler and the engine all build on it.
+small-M dispatch policy, the resolved graph-capture policy, object-safe ownership
+transfer, model catalog/download helpers, canonical path resolution and `RuntimeEnv`
+configuration. It is a library only; concrete models, backends, the scheduler and the
+engine all build on it.
 
 # Ownership
 
@@ -47,6 +48,20 @@ Inherit the root Skill chain (`../../TLDR.md`). Narrow it here to:
   per-model state goes through the `Any` slots (`model_state`, `spec_state`) and
   `RecurrentHooks`, never a model-specific session type. New trait methods need default
   implementations so existing implementors stay source-compatible.
+- **Ownership transfer is typed.** `any::IntoAny` (a supertrait of `Model`) moves a
+  `Box<dyn Trait>` into `Box<dyn Any>` so the concrete type is recovered with
+  `into_any().downcast::<T>()`; never round-trip through `Box::into_raw`/`Box::from_raw`.
+- **Graph policy is one resolved decision.** `graph_policy::GraphPolicy::resolve` is a
+  pure table over `ModelGraphCapability` (what the model can capture: driver/verify/block)
+  and `GraphEnv` (the five legacy switches, polarity-normalized plus the placement bit).
+  The legacy switches are parsed only in `GraphEnv::read`, which warns once per explicitly
+  set switch; `GRIM_FLASH_DECODE_GRAPH` is an inner GDN arm, not a policy class.
+  `status_line()` is the `[graph] status=... reason=...` diagnostic; `require` (via
+  `with_require`) makes an unavailable graph an error instead of an eager fallback.
+  `driver_graph_supported(arch)` is deliberately narrow: it answers only for the Qwen4
+  family (`ModelArchitecture::Qwen38FlashNext`), so `false` means "keep the existing
+  per-model resolution", never "disable the driver graph". Capture placement is off by
+  default (`GRIM_INKLING2_CAPTURE_PLACEMENT`, opt-in this phase).
 - **`KvCache` is a contract here, an implementation elsewhere.** `grim-memory` owns the
   paged store; this crate ships only the trait plus `MockKvCache` for tests. Speculative
   contract: `tentative_append(n)` makes slots visible, `commit(accepted_len)` folds the

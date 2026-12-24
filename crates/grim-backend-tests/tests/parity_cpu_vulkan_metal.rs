@@ -70,7 +70,7 @@ fn cpu_rope_reference(x: &[f32], positions: &[f32], head_dim: usize, theta: f32)
 #[cfg(feature = "vulkan")]
 #[test]
 fn test_vulkan_glsl_kernel_manifest_parity() {
-    let caps = VulkanCaps::probe_default("Vulkan Fallback".into(), 1000, 2000, 3000);
+    let caps = VulkanCaps::probe_default("Vulkan Fallback".into(), 1000, 2000, 3000, false);
     assert!(caps.supports_subgroup_arithmetic);
 
     let vulkan_kernels = [

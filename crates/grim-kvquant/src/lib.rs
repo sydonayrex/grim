@@ -2761,11 +2761,26 @@ pub fn quantize_k8v4_head(k_row: &[f32], v_row: &[f32]) -> (Vec<i8>, f32, Vec<u8
     (k_i8, k_scale, v_packed, v_scale)
 }
 
+/// Pure core of [`kv_k8v4_enabled`]: either the strata knob
+/// (`GRIM_STRATA_K8V4`) or the original name (`GRIM_KV_K8V4`) accepts
+/// `1`/`true`. Kept pure so the mapping is testable without the
+/// process-global environment.
+fn kv_k8v4_requested(strata: Option<&str>, legacy: Option<&str>) -> bool {
+    let on = |v: Option<&str>| {
+        v.map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    };
+    on(strata) || on(legacy)
+}
+
+/// Returns `true` when `GRIM_STRATA_K8V4` or `GRIM_KV_K8V4` is `1`/`true`
+/// (default OFF). The two names are aliases: the strata spelling is the
+/// plan's, the KV spelling predates it.
 #[inline]
 pub fn kv_k8v4_enabled() -> bool {
-    std::env::var("GRIM_KV_K8V4")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    let strata = std::env::var("GRIM_STRATA_K8V4").ok();
+    let legacy = std::env::var("GRIM_KV_K8V4").ok();
+    kv_k8v4_requested(strata.as_deref(), legacy.as_deref())
 }
 
 /// Deterministic Q4 round-half-away-from-zero tie-break helper (`+0.5` for >= 0, `-0.5` for < 0)
@@ -2789,4 +2804,62 @@ pub fn quantize_k8_symmetric(k: &[f32]) -> (Vec<i8>, f32) {
         .map(|&v| kv_q4_tiebreak_round(v * inv).clamp(-127, 127) as i8)
         .collect();
     (q, scale)
+}
+
+#[cfg(test)]
+mod strata_kv_tests {
+    use super::*;
+
+    /// Both env spellings enable K8V4, anything else leaves it off.
+    #[test]
+    fn kv_k8v4_env_aliases() {
+        assert!(!kv_k8v4_requested(None, None));
+        assert!(kv_k8v4_requested(Some("1"), None));
+        assert!(kv_k8v4_requested(None, Some("1")));
+        assert!(kv_k8v4_requested(Some("true"), Some("0")));
+        assert!(kv_k8v4_requested(Some("0"), Some("TRUE")));
+        assert!(!kv_k8v4_requested(Some("0"), Some("off")));
+    }
+
+    /// The positive tie-break is a strict total order: on an exact
+    /// opposite-sign absmax tie the positive value wins, so the signed scale
+    /// (and therefore every packed nibble) is bit-identical under any
+    /// permutation of the group.
+    #[test]
+    fn q4_0_opposite_sign_tie_break_is_permutation_invariant() {
+        let mut g_pos_first = [0.0f32; 32];
+        g_pos_first[0] = 3.5;
+        g_pos_first[1] = -3.5;
+        g_pos_first[2] = 1.75;
+        g_pos_first[3] = -0.875;
+        let mut g_neg_first = g_pos_first;
+        g_neg_first[0] = -3.5;
+        g_neg_first[1] = 3.5;
+
+        let (q_a, d_a) = quantize_q4_0_deterministic_tiebreak(&g_pos_first);
+        let (q_b, d_b) = quantize_q4_0_deterministic_tiebreak(&g_neg_first);
+        assert_eq!(d_a.to_bits(), d_b.to_bits());
+        assert_eq!(d_a, -3.5 / 8.0);
+        let dec_a = dequantize_q4_0_deterministic(&q_a, d_a);
+        let dec_b = dequantize_q4_0_deterministic(&q_b, d_b);
+        assert_eq!(dec_a[0].to_bits(), dec_b[1].to_bits());
+        assert_eq!(dec_a[1].to_bits(), dec_b[0].to_bits());
+        assert_eq!(dec_a[2].to_bits(), dec_b[2].to_bits());
+    }
+
+    /// K keeps 8-bit phase precision (one i8 per element); V packs two
+    /// nibbles per byte (16 bytes for 32 values).
+    #[test]
+    fn k8v4_head_keeps_key_precision_and_packs_values() {
+        let k_row: Vec<f32> = (0..32).map(|i| ((i as f32) - 16.0) * 0.1).collect();
+        let v_row: Vec<f32> = (0..32).map(|i| ((i as f32) - 16.0) * 0.25).collect();
+        let (k_i8, k_scale, v_packed, v_scale) = quantize_k8v4_head(&k_row, &v_row);
+        assert_eq!(k_i8.len(), 32);
+        assert_eq!(v_packed.len(), 16);
+        assert!(k_scale > 0.0 && v_scale != 0.0);
+        let k_deq: Vec<f32> = k_i8.iter().map(|&q| q as f32 * k_scale).collect();
+        for (a, b) in k_row.iter().zip(&k_deq) {
+            assert!((a - b).abs() <= k_scale, "K8 phase error exceeds one step");
+        }
+    }
 }

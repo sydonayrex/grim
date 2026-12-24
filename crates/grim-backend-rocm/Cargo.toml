@@ -209,11 +209,6 @@ name = "kv_dequant_perf"
 harness = true
 
 [[bench]]
-name = "m1_decode_regime_probe"
-harness = true
-required-features = ["gpu-test-shims"]
-
-[[bench]]
 name = "paged_whitecrow_bench"
 harness = true
 
@@ -228,11 +223,6 @@ harness = true
 [[bench]]
 name = "qkv_blob_m_probe"
 harness = true
-
-[[bench]]
-name = "rdna4_rho_microbench"
-harness = true
-required-features = ["gpu-test-shims"]
 
 [[bench]]
 name = "rocblas_f16_gemm_bench"

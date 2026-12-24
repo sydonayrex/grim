@@ -94,6 +94,9 @@ vulkan = [
     "grim-autograd/vulkan-mem",
 ]
 wasm-sandbox = ["grim-plugin/wasm-sandbox"]
+# Forwards the Qwen3.8-Flash-Next stage probe (`GRIM_FLASH_PROFILE=1`). Off by
+# default: the probe is a diagnostic, never a production path.
+profile = ["grim-models-transformer/profile"]
 
 [lints]
 workspace = true

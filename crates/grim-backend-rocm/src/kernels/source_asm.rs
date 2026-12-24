@@ -46,12 +46,11 @@ pub fn compute_kernel_source() -> String {
     }
     s.push_str(crate::kernels::fused_linear_ce::FUSED_LINEAR_CE_KERNEL_SOURCE);
     s.push_str(crate::kernels::log_softmax_vjp::LOG_SOFTMAX_VJP_KERNEL_SOURCE);
-    s.push_str(crate::kernels::blend_kv_rope::BLEND_KV_ROPE_HIP_SRC);
     s.push_str(crate::kernels::batched_lora::BATCHED_LORA_DISPATCHED_KERNEL_SOURCE);
     s.push_str(crate::kernels::comm_fuse::COMM_FUSE_KERNEL_SOURCE);
     s.push_str(crate::kernels::qkv_attention::KERNEL_SOURCE);
-    #[cfg(any(test, feature = "gpu-test-shims"))]
-    s.push_str(crate::kernels::rho_microbench::KERNEL_SOURCE);
+    // ExFold batch-level expert folding (Track B / B5). Self-contained.
+    s.push_str(crate::kernels::exfold_fold::KERNEL_SOURCE);
     // GRAVE Phase 4: fused GDN-2 state-update + output + gated norm, one
     // launch per GDL layer. Standalone TU (no cross-kernel helpers).
     s.push_str(crate::kernels::gla_kernels::GLA_KERNEL_SOURCE);
@@ -62,10 +61,6 @@ pub fn compute_kernel_source() -> String {
     // F-1: the IQ-family fused dequant+GEMM kernels (incl.
     // grim_fused_dequant_gemm_q8_0) live in their own translation unit and were never appended to the JIT source,.
     s.push_str(crate::kernels::iq_gemm::KERNEL_SOURCE);
-    // SPEED-DOT-OPFUSE: fused RMSNorm + int8 q8_1 quantization (decode path
-    // op-count reduction — one launch replaces norm + quant). Feeds
-    // grim_dot4_q80_q81_gemv's packed A_q81 layout directly.
-    s.push_str(crate::kernels::rmsnorm_quant::KERNEL_SOURCE);
     // SPEED-DOT: VOP3 dot-product GEMV (M=1 decode). After iq_gemm — reuses
     // fp16_to_float_device from shared_device_fns (pushed first). Arch-guarded
     // to RDNA3/4 inside the source itself.
@@ -181,13 +176,18 @@ pub fn compute_kernel_source() -> String {
     // the HIPRTC rule: its unpack functions reuse the IQ lattice tables defined
     // in iq_gemm (above), so it can never move earlier in the TU.
     //
-    // OPT-IN: the engine is every format x five tiles of source, and hipRTC
-    // compiles the whole TU in host memory - including it unconditionally
-    // roughly doubles the compile footprint of every grim process for a path
-    // only reachable behind GRIM_IQ_MMQ_PREFILL. Keep the default TU lean.
-    if matches!(
-        std::env::var("GRIM_IQ_MMQ_PREFILL").as_deref(),
-        Ok("1" | "true" | "on")
+    // The engine is every format x five tiles of source, and hipRTC compiles
+    // the whole TU in host memory, so the source is only appended when the
+    // dispatch can reach it: since 2026-12-23 the prefill dispatcher routes
+    // AUTO (unset knob, per `mmq_auto_preferred_for_shape`) as well as forced
+    // (`GRIM_IQ_MMQ_PREFILL=1`); an explicit `0`/`false`/`off` kill switch
+    // keeps the default TU lean AND makes dispatch refuse the engine.
+    if !matches!(
+        std::env::var("GRIM_IQ_MMQ_PREFILL")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off"
     ) {
         s.push_str(&crate::kernels::mmq_rdna::mmq_rdna_source());
     }
@@ -198,9 +198,11 @@ pub fn compute_kernel_source() -> String {
     // IQ3XXS_GRID / KSIGNS_IQ2XS / grim_wr_f32_to_fp8, so it is included after
     // charon like the IQ GEMM family.
     s.push_str(crate::kernels::grey_rook::GREY_ROOK_KERNEL_SOURCE);
-    // PTQ1_0 ternary decode GEMV (LDS digit table + exact int8 dot). END-appended:
-    // reuses fp16_to_float_device from shared_device_fns (pushed first).
-    s.push_str(crate::kernels::ptq1_0_gemm::KERNEL_SOURCE);
+    // END-appended capture-safe single-pass argmax (chained-draft graph tail).
+    // Self-contained (no shared helpers), so END is safe; it must be a single
+    // kernel launch because HIP-graph capture forbids the host-side scratch
+    // setup the stage1/stage2 pair needs between its two launches.
+    s.push_str(crate::kernels::compute_kernels::ARGMAX_SINGLE_PASS_SOURCE);
     s
 }
 
@@ -278,8 +280,6 @@ mod source_asm_self_tests {
         // Prism/Bonsai FWHT-1024 kernels live in kernels::fwht.
         assert!(src.contains("grim_fwht_smem_f32"));
         assert!(src.contains("grim_fwht_block_f32"));
-        // PTQ1_0 ternary decode GEMV lives in kernels::ptq1_0_gemm.
-        assert!(src.contains("grim_dot4_ptq1_0_q80_gemv"));
     }
 
     #[test]

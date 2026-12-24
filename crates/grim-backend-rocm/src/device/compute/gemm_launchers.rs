@@ -17,11 +17,11 @@ use crate::device::gemm_tuning::{
     GemmTileConfig, lookup_gemm_config_for_shape, lookup_solution_index,
 };
 use crate::device::hardware_spec::HardwareSpec;
-use crate::kernels::tile_picker::{ShapeDims, pick_tiles_for_quant, streamk_split_for};
 use crate::device::roc_device::RocmDevice;
+use crate::kernels::tile_picker::{ShapeDims, pick_tiles_for_quant, streamk_split_for};
 use crate::memory::storage::RocmStorage;
 use crate::{
-    HipDim3, ROCBLAS_GEMM_FLAGS_NONE, RocblasInt, RocblasOperation, RocmHandle, arg,
+    HipDim3, HipMemcpyKind, ROCBLAS_GEMM_FLAGS_NONE, RocblasInt, RocblasOperation, RocmHandle, arg,
     arith_to_compute_dtype, arith_to_rocblas_dtype, check_hip, hipMemGetInfo, rocblas_gemm_ex,
     rocblas_gemm_strided_batched_ex, rocblas_set_stream, rocblas_sgemm, rocblas_status_success,
     select_gemm_algo,
@@ -403,9 +403,9 @@ impl RocmDevice {
         };
 
         let a_act = match &a_f16_storage {
-            Some(g) => g
-                .as_ref()
-                .ok_or_else(|| Error::Backend("gemm_launchers: a_f16_storage guard is None".into()))?,
+            Some(g) => g.as_ref().ok_or_else(|| {
+                Error::Backend("gemm_launchers: a_f16_storage guard is None".into())
+            })?,
             None => a_storage,
         };
 
@@ -433,7 +433,15 @@ impl RocmDevice {
         k: usize,
         format_tag: &str,
     ) -> Result<()> {
-        self.launch_iq_prefill_dequant_rocblas_f16(a_storage, b_storage, out_storage, m, n, k, format_tag)
+        self.launch_iq_prefill_dequant_rocblas_f16(
+            a_storage,
+            b_storage,
+            out_storage,
+            m,
+            n,
+            k,
+            format_tag,
+        )
     }
 
     /// Launch the Q8_1 activation quantizer with an optional f16 mirror.
@@ -911,7 +919,7 @@ impl RocmDevice {
 
     /// Returns `true` when `GRIM_WMMA_W4A8=1` is set (default OFF).
     pub fn wmma_w4a8_iu8_enabled() -> bool {
-        std::env::var("GRIM_WMMA_W4A8").ok().as_deref() == Some("1")
+        crate::device::util::knobs::GRIM_WMMA_W4A8.get().ok() == Some("1")
     }
 
     /// Launch RDNA4 `iu8` WMMA 16x16x16 (`grim_wmma_w4a8_iu8_gfx12`) for `M >= 16`.
@@ -1687,10 +1695,16 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if std::env::var("GRIM_WMMA_IQ_FAST").ok().as_deref() == Some("1") {
-            let mut aptr = a.device_ptr.ok_or_else(|| Error::Backend("iq4nl_fast: a has no device ptr".into()))?;
-            let mut bptr = b.device_ptr.ok_or_else(|| Error::Backend("iq4nl_fast: b has no device ptr".into()))?;
-            let mut cptr = out.device_ptr.ok_or_else(|| Error::Backend("iq4nl_fast: out has no device ptr".into()))?;
+        if crate::device::util::knobs::GRIM_WMMA_IQ_FAST.get().ok() == Some("1") {
+            let mut aptr = a
+                .device_ptr
+                .ok_or_else(|| Error::Backend("iq4nl_fast: a has no device ptr".into()))?;
+            let mut bptr = b
+                .device_ptr
+                .ok_or_else(|| Error::Backend("iq4nl_fast: b has no device ptr".into()))?;
+            let mut cptr = out
+                .device_ptr
+                .ok_or_else(|| Error::Backend("iq4nl_fast: out has no device ptr".into()))?;
             let mut mm = m as i32;
             let mut nn = n as i32;
             let mut kk = k as i32;
@@ -1698,7 +1712,14 @@ impl RocmDevice {
                 "grim_wmma_iq4nl_fast",
                 HipDim3::new(n.div_ceil(16) as u32, m.div_ceil(16) as u32, 1),
                 HipDim3::new(32, 1, 1),
-                &mut [arg(&mut aptr), arg(&mut bptr), arg(&mut cptr), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+                &mut [
+                    arg(&mut aptr),
+                    arg(&mut bptr),
+                    arg(&mut cptr),
+                    arg(&mut mm),
+                    arg(&mut nn),
+                    arg(&mut kk),
+                ],
             );
         }
         self.launch_wmma_fused_dequant_quant(
@@ -1722,10 +1743,16 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if std::env::var("GRIM_WMMA_IQ_FAST").ok().as_deref() == Some("1") {
-            let mut aptr = a.device_ptr.ok_or_else(|| Error::Backend("iq4xs_fast: a has no device ptr".into()))?;
-            let mut bptr = b.device_ptr.ok_or_else(|| Error::Backend("iq4xs_fast: b has no device ptr".into()))?;
-            let mut cptr = out.device_ptr.ok_or_else(|| Error::Backend("iq4xs_fast: out has no device ptr".into()))?;
+        if crate::device::util::knobs::GRIM_WMMA_IQ_FAST.get().ok() == Some("1") {
+            let mut aptr = a
+                .device_ptr
+                .ok_or_else(|| Error::Backend("iq4xs_fast: a has no device ptr".into()))?;
+            let mut bptr = b
+                .device_ptr
+                .ok_or_else(|| Error::Backend("iq4xs_fast: b has no device ptr".into()))?;
+            let mut cptr = out
+                .device_ptr
+                .ok_or_else(|| Error::Backend("iq4xs_fast: out has no device ptr".into()))?;
             let mut mm = m as i32;
             let mut nn = n as i32;
             let mut kk = k as i32;
@@ -1733,7 +1760,14 @@ impl RocmDevice {
                 "grim_wmma_iq4xs_fast",
                 HipDim3::new(n.div_ceil(16) as u32, m.div_ceil(16) as u32, 1),
                 HipDim3::new(32, 1, 1),
-                &mut [arg(&mut aptr), arg(&mut bptr), arg(&mut cptr), arg(&mut mm), arg(&mut nn), arg(&mut kk)],
+                &mut [
+                    arg(&mut aptr),
+                    arg(&mut bptr),
+                    arg(&mut cptr),
+                    arg(&mut mm),
+                    arg(&mut nn),
+                    arg(&mut kk),
+                ],
             );
         }
         self.launch_wmma_fused_dequant_quant(
@@ -1828,7 +1862,7 @@ impl RocmDevice {
         static V2_PROLOGUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let v2 = *V2_PROLOGUE.get_or_init(|| {
             !matches!(
-                std::env::var("GRIM_GREY_RAVEN_PROLOGUE_V2").as_deref(),
+                crate::device::util::knobs::GRIM_GREY_RAVEN_PROLOGUE_V2.get(),
                 Ok("0" | "false" | "off")
             )
         });
@@ -1904,7 +1938,7 @@ impl RocmDevice {
         static V3_PREFETCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let v3 = *V3_PREFETCH.get_or_init(|| {
             !matches!(
-                std::env::var("GRIM_GREY_RAVEN_V3").as_deref(),
+                crate::device::util::knobs::GRIM_GREY_RAVEN_V3.get(),
                 Ok("0" | "false" | "off")
             )
         });
@@ -1916,7 +1950,7 @@ impl RocmDevice {
         static V2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let v2 = *V2.get_or_init(|| {
             !matches!(
-                std::env::var("GRIM_GREY_RAVEN_V2").as_deref(),
+                crate::device::util::knobs::GRIM_GREY_RAVEN_V2.get(),
                 Ok("0" | "false" | "off")
             )
         });
@@ -2640,15 +2674,15 @@ impl RocmDevice {
         const N_TILES_PER_BLOCK: usize = 4;
         let n_per_block = TILE_M * N_TILES_PER_BLOCK;
 
-        let a_ptr = a
-            .device_ptr
-            .ok_or_else(|| Error::Backend("wmma_fp8_e4m3_blocked_v3: a has no device ptr".into()))?;
-        let b_ptr = b_blocked
-            .device_ptr
-            .ok_or_else(|| Error::Backend("wmma_fp8_e4m3_blocked_v3: b has no device ptr".into()))?;
-        let out_ptr = out
-            .device_ptr
-            .ok_or_else(|| Error::Backend("wmma_fp8_e4m3_blocked_v3: out has no device ptr".into()))?;
+        let a_ptr = a.device_ptr.ok_or_else(|| {
+            Error::Backend("wmma_fp8_e4m3_blocked_v3: a has no device ptr".into())
+        })?;
+        let b_ptr = b_blocked.device_ptr.ok_or_else(|| {
+            Error::Backend("wmma_fp8_e4m3_blocked_v3: b has no device ptr".into())
+        })?;
+        let out_ptr = out.device_ptr.ok_or_else(|| {
+            Error::Backend("wmma_fp8_e4m3_blocked_v3: out has no device ptr".into())
+        })?;
 
         let grid_dim = HipDim3::new(
             (n as u32).div_ceil(n_per_block as u32),
@@ -2704,7 +2738,7 @@ impl RocmDevice {
         gate_stride: u64,
         down_stride: u64,
     ) -> Result<*mut c_void> {
-        use crate::quantization::{gcn_arch, GcnArch};
+        use crate::quantization::{GcnArch, gcn_arch};
         if !matches!(gcn_arch(self.gcn_arch()), GcnArch::RDNA4) {
             return Err(Error::Backend(format!(
                 "whiteraven moe: FP8 WMMA needs gfx1200/gfx1201, got {}",
@@ -2724,7 +2758,7 @@ impl RocmDevice {
             + NWAVES * 256 * 4          // per-wave C tiles (16x16 f32)
             + hidden                    // x codes
             + inter * 4                 // act f32
-            + inter;                    // act fp8
+            + inter; // act fp8
         let mut a = activations.device_ptr_checked()? as *mut c_void;
         let mut gw = gate_blob.device_ptr_checked()? as *mut c_void;
         let mut uw = up_blob.device_ptr_checked()? as *mut c_void;
@@ -2901,7 +2935,6 @@ impl RocmDevice {
             ],
         )
     }
-
 
     /// Op-tagged GEMM. `op` drives the `ShapeClass` via `ShapeClass::from_op`: `LmHead` selects the TLOLog tile arm (wide block_n
     /// for the vocab-dominated output column); everything else bins by M as before (from_op(Other, m) == from_m(m)).
@@ -3717,7 +3750,13 @@ impl RocmDevice {
     /// - `GRIM_DOT_GEMV=0` honored (forces WMMA legs).
     /// Query which activation quantization a weight will perform inside `linear_decode_into`:
     /// returns `(uses_q81, uses_u4)`.
-    pub fn linear_decode_quant_kind(&self, w: &RocmStorage, m: usize, n: usize, k: usize) -> (bool, bool) {
+    pub fn linear_decode_quant_kind(
+        &self,
+        w: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> (bool, bool) {
         use grim_tensor::KQuantScheme;
         let dot_disabled = matches!(
             std::env::var("GRIM_DOT_GEMV").as_deref(),
@@ -3727,7 +3766,7 @@ impl RocmDevice {
             DTypeStorage::KQuant(KQuantScheme::IQ4NL) => {
                 let iq4nl_disabled = dot_disabled
                     || matches!(
-                        std::env::var("GRIM_IQ4NL_DOT4").as_deref(),
+                        crate::device::util::knobs::GRIM_IQ4NL_DOT4.get(),
                         Ok("0" | "false" | "off")
                     );
                 (self.is_dot4_arch && !iq4nl_disabled && k % 32 == 0, false)
@@ -3776,20 +3815,18 @@ impl RocmDevice {
                         return (false, true);
                     }
                 }
-                if crate::device::quant::exact_decode_gemv()
-                    && matches!(scheme, KQuantScheme::Q4K)
+                if crate::device::quant::exact_decode_gemv() && matches!(scheme, KQuantScheme::Q4K)
                 {
                     return (false, false);
                 }
                 let needs_q81 = match scheme {
-                    KQuantScheme::IQ1S
-                    | KQuantScheme::IQ1M => false,
+                    KQuantScheme::IQ1S | KQuantScheme::IQ1M => false,
                     KQuantScheme::IQ3S => {
                         let dot_disabled = matches!(
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ3S_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ3S_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
@@ -3799,7 +3836,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ2S_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ2S_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
@@ -3809,7 +3846,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ2XS_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ2XS_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
@@ -3819,7 +3856,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ2XXS_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ2XXS_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
@@ -3829,18 +3866,18 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ3XXS_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ3XXS_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
                     }
                     KQuantScheme::Q6K => {
                         let head_q81 = matches!(
-                            std::env::var("GRIM_Q6K_HEAD_Q81").as_deref(),
+                            crate::device::util::knobs::GRIM_Q6K_HEAD_Q81.get(),
                             Ok("1" | "true" | "on")
                         );
                         (!matches!(
-                            std::env::var("GRIM_Q6K_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_Q6K_DOT4.get(),
                             Ok("0" | "false" | "off")
                         ) && crate::device::quant::kquant_dot4_ok_for(n))
                             || (head_q81 && m == 1 && k % 256 == 0)
@@ -3848,7 +3885,7 @@ impl RocmDevice {
                     KQuantScheme::IQ4XS => {
                         let xs_disabled = dot_disabled
                             || matches!(
-                                std::env::var("GRIM_IQ4XS_DOT4").as_deref(),
+                                crate::device::util::knobs::GRIM_IQ4XS_DOT4.get(),
                                 Ok("0" | "false" | "off")
                             );
                         self.is_dot4_arch && !xs_disabled && k % 256 == 0
@@ -3893,9 +3930,9 @@ impl RocmDevice {
                 self.ordinal,
             )?);
         }
-        let act_q80 = buf_guard.as_ref().ok_or_else(|| {
-            Error::Backend("linear_decode_into: q8_0 scratch unallocated".into())
-        })?;
+        let act_q80 = buf_guard
+            .as_ref()
+            .ok_or_else(|| Error::Backend("linear_decode_into: q8_0 scratch unallocated".into()))?;
         self.launch_quant_q8_0(a_storage, act_q80, m * k)?;
         f(act_q80)
     }
@@ -3911,11 +3948,7 @@ impl RocmDevice {
         m: usize,
         k: usize,
     ) -> Result<()> {
-        let cache_on = !self.is_capturing()
-            && !matches!(
-                std::env::var("GRIM_EAGER_Q81_CACHE").as_deref(),
-                Ok("0" | "false" | "off")
-            );
+        let cache_on = !self.is_capturing() && crate::device::quant::eager_q81_cache_enabled();
         if !cache_on {
             // Capture records without executing, so do not publish a tag for
             // work that has not run.
@@ -3995,9 +4028,10 @@ impl RocmDevice {
         // group's weight bytes for ALL n outputs, so the dead-group fraction
         // IS the byte-savings fraction. One JSONL line per call: post-process
         // outside. This is a probe; the D2H sync makes it slow by design.
-        if std::env::var("GRIM_SPARSE_PROBE").as_deref() == Ok("1") {
+        if crate::device::util::knobs::GRIM_SPARSE_PROBE.get() == Ok("1") {
             static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let max_calls: usize = std::env::var("GRIM_SPARSE_PROBE_MAX_CALLS")
+            let max_calls: usize = crate::device::util::knobs::GRIM_SPARSE_PROBE_MAX_CALLS
+                .get()
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2000);
@@ -4142,7 +4176,7 @@ impl RocmDevice {
                 // produced. During capture (gate up) the D2H is skipped — a
                 // sync mid-capture would invalidate the graph.
                 let peek_io =
-                    !self.is_capturing() && std::env::var_os("GRIM_DEBUG_TOPLOGITS").is_some();
+                    !self.is_capturing() && crate::device::util::knobs::GRIM_DEBUG_TOPLOGITS.is_set();
                 if peek_io {
                     let peek = |s: &RocmStorage, tag: &str| {
                         let mut v = [0f32; 4];
@@ -4195,7 +4229,7 @@ impl RocmDevice {
                     std::env::var("GRIM_DOT_GEMV").as_deref(),
                     Ok("0" | "false" | "off")
                 ) || matches!(
-                    std::env::var("GRIM_IQ4NL_DOT4").as_deref(),
+                    crate::device::util::knobs::GRIM_IQ4NL_DOT4.get(),
                     Ok("0" | "false" | "off")
                 );
                 // IQ4_NL fast dot4 decode: Q8_1 activation dot4 GEMV.
@@ -4276,7 +4310,7 @@ impl RocmDevice {
                     };
                     let launched = match scheme {
                         KQuantScheme::Q4K => {
-                            if std::env::var_os("GRIM_DEBUG_TOPLOGITS").is_some() {
+                            if crate::device::util::knobs::GRIM_DEBUG_TOPLOGITS.is_set() {
                                 eprintln!(
                                     "[q4k-gemv] A={:p} W={:p} C={:p} m={m} n={n} k={k} capturing={}",
                                     a_s.device_ptr.unwrap_or(0) as *mut c_void,
@@ -4408,7 +4442,7 @@ impl RocmDevice {
                 if crate::device::quant::exact_decode_gemv() {
                     match scheme {
                         KQuantScheme::Q4K => {
-                            if std::env::var_os("GRIM_DEBUG_TOPLOGITS").is_some() {
+                            if crate::device::util::knobs::GRIM_DEBUG_TOPLOGITS.is_set() {
                                 eprintln!(
                                     "[q4k-gemv] A={:p} W={:p} C={:p} m={m} n={n} k={k} capturing={}",
                                     a_s.device_ptr.unwrap_or(0) as *mut c_void,
@@ -4440,7 +4474,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ2S_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ2S_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
@@ -4450,7 +4484,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ2XS_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ2XS_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
@@ -4460,7 +4494,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ2XXS_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ2XXS_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
@@ -4470,7 +4504,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ3XXS_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ3XXS_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
@@ -4480,18 +4514,18 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ3S_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ3S_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
                     }
                     KQuantScheme::Q6K => {
                         let head_q81 = matches!(
-                            std::env::var("GRIM_Q6K_HEAD_Q81").as_deref(),
+                            crate::device::util::knobs::GRIM_Q6K_HEAD_Q81.get(),
                             Ok("1" | "true" | "on")
                         );
                         (!matches!(
-                            std::env::var("GRIM_Q6K_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_Q6K_DOT4.get(),
                             Ok("0" | "false" | "off")
                         ) && crate::device::quant::kquant_dot4_ok_for(n))
                             || (head_q81 && m == 1 && k % 256 == 0)
@@ -4501,7 +4535,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ4XS_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ4XS_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         self.is_dot4_arch && !dot_disabled && k % 256 == 0
@@ -4530,7 +4564,7 @@ impl RocmDevice {
                     // which Q6_K path is trusted.
                     KQuantScheme::Q6K => {
                         if !matches!(
-                            std::env::var("GRIM_Q6K_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_Q6K_DOT4.get(),
                             Ok("0" | "false" | "off")
                         ) {
                             if crate::device::quant::kquant_dot4_ok_for(n) {
@@ -4542,11 +4576,11 @@ impl RocmDevice {
                                 // (here and device/quant/mod.rs) so capture and
                                 // eager cannot disagree.
                                 let head_wmma = matches!(
-                                    std::env::var("GRIM_Q6K_HEAD_WMMA").as_deref(),
+                                    crate::device::util::knobs::GRIM_Q6K_HEAD_WMMA.get(),
                                     Ok("1" | "true" | "on")
                                 );
                                 let head_q81 = matches!(
-                                    std::env::var("GRIM_Q6K_HEAD_Q81").as_deref(),
+                                    crate::device::util::knobs::GRIM_Q6K_HEAD_Q81.get(),
                                     Ok("1" | "true" | "on")
                                 );
                                 if head_q81 && m == 1 && k % 256 == 0 {
@@ -4568,7 +4602,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ3S_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ3S_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         if self.is_dot4_arch && !dot_disabled && k % 256 == 0 {
@@ -4595,7 +4629,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ2S_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ2S_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         if self.is_dot4_arch && !dot_disabled && k % 256 == 0 {
@@ -4609,7 +4643,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ2XS_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ2XS_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         if self.is_dot4_arch && !dot_disabled && k % 256 == 0 {
@@ -4623,7 +4657,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ2XXS_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ2XXS_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         if self.is_dot4_arch && !dot_disabled && k % 256 == 0 {
@@ -4637,7 +4671,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ3XXS_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ3XXS_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         if self.is_dot4_arch && !dot_disabled && k % 256 == 0 {
@@ -4653,7 +4687,7 @@ impl RocmDevice {
                             std::env::var("GRIM_DOT_GEMV").as_deref(),
                             Ok("0" | "false" | "off")
                         ) || matches!(
-                            std::env::var("GRIM_IQ4XS_DOT4").as_deref(),
+                            crate::device::util::knobs::GRIM_IQ4XS_DOT4.get(),
                             Ok("0" | "false" | "off")
                         );
                         if self.is_dot4_arch && !dot_disabled && k % 256 == 0 {
@@ -4838,7 +4872,7 @@ impl RocmDevice {
                 // reorder (Gate D t18 flip). Slower by design: 4x activation
                 // bytes through the dot4 kernel.
                 if matches!(
-                    std::env::var("GRIM_PQ2_F32ACT").as_deref(),
+                    crate::device::util::knobs::GRIM_PQ2_F32ACT.get(),
                     Ok("1" | "true" | "on")
                 ) {
                     if a_rocm.dtype().arith != grim_tensor::ArithType::F32 {
@@ -4993,7 +5027,8 @@ pub(crate) const U4_LANE_CACHE_HEADER: usize = 28;
 /// else `$XDG_CACHE_HOME`/`$HOME`/`.cache`/grim/ostquant). `None` when no home
 /// is discoverable, which disables the on-disk cache rather than guessing.
 fn u4_lane_cache_dir() -> Option<std::path::PathBuf> {
-    std::env::var("GRIM_OSTQUANT_CACHE_DIR")
+    crate::device::util::knobs::GRIM_OSTQUANT_CACHE_DIR
+        .get()
         .ok()
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -5022,7 +5057,7 @@ pub(crate) fn u4_lane_cache_enabled_for(raw: Option<&str>) -> bool {
 /// process-global state from a test, which races every other test in the binary
 /// that reads the same variable.
 fn u4_lane_cache_enabled() -> bool {
-    u4_lane_cache_enabled_for(std::env::var("GRIM_OSTQUANT_CACHE").ok().as_deref())
+    u4_lane_cache_enabled_for(crate::device::util::knobs::GRIM_OSTQUANT_CACHE.get().ok())
 }
 
 /// Key mixing the source bytes, the geometry, the scheme, and the converter's
@@ -5350,7 +5385,7 @@ impl RocmDevice {
         k: usize,
         scheme: grim_tensor::KQuantScheme,
     ) -> Result<WhiteCrowDecodedWeights> {
-        let u4_split = std::env::var("GRIM_U4_TRACE").is_ok();
+        let u4_split = crate::device::util::knobs::GRIM_U4_TRACE.is_set();
         // Storage/dtype coherence: the decode path derives `scheme` from the
         // weight's dtype, so a Q5_K tag over a Q3_K/IQ3_S-sized allocation
         // (38,297,600 B for [17408,5120]) means the loader sized the tensor
@@ -5422,7 +5457,7 @@ impl RocmDevice {
             None => u4_lane_cache_key(packed.as_deref().unwrap_or(&[]), n, k, scheme, converter),
         });
 
-        if std::env::var("GRIM_U4_TRACE").is_ok() {
+        if crate::device::util::knobs::GRIM_U4_TRACE.is_set() {
             eprintln!(
                 "[u4-trace] key={:?} dir={:?} enabled={}",
                 cache_key.map(|k| format!("{k:016x}")),
@@ -5483,9 +5518,8 @@ impl RocmDevice {
         let packed: &[u8] = if matches!(scheme, grim_tensor::KQuantScheme::IQ2XXS)
             && n * k / 256 * 80 == packed.len()
         {
-            unrepacked = unrepack_iq2xxs_80_to_66(packed).ok_or_else(|| {
-                Error::Backend("requant: IQ2_XXS un-repack failed".into())
-            })?;
+            unrepacked = unrepack_iq2xxs_80_to_66(packed)
+                .ok_or_else(|| Error::Backend("requant: IQ2_XXS un-repack failed".into()))?;
             &unrepacked
         } else {
             packed
@@ -5672,7 +5706,8 @@ impl RocmDevice {
         // need headroom after the last lane copy lands. 1024 MiB leaves enough
         // working room for hsaco module loading and scratch buffers.
         // GRIM_U4_RESERVE_MB overrides.
-        let vram_reserve_bytes: usize = std::env::var("GRIM_U4_RESERVE_MB")
+        let vram_reserve_bytes: usize = crate::device::util::knobs::GRIM_U4_RESERVE_MB
+            .get()
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map(|mb| mb * 1024 * 1024)
@@ -5699,7 +5734,7 @@ impl RocmDevice {
                 return Ok(None);
             }
         }
-        let u4_trace = std::env::var("GRIM_U4_TRACE").is_ok();
+        let u4_trace = crate::device::util::knobs::GRIM_U4_TRACE.is_set();
         let u4_t0 = std::time::Instant::now();
         let converted = Arc::new(self.requant_kquant_to_whitecrow(w, n, k, scheme)?);
         if u4_trace {
@@ -5715,7 +5750,7 @@ impl RocmDevice {
         // safely cached by monotonic `w.uid`, reclaiming ~3-4 GB on dev0.
         if matches!(scheme, grim_tensor::KQuantScheme::Q4K)
             && matches!(
-                std::env::var("GRIM_U4_REPLACE_SOURCE").as_deref(),
+                crate::device::util::knobs::GRIM_U4_REPLACE_SOURCE.get(),
                 Ok("1" | "true" | "on")
             )
         {
@@ -5767,7 +5802,7 @@ impl RocmDevice {
                 storage: DTypeStorage::Native,
             },
         )?;
-        if std::env::var("GRIM_U4_TRACE").is_ok() {
+        if crate::device::util::knobs::GRIM_U4_TRACE.is_set() {
             eprintln!("[u4-trace] upload [{}x{}] {:?}", n, k, wc_t0.elapsed());
         }
         Ok(WhiteCrowDecodedWeights {
@@ -5859,9 +5894,10 @@ impl RocmDevice {
             }
         }
         let (seg0, seg1): (Vec<u8>, Vec<u8>) = match converter {
-            U4LaneConverter::WHITERAVEN => {
-                (Self::encode_whiteraven_blocked(&packed, n, k, scheme)?, Vec::new())
-            }
+            U4LaneConverter::WHITERAVEN => (
+                Self::encode_whiteraven_blocked(&packed, n, k, scheme)?,
+                Vec::new(),
+            ),
             U4LaneConverter::FORESTRAVEN => {
                 let (c, s) = Self::encode_forest_raven(&packed, n, k, scheme)?;
                 (c, s)
@@ -5869,7 +5905,7 @@ impl RocmDevice {
             _ => {
                 return Err(Error::Backend(format!(
                     "requant_kquant_corvid_cached: converter {converter:?} is not a corvid MoE arm"
-                )))
+                )));
             }
         };
         let seg2 = Vec::new();
@@ -6084,69 +6120,10 @@ pub fn last_captured_head_gemv_a() -> Option<usize> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// ρ microbench entry: memory-free fp32-FMA (VALU) and f16-WMMA (TC) loops.
-/// Returns (cc_tflops, tc_tflops); ρ = tc/cc decides whether dequant-on-the-
-/// fly is structurally right for this silicon (APEX4 framework, old/res4).
-#[cfg(any(test, feature = "gpu-test-shims"))]
-pub fn rho_microbench_for_test(dev: &RocmDevice, iters: i32) -> Result<(f64, f64)> {
-    use grim_tensor::CoreTensorOps;
-    use std::time::Instant;
-    let _dev_guard = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
-    let threads: u64 = 32 * 1024;
-    let block: u32 = 256;
-    let grid = (threads / block as u64) as u32;
-    let out = CoreTensorOps::zeros(
-        dev,
-        &Shape::new(vec![(threads + 4096) as usize]),
-        DType::F32,
-    )?;
-    let mut optr = out
-        .as_any()
-        .downcast_ref::<RocmStorage>()
-        .ok_or_else(|| Error::Backend("rho: out not RocmStorage".into()))?
-        .device_ptr
-        .unwrap_or(0);
-
-    let mut run = |kernel: &str, iters: i32| -> f64 {
-        let mut it = iters;
-        let t0 = Instant::now();
-        let _ = dev.launch_compute_kernel(
-            kernel,
-            HipDim3::new(grid, 1, 1),
-            HipDim3::new(block, 1, 1),
-            &mut [arg(&mut optr), arg(&mut it)],
-        );
-        let _ = out.to_cpu_vec_f32();
-        t0.elapsed().as_secs_f64()
-    };
-
-    let _ = run("grim_rho_fp32_fma", 100);
-    let _ = run("grim_rho_wmma_f16", 100);
-
-    let it32 = iters;
-    let t = run("grim_rho_fp32_fma", it32);
-    let cc_tflops = (threads * it32 as u64) as f64 * 8.0 / t / 1e12;
-
-    let itw = iters / 2;
-    let t = run("grim_rho_wmma_f16", itw);
-    let waves = threads / 32;
-    let tc_tflops = (waves * (itw as u64 / 4) * 4 * 8192) as f64 / t / 1e12;
-
-    // res0-T3-9: the measured I8 WMMA rate (same op count per mma_sync).
-    let _ = run("grim_rho_wmma_i8", 100);
-    let t8 = run("grim_rho_wmma_i8", itw);
-    let tc8_tflops = (waves * (itw as u64 / 4) * 4 * 8192) as f64 / t8 / 1e12;
-    let _ = tc8_tflops;
-    eprintln!("[rho] gfx I8 WMMA: {tc8_tflops:.1} TFLOP/s (f16 {tc_tflops:.1})");
-
-    Ok((cc_tflops, tc_tflops))
-}
-
 #[cfg(test)]
 mod cvt_fusion_tests {
     use super::*;
     use grim_tensor::CoreTensorOps;
-
     /// f32 A has no WMMA kernel (`grim_wmma_f32_tn_128x128x32` is defined
     /// nowhere), so the launcher must refuse it loudly instead of naming a
     /// nonexistent entry point and dying at hipModuleGetFunction. The
@@ -6188,15 +6165,24 @@ mod cvt_fusion_tests {
             let a_box = dev
                 .from_cpu(&a_host, &Shape::new(vec![m, k]), DType::F32)
                 .expect("a f32");
-            let a = a_box.as_any().downcast_ref::<RocmStorage>().expect("RocmStorage");
+            let a = a_box
+                .as_any()
+                .downcast_ref::<RocmStorage>()
+                .expect("RocmStorage");
             let a2_box = dev
                 .from_cpu(&a2_host, &Shape::new(vec![m, k]), DType::F32)
                 .expect("a2 f32");
-            let a2 = a2_box.as_any().downcast_ref::<RocmStorage>().expect("RocmStorage");
+            let a2 = a2_box
+                .as_any()
+                .downcast_ref::<RocmStorage>()
+                .expect("RocmStorage");
             let b_box = dev
                 .from_cpu(&b_host, &Shape::new(vec![n, k]), f16ty.clone())
                 .expect("b f16");
-            let b = b_box.as_any().downcast_ref::<RocmStorage>().expect("RocmStorage");
+            let b = b_box
+                .as_any()
+                .downcast_ref::<RocmStorage>()
+                .expect("RocmStorage");
             let a16 = RocmStorage::alloc_gpu(
                 &Shape::new(vec![m * k]),
                 f16ty.clone(),
@@ -6204,17 +6190,23 @@ mod cvt_fusion_tests {
                 dev.ordinal,
             )
             .expect("a16 alloc");
-            let out_f32_box = dev.zeros(&Shape::new(vec![m * n]), DType::F32).expect("out f32");
+            let out_f32_box = dev
+                .zeros(&Shape::new(vec![m * n]), DType::F32)
+                .expect("out f32");
             let out_f32 = out_f32_box
                 .as_any()
                 .downcast_ref::<RocmStorage>()
                 .expect("RocmStorage");
-            let out_cvt_box = dev.zeros(&Shape::new(vec![m * n]), DType::F32).expect("out cvt");
+            let out_cvt_box = dev
+                .zeros(&Shape::new(vec![m * n]), DType::F32)
+                .expect("out cvt");
             let out_cvt = out_cvt_box
                 .as_any()
                 .downcast_ref::<RocmStorage>()
                 .expect("RocmStorage");
-            let out_mut_box = dev.zeros(&Shape::new(vec![m * n]), DType::F32).expect("out mut");
+            let out_mut_box = dev
+                .zeros(&Shape::new(vec![m * n]), DType::F32)
+                .expect("out mut");
             let out_mut = out_mut_box
                 .as_any()
                 .downcast_ref::<RocmStorage>()
@@ -6269,5 +6261,464 @@ mod cvt_fusion_tests {
                 "m={m} n={n} k={k}: perturbed A produced an identical output"
             );
         }
+    }
+}
+
+// ── WS2a T2.7 contract: grouped fp32 GEMV for the small projections ─────────
+
+/// One small fp32 GEMV in a grouped launch: `y[n] = w[n x k] * x[k]`.
+///
+/// The kernel reads ONE packed buffer per operand, so the task storages must
+/// be contiguous slices of those packed buffers, in task order: task `i`'s `w`
+/// starts at element offset `sum(n*k)` of the tasks before it, its `x` at
+/// `sum(k)` and its `y` at `sum(n)`. [`plan_fp32_gemv_grouped`] validates that
+/// and refuses anything else instead of computing on the wrong memory.
+pub struct F32GemvTask<'a> {
+    pub w: &'a RocmStorage,
+    pub x: &'a RocmStorage,
+    pub y: &'a RocmStorage,
+    pub n: usize,
+    pub k: usize,
+}
+
+/// Validated launch plan for one grouped fp32 GEMV.
+#[derive(Debug)]
+struct F32GemvGroupedPlan {
+    grid: HipDim3,
+    block: HipDim3,
+    w: *mut c_void,
+    x: *mut c_void,
+    y: *mut c_void,
+    tasks: usize,
+    /// SoA descriptors, `[task_n][task_k][task_wo][task_xo][task_yo]`.
+    descs: Vec<i32>,
+}
+
+/// Validate the tasks and build the launch plan (pure; no device calls).
+///
+/// `Ok(None)` for an empty task list (a no-op). Every other refusal is an
+/// explicit error: zero n/k, a storage too small for its declared shape, an
+/// offset that overflows `i32`, or storages that are not the contiguous
+/// packed slices the kernel indexes.
+fn plan_fp32_gemv_grouped(
+    tasks: &[F32GemvTask<'_>],
+    block: usize,
+) -> Result<Option<F32GemvGroupedPlan>> {
+    let count = tasks.len();
+    if count == 0 {
+        return Ok(None);
+    }
+    let first = &tasks[0];
+    let base = |s: &RocmStorage, what: &str| -> Result<u64> {
+        s.device_ptr_u64().ok_or_else(|| {
+            Error::Backend(format!(
+                "fp32 gemv grouped: task 0 {what} has no device pointer"
+            ))
+        })
+    };
+    let (w_base, x_base, y_base) = (
+        base(first.w, "w")?,
+        base(first.x, "x")?,
+        base(first.y, "y")?,
+    );
+
+    let mut descs = vec![0i32; 5 * count];
+    let (mut wo, mut xo, mut yo) = (0usize, 0usize, 0usize);
+    let mut max_n = 0usize;
+    for (i, t) in tasks.iter().enumerate() {
+        if t.n == 0 || t.k == 0 {
+            return Err(Error::Shape(format!(
+                "fp32 gemv grouped: task {i} has n={} k={} (both must be non-zero)",
+                t.n, t.k
+            )));
+        }
+        let w_elems = t
+            .n
+            .checked_mul(t.k)
+            .ok_or_else(|| Error::Shape(format!("fp32 gemv grouped: task {i} n*k overflows")))?;
+        for (what, bytes, need) in [
+            ("w", t.w.bytes(), w_elems.checked_mul(4)),
+            ("x", t.x.bytes(), t.k.checked_mul(4)),
+            ("y", t.y.bytes(), t.n.checked_mul(4)),
+        ] {
+            let need = need.ok_or_else(|| {
+                Error::Shape(format!(
+                    "fp32 gemv grouped: task {i} {what} geometry overflows"
+                ))
+            })?;
+            if bytes < need {
+                return Err(Error::Shape(format!(
+                    "fp32 gemv grouped: task {i} {what} has {bytes} B < {need} B (n={} k={})",
+                    t.n, t.k
+                )));
+            }
+        }
+        // The kernel reads one packed buffer per operand: each task must be the
+        // slice at its accumulated offset, not an unrelated allocation.
+        let ptr = t.w.device_ptr_u64().ok_or_else(|| {
+            Error::Backend(format!(
+                "fp32 gemv grouped: task {i} w has no device pointer"
+            ))
+        })?;
+        if ptr != w_base + (wo as u64) * 4 {
+            return Err(Error::Backend(format!(
+                "fp32 gemv grouped: task {i} w at {ptr:#x} is not the contiguous packed slice at {:#x} (offset {wo} elems)",
+                w_base + (wo as u64) * 4
+            )));
+        }
+        let ptr = t.x.device_ptr_u64().ok_or_else(|| {
+            Error::Backend(format!(
+                "fp32 gemv grouped: task {i} x has no device pointer"
+            ))
+        })?;
+        if ptr != x_base + (xo as u64) * 4 {
+            return Err(Error::Backend(format!(
+                "fp32 gemv grouped: task {i} x at {ptr:#x} is not the contiguous packed slice at {:#x} (offset {xo} elems)",
+                x_base + (xo as u64) * 4
+            )));
+        }
+        let ptr = t.y.device_ptr_u64().ok_or_else(|| {
+            Error::Backend(format!(
+                "fp32 gemv grouped: task {i} y has no device pointer"
+            ))
+        })?;
+        if ptr != y_base + (yo as u64) * 4 {
+            return Err(Error::Backend(format!(
+                "fp32 gemv grouped: task {i} y at {ptr:#x} is not the contiguous packed slice at {:#x} (offset {yo} elems)",
+                y_base + (yo as u64) * 4
+            )));
+        }
+        let to_i32 = |v: usize, what: &str| {
+            i32::try_from(v)
+                .map_err(|_| Error::Shape(format!("fp32 gemv grouped: {what} {v} exceeds i32")))
+        };
+        descs[i] = to_i32(t.n, "n")?;
+        descs[count + i] = to_i32(t.k, "k")?;
+        descs[2 * count + i] = to_i32(wo, "w offset")?;
+        descs[3 * count + i] = to_i32(xo, "x offset")?;
+        descs[4 * count + i] = to_i32(yo, "y offset")?;
+        wo += w_elems;
+        xo += t.k;
+        yo += t.n;
+        max_n = max_n.max(t.n);
+    }
+    let ((gx, gy, gz), (bx, by, bz)) =
+        crate::kernels::moe_grouped_run::grouped_gemv_launch(count, max_n, block);
+    let dim = |v: usize, what: &str| {
+        u32::try_from(v)
+            .map_err(|_| Error::Shape(format!("fp32 gemv grouped: {what} {v} exceeds u32")))
+    };
+    Ok(Some(F32GemvGroupedPlan {
+        grid: HipDim3::new(dim(gx, "grid.x")?, dim(gy, "grid.y")?, dim(gz, "grid.z")?),
+        block: HipDim3::new(
+            dim(bx, "block.x")?,
+            dim(by, "block.y")?,
+            dim(bz, "block.z")?,
+        ),
+        w: w_base as *mut c_void,
+        x: x_base as *mut c_void,
+        y: y_base as *mut c_void,
+        tasks: count,
+        descs,
+    }))
+}
+
+impl RocmDevice {
+    /// Run the per-layer small fp32 projections (router / gate / alpha / beta /
+    /// hc) as ONE grouped GEMV launch (WS2a T2.7).
+    ///
+    /// An empty task list is a no-op. A task whose declared `n`/`k` does not
+    /// fit its storage, or whose storages are not contiguous packed slices,
+    /// is an explicit error - see [`F32GemvTask`].
+    pub fn launch_fp32_gemv_grouped(&self, tasks: &[F32GemvTask<'_>]) -> Result<()> {
+        let Some(plan) = plan_fp32_gemv_grouped(tasks, 256)? else {
+            return Ok(());
+        };
+        let desc_bytes = plan.descs.len() * std::mem::size_of::<i32>();
+        // The descriptor buffer is retained and grow-only: the kernel reads it
+        // asynchronously, so it must outlive this call, and reusing ONE buffer
+        // is what makes the next launch's copy ordered after this kernel by
+        // the launch stream. The lock serialises the copy+launch pair across
+        // threads sharing this device.
+        let mut desc_lock = self
+            .grouped_gemv_desc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let too_small = desc_lock
+            .as_ref()
+            .map(|s| s.bytes() < desc_bytes)
+            .unwrap_or(true);
+        if too_small {
+            *desc_lock = Some(RocmStorage::alloc_gpu(
+                &Shape::new(vec![desc_bytes]),
+                DType {
+                    arith: ArithType::U8,
+                    storage: DTypeStorage::Native,
+                },
+                &self.allocator,
+                self.ordinal,
+            )?);
+        }
+        let desc_ptr = desc_lock
+            .as_ref()
+            .and_then(|s| s.device_ptr)
+            .ok_or_else(|| {
+                Error::Backend("fp32 gemv grouped: descriptor buffer has no device pointer".into())
+            })?;
+
+        let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.default_stream;
+        // Host -> pinned ring -> device. The ring's event chain orders this
+        // copy against the previous staged copy, and the stream orders it
+        // against the previous kernel that read the descriptor buffer.
+        let desc_bytes_host =
+            unsafe { std::slice::from_raw_parts(plan.descs.as_ptr() as *const u8, desc_bytes) };
+        let (src, pinned) = crate::memory::pinned::stage_h2d_pinned(self.ordinal, desc_bytes_host);
+        if !pinned {
+            // Pageable async H2D is unsafe (the source can die before the copy
+            // reads it) and the oversized fallback would silently take it.
+            return Err(Error::Backend(format!(
+                "fp32 gemv grouped: {desc_bytes} B of task descriptors exceed the pinned stage ring; split the launch"
+            )));
+        }
+        let _ev = crate::memory::pinned::h2d_stage_order_event(self.ordinal, stream)?;
+        crate::memory::storage::count_h2d();
+        check_hip("fp32 gemv grouped desc H2D", unsafe {
+            crate::hipMemcpyAsync(
+                desc_ptr as *mut c_void,
+                src as *const c_void,
+                desc_bytes,
+                HipMemcpyKind::HostToDevice,
+                stream,
+            )
+        })?;
+        crate::memory::pinned::h2d_stage_record(self.ordinal, stream)?;
+
+        let count = plan.tasks;
+        let mut w = plan.w;
+        let mut x = plan.x;
+        let mut y = plan.y;
+        let mut p_n = desc_ptr as *mut u8 as *mut c_void;
+        let mut p_k = unsafe { (desc_ptr as *mut u8).add(count * 4) } as *mut c_void;
+        let mut p_wo = unsafe { (desc_ptr as *mut u8).add(2 * count * 4) } as *mut c_void;
+        let mut p_xo = unsafe { (desc_ptr as *mut u8).add(3 * count * 4) } as *mut c_void;
+        let mut p_yo = unsafe { (desc_ptr as *mut u8).add(4 * count * 4) } as *mut c_void;
+        let mut tasks_i = i32::try_from(count).map_err(|_| {
+            Error::Shape(format!("fp32 gemv grouped: task count {count} exceeds i32"))
+        })?;
+        self.launch_from_source(
+            crate::kernels::moe_grouped_run::KERNEL_SOURCE,
+            "grim_fp32_gemv_grouped",
+            plan.grid,
+            plan.block,
+            &mut [
+                arg(&mut w),
+                arg(&mut x),
+                arg(&mut y),
+                arg(&mut p_n),
+                arg(&mut p_k),
+                arg(&mut p_wo),
+                arg(&mut p_xo),
+                arg(&mut p_yo),
+                arg(&mut tasks_i),
+            ],
+        )?;
+        drop(desc_lock);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod grouped_gemv_plan_tests {
+    use super::*;
+
+    /// A storage handle with a fake device pointer: the plan only reads
+    /// metadata, it never touches the memory.
+    fn fake(ptr: u64, bytes: usize) -> RocmStorage {
+        RocmStorage {
+            uid: 0,
+            device_ptr: Some(ptr),
+            bytes,
+            shape: Shape::new(vec![bytes / 4]),
+            dtype: crate::dtype_f32(),
+            provenance: crate::QuantProvenance::GrimNative,
+            ordinal: 0,
+            allocator: std::sync::Arc::new(crate::RocmCachingAllocator::new(0, 0)),
+            managed: false,
+            alias: true,
+            released: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Three contiguous tasks: w at 0x1000 (sizes n*k), x at 0x8000 (k), y at
+    /// 0x9000 (n).
+    #[test]
+    fn empty_task_list_is_a_no_op() {
+        assert!(plan_fp32_gemv_grouped(&[], 256).unwrap().is_none());
+    }
+
+    /// A declared n/k that does not fit its storage is refused by name.
+    #[test]
+    fn mismatched_n_k_is_an_explicit_error() {
+        // w too small for the declared n*k.
+        let w_small = fake(0x1000, 8 * 4 * 4);
+        let x = fake(0x8000, 32);
+        let y = fake(0x9000, 32);
+        let task = F32GemvTask {
+            w: &w_small,
+            x: &x,
+            y: &y,
+            n: 8,
+            k: 8,
+        };
+        let err = plan_fp32_gemv_grouped(&[task], 256)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("task 0 w"), "{err}");
+        let w = fake(0x2000, 4096);
+        // x too small for the declared k.
+        let task = F32GemvTask {
+            w: &w,
+            x: &x,
+            y: &y,
+            n: 8,
+            k: 9,
+        };
+        let err = plan_fp32_gemv_grouped(&[task], 256)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("task 0 x"), "{err}");
+        // y too small for the declared n.
+        let task = F32GemvTask {
+            w: &w,
+            x: &x,
+            y: &y,
+            n: 9,
+            k: 8,
+        };
+        let err = plan_fp32_gemv_grouped(&[task], 256)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("task 0 y"), "{err}");
+        // zero dimensions are refused too.
+        let task = F32GemvTask {
+            w: &w,
+            x: &x,
+            y: &y,
+            n: 0,
+            k: 4,
+        };
+        assert!(plan_fp32_gemv_grouped(&[task], 256).is_err());
+    }
+
+    /// Non-contiguous task storages are refused: the kernel indexes one
+    /// packed buffer per operand.
+    #[test]
+    fn non_contiguous_tasks_are_refused() {
+        let (w0, x0, y0) = (
+            fake(0x1000, 4 * 4 * 4),
+            fake(0x8000, 4 * 4),
+            fake(0x9000, 4 * 4),
+        );
+        // Second task's w is not at w0 + 16 elements.
+        let w1 = fake(0x5000, 4 * 4 * 4);
+        let x1 = fake(0x8010, 4 * 4);
+        let y1 = fake(0x9010, 4 * 4);
+        let tasks = [
+            F32GemvTask {
+                w: &w0,
+                x: &x0,
+                y: &y0,
+                n: 4,
+                k: 4,
+            },
+            F32GemvTask {
+                w: &w1,
+                x: &x1,
+                y: &y1,
+                n: 4,
+                k: 4,
+            },
+        ];
+        let err = plan_fp32_gemv_grouped(&tasks, 256).unwrap_err().to_string();
+        assert!(err.contains("not the contiguous packed slice"), "{err}");
+    }
+
+    /// A valid multi-task plan: one block-row per task, one wave per column
+    /// tile, and offsets that accumulate in task order.
+    #[test]
+    fn valid_tasks_accumulate_offsets() {
+        let (w0, x0, y0) = (
+            fake(0x1000, 8 * 4 * 4),
+            fake(0x8000, 4 * 4),
+            fake(0x9000, 8 * 4),
+        );
+        let w1 = fake(0x1000 + 8 * 4 * 4, 16 * 4 * 4);
+        let x1 = fake(0x8000 + 4 * 4, 4 * 4);
+        let y1 = fake(0x9000 + 8 * 4, 16 * 4);
+        let tasks = [
+            F32GemvTask {
+                w: &w0,
+                x: &x0,
+                y: &y0,
+                n: 8,
+                k: 4,
+            },
+            F32GemvTask {
+                w: &w1,
+                x: &x1,
+                y: &y1,
+                n: 16,
+                k: 4,
+            },
+        ];
+        let plan = plan_fp32_gemv_grouped(&tasks, 256).unwrap().expect("plan");
+        assert_eq!(plan.tasks, 2);
+        assert_eq!(
+            (plan.grid.x, plan.grid.y),
+            (1, 2),
+            "one block-row per task, one column tile"
+        );
+        assert_eq!(plan.block.x, 256);
+        assert_eq!(&plan.descs[0..2], &[8, 16], "task_n");
+        assert_eq!(&plan.descs[2..4], &[4, 4], "task_k");
+        assert_eq!(&plan.descs[4..6], &[0, 32], "task_wo (elements)");
+        assert_eq!(&plan.descs[6..8], &[0, 4], "task_xo");
+        assert_eq!(&plan.descs[8..10], &[0, 8], "task_yo");
+    }
+}
+
+#[cfg(test)]
+mod env_latch_tests {
+    // Counted bypass: knobs toggled at runtime by existing parity tests
+    // (GRIM_DOT_GEMV, GRIM_IQ_MMQ_PREFILL, GRIM_DECODE_W4A4, GRIM_STREAMK,
+    // GRIM_STREAMK_SPLITS) deliberately stay unlatched here. A latch freezes
+    // the first value, and those tests set both values in one process; a
+    // reset hook would have to live in test files this lane does not own.
+    use crate::device::util::{env_read_count, env_read_count_lock, knobs, reset_env_read_counts};
+
+    /// T1.6b: a repeated per-projection probe reads `GRIM_WMMA_W4A8` once.
+    #[test]
+    fn wmma_w4a8_probe_reads_env_once() {
+        let _count_lock = env_read_count_lock();
+        reset_env_read_counts();
+        for _ in 0..64 {
+            let _ = crate::RocmDevice::wmma_w4a8_iu8_enabled();
+        }
+        assert!(knobs::GRIM_WMMA_W4A8.is_initialized());
+        assert!(
+            env_read_count("GRIM_WMMA_W4A8") <= 1,
+            "GRIM_WMMA_W4A8 read {} times",
+            env_read_count("GRIM_WMMA_W4A8")
+        );
+        let once = env_read_count("GRIM_WMMA_W4A8");
+        for _ in 0..64 {
+            let _ = crate::RocmDevice::wmma_w4a8_iu8_enabled();
+        }
+        assert_eq!(
+            env_read_count("GRIM_WMMA_W4A8"),
+            once,
+            "repeated dispatch must not re-read the environment"
+        );
     }
 }

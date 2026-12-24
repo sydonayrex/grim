@@ -204,15 +204,14 @@ impl Engine {
         // reuse is enabled, so the recurrent checkpoint stored at the pass end
         // can be paired with a block-aligned KV seed on admission. Default 0
         // keeps the historical unaligned chunks.
-        scheduler.prefill_block_align =
-            if matches!(
-                std::env::var("GRIM_HYBRID_PREFIX").as_deref(),
-                Ok("1" | "true" | "on" | "yes")
-            ) {
-                grim_memory::BLOCK_SIZE
-            } else {
-                0
-            };
+        scheduler.prefill_block_align = if matches!(
+            std::env::var("GRIM_HYBRID_PREFIX").as_deref(),
+            Ok("1" | "true" | "on" | "yes")
+        ) {
+            grim_memory::BLOCK_SIZE
+        } else {
+            0
+        };
         // §5.2 real KV pressure: pool occupancy feeds the scheduler's pressure signal
         // so preemption/chunked draining react to actual KV exhaustion, not just prompt-token sums.
         scheduler.set_kv_pressure(Arc::new(grim_scheduler::PoolKvPressure::new({
@@ -371,6 +370,10 @@ impl Engine {
             session_slot_last_use: HashMap::new(),
             batch_graph_pools: HashMap::new(),
             batch_bucket_slots: HashMap::new(),
+            b1_logits_ring: Vec::new(),
+            b1_logits_ring_cursor: 0,
+            batch_logits_ring: Vec::new(),
+            batch_logits_ring_cursor: 0,
         }
     }
 

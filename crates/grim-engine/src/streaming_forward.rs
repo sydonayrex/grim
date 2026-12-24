@@ -258,7 +258,10 @@ impl StreamingBlockForward {
         if let Ok(raw) = std::env::var("GRIM_STREAMING_WINDOW_SLOTS") {
             if let Ok(slots) = raw.trim().parse::<usize>() {
                 if slots > 0 {
-                    let window_bytes = hidden_size.saturating_mul(hidden_size).saturating_mul(16).max(4096);
+                    let window_bytes = hidden_size
+                        .saturating_mul(hidden_size)
+                        .saturating_mul(16)
+                        .max(4096);
                     return base.with_window_slots(slots, window_bytes);
                 }
             }
@@ -719,7 +722,10 @@ impl StreamingBlockForward {
                     t.device().clone(),
                 ))
             };
-            (quantize(&k_rot, cfg.key_bits)?, quantize(&v, cfg.value_bits)?)
+            (
+                quantize(&k_rot, cfg.key_bits)?,
+                quantize(&v, cfg.value_bits)?,
+            )
         } else {
             (k_rot, v)
         };

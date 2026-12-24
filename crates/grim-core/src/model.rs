@@ -139,7 +139,7 @@ pub struct MultimodalInputs {
 }
 
 /// Every model implements this. It says nothing about modality.
-pub trait Model: Send + Sync {
+pub trait Model: Send + Sync + crate::any::IntoAny {
     fn config(&self) -> &dyn ModelConfig;
     fn device(&self) -> &Device;
     /// Arithmetic type used for inner-product / softmax computation.

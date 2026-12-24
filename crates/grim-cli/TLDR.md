@@ -31,6 +31,27 @@ Inherit the root chain (`../../TLDR.md`); the baseline is always kept.
   `grim`. `src/main.rs` holds the clap `Cli`/`Commands` derive tree and is the single
   source of the command surface; `docs/cli.md` is generated from it. `src/lib.rs`
   re-exports only the modules meant for reuse (it does not include every main module).
+- **Launch counting.** The kernel launch counter lives on the process-wide
+  `RocmDevice::shared(ord)` instance; a fresh `RocmDevice::new(ord)` owns a
+  zeroed counter and reports 0 forever. Take the delta with
+  `bench_decode::launch_delta(shared, initial)`.
+- **Launch report.** `bench_decode::LaunchReport` is the per-run measurement
+  object (`arm, model, prompt_tokens, decode_tokens, steps, total_launches,
+  graph, graph_reason, tok_per_s, ttft_ms, prefill_tok_per_s, peak_vram_mb,
+  binary_sha, commit, dirty`, plus optional `phases`). Written when
+  `GRIM_LAUNCH_REPORT=<path>` (one JSON object) or
+  `GRIM_LAUNCH_REPORT_JSONL=<path>` (one line per run, the 5-repeat gate input);
+  `GRIM_REPORT_ARM` labels the arm. `scripts/gate.py` scores the JSONL with the
+  median/MAD noise floor `max(1%, 3x MAD)`.
+- **Host-copy report.** The exit summary prints the `CopyLedger` totals
+  (`[grim] Host copies: H2D/D2H/blocking-D2H`) next to the kernel-launch totals —
+  the D2D-first contract instrument (hot path should be near-zero D2H after load;
+  H2D is dominated by load-time weight upload, and the ledger does NOT count raw
+  `hipMemcpy` H2D, only staged/pinned paths). `copy_ledger_snapshot` is re-exported
+  at the grim-backend-rocm root.
+- **Ownership transfer is typed.** To move a `Box<dyn CausalLm>` back to its
+  concrete type use `grim_core::any::IntoAny` (`model.into_any().downcast::<T>()`),
+  never a `Box::into_raw`/`Box::from_raw` pair.
 - **No separate quantize command.** Quantization is part of conversion
   (`grim convert --target-bpw`, `grim oxidizer ...`); `docs/cli.md` states there is no
   `grim quantize`.
@@ -76,6 +97,9 @@ Inherit the root chain (`../../TLDR.md`); the baseline is always kept.
   integration tests).
 - `cargo build -p grim-cli`, `cargo test -p grim-cli --no-fail-fast`,
   `cargo fmt --all -- --check`.
+- Measurement artifacts: `cargo test -p grim-cli --bin grim-cli launch_report`
+  (report schema, JSONL repeats, VRAM sampler, phase attribution) and
+  `python3 scripts/gate.py --self-test` (median/MAD, noise floor, O-gate bands).
 - Evidence status: no build or test run was performed for this TLDR revision; the
   commands above are the gates to run. Do not claim them green without a recorded run.
 

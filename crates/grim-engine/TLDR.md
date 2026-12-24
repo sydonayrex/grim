@@ -45,6 +45,20 @@ Inherit the root Skill chain (`../../TLDR.md`). Narrow it here to:
   `block_pool_capacity` 1024, `num_kv_heads` 4, `head_dim` 128, `target_ttft_ms` 2000,
   `target_itl_ms` 100, `Relaxed` determinism; `tp_size`/`tp_gpus` default from
   `GRIM_TP_SIZE`/`GRIM_GPUS`.
+- **Startup knobs are resolved once.** `EngineSettings` collects every engine knob and
+  `from_env` reads each exactly once (tests use `from_lookup` with a fake lookup);
+  hot paths consume `Engine::config.settings` and never touch the process environment.
+  Fields: `GRIM_WEIGHT_STREAMING`, `GRIM_AVAILABLE_VRAM`, `GRIM_MAX_LOADED_MODELS`
+  (default 4), `GRIM_SCYTHE_SPREAD` (default on, `=0` clamps to rank 0),
+  `GRIM_SNAPSHOT_CHUNK_CADENCE` (default 4, at least 1), `GRIM_KV_WATERMARK_BLOCKS`,
+  `GRIM_KV_KEEP_TAIL_BLOCKS` (default 2), `GRIM_STEP_TRACE`. `TuneCadence` is runtime
+  bookkeeping, not an operator knob: the self-tuning controller runs at most once per
+  `INTERVAL_TICKS` (16) ticks and only on a tick that carried prefill or decode work.
+- **Loader registry.** `loaders::registry()` resolves one loader per architecture on two
+  paths: `ModelLoader` through `LoadCtx` (config.json/safetensors) and `GgufModelLoader`
+  through `GgufLoadCtx` (GGUF metadata-driven geometry). Arches are canonicalised
+  through `ModelArchitecture`; table order is precedence (first loader that declares an
+  arch owns it); an unknown string is a typed `Error::Config`, never a silent fallback.
 - **Registry.** `register_model` wraps every model in `SpeculativeCausalLm`
   (`Strategy::Plain` when no draft bundle is attached) and evicts idle models beyond
   `GRIM_MAX_LOADED_MODELS` (default 4) in load order.
@@ -70,6 +84,16 @@ Inherit the root Skill chain (`../../TLDR.md`). Narrow it here to:
 - **Graph capture identity.** Decode graphs fold in request id, model id, sorted
   adapter ids and speculative strategy - two steps that disagree on any of these must
   never replay each other's graph.
+- **Graph-lane logits stay device-resident (D2D-first, 2026-12-23).** The B1 and
+  batched graph lanes D2D-snapshot the pool's `head_output` into engine-owned rings
+  (`b1_logits_ring` / `batch_logits_ring`, depth 8) and hand out ring-slot Arcs /
+  per-row `RocmStorageView`s — NEVER the pool buffer itself (it is rewritten by the
+  next replay; a bare Arc would be silently overwritten). `step_batch` phase B emits
+  device bases directly when every staged row is adapter-free (adapter 0 = no-op
+  delta) and device-resident; rows with adapters keep the CPU stack path. Sampling
+  consumes these tensors through the span seam
+  (`storage_device_span` + `sample_logits_on_device_storage_at/_penalty_at`), because
+  `as_rocm` strict-downcasts and would silently CPU-fallback on views.
 - **Feature flags.** `default = ["rocm"]`; `cuda` and `metal` are opt-in backend probes
   (same option for `grim-nn`/`grim-autograd` memory dispatch), `rocm-mem` is a marker.
   Every feature combination must compile; missing hardware degrades with a clear error.
@@ -91,6 +115,11 @@ Inherit the root Skill chain (`../../TLDR.md`). Narrow it here to:
   Many `tests/` targets need weights or a GPU and self-skip; a green CPU run does not
   cover them. Full ROCm behavior needs this box's hardware and a recorded run.
 - Serve through the CLI: `cargo run -p grim-cli -- serve`.
+- The SCYTHE TTFT/ITL A/B harness support lives in the example, not `src/`:
+  `examples/scythe_ttft_ab/scythe_ab.rs` owns the results-file protocol
+  (`docs/benchmarks/scythe2_syd_beasty_results.jsonl`, one JSON line per metric) and the
+  WI-INF4 verdict math (mean TTFT overhead <= 5 %, p95 ITL overhead <= 2 %), so the
+  driver stays a thin loop and the math is unit-testable off-box.
 - After touching `tick()`, `step_batch`, or admission, also run
   `cargo test -p grim-scheduler`.
 

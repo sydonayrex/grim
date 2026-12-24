@@ -272,10 +272,7 @@ fn take_staging(stream: *mut c_void, len: usize, ordinal: i32) -> Result<Staging
             .ok_or_else(|| Error::Backend("p2p staging guard is None".into()))?;
         // SAFETY: the lock is held for the whole lease, so the buffer cannot be
         // swapped out or freed underneath us; same-stream reuse is additionally queue-ordered by `stream` itself.
-        let ptr = unsafe {
-            std::ptr::NonNull::new_unchecked(cached.buf.as_device_ptr())
-        }
-        .as_ptr();
+        let ptr = unsafe { std::ptr::NonNull::new_unchecked(cached.buf.as_device_ptr()) }.as_ptr();
         return Ok(StagingGuard {
             _lock: guard,
             _one_shot: None,

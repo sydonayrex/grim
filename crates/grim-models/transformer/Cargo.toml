@@ -24,6 +24,10 @@ grim-format = { workspace = true }
 
 [features]
 default = []
+# Compiles the Qwen3.8-Flash-Next stage probe (`qwen4exp_baseline_probe`)
+# behind `GRIM_FLASH_PROFILE=1`. Off by default: the probe is a diagnostic,
+# never a production path.
+profile = []
 
 [dev-dependencies]
 # Dev-only cycle (engine depends on this crate): the M2 oracle loads REAL

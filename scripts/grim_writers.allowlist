@@ -1,0 +1,10 @@
+# Every .grim container writer must have a preservation test.
+# Format: <source file>:<test that proves its written file keeps its sidecars/attachments>
+# Checked by scripts/check_grim_writers.sh - an unlisted writer fails the guard.
+crates/grim-format/src/format.rs:v2_rewrite_metadata_preserves_sidecars_and_payloads
+crates/grim-format/src/format_v2.rs:v2_rewrite_metadata_preserves_sidecars_and_payloads
+crates/grim-cli/src/oxidizer.rs:resolve_auto_detects_sibling_sidecars_in_probe_order
+crates/grim-format/src/tprov.rs:grim_provider_reads_and_extracts_embedded_attachments
+# The training-state sidecar's own round trip; model-sidecar preservation
+# through `grim train` rides on rewrite_metadata's v2 delegation (tested above).
+crates/grim-format/src/train.rs:train_state_round_trips_byte_identical

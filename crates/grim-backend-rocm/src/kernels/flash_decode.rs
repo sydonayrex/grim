@@ -674,8 +674,7 @@ impl crate::RocmDevice {
         let mut per_row_i = per_row as i32;
         let mut inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
 
-        let lds_stage1_bytes =
-            (head_dim + block_dim.x as usize) * std::mem::size_of::<f32>();
+        let lds_stage1_bytes = (head_dim + block_dim.x as usize) * std::mem::size_of::<f32>();
         self.launch_compute_kernel_with_solution(
             "grim_flash_decode_stage1_mrows",
             grid_stage1,

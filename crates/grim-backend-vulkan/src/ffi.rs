@@ -113,6 +113,12 @@ pub const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 pub const VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: u32 = 3;
 pub const VK_PHYSICAL_DEVICE_TYPE_CPU: u32 = 4;
 
+/// Leading fields of `VkPhysicalDeviceProperties` that grim reads.
+///
+/// The real Vulkan struct continues with `pipelineCacheUUID`, the ~500-byte
+/// `limits`, and `sparseProperties` (~824 bytes total on 64-bit). Never pass
+/// this type to the driver by pointer: query into a buffer of
+/// [`PROPERTIES_QUERY_BYTES`] and read only this prefix back.
 #[repr(C)]
 pub struct VkPhysicalDeviceProperties {
     pub api_version: u32,
@@ -121,8 +127,12 @@ pub struct VkPhysicalDeviceProperties {
     pub device_id: u32,
     pub device_type: u32,
     pub device_name: [u8; 256],
-    // Remaining fields intentionally omitted; we only read device_type.
 }
+
+/// Bytes reserved for `vkGetPhysicalDeviceProperties` queries: 4 KiB of
+/// 8-byte-aligned zeros, comfortably larger than the real struct on every
+/// platform, so the driver can never write past the allocation.
+pub const PROPERTIES_QUERY_BYTES: usize = 4096;
 
 pub const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;

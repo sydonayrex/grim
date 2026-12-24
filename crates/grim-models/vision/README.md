@@ -16,6 +16,7 @@ graph TD
     N[grim-nn] --> V
     C[grim-core] --> V
     CPU[grim-backend-cpu] --> V
+    FORMAT[grim-format] --> V
     E[thiserror] --> V
     SJ[serde_json] --> V
     

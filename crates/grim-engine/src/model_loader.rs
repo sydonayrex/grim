@@ -121,7 +121,9 @@ fn maybe_attach_qwen38_flash_next_loop_adapter(model: &mut Qwen38FlashNext) -> R
             overrides.control_t1 = Some(true);
         }
     }
-    log::info!("[grim-loops] Loading Qwen3.8-Flash-Next loop adapter from {path} (overrides={overrides:?})");
+    log::info!(
+        "[grim-loops] Loading Qwen3.8-Flash-Next loop adapter from {path} (overrides={overrides:?})"
+    );
     let adapter = grim_loops::load_loop_adapter(std::path::Path::new(path), &overrides)?;
     model.attach_loop_adapter(adapter)?;
     Ok(())
@@ -167,6 +169,11 @@ use grim_tensor::{Device, TensorProvider, YaRNParams};
 use serde::Deserialize;
 use std::path::Path;
 
+use crate::loaders::{
+    CompatFallbackLoader, GgufCompatFallbackLoader, GgufLoadCtx, GgufModelLoader, LoadCtx,
+    ModelLoader, registry,
+};
+
 /// PLAN-reduce-d2h-h2d A4: load-time decision for the LFM2 fused MXFP4 QKV
 /// attention path. The pack is built only when the loaded Q/K/V weights are
 /// already native MXFP4; F32 and Q8_0 weights are not requantized at load time.
@@ -198,14 +205,20 @@ impl ModelSupportTier {
             // TQ1_0/TQ2_0 GGUFs map to Storage::Unsupported (no ternary
             // Storage backend), so a BitNet TQ2_0 checkpoint fails at load.
             // Only non-ternary BitNet weights run (via the Llama wrapper).
-            ModelArchitecture::BitNet => (Self::Experimental, "TQ2_0/TQ1_0 ternary weights unsupported at load; non-ternary BitNet runs via Llama path"),
+            ModelArchitecture::BitNet => (
+                Self::Experimental,
+                "TQ2_0/TQ1_0 ternary weights unsupported at load; non-ternary BitNet runs via Llama path",
+            ),
             // Llama4 is the llama-family MoE. The old substring rule demoted
             // any llama architecture whose name or path mentioned MoE; with
             // exact enum matching this is the variant that rule described.
             ModelArchitecture::Llama4 => (Self::Experimental, "known MoE routing divergence"),
             // An unrecognised architecture has no validated forward; it can
             // only load through a compatibility plugin.
-            ModelArchitecture::Unknown => (Self::Experimental, "unrecognised architecture; loads only through a compatibility plugin"),
+            ModelArchitecture::Unknown => (
+                Self::Experimental,
+                "unrecognised architecture; loads only through a compatibility plugin",
+            ),
             _ => (Self::Green, "standard architecture support"),
         }
     }
@@ -821,7 +834,13 @@ impl<'a> MetadataLookup for SafetensorsLookup<'a> {
             let kinds = text.get("layer_types")?.as_array()?;
             let mut out: Vec<u32> = kinds
                 .iter()
-                .map(|x| if x.as_str() == Some("full_attention") { r } else { 0 })
+                .map(|x| {
+                    if x.as_str() == Some("full_attention") {
+                        r
+                    } else {
+                        0
+                    }
+                })
                 .collect();
             // GGUF lists every block, MTP included; HF keeps MTP layer kinds
             // under `mtp.layer_types`.
@@ -830,10 +849,13 @@ impl<'a> MetadataLookup for SafetensorsLookup<'a> {
                 .and_then(|m| m.get("layer_types"))
                 .and_then(|x| x.as_array())
             {
-                out.extend(
-                    mtp.iter()
-                        .map(|x| if x.as_str() == Some("full_attention") { r } else { 0 }),
-                );
+                out.extend(mtp.iter().map(|x| {
+                    if x.as_str() == Some("full_attention") {
+                        r
+                    } else {
+                        0
+                    }
+                }));
             }
             return Some(out);
         }
@@ -1764,6 +1786,207 @@ fn gemma4_config_from_hf(config: &SafetensorsConfig) -> Gemma4Config {
     }
 }
 
+/// Shared inputs of every config.json/safetensors loader family.
+///
+/// Derived once from [`LoadCtx`]; field names match the locals of the old
+/// single loader so each family body moved verbatim.
+pub(crate) struct SfConfig {
+    config: SafetensorsConfig,
+    arch_str: String,
+    model_arch: ModelArchitecture,
+    raw_config_str: Option<String>,
+    vocab_size: usize,
+    hidden_size: usize,
+    num_layers: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    intermediate_size: usize,
+    max_seq_len: usize,
+    rope_theta: f32,
+    rms_norm_eps: f32,
+    expert_count: usize,
+    expert_used_count: usize,
+    routed_scaling_factor: f32,
+    moe_intermediate_size: usize,
+    shared_expert_intermediate_size: usize,
+    mlp_only_layers: Vec<usize>,
+}
+
+impl SfConfig {
+    fn from_ctx(ctx: &LoadCtx<'_>) -> Result<Self> {
+        let raw_json = if ctx.raw.is_null() {
+            None
+        } else {
+            Some(ctx.raw.to_string())
+        };
+        let raw_config_str: Option<&str> = raw_json.as_deref();
+        let config_str = raw_config_str.ok_or_else(|| {
+            Error::Config("config.json is required for the safetensors loader".into())
+        })?;
+        let config: SafetensorsConfig = parse_safetensors_config(config_str)?;
+        // Determine architecture
+        // Cloned, not moved: the Gemma-4 arm below still borrows `config`.
+        let arch_str = config
+            .model_type
+            .clone()
+            .or_else(|| {
+                config
+                    .architectures
+                    .clone()
+                    .and_then(|a| a.first().cloned())
+            })
+            .ok_or_else(|| {
+                Error::Config("config.json missing model_type or architectures".into())
+            })?;
+        let model_arch = ModelArchitecture::from_str(&arch_str);
+
+        // Parse ArchCompatSpec from raw config.json for plugin enrichment.
+        // Fall back to an empty spec if parsing fails — we still use SafetensorsConfig fields.
+        let compat_spec = raw_config_str.and_then(|s| ArchCompatSpec::from_hf_config_json(s).ok());
+
+        let vocab_size = config.vocab_size;
+        let hidden_size = config.hidden_size;
+        let num_layers = config.num_hidden_layers;
+
+        let rms_norm_eps = config.rms_norm_eps.unwrap_or(1e-5);
+        // Qwen3.5/3.8 ships a multi-token-prediction head as a trailing layer and
+        // `block_count` counts it, so the GGUF says 65 for a 64-layer transformer.
+        // The reference separates the two: `n_layer() { return n_layer_all -
+        // n_layer_nextn; }` (llama-hparams.cpp:349), and the forward loop runs
+        // `n_layer()`, not `n_layer_all` (qwen35.cpp:155) - the nextn block is only
+        // used for speculative decoding.
+        //
+        // Running that extra layer in a normal forward adds a residual contribution
+        // the reference never applies, immediately before the output projection.
+        // Detected structurally from the `nextn.*` tensors rather than hardcoded, so
+        // it follows the checkpoint instead of a magic 64.
+        let num_layers = qwen35_forward_layer_count(
+            ctx.provider.tensor_names().iter().map(|s| s.as_str()),
+            num_layers,
+        );
+        let num_heads = config.num_attention_heads.unwrap_or(32);
+        let num_kv_heads = config.num_key_value_heads.unwrap_or(num_heads);
+        let head_dim = config
+            .head_dim
+            .unwrap_or_else(|| hidden_size.checked_div(num_heads).unwrap_or(128));
+        let intermediate_size = config.intermediate_size.unwrap_or(hidden_size * 4);
+        let max_seq_len = config.max_position_embeddings.unwrap_or(2048);
+        let rope_theta = config.rope_theta.unwrap_or(10000.0);
+
+        // Enrich from ArchCompatSpec when available — these fields take priority
+        // over SafetensorsConfig defaults for known architectures.
+        let rms_norm_eps = compat_spec
+            .as_ref()
+            .map(|s| s.rms_norm_eps)
+            .unwrap_or(rms_norm_eps);
+        let rope_theta = compat_spec
+            .as_ref()
+            .map(|s| s.rope_theta)
+            .unwrap_or(rope_theta);
+        // Non-YaRN rope scaling (linear/llama3/longrope) folds into an effective
+        // theta at load; YaRN rides the YaRNParams path with the native theta.
+        let rope_theta = effective_rope_theta(&config.rope_scaling, rope_theta, head_dim);
+        let max_seq_len = compat_spec
+            .as_ref()
+            .map(|s| s.max_seq_len)
+            .unwrap_or(max_seq_len);
+
+        // `GRIM_CONTEXT` lets operators cap the effective context window without re-exporting the GGUF.
+        // The model's advertised hard limit is treated as a ceiling: an override requesting more than.
+        let max_seq_len = grim_core::env_config::RuntimeEnv::from_env()
+            .context
+            .map_or(max_seq_len, |ctx| ctx.min(max_seq_len));
+        let expert_count = compat_spec
+            .as_ref()
+            .and_then(|s| s.expert_count)
+            .or(config.num_local_experts)
+            .or(config.num_experts)
+            .unwrap_or(8);
+        let expert_used_count = compat_spec
+            .as_ref()
+            .and_then(|s| s.expert_used_count)
+            .or(config.num_experts_per_tok)
+            .unwrap_or(2);
+        // Routed-expert output scaling. Defaults to 1.0 (no-op) when
+        // neither the compat spec nor config.json specifies it.
+        let routed_scaling_factor = compat_spec
+            .as_ref()
+            .and_then(|s| s.routed_scaling_factor)
+            .or(config.moe_routed_scaling_factor)
+            .or(config.routed_scaling_factor)
+            .unwrap_or(2.5);
+        let moe_intermediate_size = config.moe_intermediate_size.unwrap_or(1024);
+        let shared_expert_intermediate_size =
+            config.shared_expert_intermediate_size.unwrap_or(1024);
+        // Cloned, not moved: the Gemma-4 arm below still borrows `config`.
+        let mlp_only_layers = config.mlp_only_layers.clone().unwrap_or_else(|| vec![0]);
+        dbg_eprintln!(
+            "[grim] Loading config from safetensors: architecture={:?}, layers={}, hidden={}, vocab={}",
+            model_arch,
+            num_layers,
+            hidden_size,
+            vocab_size
+        );
+        Ok(Self {
+            config,
+            arch_str,
+            model_arch,
+            raw_config_str: raw_config_str.map(str::to_owned),
+            vocab_size,
+            hidden_size,
+            num_layers,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            intermediate_size,
+            max_seq_len,
+            rope_theta,
+            rms_norm_eps,
+            expert_count,
+            expert_used_count,
+            routed_scaling_factor,
+            moe_intermediate_size,
+            shared_expert_intermediate_size,
+            mlp_only_layers,
+        })
+    }
+}
+
+/// Build the weight source for a config.json checkpoint and run the resolved
+/// family. Gemma 4 keeps its text stack under `model.language_model.*`, so the
+/// provider is remapped first.
+pub(crate) fn safetensors_dispatch(
+    ctx: &LoadCtx<'_>,
+    load: fn(
+        SfConfig,
+        &dyn TensorProvider,
+        WeightSource<'_>,
+        Device,
+        TensorParallelConfig,
+    ) -> Result<Box<dyn CausalLm>>,
+) -> Result<Box<dyn CausalLm>> {
+    let cfg = SfConfig::from_ctx(ctx)?;
+    let gemma4_provider = if cfg.model_arch == ModelArchitecture::Gemma4 {
+        Some(RemappingTensorProvider::new(
+            ctx.provider,
+            |name: &str| -> String { gemma4_safetensors_name(name) },
+        ))
+    } else {
+        None
+    };
+    let ws = match &gemma4_provider {
+        Some(p) => WeightSource::root(p, ctx.device.clone()).with_tp_config(ctx.tp),
+        None => WeightSource::root(ctx.provider, ctx.device.clone()).with_tp_config(ctx.tp),
+    };
+    ws.prefetch_all();
+    load(cfg, ctx.provider, ws, ctx.device.clone(), ctx.tp)
+}
+/// Load a model from a parsed HF config.json plus a tensor provider.
+///
+/// Architecture dispatch is the [`crate::loaders`] registry: exactly one
+/// loader owns each architecture string. A string the registry does not know
+/// still reaches the explicit plugin compatibility path (the old `_` arm).
 fn load_model_from_config(
     config: SafetensorsConfig,
     provider: &dyn TensorProvider,
@@ -1771,8 +1994,6 @@ fn load_model_from_config(
     _path: &str,
     raw_config_str: Option<&str>,
 ) -> Result<Box<dyn CausalLm>> {
-    // Determine architecture
-    // Cloned, not moved: the Gemma-4 arm below still borrows `config`.
     let arch_str = config
         .model_type
         .clone()
@@ -1783,114 +2004,53 @@ fn load_model_from_config(
                 .and_then(|a| a.first().cloned())
         })
         .ok_or_else(|| Error::Config("config.json missing model_type or architectures".into()))?;
-    let model_arch = ModelArchitecture::from_str(&arch_str);
-
-    // Parse ArchCompatSpec from raw config.json for plugin enrichment.
-    // Fall back to an empty spec if parsing fails — we still use SafetensorsConfig fields.
-    let compat_spec = raw_config_str.and_then(|s| ArchCompatSpec::from_hf_config_json(s).ok());
-
-    let vocab_size = config.vocab_size;
-    let hidden_size = config.hidden_size;
-    let num_layers = config.num_hidden_layers;
-
-    let rms_norm_eps = config.rms_norm_eps.unwrap_or(1e-5);
-    // Qwen3.5/3.8 ships a multi-token-prediction head as a trailing layer and
-    // `block_count` counts it, so the GGUF says 65 for a 64-layer transformer.
-    // The reference separates the two: `n_layer() { return n_layer_all -
-    // n_layer_nextn; }` (llama-hparams.cpp:349), and the forward loop runs
-    // `n_layer()`, not `n_layer_all` (qwen35.cpp:155) - the nextn block is only
-    // used for speculative decoding.
-    //
-    // Running that extra layer in a normal forward adds a residual contribution
-    // the reference never applies, immediately before the output projection.
-    // Detected structurally from the `nextn.*` tensors rather than hardcoded, so
-    // it follows the checkpoint instead of a magic 64.
-    let num_layers = qwen35_forward_layer_count(
-        provider.tensor_names().iter().map(|s| s.as_str()),
-        num_layers,
-    );
-    let num_heads = config.num_attention_heads.unwrap_or(32);
-    let num_kv_heads = config.num_key_value_heads.unwrap_or(num_heads);
-    let head_dim = config
-        .head_dim
-        .unwrap_or_else(|| hidden_size.checked_div(num_heads).unwrap_or(128));
-    let intermediate_size = config.intermediate_size.unwrap_or(hidden_size * 4);
-    let max_seq_len = config.max_position_embeddings.unwrap_or(2048);
-    let rope_theta = config.rope_theta.unwrap_or(10000.0);
-
-    // Enrich from ArchCompatSpec when available — these fields take priority
-    // over SafetensorsConfig defaults for known architectures.
-    let rms_norm_eps = compat_spec
-        .as_ref()
-        .map(|s| s.rms_norm_eps)
-        .unwrap_or(rms_norm_eps);
-    let rope_theta = compat_spec
-        .as_ref()
-        .map(|s| s.rope_theta)
-        .unwrap_or(rope_theta);
-    // Non-YaRN rope scaling (linear/llama3/longrope) folds into an effective
-    // theta at load; YaRN rides the YaRNParams path with the native theta.
-    let rope_theta = effective_rope_theta(&config.rope_scaling, rope_theta, head_dim);
-    let max_seq_len = compat_spec
-        .as_ref()
-        .map(|s| s.max_seq_len)
-        .unwrap_or(max_seq_len);
-
-    // `GRIM_CONTEXT` lets operators cap the effective context window without re-exporting the GGUF.
-    // The model's advertised hard limit is treated as a ceiling: an override requesting more than.
-    let max_seq_len = grim_core::env_config::RuntimeEnv::from_env()
-        .context
-        .map_or(max_seq_len, |ctx| ctx.min(max_seq_len));
-    let expert_count = compat_spec
-        .as_ref()
-        .and_then(|s| s.expert_count)
-        .or(config.num_local_experts)
-        .or(config.num_experts)
-        .unwrap_or(8);
-    let expert_used_count = compat_spec
-        .as_ref()
-        .and_then(|s| s.expert_used_count)
-        .or(config.num_experts_per_tok)
-        .unwrap_or(2);
-    // Routed-expert output scaling. Defaults to 1.0 (no-op) when
-    // neither the compat spec nor config.json specifies it.
-    let routed_scaling_factor = compat_spec
-        .as_ref()
-        .and_then(|s| s.routed_scaling_factor)
-        .or(config.moe_routed_scaling_factor)
-        .or(config.routed_scaling_factor)
-        .unwrap_or(2.5);
-    let moe_intermediate_size = config.moe_intermediate_size.unwrap_or(1024);
-    let shared_expert_intermediate_size = config.shared_expert_intermediate_size.unwrap_or(1024);
-    // Cloned, not moved: the Gemma-4 arm below still borrows `config`.
-    let mlp_only_layers = config.mlp_only_layers.clone().unwrap_or_else(|| vec![0]);
-
-    dbg_eprintln!(
-        "[grim] Loading config from safetensors: architecture={:?}, layers={}, hidden={}, vocab={}",
-        model_arch,
-        num_layers,
+    let raw: serde_json::Value = match raw_config_str {
+        Some(s) => serde_json::from_str(s)
+            .map_err(|e| Error::Config(format!("config.json is not valid JSON: {e}")))?,
+        None => serde_json::Value::Null,
+    };
+    let ctx = LoadCtx {
+        provider,
+        device: device.clone(),
+        raw: &raw,
+        tp: resolve_tp_config(&device)?,
+    };
+    match registry().resolve_safetensors(&arch_str) {
+        Ok(loader) => loader.load(&ctx),
+        // No registered loader: give the explicit plugin compatibility path
+        // its chance, exactly as the old `_` arm did (it logs what it picks).
+        Err(_) => CompatFallbackLoader.load(&ctx),
+    }
+}
+/// Loader family `dense_small` (10 architectures).
+pub(crate) fn sf_load_dense_small(
+    cfg: SfConfig,
+    _provider: &dyn TensorProvider,
+    ws: WeightSource<'_>,
+    device: Device,
+    tp: TensorParallelConfig,
+) -> Result<Box<dyn CausalLm>> {
+    let SfConfig {
+        config,
+        vocab_size,
         hidden_size,
-        vocab_size
-    );
-
-    let tp = resolve_tp_config(&device)?;
-    // Gemma 4 keeps its text stack under `model.language_model.*` (the
-    // checkpoint also carries a vision and an audio tower), so the provider
-    // rewrites the text-model names.
-    let gemma4_provider = if model_arch == ModelArchitecture::Gemma4 {
-        Some(RemappingTensorProvider::new(
-            provider,
-            |name: &str| -> String { gemma4_safetensors_name(name) },
-        ))
-    } else {
-        None
-    };
-    let ws = match &gemma4_provider {
-        Some(p) => WeightSource::root(p, device.clone()).with_tp_config(tp),
-        None => WeightSource::root(provider, device.clone()).with_tp_config(tp),
-    };
-    ws.prefetch_all();
-
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        intermediate_size,
+        max_seq_len,
+        rope_theta,
+        rms_norm_eps,
+        expert_count,
+        expert_used_count,
+        routed_scaling_factor,
+        moe_intermediate_size,
+        shared_expert_intermediate_size,
+        mlp_only_layers,
+        model_arch,
+        ..
+    } = cfg;
     match model_arch {
         ModelArchitecture::Falcon => {
             let falcon_cfg = FalconConfig {
@@ -2036,6 +2196,40 @@ fn load_model_from_config(
             let m = Qwen::load_tp(device.clone(), &ws, qwen_cfg, tp)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "safetensors loader 'dense_small' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// Loader family `attention_hybrid` (15 architectures).
+pub(crate) fn sf_load_attention_hybrid(
+    cfg: SfConfig,
+    _provider: &dyn TensorProvider,
+    ws: WeightSource<'_>,
+    device: Device,
+    tp: TensorParallelConfig,
+) -> Result<Box<dyn CausalLm>> {
+    let SfConfig {
+        config,
+        raw_config_str,
+        vocab_size,
+        hidden_size,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        intermediate_size,
+        max_seq_len,
+        rope_theta,
+        rms_norm_eps,
+        expert_count,
+        expert_used_count,
+        routed_scaling_factor,
+        model_arch,
+        ..
+    } = cfg;
+    match model_arch {
         ModelArchitecture::Qwen35 => {
             let layer_split = qwen35_layer_split_enabled();
             let tp_active = !layer_split
@@ -2149,6 +2343,7 @@ fn load_model_from_config(
             // does not model. Fall back to the defaults inside the builder if
             // no raw JSON was supplied.
             let qwen38_cfg = match raw_config_str
+                .as_deref()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
             {
                 Some(v) => Qwen38FlashNextConfig::from_qwen4exp_metadata(&SafetensorsLookup(&v)),
@@ -2170,6 +2365,7 @@ fn load_model_from_config(
             let n_layers = qwen38_cfg.num_layers;
             let mut m = Qwen38FlashNext::load_tp(device.clone(), &ws, qwen38_cfg, tp)?;
             maybe_attach_qwen38_flash_next_loop_adapter(&mut m)?;
+            m.load_exfold_projectors();
             if grim_models_transformer::native_mtp::flash_mtp_enabled() {
                 return maybe_wrap_qwen4_mtp(m, &ws, tp);
             }
@@ -2271,6 +2467,36 @@ fn load_model_from_config(
             let m = Qwen3Moe::load_tp(device.clone(), &ws, moe_cfg, tp)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "safetensors loader 'attention_hybrid' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// Loader family `ssm_hybrid` (15 architectures).
+pub(crate) fn sf_load_ssm_hybrid(
+    cfg: SfConfig,
+    _provider: &dyn TensorProvider,
+    ws: WeightSource<'_>,
+    device: Device,
+    tp: TensorParallelConfig,
+) -> Result<Box<dyn CausalLm>> {
+    let SfConfig {
+        vocab_size,
+        hidden_size,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        intermediate_size,
+        max_seq_len,
+        rms_norm_eps,
+        expert_count,
+        expert_used_count,
+        model_arch,
+        ..
+    } = cfg;
+    match model_arch {
         ModelArchitecture::Mamba2 => {
             let mamba2_cfg = Mamba2Config {
                 vocab_size,
@@ -2495,6 +2721,35 @@ fn load_model_from_config(
             let m = Rwkv::load_tp(&ws, rwkv_cfg, device.clone(), tp)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "safetensors loader 'ssm_hybrid' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// Loader family `lfm2` (2 architectures).
+pub(crate) fn sf_load_lfm2(
+    cfg: SfConfig,
+    provider: &dyn TensorProvider,
+    _ws: WeightSource<'_>,
+    device: Device,
+    tp: TensorParallelConfig,
+) -> Result<Box<dyn CausalLm>> {
+    let SfConfig {
+        config,
+        arch_str,
+        model_arch,
+        vocab_size,
+        hidden_size,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        rope_theta,
+        rms_norm_eps,
+        ..
+    } = cfg;
+    match model_arch {
         ModelArchitecture::Lfm2 | ModelArchitecture::Lfm2Moe => {
             let mapping = TensorNamingRegistry::remap_hf_to_gguf(model_arch, num_layers);
             let remap_fn = move |name: &str| -> String {
@@ -2681,6 +2936,40 @@ fn load_model_from_config(
 
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "safetensors loader 'lfm2' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// Loader family `core_dense` (13 architectures).
+pub(crate) fn sf_load_core_dense(
+    cfg: SfConfig,
+    _provider: &dyn TensorProvider,
+    ws: WeightSource<'_>,
+    device: Device,
+    tp: TensorParallelConfig,
+) -> Result<Box<dyn CausalLm>> {
+    let SfConfig {
+        config,
+        vocab_size,
+        hidden_size,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        intermediate_size,
+        max_seq_len,
+        rope_theta,
+        rms_norm_eps,
+        expert_count,
+        expert_used_count,
+        routed_scaling_factor,
+        moe_intermediate_size,
+        model_arch,
+        ..
+    } = cfg;
+    match model_arch {
         ModelArchitecture::Mamba => {
             let d_state = 16;
             let d_inner = config.intermediate_size.unwrap_or(hidden_size * 2);
@@ -2950,6 +3239,36 @@ fn load_model_from_config(
             let m = DeltaNetBase::load_tp(device.clone(), &ws, delta_cfg, tp)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "safetensors loader 'core_dense' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// Loader family `multimodal` (8 architectures).
+pub(crate) fn sf_load_multimodal(
+    cfg: SfConfig,
+    _provider: &dyn TensorProvider,
+    ws: WeightSource<'_>,
+    device: Device,
+    tp: TensorParallelConfig,
+) -> Result<Box<dyn CausalLm>> {
+    let SfConfig {
+        vocab_size,
+        hidden_size,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        intermediate_size,
+        max_seq_len,
+        rope_theta,
+        rms_norm_eps,
+        routed_scaling_factor,
+        model_arch,
+        ..
+    } = cfg;
+    match model_arch {
         ModelArchitecture::CogVlm => {
             let cog_cfg = CogVlmConfig {
                 vocab_size,
@@ -3147,6 +3466,36 @@ fn load_model_from_config(
             let m = KimiK3::load_tp(device.clone(), &ws, cfg)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "safetensors loader 'multimodal' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// Loader family `inkling_family` (8 architectures).
+pub(crate) fn sf_load_inkling_family(
+    cfg: SfConfig,
+    _provider: &dyn TensorProvider,
+    ws: WeightSource<'_>,
+    device: Device,
+    tp: TensorParallelConfig,
+) -> Result<Box<dyn CausalLm>> {
+    let SfConfig {
+        raw_config_str,
+        vocab_size,
+        hidden_size,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        intermediate_size,
+        max_seq_len,
+        rope_theta,
+        rms_norm_eps,
+        model_arch,
+        ..
+    } = cfg;
+    match model_arch {
         ModelArchitecture::InklingSmall => {
             let cfg = InklingSmallConfig {
                 vocab_size,
@@ -3240,8 +3589,9 @@ fn load_model_from_config(
             Ok(Box::new(m))
         }
         ModelArchitecture::Inkling2Loop => {
-            let cfg = if let Some(raw_json) =
-                raw_config_str.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            let cfg = if let Some(raw_json) = raw_config_str
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
             {
                 grim_models_transformer::Inkling2LoopConfig::from_hf(&raw_json)
             } else {
@@ -3263,8 +3613,9 @@ fn load_model_from_config(
             Ok(Box::new(m))
         }
         ModelArchitecture::MuseGlimmer => {
-            let muse_cfg = if let Some(raw_json) =
-                raw_config_str.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            let muse_cfg = if let Some(raw_json) = raw_config_str
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
             {
                 grim_models_transformer::MuseGlimmerConfig::from_hf(&raw_json)
             } else {
@@ -3293,8 +3644,9 @@ fn load_model_from_config(
             Ok(Box::new(m))
         }
         ModelArchitecture::SolarOpen2 => {
-            let solar_cfg = if let Some(raw_json) =
-                raw_config_str.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            let solar_cfg = if let Some(raw_json) = raw_config_str
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
             {
                 SolarOpen2Config::from_hf(&raw_json)
             } else {
@@ -3315,6 +3667,35 @@ fn load_model_from_config(
             Ok(Box::new(m))
         }
 
+        other => Err(Error::Config(format!(
+            "safetensors loader 'inkling_family' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// Loader family `misc` (10 architectures).
+pub(crate) fn sf_load_misc(
+    cfg: SfConfig,
+    _provider: &dyn TensorProvider,
+    ws: WeightSource<'_>,
+    device: Device,
+    tp: TensorParallelConfig,
+) -> Result<Box<dyn CausalLm>> {
+    let SfConfig {
+        vocab_size,
+        hidden_size,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        intermediate_size,
+        max_seq_len,
+        rope_theta,
+        rms_norm_eps,
+        model_arch,
+        ..
+    } = cfg;
+    match model_arch {
         ModelArchitecture::Dbrx => {
             let cfg = DbrxConfig {
                 vocab_size,
@@ -3502,6 +3883,36 @@ fn load_model_from_config(
             Ok(Box::new(m))
         }
 
+        other => Err(Error::Config(format!(
+            "safetensors loader 'misc' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// Loader family `llama_family` (63 architectures).
+pub(crate) fn sf_load_llama_family(
+    cfg: SfConfig,
+    _provider: &dyn TensorProvider,
+    ws: WeightSource<'_>,
+    device: Device,
+    tp: TensorParallelConfig,
+) -> Result<Box<dyn CausalLm>> {
+    let SfConfig {
+        config,
+        model_arch,
+        vocab_size,
+        hidden_size,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        intermediate_size,
+        max_seq_len,
+        rope_theta,
+        rms_norm_eps,
+        ..
+    } = cfg;
+    match model_arch {
         ModelArchitecture::Arcee
         | ModelArchitecture::Apertus
         | ModelArchitecture::Arctic
@@ -3606,8 +4017,39 @@ fn load_model_from_config(
             }
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "safetensors loader 'llama_family' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// Loader family `compat` (0 architectures).
+pub(crate) fn sf_load_compat(
+    cfg: SfConfig,
+    provider: &dyn TensorProvider,
+    ws: WeightSource<'_>,
+    device: Device,
+    tp: TensorParallelConfig,
+) -> Result<Box<dyn CausalLm>> {
+    let SfConfig {
+        raw_config_str,
+        arch_str,
+        model_arch,
+        vocab_size,
+        hidden_size,
+        num_layers,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        intermediate_size,
+        max_seq_len,
+        rope_theta,
+        rms_norm_eps,
+        ..
+    } = cfg;
+    match model_arch {
         _ => {
-            if let Some(spec) = resolve_arch_compat_spec(&arch_str, raw_config_str) {
+            if let Some(spec) = resolve_arch_compat_spec(&arch_str, raw_config_str.as_deref()) {
                 log::info!(
                     "[grim] Resolved unknown architecture '{}' via ArchCompatSpec plugin (base='{}', is_moe={})",
                     arch_str,
@@ -3746,11 +4188,15 @@ fn load_model_with_providers(
             )));
         }
         ModelSupportTier::Experimental => {
-            tracing::info!("[grim] NOTICE: Architecture '{arch_str}' is tier: EXPERIMENTAL ({reason})");
+            tracing::info!(
+                "[grim] NOTICE: Architecture '{arch_str}' is tier: EXPERIMENTAL ({reason})"
+            );
         }
         ModelSupportTier::Green => {
             if arch_str.to_ascii_lowercase().contains("bitnet") {
-                tracing::info!("[grim] NOTICE: Architecture '{arch_str}' is tier: GREEN ({reason})");
+                tracing::info!(
+                    "[grim] NOTICE: Architecture '{arch_str}' is tier: GREEN ({reason})"
+                );
             }
         }
     }
@@ -3922,7 +4368,49 @@ fn load_model_with_providers(
     let ws = WeightSource::root(&remapped_provider, device.clone()).with_tp_config(tp);
     ws.prefetch_all();
 
-    let model: Result<Box<dyn CausalLm>> = match model_arch {
+    let loader_ctx = GgufLoadCtx {
+        provider,
+        weights: weight_provider,
+        ws: &ws,
+        device: device.clone(),
+        path,
+        hparams: &hparams,
+        tp,
+        arch_str,
+        model_arch,
+    };
+    // Resolve the promoted architecture (a `llama` file with the SmolLM2
+    // tensor signature dispatches as SmolLM2), exactly like the old match
+    // on `model_arch`.
+    let model: Result<Box<dyn CausalLm>> = match registry().resolve_gguf(model_arch.as_str()) {
+        Ok(loader) => loader.load(&loader_ctx),
+        // No registered loader: give the explicit plugin compatibility path
+        // its chance, exactly as the old `_` arm did (it logs what it picks).
+        Err(_) => GgufCompatFallbackLoader.load(&loader_ctx),
+    };
+
+    // Reclaim duplicated host memory and flush pinned buffers
+    ws.clear_prefetch_caches();
+    #[cfg(feature = "rocm")]
+    for dev in resolve_discrete_rocm_devices(&device) {
+        if let Device::Rocm(ord) = dev {
+            grim_backend_rocm::RocmDevice::shared(ord).synchronize();
+        }
+    }
+
+    model
+}
+/// GGUF loader family `dense_small` (13 architectures named).
+pub(crate) fn gguf_load_dense_small(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let provider = ctx.provider;
+    let weight_provider = ctx.weights;
+    let device = ctx.device.clone();
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let model_arch = ctx.model_arch;
+    let lookup = GgufMetadataLookup(provider);
+    let ws = ctx.ws;
+    match model_arch {
         ModelArchitecture::Falcon => {
             let falcon_cfg = FalconConfig {
                 vocab_size: hparams.vocab_size,
@@ -3940,7 +4428,7 @@ fn load_model_with_providers(
                 multi_query: true,
             };
             log::info!("[grim] Loading Falcon model with config: {:?}", falcon_cfg);
-            let m = Falcon::load_tp(device.clone(), &ws, falcon_cfg, tp)?;
+            let m = Falcon::load_tp(device.clone(), ws, falcon_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Bloom => {
@@ -3952,7 +4440,7 @@ fn load_model_with_providers(
                 layer_norm_epsilon: hparams.rms_norm_eps,
             };
             log::info!("[grim] Loading BLOOM model with config: {:?}", bloom_cfg);
-            let m = Bloom::load_tp(device.clone(), &ws, bloom_cfg, tp)?;
+            let m = Bloom::load_tp(device.clone(), ws, bloom_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Gemma4 => {
@@ -3962,7 +4450,7 @@ fn load_model_with_providers(
             let gemma4_cfg =
                 gemma4_config_from_gguf(&lookup, &hparams, gemma4_live_rot_pairs(weight_provider));
             log::info!("[grim] Loading Gemma-4 model with config: {:?}", gemma4_cfg);
-            let m = Gemma4::load_tp(device.clone(), &ws, gemma4_cfg, tp)?;
+            let m = Gemma4::load_tp(device.clone(), ws, gemma4_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Laguna => {
@@ -4005,7 +4493,7 @@ fn load_model_with_providers(
                 full_yarn,
             };
             log::info!("[grim] Loading Laguna model with config: {:?}", laguna_cfg);
-            let m = Laguna::load_tp(device.clone(), &ws, laguna_cfg, tp)?;
+            let m = Laguna::load_tp(device.clone(), ws, laguna_cfg, tp)?;
             Ok(Box::new(m))
         }
 
@@ -4023,7 +4511,7 @@ fn load_model_with_providers(
                 max_seq_len: hparams.max_seq_len,
             };
             log::info!("[grim] Loading Phi model with config: {:?}", phi_cfg);
-            let m = Phi2::load_tp(device.clone(), &ws, phi_cfg, tp)?;
+            let m = Phi2::load_tp(device.clone(), ws, phi_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::MiniCpm | ModelArchitecture::MiniCpm3 => {
@@ -4055,7 +4543,7 @@ fn load_model_with_providers(
                 "[grim] Loading MiniCPM model with config: {:?}",
                 minicpm_cfg
             );
-            let m = MiniCpmModel::load(&ws, minicpm_cfg)?;
+            let m = MiniCpmModel::load(ws, minicpm_cfg)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::SmolLm2 => {
@@ -4075,7 +4563,7 @@ fn load_model_with_providers(
                 "[grim] Loading SmolLM2 model with config: {:?}",
                 smollm2_cfg
             );
-            let m = SmolLm2::load_tp(device.clone(), &ws, smollm2_cfg, tp)?;
+            let m = SmolLm2::load_tp(device.clone(), ws, smollm2_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Qwen | ModelArchitecture::Qwen2 | ModelArchitecture::Qwen3 => {
@@ -4092,9 +4580,28 @@ fn load_model_with_providers(
                 max_seq_len: hparams.max_seq_len,
             };
             log::info!("[grim] Loading Qwen model with config: {:?}", qwen_cfg);
-            let m = Qwen::load_tp(device.clone(), &ws, qwen_cfg, tp)?;
+            let m = Qwen::load_tp(device.clone(), ws, qwen_cfg, tp)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "GGUF loader 'dense_small' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `qwen35` (1 architectures named).
+pub(crate) fn gguf_load_qwen35(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let provider = ctx.provider;
+    let weight_provider = ctx.weights;
+    let device = ctx.device.clone();
+    let path = ctx.path;
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let arch_str = ctx.arch_str;
+    let model_arch = ctx.model_arch;
+    let lookup = GgufMetadataLookup(provider);
+    let ws = ctx.ws;
+    match model_arch {
         ModelArchitecture::Qwen35 => {
             // Qwen3.5/3.8 geometry comes from the CHECKPOINT, or the run fails
             // here. It does not get a default.
@@ -4243,23 +4750,23 @@ fn load_model_with_providers(
                 )?;
                 match meta_map {
                     Some(hm) => {
-                        let tensor_names: std::collections::HashSet<String> = weight_provider
-                            .tensor_names()
-                            .into_iter()
-                            .collect();
-                        let arch_ok = ModelSupportTier::classify(arch_str, path).0
-                            == ModelSupportTier::Green;
-                        Some(grim_models_transformer::decode_graph::HadamardPlan::from_names(
-                            hm.block_size,
-                            &hm.sign_widths,
-                            &hm.sign_values,
-                            &hm.weight_names,
-                            &hm.inverse_weight_names,
-                            hm.gdn_v_grouped,
-                            arch_str,
-                            arch_ok,
-                            &tensor_names,
-                        )?)
+                        let tensor_names: std::collections::HashSet<String> =
+                            weight_provider.tensor_names().into_iter().collect();
+                        let arch_ok =
+                            ModelSupportTier::classify(arch_str, path).0 == ModelSupportTier::Green;
+                        Some(
+                            grim_models_transformer::decode_graph::HadamardPlan::from_names(
+                                hm.block_size,
+                                &hm.sign_widths,
+                                &hm.sign_values,
+                                &hm.weight_names,
+                                &hm.inverse_weight_names,
+                                hm.gdn_v_grouped,
+                                arch_str,
+                                arch_ok,
+                                &tensor_names,
+                            )?,
+                        )
                     }
                     None => None,
                 }
@@ -4267,7 +4774,7 @@ fn load_model_with_providers(
             let ssm_dt_rank = qwen35_cfg.ssm_dt_rank;
             let ssm_n_group = qwen35_cfg.ssm_n_group;
             maybe_apply_qwen35_loop_split(qwen35_cfg.num_layers, &qwen35_cfg.devices);
-            let mut m = Qwen35::load_tp(qwen_primary, &ws, qwen35_cfg, qwen_tp)?;
+            let mut m = Qwen35::load_tp(qwen_primary, ws, qwen35_cfg, qwen_tp)?;
             maybe_attach_qwen35_loop_adapter(&mut m)?;
             if let Some(plan) = hadamard_entry.take() {
                 let mut plan = plan;
@@ -4287,6 +4794,23 @@ fn load_model_with_providers(
             }
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "GGUF loader 'qwen35' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `attention_hybrid` (7 architectures named).
+pub(crate) fn gguf_load_attention_hybrid(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let provider = ctx.provider;
+    let device = ctx.device.clone();
+    let path = ctx.path;
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let model_arch = ctx.model_arch;
+    let lookup = GgufMetadataLookup(provider);
+    let ws = ctx.ws;
+    match model_arch {
         ModelArchitecture::Qwen35Moe => {
             // GGUF YaRN: read the `rope_scaling` block if the converter stored it, falling back to plain RoPE (no YaRN).
             // Partial-rotary factor is read from `<arch>.partial_rotary_factor` if present, else the published Qwen3.5-MoE default of 0.25.
@@ -4345,7 +4869,7 @@ fn load_model_with_providers(
                 "[grim] Loading Qwen3.5/3.8 MoE model with config: {:?}",
                 qwen35_moe_cfg
             );
-            let m = Qwen35Moe::load_tp(device.clone(), &ws, qwen35_moe_cfg, tp)?;
+            let m = Qwen35Moe::load_tp(device.clone(), ws, qwen35_moe_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Qwen38FlashNext => {
@@ -4358,11 +4882,12 @@ fn load_model_with_providers(
             let hidden = qwen38_cfg.hidden_size;
             let eps = qwen38_cfg.rms_norm_eps;
             let n_layers = qwen38_cfg.num_layers;
-            let mut m = Qwen38FlashNext::load_tp(device.clone(), &ws, qwen38_cfg, tp)?;
+            let mut m = Qwen38FlashNext::load_tp(device.clone(), ws, qwen38_cfg, tp)?;
+            m.load_exfold_projectors();
             // The Qwen4 MTP draft (GRIM_FLASH_MTP) owns the trunk; it takes
             // precedence over the older MTP-HC wrapper below.
             if grim_models_transformer::native_mtp::flash_mtp_enabled() {
-                return maybe_wrap_qwen4_mtp(m, &ws, tp);
+                return maybe_wrap_qwen4_mtp(m, ws, tp);
             }
             // Optional vision tower: it lives in a separate mmproj GGUF, so it
             // is attached only when asked for (`GRIM_MMPROJ=<path>`, or `auto`
@@ -4424,7 +4949,7 @@ fn load_model_with_providers(
                 }),
             };
             log::info!("[grim] Loading Mellum model with config: {:?}", mellum_cfg);
-            let m = Mellum::load_tp(device.clone(), &ws, mellum_cfg, tp)?;
+            let m = Mellum::load_tp(device.clone(), ws, mellum_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Qwen2Moe
@@ -4449,7 +4974,7 @@ fn load_model_with_providers(
                 "[grim] Loading Qwen-MoE model with config: {:?}",
                 qwen_moe_cfg
             );
-            let m = Qwen3Moe::load_tp(device.clone(), &ws, qwen_moe_cfg, tp)?;
+            let m = Qwen3Moe::load_tp(device.clone(), ws, qwen_moe_cfg, tp)?;
             Ok(Box::new(m))
         }
         // Xing40 is MoE but has its own arm below (MLA + MHC, not a Qwen3Moe layout);
@@ -4472,9 +4997,25 @@ fn load_model_with_providers(
                 max_seq_len: hparams.max_seq_len,
             };
             log::info!("[grim] Loading MoE model with config: {:?}", moe_cfg);
-            let m = Qwen3Moe::load_tp(device.clone(), &ws, moe_cfg, tp)?;
+            let m = Qwen3Moe::load_tp(device.clone(), ws, moe_cfg, tp)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "GGUF loader 'attention_hybrid' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `ssm_hybrid_a` (5 architectures named).
+pub(crate) fn gguf_load_ssm_hybrid_a(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let provider = ctx.provider;
+    let device = ctx.device.clone();
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let model_arch = ctx.model_arch;
+    let lookup = GgufMetadataLookup(provider);
+    let ws = ctx.ws;
+    match model_arch {
         ModelArchitecture::Mamba2 => {
             let mamba2_cfg = Mamba2Config {
                 vocab_size: hparams.vocab_size,
@@ -4497,7 +5038,7 @@ fn load_model_with_providers(
                 conv_kernel: hparams.ssm_d_conv.unwrap_or(4),
                 rms_norm_eps: hparams.rms_norm_eps,
             };
-            let m = Mamba::load_tp(device.clone(), &ws, mamba_cfg, tp)?;
+            let m = Mamba::load_tp(device.clone(), ws, mamba_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::FalconH1 => {
@@ -4524,7 +5065,7 @@ fn load_model_with_providers(
                 "[grim] Loading Falcon-H1 model with config: {:?}",
                 falcon_h1_cfg
             );
-            let m = FalconH1Model::load_tp(device.clone(), &ws, falcon_h1_cfg, tp)?;
+            let m = FalconH1Model::load_tp(device.clone(), ws, falcon_h1_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::NemotronHMoe => {
@@ -4569,7 +5110,7 @@ fn load_model_with_providers(
                 "[grim] Loading Nemotron 3.5 Lightning (NemotronHMoe) model with config: {:?}",
                 nemotron_cfg
             );
-            let m = NemotronHMoe::load_tp(device.clone(), &ws, nemotron_cfg, tp)?;
+            let m = NemotronHMoe::load_tp(device.clone(), ws, nemotron_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Jamba => {
@@ -4597,7 +5138,7 @@ fn load_model_with_providers(
                 conv_kernel: hparams.ssm_d_conv.unwrap_or(4),
                 rms_norm_eps: hparams.rms_norm_eps,
             };
-            let m = Mamba::load_tp(device.clone(), &ws, mamba_cfg, tp)?;
+            let m = Mamba::load_tp(device.clone(), ws, mamba_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::NemotronH => {
@@ -4625,9 +5166,25 @@ fn load_model_with_providers(
                 conv_kernel: hparams.ssm_d_conv.unwrap_or(4),
                 rms_norm_eps: hparams.rms_norm_eps,
             };
-            let m = Mamba::load_tp(device.clone(), &ws, mamba_cfg, tp)?;
+            let m = Mamba::load_tp(device.clone(), ws, mamba_cfg, tp)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "GGUF loader 'ssm_hybrid_a' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `ssm_hybrid_b` (12 architectures named).
+pub(crate) fn gguf_load_ssm_hybrid_b(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let provider = ctx.provider;
+    let device = ctx.device.clone();
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let model_arch = ctx.model_arch;
+    let lookup = GgufMetadataLookup(provider);
+    let ws = ctx.ws;
+    match model_arch {
         ModelArchitecture::GraniteHybrid => {
             let granite_cfg = GraniteHybridConfig {
                 vocab_size: hparams.vocab_size,
@@ -4653,7 +5210,7 @@ fn load_model_with_providers(
                 conv_kernel: hparams.ssm_d_conv.unwrap_or(4),
                 rms_norm_eps: hparams.rms_norm_eps,
             };
-            let m = Mamba::load_tp(device.clone(), &ws, mamba_cfg, tp)?;
+            let m = Mamba::load_tp(device.clone(), ws, mamba_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::ModernBert => {
@@ -4678,7 +5235,7 @@ fn load_model_with_providers(
                 intermediate_size: hparams.intermediate_size,
                 max_seq_len: hparams.max_seq_len,
             };
-            let m = Bert::load_tp(device.clone(), &ws, bert_cfg, tp)?;
+            let m = Bert::load_tp(device.clone(), ws, bert_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::NomicBert
@@ -4707,7 +5264,7 @@ fn load_model_with_providers(
                 intermediate_size: hparams.intermediate_size,
                 max_seq_len: hparams.max_seq_len,
             };
-            let m = Bert::load_tp(device.clone(), &ws, bert_cfg, tp)?;
+            let m = Bert::load_tp(device.clone(), ws, bert_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::T5Encoder => {
@@ -4732,7 +5289,7 @@ fn load_model_with_providers(
                 intermediate_size: hparams.intermediate_size,
                 rms_norm_eps: hparams.rms_norm_eps,
             };
-            let m = T5::load_tp(&ws, t5_cfg, tp)?;
+            let m = T5::load_tp(ws, t5_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Rwkv6 | ModelArchitecture::Rwkv6Qwen2 => {
@@ -4756,7 +5313,7 @@ fn load_model_with_providers(
                 num_layers: hparams.num_layers,
                 rms_norm_eps: rwkv_eps,
             };
-            let m = Rwkv::load_tp(&ws, rwkv_cfg, device.clone(), tp)?;
+            let m = Rwkv::load_tp(ws, rwkv_cfg, device.clone(), tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Rwkv7 | ModelArchitecture::ARwkv7 => {
@@ -4780,9 +5337,24 @@ fn load_model_with_providers(
                 num_layers: hparams.num_layers,
                 rms_norm_eps: rwkv_eps,
             };
-            let m = Rwkv::load_tp(&ws, rwkv_cfg, device.clone(), tp)?;
+            let m = Rwkv::load_tp(ws, rwkv_cfg, device.clone(), tp)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "GGUF loader 'ssm_hybrid_b' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `lfm2` (2 architectures named).
+pub(crate) fn gguf_load_lfm2(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let provider = ctx.provider;
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let arch_str = ctx.arch_str;
+    let model_arch = ctx.model_arch;
+    let ws = ctx.ws;
+    match model_arch {
         ModelArchitecture::Lfm2 | ModelArchitecture::Lfm2Moe => {
             // M0/M2: per-layer kv-head counts live under the *actual* GGUF arch
             // prefix (`lfm2moe.*` for the A1B checkpoint), not always `lfm2.*`.
@@ -4887,7 +5459,7 @@ fn load_model_with_providers(
             // silent softmax.
             let gdl_layers: Vec<usize> = (0..cfg.num_layers).filter(|&i| !is_recr[i]).collect();
             let sc_head_dim = cfg.head_dim;
-            let mut m = Lfm2::load_tp(&ws, cfg, tp)?;
+            let mut m = Lfm2::load_tp(ws, cfg, tp)?;
             if m.cfg.attention_mode == grim_models_transformer::Lfm2AttentionMode::Gdl {
                 if let Ok(sidecar_path) = std::env::var("GRIM_GRAVE_SIDECAR") {
                     let sc = grim_models_transformer::gla::GraveSidecar::load(
@@ -4970,6 +5542,20 @@ fn load_model_with_providers(
 
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "GGUF loader 'lfm2' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `core_dense` (10 architectures named).
+pub(crate) fn gguf_load_core_dense(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let device = ctx.device.clone();
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let model_arch = ctx.model_arch;
+    let ws = ctx.ws;
+    match model_arch {
         ModelArchitecture::Mamba => {
             let d_state = hparams.ssm_d_state.unwrap_or(16);
             let d_inner = hparams.ssm_d_inner.unwrap_or(hparams.hidden_size * 2);
@@ -4984,7 +5570,7 @@ fn load_model_with_providers(
                 conv_kernel: d_conv,
                 rms_norm_eps: hparams.rms_norm_eps,
             };
-            let m = Mamba::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = Mamba::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Gpt2 => {
@@ -4997,7 +5583,7 @@ fn load_model_with_providers(
                 layer_norm_epsilon: hparams.rms_norm_eps,
                 max_seq_len: hparams.max_seq_len,
             };
-            let m = Gpt2::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = Gpt2::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Gemma | ModelArchitecture::Gemma3 => {
@@ -5011,7 +5597,7 @@ fn load_model_with_providers(
                 intermediate_size: hparams.intermediate_size,
                 rms_norm_eps: hparams.rms_norm_eps,
             };
-            let m = Gemma::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = Gemma::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Gemma2 => {
@@ -5031,7 +5617,7 @@ fn load_model_with_providers(
                 max_position_embeddings: hparams.max_seq_len,
                 yarn: None,
             };
-            let m = Gemma2::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = Gemma2::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::CommandR => {
@@ -5053,7 +5639,7 @@ fn load_model_with_providers(
                 "[grim] Loading CommandR model with config: {:?}",
                 commandr_cfg
             );
-            let m = CommandR::load_tp(device.clone(), &ws, commandr_cfg, tp)?;
+            let m = CommandR::load_tp(device.clone(), ws, commandr_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::DeepSeek => {
@@ -5067,7 +5653,7 @@ fn load_model_with_providers(
                 q_lora_rank: hparams.num_heads,
                 kv_lora_rank: hparams.num_kv_heads * 4,
             };
-            let m = DeepSeek::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = DeepSeek::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::DeepSeek2 => {
@@ -5096,7 +5682,7 @@ fn load_model_with_providers(
                 first_k_dense_replace: 1,
                 routed_scaling_factor: 1.0,
             };
-            let m = DeepSeek2::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = DeepSeek2::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::DeepSeek32 => {
@@ -5132,7 +5718,7 @@ fn load_model_with_providers(
                 index_topk: None,
                 index_source_layer_ids: None,
             };
-            let m = DeepSeek32::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = DeepSeek32::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::DeepSeek4 => {
@@ -5164,9 +5750,25 @@ fn load_model_with_providers(
                 sqrtsoftplus_moe: true,
                 compressor_indexer_enabled: true,
             };
-            let m = DeepSeek4::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = DeepSeek4::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "GGUF loader 'core_dense' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `xing40_muse` (2 architectures named).
+pub(crate) fn gguf_load_xing40_muse(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let provider = ctx.provider;
+    let device = ctx.device.clone();
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let model_arch = ctx.model_arch;
+    let lookup = GgufMetadataLookup(provider);
+    let ws = ctx.ws;
+    match model_arch {
         ModelArchitecture::Xing40 => {
             // Xing4.0-29B-A4B: MLA + noaux_tc sigmoid MoE + 4-stream MHC residual.
             // Read the arch-specific GGUF keys where the extractor provides them
@@ -5287,7 +5889,7 @@ fn load_model_with_providers(
                 mhc_h_res_clamp_min: -30.0,
                 mhc_h_res_clamp_max: 30.0,
             };
-            let m = Xing40::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = Xing40::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::MuseGlimmer => {
@@ -5379,9 +5981,25 @@ fn load_model_with_providers(
                 vision: vision_cfg,
             };
             let m =
-                grim_models_transformer::MuseGlimmer::load_tp(device.clone(), &ws, muse_cfg, tp)?;
+                grim_models_transformer::MuseGlimmer::load_tp(device.clone(), ws, muse_cfg, tp)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "GGUF loader 'xing40_muse' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `multimodal_a` (8 architectures named).
+pub(crate) fn gguf_load_multimodal_a(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let provider = ctx.provider;
+    let device = ctx.device.clone();
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let model_arch = ctx.model_arch;
+    let lookup = GgufMetadataLookup(provider);
+    let ws = ctx.ws;
+    match model_arch {
         ModelArchitecture::SolarOpen2 => {
             let solar_cfg = SolarOpen2Config {
                 vocab_size: hparams.vocab_size,
@@ -5403,7 +6021,7 @@ fn load_model_with_providers(
                     .map(|u| u as usize)
                     .unwrap_or(8),
             };
-            let m = SolarOpen2::load_tp(&ws, solar_cfg)?;
+            let m = SolarOpen2::load_tp(ws, solar_cfg)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::InternS2Mobius => {
@@ -5419,7 +6037,7 @@ fn load_model_with_providers(
                 rope_theta: hparams.rope_theta,
                 max_position_embeddings: hparams.max_seq_len,
             };
-            let m = grim_models_transformer::InternS2Mobius::load_tp(device.clone(), &ws, cfg)?;
+            let m = grim_models_transformer::InternS2Mobius::load_tp(device.clone(), ws, cfg)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::KimiK3 => {
@@ -5442,7 +6060,7 @@ fn load_model_with_providers(
                 rms_norm_eps: hparams.rms_norm_eps,
                 rope_theta: hparams.rope_theta,
             };
-            let m = grim_models_transformer::KimiK3::load_tp(device.clone(), &ws, cfg)?;
+            let m = grim_models_transformer::KimiK3::load_tp(device.clone(), ws, cfg)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::InklingSmall => {
@@ -5458,7 +6076,7 @@ fn load_model_with_providers(
                 rope_theta: hparams.rope_theta,
                 max_position_embeddings: hparams.max_seq_len,
             };
-            let m = grim_models_transformer::InklingSmall::load_tp(device.clone(), &ws, cfg)?;
+            let m = grim_models_transformer::InklingSmall::load_tp(device.clone(), ws, cfg)?;
             Ok(Box::new(m))
         }
 
@@ -5477,7 +6095,7 @@ fn load_model_with_providers(
                 rope_theta: hparams.rope_theta,
                 max_position_embeddings: hparams.max_seq_len,
             };
-            let m = grim_models_transformer::Glm52::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = grim_models_transformer::Glm52::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::DiffusionGemma => {
@@ -5493,7 +6111,7 @@ fn load_model_with_providers(
                 rope_theta: hparams.rope_theta,
                 max_position_embeddings: hparams.max_seq_len,
             };
-            let m = grim_models_transformer::DiffusionGemma::load_tp(device.clone(), &ws, cfg)?;
+            let m = grim_models_transformer::DiffusionGemma::load_tp(device.clone(), ws, cfg)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::MiniMaxM3 => {
@@ -5511,7 +6129,7 @@ fn load_model_with_providers(
                 rope_theta: hparams.rope_theta,
                 max_position_embeddings: hparams.max_seq_len,
             };
-            let m = grim_models_transformer::MiniMaxM3::load_tp(device.clone(), &ws, cfg)?;
+            let m = grim_models_transformer::MiniMaxM3::load_tp(device.clone(), ws, cfg)?;
             Ok(Box::new(m))
         }
 
@@ -5527,6 +6145,20 @@ fn load_model_with_providers(
             ))
         }
 
+        other => Err(Error::Config(format!(
+            "GGUF loader 'multimodal_a' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `multimodal_b` (9 architectures named).
+pub(crate) fn gguf_load_multimodal_b(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let device = ctx.device.clone();
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let model_arch = ctx.model_arch;
+    let ws = ctx.ws;
+    match model_arch {
         ModelArchitecture::Chameleon => {
             let chameleon_cfg = ChameleonConfig {
                 vocab_size: hparams.vocab_size,
@@ -5545,7 +6177,7 @@ fn load_model_with_providers(
                 "[grim] Loading Chameleon model with config: {:?}",
                 chameleon_cfg
             );
-            let m = Chameleon::load_tp(device.clone(), &ws, chameleon_cfg, tp)?;
+            let m = Chameleon::load_tp(device.clone(), ws, chameleon_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::CogVlm => {
@@ -5570,7 +6202,7 @@ fn load_model_with_providers(
                     out_hidden_size: hparams.hidden_size,
                 },
             };
-            let m = CogVlm::load_tp(device.clone(), &ws, cog_cfg, tp)?;
+            let m = CogVlm::load_tp(device.clone(), ws, cog_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Gemma3n => {
@@ -5588,7 +6220,7 @@ fn load_model_with_providers(
                 sliding_window_size: 1024,
                 query_pre_attn_scalar: 256.0,
             };
-            let m = Gemma3n::load_tp(device.clone(), &ws, gemma_cfg, tp)?;
+            let m = Gemma3n::load_tp(device.clone(), ws, gemma_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::HunyuanVl => {
@@ -5619,7 +6251,7 @@ fn load_model_with_providers(
                     out_hidden_size: 64,
                 },
             };
-            let m = HunyuanVl::load_tp(device.clone(), &ws, hy_cfg, tp)?;
+            let m = HunyuanVl::load_tp(device.clone(), ws, hy_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Qwen2Vl => {
@@ -5651,7 +6283,7 @@ fn load_model_with_providers(
                     out_hidden_size: hparams.hidden_size,
                 },
             };
-            let m = Qwen2Vl::load_tp(device.clone(), &ws, qv_cfg, tp)?;
+            let m = Qwen2Vl::load_tp(device.clone(), ws, qv_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Qwen3Vl => {
@@ -5685,7 +6317,7 @@ fn load_model_with_providers(
                     deepstack_visual_indexes: vec![8, 16, 24],
                 },
             };
-            let m = Qwen3Vl::load_tp(device.clone(), &ws, qv_cfg, tp)?;
+            let m = Qwen3Vl::load_tp(device.clone(), ws, qv_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::WavTokenizerDec => {
@@ -5703,7 +6335,7 @@ fn load_model_with_providers(
                 num_bandwidths: 4,
                 sample_rate: 24000,
             };
-            let m = WavTokenizerDec::load_tp(device.clone(), &ws, wav_cfg, tp)?;
+            let m = WavTokenizerDec::load_tp(device.clone(), ws, wav_cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::DeltaNetBase => {
@@ -5723,7 +6355,7 @@ fn load_model_with_providers(
                 "[grim] Loading DeltaNetBase model with config: {:?}",
                 delta_cfg
             );
-            let m = DeltaNetBase::load_tp(device.clone(), &ws, delta_cfg, tp)?;
+            let m = DeltaNetBase::load_tp(device.clone(), ws, delta_cfg, tp)?;
             Ok(Box::new(m))
         }
         arch if arch.is_encoder() => {
@@ -5735,7 +6367,7 @@ fn load_model_with_providers(
                 intermediate_size: hparams.intermediate_size,
                 max_seq_len: hparams.max_seq_len,
             };
-            let m = Bert::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = Bert::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::T5 => {
@@ -5747,9 +6379,23 @@ fn load_model_with_providers(
                 intermediate_size: hparams.intermediate_size,
                 rms_norm_eps: hparams.rms_norm_eps,
             };
-            let m = T5::load_tp(&ws, cfg, tp)?;
+            let m = T5::load_tp(ws, cfg, tp)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "GGUF loader 'multimodal_b' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `misc` (10 architectures named).
+pub(crate) fn gguf_load_misc(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let device = ctx.device.clone();
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let model_arch = ctx.model_arch;
+    let ws = ctx.ws;
+    match model_arch {
         ModelArchitecture::Dbrx => {
             let cfg = DbrxConfig {
                 vocab_size: hparams.vocab_size,
@@ -5766,7 +6412,7 @@ fn load_model_with_providers(
                 max_seq_len: hparams.max_seq_len,
                 yarn: None,
             };
-            let m = Dbrx::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = Dbrx::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::GptJ => {
@@ -5781,7 +6427,7 @@ fn load_model_with_providers(
                 rope_theta: hparams.rope_theta,
                 max_position_embeddings: hparams.max_seq_len,
             };
-            let m = GptJ::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = GptJ::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::HyV3 => {
@@ -5801,7 +6447,7 @@ fn load_model_with_providers(
                 max_position_embeddings: hparams.max_seq_len,
                 yarn: None,
             };
-            let m = HyV3::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = HyV3::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::HyV4 => {
@@ -5818,7 +6464,7 @@ fn load_model_with_providers(
                 max_position_embeddings: hparams.max_seq_len,
                 yarn: None,
             };
-            let m = HyV4::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = HyV4::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Dots3Note => {
@@ -5835,7 +6481,7 @@ fn load_model_with_providers(
                 max_position_embeddings: hparams.max_seq_len,
                 yarn: None,
             };
-            let m = Dots3Note::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = Dots3Note::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::GptOss => {
@@ -5854,7 +6500,7 @@ fn load_model_with_providers(
                 num_experts_per_tok: None,
                 yarn: None,
             };
-            let m = GptOss::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = GptOss::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::GraniteMoeHybrid => {
@@ -5875,7 +6521,7 @@ fn load_model_with_providers(
                 max_position_embeddings: hparams.max_seq_len,
                 yarn: None,
             };
-            let m = GraniteMoeHybrid::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = GraniteMoeHybrid::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Exaone45 => {
@@ -5892,7 +6538,7 @@ fn load_model_with_providers(
                 max_position_embeddings: hparams.max_seq_len,
                 yarn: None,
             };
-            let m = Exaone45::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = Exaone45::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::Glm4MoeLite => {
@@ -5912,7 +6558,7 @@ fn load_model_with_providers(
                 max_position_embeddings: hparams.max_seq_len,
                 yarn: None,
             };
-            let m = Glm4MoeLite::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = Glm4MoeLite::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
         ModelArchitecture::LongCatFlash => {
@@ -5933,10 +6579,26 @@ fn load_model_with_providers(
                 max_position_embeddings: hparams.max_seq_len,
                 yarn: None,
             };
-            let m = LongCatFlash::load_tp(device.clone(), &ws, cfg, tp)?;
+            let m = LongCatFlash::load_tp(device.clone(), ws, cfg, tp)?;
             Ok(Box::new(m))
         }
 
+        other => Err(Error::Config(format!(
+            "GGUF loader 'misc' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `llama_family` (63 architectures named).
+pub(crate) fn gguf_load_llama_family(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let provider = ctx.provider;
+    let device = ctx.device.clone();
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let model_arch = ctx.model_arch;
+    let lookup = GgufMetadataLookup(provider);
+    let ws = ctx.ws;
+    match model_arch {
         ModelArchitecture::Arcee
         | ModelArchitecture::Apertus
         | ModelArchitecture::Arctic
@@ -6022,7 +6684,7 @@ fn load_model_with_providers(
                 model_arch,
                 llama_cfg
             );
-            let mut m = Llama::load_tp(device.clone(), &ws, llama_cfg, tp)?;
+            let mut m = Llama::load_tp(device.clone(), ws, llama_cfg, tp)?;
             // Parallel residual (gptneox.cpp:143): the FFN is fed the layer
             // input rather than the post-attention value. GGUF key
             // `use_parallel_residual` (llama-arch.cpp:208). gptneox is the only
@@ -6055,6 +6717,21 @@ fn load_model_with_providers(
             }
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "GGUF loader 'llama_family' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `inkling2_loop` (1 architectures named).
+pub(crate) fn gguf_load_inkling2_loop(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let weight_provider = ctx.weights;
+    let device = ctx.device.clone();
+    let path = ctx.path;
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let model_arch = ctx.model_arch;
+    match model_arch {
         ModelArchitecture::Inkling2Loop => {
             let config_raw = read_sibling_config_json(path);
             let cfg = config_raw
@@ -6069,7 +6746,9 @@ fn load_model_with_providers(
                         hparams.num_heads,
                         hparams.num_kv_heads,
                         hparams.head_dim,
-                        hparams.expert_feed_forward_length.unwrap_or(hparams.intermediate_size),
+                        hparams
+                            .expert_feed_forward_length
+                            .unwrap_or(hparams.intermediate_size),
                         hparams.rms_norm_eps,
                         hparams.expert_count.unwrap_or(128),
                         hparams.expert_used_count.unwrap_or(8),
@@ -6152,6 +6831,22 @@ fn load_model_with_providers(
             let m = grim_models_transformer::Inkling2Loop::load(device.clone(), &ws, cfg)?;
             Ok(Box::new(m))
         }
+        other => Err(Error::Config(format!(
+            "GGUF loader 'inkling2_loop' has no arm for architecture {other:?}"
+        ))),
+    }
+}
+
+/// GGUF loader family `compat` (0 architectures named).
+pub(crate) fn gguf_load_compat(ctx: &GgufLoadCtx<'_>) -> Result<Box<dyn CausalLm>> {
+    let weight_provider = ctx.weights;
+    let device = ctx.device.clone();
+    let path = ctx.path;
+    let hparams = ctx.hparams;
+    let tp = ctx.tp;
+    let arch_str = ctx.arch_str;
+    let model_arch = ctx.model_arch;
+    match model_arch {
         _ => {
             // Check for a sibling config.json alongside the GGUF file to enrich ArchCompatSpec resolution for known HF architectures.
             // Read the file *contents* (not just the path) so that resolve_arch_compat_spec's inline-config branch can parse.
@@ -6236,18 +6931,7 @@ fn load_model_with_providers(
                 )))
             }
         }
-    };
-
-    // Reclaim duplicated host memory and flush pinned buffers
-    ws.clear_prefetch_caches();
-    #[cfg(feature = "rocm")]
-    for dev in resolve_discrete_rocm_devices(&device) {
-        if let Device::Rocm(ord) = dev {
-            grim_backend_rocm::RocmDevice::shared(ord).synchronize();
-        }
     }
-
-    model
 }
 
 /// Convenience wrapper: detect the best available device and load a GGUF or GRIM model.
@@ -7964,8 +8648,10 @@ mod qwen4_config_json_tests {
         });
         let cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&SafetensorsLookup(&v));
         assert!(!cfg.norm_topk_prob);
-        assert!(!SafetensorsLookup(&v)
-            .get_bool("qwen4exp.norm_topk_prob")
-            .unwrap());
+        assert!(
+            !SafetensorsLookup(&v)
+                .get_bool("qwen4exp.norm_topk_prob")
+                .unwrap()
+        );
     }
 }

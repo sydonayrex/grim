@@ -97,3 +97,29 @@ Inherit the root chain; resolve names through the environment registry.
 # Child TLDR Index
 
 No child TLDRs.
+
+# Needs determination (2026-12-23 audit)
+
+These modules are gated, opt-in, or launched but never A/B-measured in
+`docs/benchmarks/`. Keep-vs-archive is UNDECIDED; do not delete without an
+owner decision. Some of these lanes are required if the Bonsai 2.5 ternary 27B
+model lands in `models/`. Determine by measuring (A/B record per
+`docs/benchmarks/TEMPLATE.md`) or when that model lands:
+
+- `synth_g1.rs` — `GRIM_SYNTH_G1` opt-in, never promoted, G3 launcher has no callers.
+- `scythe_persistent.rs` / `task_ring.rs` — `GRIM_SCYTHE_RING` / `GRIM_TASK_RING`
+  opt-in; benches exist but no docs/benchmarks record; task_ring not wired into
+  production decode.
+- `grey_rook.rs` / `ice_raven.rs` — `GRIM_MOE_GREYROOK_QWEN4` FP8-WMMA MoE
+  experiments (gfx12-only), occupancy-measured only.
+- `sage_attention.rs` — launched, never A/B'd vs the paged default.
+- `rwkv.rs` / `selective_scan.rs` / `cross_attention.rs` — recurrent-model
+  lanes (2026-09 vintage, no bench records); keep if those model families
+  remain buildable.
+
+Archived 2026-12-23 to `old/kernels/rocm/`: `prefill_compact.rs` (orphan,
+never compiled), `ptq1_0_gemm.rs`, `rmsnorm_quant.rs` (i8 entry;
+production q81_dual sources live in `compute_kernels.rs`), `rho_microbench.rs`
+(+ its launcher, re-export, benches, Cargo bin), and the HIP half of
+`blend_kv_rope.rs` (kept: `blend_kv_rope_full_gpu.rs`; the module retains the
+CPU oracle used by tests).

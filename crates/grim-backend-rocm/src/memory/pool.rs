@@ -212,3 +212,37 @@ impl Drop for DeviceScratchPool {
         self.drain();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The 2 MiB big-page floor wins over a small driver granularity (ROCm
+    /// reports 4 KiB on gfx1201), and a larger driver granularity wins over
+    /// the floor. Rounding is always up, and zero bytes still maps one chunk.
+    #[test]
+    fn vmm_elastic_chunk_aligns_to_the_2mib_floor() {
+        assert_eq!(VMM_GRANULARITY_FLOOR_BYTES, 2 * 1024 * 1024);
+        assert_eq!(
+            align_vmm_elastic_chunk(512 * 1024, 64 * 1024),
+            VMM_GRANULARITY_FLOOR_BYTES
+        );
+        assert_eq!(
+            align_vmm_elastic_chunk(0, 4096),
+            VMM_GRANULARITY_FLOOR_BYTES
+        );
+        assert_eq!(
+            align_vmm_elastic_chunk(2 * 1024 * 1024, 4096),
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            align_vmm_elastic_chunk(2 * 1024 * 1024 + 1, 4096),
+            4 * 1024 * 1024
+        );
+        assert_eq!(align_vmm_elastic_chunk(1, 4 * 1024 * 1024), 4 * 1024 * 1024);
+        assert_eq!(
+            align_vmm_elastic_chunk(9 * 1024 * 1024, 4 * 1024 * 1024),
+            12 * 1024 * 1024
+        );
+    }
+}

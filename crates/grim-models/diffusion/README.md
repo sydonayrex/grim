@@ -14,6 +14,7 @@ graph TD
     T[grim-tensor] --> D[grim-models-diffusion]
     C[grim-core] --> D
     CPU[grim-backend-cpu] --> D
+    FORMAT[grim-format] --> D
     E[thiserror] --> D
     
     classDef focus fill:#f9f,stroke:#333,stroke-width:4px;

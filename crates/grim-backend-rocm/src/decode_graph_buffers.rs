@@ -188,7 +188,7 @@ pub struct DecodeGraphBuffers {
     pub attn_out_scratch: Vec<RocmStorage>,
     /// FFN-specific
     pub gate_up_buf: Vec<RocmStorage>, // [batch, 2*intermediate_size] (reserved: fused gate+up path)
-    pub gate_buf: Vec<RocmStorage>,      // [batch, intermediate_size]
+    pub gate_buf: Vec<RocmStorage>, // [batch, intermediate_size]
     /// Per-row FFN rowwise scratch `[1, max(hidden, intermediate)]` in/out:
     /// the M-row verify otherwise runs gate/up/down as batched GEMVs whose
     /// reduction order is not the M=1 kernel's.
@@ -255,7 +255,11 @@ pub struct DecodeGraphBuffers {
     /// kernels read pos from device so graph stays capturable.
     pub current_pos: u32,
     /// Single-u32 device buffer holding KV position. Updated before each
-    /// replay via one 4-byte async H2D (spec §Scalar second approach).
+    /// replay via one 4-byte async H2D (spec §Scalar second approach) —
+    /// since 2026-12-23 the copy sources are graph-lifetime PINNED cells
+    /// (NextnDecodeGraph::pinned_pos/pinned_tot in
+    /// grim-models/transformer), not stack locals or ring slots, so the
+    /// async copies carry no page-lifetime hazard.
     pub pos_dev: RocmStorage,
     /// A5b: one pos replica per FOREIGN device in the placement (empty for a
     /// single-device model — `pos_dev_for` falls back to `pos_dev`). Each
@@ -385,6 +389,9 @@ pub struct DecodeGraphBuffers {
     /// model-specific; this ring only owns the cursor discipline.
     pub replay_records: Vec<(u32, u32)>,
     pub replay_committed: usize,
+    /// Qwen4 whole-step arm (T5b.2): fixed-address KV/GDN/PLE state, set by
+    /// [`crate::FullDecodeGraph::new_qwen4`] and `None` for every other model.
+    pub qwen4: Option<Qwen4GraphBuffers>,
 }
 
 /// The maximal contiguous runs of equal device ordinal in `layer_devices`,
@@ -405,6 +412,39 @@ pub fn device_segments(layer_devices: &[usize]) -> Vec<(usize, std::ops::Range<u
         }
     }
     out
+}
+
+/// One capture segment of the Qwen4 whole-step graph: a maximal run of
+/// consecutive layers on one device. The driver opens one HIP capture per
+/// segment because a graph holds kernels of one device only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4CaptureSegment {
+    pub ordinal: usize,
+    pub layers: std::ops::Range<usize>,
+}
+
+/// Capture segments for a layer -> device table.
+///
+/// Pure: maximal runs of equal ordinal, tiling `0..layer_ordinals.len()` in
+/// layer order with no empty segment. Every device change is a boundary, and
+/// neighbouring segments always differ in ordinal.
+pub fn qwen4_capture_segments(layer_ordinals: &[usize]) -> Vec<Qwen4CaptureSegment> {
+    let mut out: Vec<Qwen4CaptureSegment> = Vec::new();
+    for (i, &ord) in layer_ordinals.iter().enumerate() {
+        match out.last_mut() {
+            Some(last) if last.ordinal == ord => last.layers.end = i + 1,
+            _ => out.push(Qwen4CaptureSegment {
+                ordinal: ord,
+                layers: i..i + 1,
+            }),
+        }
+    }
+    out
+}
+
+/// Segment index that contains `layer`.
+pub fn qwen4_segment_of(segments: &[Qwen4CaptureSegment], layer: usize) -> Option<usize> {
+    segments.iter().position(|s| s.layers.contains(&layer))
 }
 
 /// Snapshot of all KDA and ShortConv recurrent state buffers for speculative rollback.
@@ -450,12 +490,7 @@ impl DecodeGraphBuffers {
             if let Some(ptr) = sc.device_ptr_u64() {
                 let ord = sc.device_ordinal();
                 let dev = RocmDevice::shared(ord);
-                let backup = RocmStorage::alloc_gpu(
-                    sc.shape(),
-                    sc.dtype(),
-                    &dev.allocator,
-                    ord,
-                )?;
+                let backup = RocmStorage::alloc_gpu(sc.shape(), sc.dtype(), &dev.allocator, ord)?;
                 slots.push((ptr, backup, bytes, ord));
             }
         }
@@ -653,7 +688,11 @@ impl DecodeGraphBuffers {
 
     /// Commit the accepted prefix by advancing the cursor; no state copy.
     pub fn commit_replay_records(&mut self, accepted: usize) {
-        let n = accepted.min(self.replay_records.len().saturating_sub(self.replay_committed));
+        let n = accepted.min(
+            self.replay_records
+                .len()
+                .saturating_sub(self.replay_committed),
+        );
         self.replay_committed += n;
     }
 
@@ -672,23 +711,57 @@ impl DecodeGraphBuffers {
                 s.shape = Shape::new(vec![per * batch]);
             }
         };
-        for s in &mut self.layer_input { set_b(s); }
-        for s in &mut self.boundary_out { set_b(s); }
-        for s in &mut self.layer_output { set_b(s); }
-        for s in &mut self.norm_buf { set_b(s); }
-        for s in &mut self.q_buf { set_b(s); }
-        for s in &mut self.q_head_buf { set_b(s); }
-        for s in &mut self.q_gate_buf { set_b(s); }
-        for s in &mut self.k_buf { set_b(s); }
-        for s in &mut self.v_buf { set_b(s); }
-        for s in &mut self.attn_out_buf { set_b(s); }
-        for s in &mut self.gate_up_buf { set_b(s); }
-        for s in &mut self.gate_buf { set_b(s); }
-        for s in &mut self.up_buf { set_b(s); }
-        for s in &mut self.activated_buf { set_b(s); }
-        for s in &mut self.act_q81_buf { set_b(s); }
-        for s in &mut self.fused_qkv_out { set_b(s); }
-        for s in &mut self.m2_dump { set_b(s); }
+        for s in &mut self.layer_input {
+            set_b(s);
+        }
+        for s in &mut self.boundary_out {
+            set_b(s);
+        }
+        for s in &mut self.layer_output {
+            set_b(s);
+        }
+        for s in &mut self.norm_buf {
+            set_b(s);
+        }
+        for s in &mut self.q_buf {
+            set_b(s);
+        }
+        for s in &mut self.q_head_buf {
+            set_b(s);
+        }
+        for s in &mut self.q_gate_buf {
+            set_b(s);
+        }
+        for s in &mut self.k_buf {
+            set_b(s);
+        }
+        for s in &mut self.v_buf {
+            set_b(s);
+        }
+        for s in &mut self.attn_out_buf {
+            set_b(s);
+        }
+        for s in &mut self.gate_up_buf {
+            set_b(s);
+        }
+        for s in &mut self.gate_buf {
+            set_b(s);
+        }
+        for s in &mut self.up_buf {
+            set_b(s);
+        }
+        for s in &mut self.activated_buf {
+            set_b(s);
+        }
+        for s in &mut self.act_q81_buf {
+            set_b(s);
+        }
+        for s in &mut self.fused_qkv_out {
+            set_b(s);
+        }
+        for s in &mut self.m2_dump {
+            set_b(s);
+        }
         set_b(&mut self.head_input);
         if let Some(ho) = std::sync::Arc::get_mut(&mut self.head_output) {
             set_b(ho);
@@ -797,6 +870,682 @@ pub struct GdlLayerBuffers {
     pub batch: usize,
 }
 
+/// KV storage layout of the Qwen4 full-attention graph arenas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen4KvLayout {
+    /// Packed K8V4 blocks (the 256-wide split-K kernel's layout).
+    K8V4,
+    /// Dense f32 rows `[max_ctx, n_kv_heads * head_dim]` (debug override or a
+    /// head width the packed kernel does not cover).
+    DenseF32,
+}
+
+/// Pure geometry of the Qwen4 whole-step graph arm (T5b.2).
+///
+/// The model builds this from its config; the arm derives every graph-owned
+/// buffer size from it. No model types cross into the backend: the geometry is
+/// plain numbers plus a per-layer attention-kind table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4GraphGeometry {
+    /// Max rows one capture carries: 1 for decode, 2..=8 for a verify window.
+    pub rows: usize,
+    /// Decode batch (the driver graph is batch 1).
+    pub batch: usize,
+    /// KV capacity rows.
+    pub max_ctx: usize,
+    pub num_layers: usize,
+    /// Per hyper-connection stream hidden width (the wide stream is
+    /// `hc_count * hidden`).
+    pub hidden: usize,
+    pub hc_count: usize,
+    /// Full-attention heads and head width.
+    pub n_heads: usize,
+    pub head_dim: usize,
+    /// KV heads of the full-attention layers.
+    pub n_kv_heads: usize,
+    /// GDN value heads and the key/value head widths of the recurrent state.
+    pub gdn_value_heads: usize,
+    pub gdn_key_dim: usize,
+    pub gdn_value_dim: usize,
+    /// GDN short-conv width and tap count.
+    pub conv_dim: usize,
+    pub conv_taps: usize,
+    /// Full-attention KV arena layout.
+    pub kv_layout: Qwen4KvLayout,
+    /// QSA indexer geometry: key width and pooling/compress ratio.
+    pub idx_dim: usize,
+    pub compress_ratio: usize,
+    /// Per-layer attention kind: `true` = full attention (owns a KV arena),
+    /// `false` = GDN linear attention (owns recurrent state).
+    pub full_attn: Vec<bool>,
+    /// Layer indices that inject PLE.
+    pub ple_layers: Vec<usize>,
+    /// PLE dilated-conv state elements per PLE layer
+    /// (`(kernel-1) * dilation * hc * hidden`).
+    pub ple_conv_elems: usize,
+    /// PLE n-gram embedding width, for the staged per-layer rows.
+    pub ple_dim: usize,
+    pub vocab: usize,
+    /// Device ordinal of each layer (dual-GPU pipeline placement). Every
+    /// graph-owned slot of layer `l` is allocated on `layer_ordinals[l]`, so a
+    /// capture segment never holds a cross-device pointer.
+    pub layer_ordinals: Vec<usize>,
+    /// Device ordinal of the LM-head staging (`head_input`/`head_output` and
+    /// the final hidden).
+    pub head_ordinal: usize,
+}
+
+/// One named region of the Qwen4 graph state layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4ArenaSlot {
+    /// Stable slot name (`gdn_ssm_l7`, `kv_k_l3`, `hidden_in`, ...).
+    pub name: String,
+    /// Byte offset in the planned layout (a plan-order accounting cursor, not
+    /// one address space: slots live on different devices).
+    pub offset: usize,
+    pub bytes: usize,
+    pub elems: usize,
+    pub dtype: DType,
+    /// Device ordinal this slot is allocated on.
+    pub ordinal: usize,
+}
+
+/// Deterministic layout of every Qwen4 graph-owned buffer.
+///
+/// One source of truth for the arm's VRAM budget: slots are 256-byte aligned,
+/// strictly ordered and disjoint. Allocation follows the plan slot by slot, so
+/// a plan bug (a duplicate or overlapping region) is a test failure, not a
+/// silently shared buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4ArenaPlan {
+    pub slots: Vec<Qwen4ArenaSlot>,
+    pub total_bytes: usize,
+}
+
+impl Qwen4ArenaPlan {
+    /// The slot with this name.
+    pub fn slot(&self, name: &str) -> Option<&Qwen4ArenaSlot> {
+        self.slots.iter().find(|s| s.name == name)
+    }
+}
+
+/// 256-byte alignment: every slot starts on a boundary a HIP kernel can take
+/// a typed pointer to.
+const QWEN4_SLOT_ALIGN: usize = 256;
+
+fn align_up(value: usize, align: usize) -> usize {
+    value.div_ceil(align) * align
+}
+
+#[derive(Default)]
+struct Qwen4PlanBuilder {
+    slots: Vec<Qwen4ArenaSlot>,
+    offset: usize,
+}
+
+impl Qwen4PlanBuilder {
+    fn push(&mut self, name: String, elems: usize, dtype: DType, ordinal: usize) {
+        let bytes = elems * dtype.arith.byte_size();
+        let offset = align_up(self.offset, QWEN4_SLOT_ALIGN);
+        self.slots.push(Qwen4ArenaSlot {
+            name,
+            offset,
+            bytes,
+            elems,
+            dtype,
+            ordinal,
+        });
+        self.offset = offset + bytes;
+    }
+
+    fn finish(self) -> Qwen4ArenaPlan {
+        Qwen4ArenaPlan {
+            slots: self.slots,
+            total_bytes: self.offset,
+        }
+    }
+}
+
+impl Qwen4GraphGeometry {
+    /// Rows one captured window may carry: 1 decode row or the 2..=8-row MTP
+    /// verify window.
+    pub const MAX_ROWS: usize = 8;
+
+    fn f32_dt() -> DType {
+        dtype_f32()
+    }
+
+    fn u8_dt() -> DType {
+        DType {
+            arith: ArithType::U8,
+            storage: DTypeStorage::Native,
+        }
+    }
+
+    fn u32_dt() -> DType {
+        DType {
+            arith: ArithType::U32,
+            storage: DTypeStorage::Native,
+        }
+    }
+
+    /// Wide residual-stream width (`hc_count` hyper-connection streams).
+    pub fn wide(&self) -> usize {
+        self.hc_count * self.hidden
+    }
+
+    /// One KV row: all KV heads at the attention head width.
+    pub fn kv_row_dim(&self) -> usize {
+        self.n_kv_heads * self.head_dim
+    }
+
+    /// Short-conv history elements: `conv_dim * max(taps-1, 1)` (the device
+    /// cache keeps at least one tap of history).
+    pub fn conv_state_elems(&self) -> usize {
+        self.conv_dim * self.conv_taps.saturating_sub(1).max(1)
+    }
+
+    /// Delta-rule state elements per GDN layer.
+    pub fn ssm_state_elems(&self) -> usize {
+        self.gdn_value_heads * self.gdn_value_dim * self.gdn_key_dim
+    }
+
+    /// Delta-rule accumulator elements per GDN layer.
+    pub fn acc_elems(&self) -> usize {
+        self.gdn_value_heads * self.gdn_value_dim
+    }
+
+    /// Packed K8V4 arena `(k_bytes, v_bytes)`; `(0, 0)` for a dense layout.
+    pub fn k8v4_bytes(&self) -> (usize, usize) {
+        match self.kv_layout {
+            Qwen4KvLayout::K8V4 => {
+                let alloc = grim_memory::kv_arena::plan_arena(
+                    grim_memory::kv_arena::KvArenaFormat::K8V4,
+                    self.max_ctx,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    false,
+                );
+                (alloc.k_bytes, alloc.v_bytes)
+            }
+            Qwen4KvLayout::DenseF32 => (0, 0),
+        }
+    }
+
+    /// Dense f32 mirror elements per KV layer (0 for a packed layout).
+    pub fn dense_kv_elems(&self) -> usize {
+        match self.kv_layout {
+            Qwen4KvLayout::K8V4 => 0,
+            Qwen4KvLayout::DenseF32 => self.max_ctx * self.kv_row_dim(),
+        }
+    }
+
+    /// QSA pooled-key block capacity: the pool grows to
+    /// `ceil(ctx/compress).next_power_of_two().max(64)` (see
+    /// `QsaIndexerPool::ensure_cap`), pre-sized here so capture never grows it.
+    pub fn qsa_pool_blocks(&self) -> usize {
+        self.max_ctx
+            .div_ceil(self.compress_ratio)
+            .next_power_of_two()
+            .max(64)
+    }
+
+    /// Rows the verify-window snapshots keep: the base row plus `rows-1`
+    /// committable rows.
+    pub fn window_rows(&self) -> usize {
+        self.rows.saturating_sub(1)
+    }
+
+    /// Validate every dimension the layout formulas divide by.
+    pub fn validate(&self) -> Result<()> {
+        let bad = |name: &str, value: usize| {
+            Error::Backend(format!(
+                "Qwen4GraphGeometry::{name} is {value}, must be >= 1"
+            ))
+        };
+        for (name, value) in [
+            ("batch", self.batch),
+            ("max_ctx", self.max_ctx),
+            ("num_layers", self.num_layers),
+            ("hidden", self.hidden),
+            ("hc_count", self.hc_count),
+            ("n_heads", self.n_heads),
+            ("head_dim", self.head_dim),
+            ("n_kv_heads", self.n_kv_heads),
+            ("gdn_value_heads", self.gdn_value_heads),
+            ("gdn_key_dim", self.gdn_key_dim),
+            ("gdn_value_dim", self.gdn_value_dim),
+            ("conv_dim", self.conv_dim),
+            ("conv_taps", self.conv_taps),
+            ("idx_dim", self.idx_dim),
+            ("compress_ratio", self.compress_ratio),
+            ("ple_dim", self.ple_dim),
+            ("vocab", self.vocab),
+        ] {
+            if value == 0 {
+                return Err(bad(name, value));
+            }
+        }
+        if self.rows == 0 || self.rows > Self::MAX_ROWS {
+            return Err(Error::Backend(format!(
+                "Qwen4GraphGeometry::rows is {}, must be 1..={}",
+                self.rows,
+                Self::MAX_ROWS
+            )));
+        }
+        if self.full_attn.len() != self.num_layers {
+            return Err(Error::Backend(format!(
+                "Qwen4GraphGeometry::full_attn has {} entries for {} layers",
+                self.full_attn.len(),
+                self.num_layers
+            )));
+        }
+        if self.layer_ordinals.len() != self.num_layers {
+            return Err(Error::Backend(format!(
+                "Qwen4GraphGeometry::layer_ordinals has {} entries for {} layers",
+                self.layer_ordinals.len(),
+                self.num_layers
+            )));
+        }
+        if !self.ple_layers.is_empty() && self.ple_conv_elems == 0 {
+            return Err(Error::Backend(
+                "Qwen4GraphGeometry::ple_conv_elems is 0 with PLE layers".into(),
+            ));
+        }
+        for &l in &self.ple_layers {
+            if l >= self.num_layers {
+                return Err(Error::Backend(format!(
+                    "Qwen4GraphGeometry::ple_layers has {l} >= {} layers",
+                    self.num_layers
+                )));
+            }
+        }
+        if self.kv_layout == Qwen4KvLayout::K8V4 {
+            let (k_bytes, v_bytes) = self.k8v4_bytes();
+            if k_bytes == 0 || v_bytes == 0 {
+                return Err(Error::Backend(format!(
+                    "Qwen4GraphGeometry::kv_layout K8V4 has no packed arena for head_dim {} \
+                     (the packed planner needs a 32-wide multiple)",
+                    self.head_dim
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Elements one PLE layer stages per capture (`rows * ple_dim`).
+    pub fn ple_staged_elems(&self) -> usize {
+        self.rows * self.ple_dim
+    }
+
+    /// Element offset of `row` in a staged PLE block.
+    ///
+    /// Row-major `[rows, ple_dim]`, and a row outside the capture width is
+    /// REFUSED rather than wrapped: a wrapped row would overwrite another
+    /// token's staged embedding inside the graph.
+    pub fn ple_row_offset(&self, row: usize) -> Result<usize> {
+        if row >= self.rows {
+            return Err(Error::Backend(format!(
+                "Qwen4GraphGeometry::ple_row_offset: row {row} is outside the {}-row window",
+                self.rows
+            )));
+        }
+        Ok(row * self.ple_dim)
+    }
+
+    /// The complete fixed-address layout. Deterministic: same geometry, same
+    /// plan, slot for slot.
+    ///
+    /// Assumes a validated geometry ([`Self::validate`]); allocation validates
+    /// first. Sizes are per capture width: `rows` scales the I/O staging and
+    /// the saved window rows.
+    pub fn plan(&self) -> Qwen4ArenaPlan {
+        debug_assert!(
+            self.validate().is_ok(),
+            "Qwen4GraphGeometry::plan on an invalid geometry"
+        );
+        let f32dt = Self::f32_dt();
+        let u8dt = Self::u8_dt();
+        let u32dt = Self::u32_dt();
+        let first = self.layer_ordinals.first().copied().unwrap_or(0);
+        let last = self.layer_ordinals.last().copied().unwrap_or(first);
+        let mut b = Qwen4PlanBuilder::default();
+        // I/O first: the small per-step staging the driver writes and reads.
+        // The step starts on the first layer's device and the head stages on
+        // the head's.
+        b.push(
+            "hidden_in".into(),
+            self.rows * self.wide(),
+            f32dt.clone(),
+            first,
+        );
+        b.push(
+            "hidden_out".into(),
+            self.rows * self.wide(),
+            f32dt.clone(),
+            last,
+        );
+        b.push(
+            "logits".into(),
+            self.rows * self.vocab,
+            f32dt.clone(),
+            self.head_ordinal,
+        );
+        b.push(
+            "head_staging".into(),
+            self.rows * self.wide(),
+            f32dt.clone(),
+            self.head_ordinal,
+        );
+        b.push("token_ids".into(), self.rows, u32dt.clone(), first);
+        b.push("positions".into(), self.rows, u32dt, first);
+        // Window hidden-state snapshots (MTP partial accept).
+        b.push(
+            "win_hidden_base".into(),
+            self.wide(),
+            f32dt.clone(),
+            self.head_ordinal,
+        );
+        for r in 0..self.window_rows() {
+            b.push(
+                format!("win_hidden_r{r}"),
+                self.wide(),
+                f32dt.clone(),
+                self.head_ordinal,
+            );
+        }
+        // PLE: per-layer conv state and committable row snapshots.
+        for &l in &self.ple_layers {
+            let ord = self.layer_ordinals[l];
+            b.push(
+                format!("ple_conv_l{l}"),
+                self.ple_conv_elems,
+                f32dt.clone(),
+                ord,
+            );
+            for r in 0..self.window_rows() {
+                b.push(
+                    format!("ple_row_l{l}_r{r}"),
+                    self.ple_conv_elems,
+                    f32dt.clone(),
+                    ord,
+                );
+            }
+            b.push(
+                format!("ple_emb_l{l}"),
+                self.rows * self.ple_dim,
+                f32dt.clone(),
+                ord,
+            );
+        }
+        let (k_bytes, v_bytes) = self.k8v4_bytes();
+        for l in 0..self.num_layers {
+            let ord = self.layer_ordinals[l];
+            if self.full_attn.get(l).copied().unwrap_or(false) {
+                match self.kv_layout {
+                    Qwen4KvLayout::K8V4 => {
+                        b.push(format!("kv_k_l{l}"), k_bytes, u8dt.clone(), ord);
+                        b.push(format!("kv_v_l{l}"), v_bytes, u8dt.clone(), ord);
+                    }
+                    Qwen4KvLayout::DenseF32 => {
+                        b.push(
+                            format!("kv_kd_l{l}"),
+                            self.dense_kv_elems(),
+                            f32dt.clone(),
+                            ord,
+                        );
+                        b.push(
+                            format!("kv_vd_l{l}"),
+                            self.dense_kv_elems(),
+                            f32dt.clone(),
+                            ord,
+                        );
+                    }
+                }
+                b.push(format!("kv_len_l{l}"), 1, f32dt.clone(), ord);
+                b.push(format!("kv_max_l{l}"), 64, f32dt.clone(), ord);
+                b.push(format!("kv_sum_l{l}"), 64, f32dt.clone(), ord);
+                b.push(format!("kv_dummy_l{l}"), 1, f32dt.clone(), ord);
+                b.push(
+                    format!("qsa_tail_l{l}"),
+                    self.compress_ratio * self.idx_dim,
+                    f32dt.clone(),
+                    ord,
+                );
+                b.push(
+                    format!("qsa_pool_l{l}"),
+                    self.qsa_pool_blocks() * self.idx_dim,
+                    f32dt.clone(),
+                    ord,
+                );
+                b.push(format!("qsa_normw_l{l}"), self.idx_dim, f32dt.clone(), ord);
+            } else {
+                b.push(
+                    format!("gdn_conv_l{l}"),
+                    self.conv_state_elems(),
+                    f32dt.clone(),
+                    ord,
+                );
+                b.push(
+                    format!("gdn_ssm_l{l}"),
+                    self.ssm_state_elems(),
+                    f32dt.clone(),
+                    ord,
+                );
+                b.push(
+                    format!("gdn_acc_l{l}"),
+                    self.acc_elems(),
+                    f32dt.clone(),
+                    ord,
+                );
+                b.push(
+                    format!("gdn_conv_out_l{l}"),
+                    self.conv_dim,
+                    f32dt.clone(),
+                    ord,
+                );
+                for r in 0..self.window_rows() {
+                    b.push(
+                        format!("gdn_row_conv_l{l}_r{r}"),
+                        self.conv_state_elems(),
+                        f32dt.clone(),
+                        ord,
+                    );
+                    b.push(
+                        format!("gdn_row_ssm_l{l}_r{r}"),
+                        self.ssm_state_elems(),
+                        f32dt.clone(),
+                        ord,
+                    );
+                }
+            }
+        }
+        b.finish()
+    }
+}
+
+/// Opaque handoff of a model's eager session state into a graph and back.
+///
+/// The backend never names a model type: the state is `Any` and the model
+/// downcasts it. Interior mutability because the driver's attach hook receives
+/// `&DecodeGraphBuffers`.
+#[derive(Default)]
+pub struct Qwen4StateHandoff {
+    state: std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+impl std::fmt::Debug for Qwen4StateHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Qwen4StateHandoff")
+            .field("attached", &self.is_attached())
+            .finish()
+    }
+}
+
+impl Qwen4StateHandoff {
+    /// Attach a state. The caller checks [`Self::is_attached`] first when a
+    /// second attach must be refused instead of overwriting.
+    pub fn put(&self, state: Box<dyn std::any::Any + Send>) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+    }
+
+    /// Take the attached state, leaving the handoff empty.
+    pub fn take(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Whether a state is currently attached.
+    pub fn is_attached(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+}
+
+/// Graph-owned Qwen4 whole-step state (T5b.2).
+///
+/// Every buffer the captured decode step reads or writes lives here at a fixed
+/// address, so a replay needs no session: KV arenas (packed or dense), GDN
+/// `ssm`/`conv` state, PLE conv state and the MTP window snapshots. The eager
+/// session state that types these buffers is handed in at attach as an opaque
+/// `Any` (the model downcasts it) and returned by the driver's failure hooks.
+pub struct Qwen4GraphBuffers {
+    pub geom: Qwen4GraphGeometry,
+    pub plan: Qwen4ArenaPlan,
+    /// One allocation per plan slot (`slots[i]` is `plan.slots[i]`).
+    slots: Vec<Arc<RocmStorage>>,
+    /// The eager session state handed to the graph at attach, and back at
+    /// return. Opaque here: its type belongs to the model crate.
+    pub state: Qwen4StateHandoff,
+    /// Rows the current capture recorded.
+    pub rows: usize,
+}
+
+impl std::fmt::Debug for Qwen4GraphBuffers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Qwen4GraphBuffers")
+            .field("geom", &self.geom)
+            .field("plan_bytes", &self.plan.total_bytes)
+            .field("slots", &self.slots.len())
+            .field("state", &self.state)
+            .field("rows", &self.rows)
+            .finish()
+    }
+}
+
+impl Qwen4GraphBuffers {
+    /// Allocate every planned slot on its own device.
+    ///
+    /// `_dev` is the graph's primary device; each slot is allocated on the
+    /// ordinal the plan records for it (`Qwen4ArenaSlot::ordinal`), so nothing
+    /// crosses a capture segment.
+    pub fn allocate(_dev: &RocmDevice, geom: Qwen4GraphGeometry) -> Result<Self> {
+        geom.validate()?;
+        let plan = geom.plan();
+        let mut slots = Vec::with_capacity(plan.slots.len());
+        for slot in &plan.slots {
+            // Each slot lives on its layer's (or the head's) device so a
+            // capture segment never holds a cross-device pointer.
+            let slot_dev = RocmDevice::shared(slot.ordinal);
+            let st = RocmStorage::alloc_gpu(
+                &Shape::new(vec![slot.elems]),
+                slot.dtype.clone(),
+                &slot_dev.allocator,
+                slot_dev.ordinal,
+            )
+            .map_err(|e| {
+                Error::Backend(format!("Qwen4GraphBuffers::allocate {}: {e}", slot.name))
+            })?;
+            slots.push(Arc::new(st));
+        }
+        let rows = geom.rows;
+        Ok(Self {
+            geom,
+            plan,
+            slots,
+            state: Qwen4StateHandoff::default(),
+            rows,
+        })
+    }
+
+    /// The buffer for a planned slot.
+    pub fn slot(&self, name: &str) -> Option<&Arc<RocmStorage>> {
+        let idx = self.plan.slots.iter().position(|s| s.name == name)?;
+        self.slots.get(idx)
+    }
+
+    /// Stage one PLE layer's per-token rows into its fixed graph slot from a
+    /// device tensor (the n-gram lookup result, `[rows, ple_dim]`).
+    ///
+    /// A device-to-device copy: the host never reads the rows back. The slot is
+    /// what the recorded PLE kernels read, so this is the per-replay input.
+    pub fn stage_ple_rows_from(&self, layer: usize, src: &grim_tensor::Tensor) -> Result<()> {
+        let slot = self.slot(&format!("ple_emb_l{layer}")).ok_or_else(|| {
+            Error::Backend(format!(
+                "Qwen4GraphBuffers::stage_ple_rows_from: layer {layer} is not a PLE layer"
+            ))
+        })?;
+        let elems = src.shape().elem_count();
+        if elems != self.geom.ple_staged_elems() {
+            return Err(Error::Backend(format!(
+                "Qwen4GraphBuffers::stage_ple_rows_from: {elems} values, expected {} ({} rows x {})",
+                self.geom.ple_staged_elems(),
+                self.geom.rows,
+                self.geom.ple_dim
+            )));
+        }
+        match src.storage().as_any().downcast_ref::<RocmStorage>() {
+            Some(src_st) => {
+                // Device gather: a straight D2D into the fixed slot.
+                use grim_tensor::MemoryOps as _;
+                RocmDevice::shared(src_st.device_ordinal()).copy_slice_range(
+                    slot.as_ref(),
+                    0,
+                    src_st,
+                    0,
+                    elems,
+                )
+            }
+            None => {
+                // Host gather (an offloaded PLE table): H2D OUTSIDE capture,
+                // which is where staging runs.
+                let values = src.to_vec_f32().map_err(|e| {
+                    Error::Backend(format!(
+                        "Qwen4GraphBuffers::stage_ple_rows_from: host read: {e}"
+                    ))
+                })?;
+                slot.write_host_f32(&values)
+            }
+        }
+    }
+
+    /// Stage one PLE layer's per-token rows from the host (row-major
+    /// `[rows, ple_dim]`).
+    ///
+    /// `values` must be exactly [`Qwen4GraphGeometry::ple_staged_elems`]:
+    /// the graph's PLE kernels read this slot by pointer, so the host writes
+    /// fresh rows here before each replay and the captured step never re-runs
+    /// the host lookup.
+    pub fn stage_ple_rows(&self, layer: usize, values: &[f32]) -> Result<()> {
+        let slot = self.slot(&format!("ple_emb_l{layer}")).ok_or_else(|| {
+            Error::Backend(format!(
+                "Qwen4GraphBuffers::stage_ple_rows: layer {layer} is not a PLE layer"
+            ))
+        })?;
+        if values.len() != self.geom.ple_staged_elems() {
+            return Err(Error::Backend(format!(
+                "Qwen4GraphBuffers::stage_ple_rows: {} values, expected {} ({} rows x {})",
+                values.len(),
+                self.geom.ple_staged_elems(),
+                self.geom.rows,
+                self.geom.ple_dim
+            )));
+        }
+        slot.write_host_f32(values)
+    }
+}
+
 /// PLAN-reduce-d2h-h2d (prefill seeding): one layer's eager device K/V source.
 /// Raw device pointers — caller guarantees they outlive the seed copy.
 pub struct EagerKvSource<'a> {
@@ -866,9 +1615,27 @@ impl DecodeGraphBuffers {
         use grim_memory::bufplan::{BufDecl, BufKind, plan_buffers, plan_level};
         let row_bytes = (hidden * std::mem::size_of::<f32>()) as u64;
         let decls = vec![
-            BufDecl { name: "resid".to_string(), kind: BufKind::Persist, bytes: row_bytes, first_def: 0, last_use: num_layers as i32 },
-            BufDecl { name: "attn_tmp".to_string(), kind: BufKind::Transient, bytes: row_bytes * 4, first_def: 0, last_use: num_layers as i32 },
-            BufDecl { name: "mlp_tmp".to_string(), kind: BufKind::Transient, bytes: row_bytes * 8, first_def: 1, last_use: num_layers as i32 },
+            BufDecl {
+                name: "resid".to_string(),
+                kind: BufKind::Persist,
+                bytes: row_bytes,
+                first_def: 0,
+                last_use: num_layers as i32,
+            },
+            BufDecl {
+                name: "attn_tmp".to_string(),
+                kind: BufKind::Transient,
+                bytes: row_bytes * 4,
+                first_def: 0,
+                last_use: num_layers as i32,
+            },
+            BufDecl {
+                name: "mlp_tmp".to_string(),
+                kind: BufKind::Transient,
+                bytes: row_bytes * 8,
+                first_def: 1,
+                last_use: num_layers as i32,
+            },
         ];
         let full = plan_buffers(&decls, (num_layers + 1) as i32);
         let shrunk_bytes = vec![row_bytes, row_bytes, row_bytes * 2];
@@ -961,7 +1728,7 @@ impl DecodeGraphBuffers {
             sc_h_dim,
             sc_l_cache,
             latent_kv_dim,
-                    false,   // skip_kv_arenas
+            false, // skip_kv_arenas
         )
     }
 
@@ -1291,7 +2058,10 @@ impl DecodeGraphBuffers {
                 &l_dev.allocator,
                 l_dev.ordinal,
             )?);
-            let u8dt = DType { arith: ArithType::U8, storage: grim_tensor::Storage::Native };
+            let u8dt = DType {
+                arith: ArithType::U8,
+                storage: grim_tensor::Storage::Native,
+            };
             let q81_row_bytes = (hidden_size / 32) * 36;
             for _ in 0..batch {
                 fused_qkv_normed_scratch.push(RocmStorage::alloc_gpu(
@@ -1323,7 +2093,10 @@ impl DecodeGraphBuffers {
                     )?);
                 }
             }
-            let u32dt = DType { arith: ArithType::U32, storage: grim_tensor::Storage::Native };
+            let u32dt = DType {
+                arith: ArithType::U32,
+                storage: grim_tensor::Storage::Native,
+            };
             let kvlen0 = RocmStorage::alloc_gpu(
                 &Shape::new(vec![1]),
                 u32dt.clone(),
@@ -1413,7 +2186,11 @@ impl DecodeGraphBuffers {
                         .device_ptr
                         .ok_or_else(|| Error::Backend("kv arena zero: no ptr".into()))?;
                     let res: crate::HipErrorT = unsafe {
-                        crate::device::handles::hipMemset(zp as *mut std::ffi::c_void, 0, arena.bytes)
+                        crate::device::handles::hipMemset(
+                            zp as *mut std::ffi::c_void,
+                            0,
+                            arena.bytes,
+                        )
                     };
                     if res != crate::hipSuccess {
                         return Err(Error::Backend(format!("zero kv arena: {res}")));
@@ -1928,6 +2705,7 @@ impl DecodeGraphBuffers {
             recurrent_ckpt: None,
             replay_records: Vec::new(),
             replay_committed: 0,
+            qwen4: None,
             boundary_out: Self::build_boundary_out(layer_devices, batch, hid, &dt)?,
         })
     }
@@ -3017,12 +3795,24 @@ impl DecodeGraphBuffers {
                     crate::hipSuccess
                 } else {
                     unsafe {
-                        crate::hipMemcpyAsync(dst, src_ptr, bytes, HipMemcpyKind::DeviceToDevice, stream)
+                        crate::hipMemcpyAsync(
+                            dst,
+                            src_ptr,
+                            bytes,
+                            HipMemcpyKind::DeviceToDevice,
+                            stream,
+                        )
                     }
                 }
             } else {
                 unsafe {
-                    crate::hipMemcpyAsync(dst, src_ptr, bytes, HipMemcpyKind::DeviceToDevice, stream)
+                    crate::hipMemcpyAsync(
+                        dst,
+                        src_ptr,
+                        bytes,
+                        HipMemcpyKind::DeviceToDevice,
+                        stream,
+                    )
                 }
             };
             if res != crate::hipSuccess {
@@ -3087,7 +3877,9 @@ impl DecodeGraphBuffers {
         }
         // WI-2: sync the COPY's stream (per-layer active_stream), not the device default.
         for ord in 0..2 {
-            let _ = unsafe { crate::hipStreamSynchronize(crate::RocmDevice::shared(ord).active_stream()) };
+            let _ = unsafe {
+                crate::hipStreamSynchronize(crate::RocmDevice::shared(ord).active_stream())
+            };
         }
         Ok(())
     }
@@ -3153,12 +3945,24 @@ impl DecodeGraphBuffers {
                     crate::hipSuccess
                 } else {
                     unsafe {
-                        crate::hipMemcpyAsync(dst, src_ptr, bytes, HipMemcpyKind::DeviceToDevice, stream)
+                        crate::hipMemcpyAsync(
+                            dst,
+                            src_ptr,
+                            bytes,
+                            HipMemcpyKind::DeviceToDevice,
+                            stream,
+                        )
                     }
                 }
             } else {
                 unsafe {
-                    crate::hipMemcpyAsync(dst, src_ptr, bytes, HipMemcpyKind::DeviceToDevice, stream)
+                    crate::hipMemcpyAsync(
+                        dst,
+                        src_ptr,
+                        bytes,
+                        HipMemcpyKind::DeviceToDevice,
+                        stream,
+                    )
                 }
             };
             if res != crate::hipSuccess {
@@ -3560,7 +4364,9 @@ impl DecodeGraph {
                     slab_bytes as u64,
                     true,
                 );
-                let _va = backend.reserve_and_map(id, dev.ordinal as i32, slab_bytes).ok()?;
+                let _va = backend
+                    .reserve_and_map(id, dev.ordinal as i32, slab_bytes)
+                    .ok()?;
                 Some(VmmSlabState {
                     pool,
                     backend,
@@ -3595,6 +4401,57 @@ impl DecodeGraph {
             vmm_slabs: std::sync::Mutex::new(initial_vmm_slabs),
             ordinal: dev.ordinal,
         }
+    }
+
+    /// Qwen4 whole-step arm (T5b.2): one graph owning a decode step's KV
+    /// arenas (packed K8V4 or a dense f32 mirror), GDN `ssm`/`conv` state, PLE
+    /// conv state and the MTP window snapshots.
+    ///
+    /// The plan's signature was `new_qwen4(device, max_ctx, batch)`; the model
+    /// geometry (layers, hidden, heads, conv widths, PLE layers) is not
+    /// derivable from those three numbers, so it is passed explicitly in
+    /// [`Qwen4GraphGeometry`] (which carries `max_ctx` and the row count).
+    /// `batch` stays a separate argument for the base pool.
+    pub fn new_qwen4(dev: &RocmDevice, geom: Qwen4GraphGeometry, batch: usize) -> Result<Self> {
+        geom.validate()?;
+        if batch == 0 {
+            return Err(Error::Backend("DecodeGraph::new_qwen4: batch is 0".into()));
+        }
+        let stream = dev
+            .get_stream_from_pool(0)
+            .ok_or_else(|| Error::Backend("DecodeGraph::new_qwen4: no stream in pool".into()))?;
+        let layer_devices = geom.layer_ordinals.clone();
+        let n_q = geom.n_heads * geom.head_dim;
+        let n_kv = geom.n_kv_heads * geom.head_dim;
+        // The base pool supplies the driver I/O (layer_input/head_input/
+        // head_output/pos). Its KV arenas are skipped: the Qwen4 arm owns the
+        // model's KV layout (packed blocks, indexer pool), which the generic
+        // arenas do not represent.
+        let mut buffers = DecodeGraphBuffers::allocate_with_layer_devices(
+            dev,
+            Some(&layer_devices),
+            geom.num_layers,
+            geom.wide(),
+            n_q,
+            n_q,
+            n_kv,
+            n_kv,
+            geom.hidden,
+            geom.max_ctx,
+            geom.vocab,
+            geom.n_heads,
+            batch,
+            0,
+            0,
+            0,
+            0,
+            0,
+            true,
+        )?;
+        buffers.qwen4 = Some(Qwen4GraphBuffers::allocate(dev, geom)?);
+        let mut graph = Self::new(dev, buffers, stream);
+        graph.set_layer_devices(&layer_devices);
+        Ok(graph)
     }
 
     /// DG-1: Attach a VMM-backed `ElasticSlabPool` whose slab VAs are read by this graph.
@@ -3639,7 +4496,9 @@ impl DecodeGraph {
         let mut reclaimed = 0usize;
         for &id in &state.slab_ids {
             if matches!(
-                state.pool.reclaim_one_with_backend(id, now, &mut state.backend),
+                state
+                    .pool
+                    .reclaim_one_with_backend(id, now, &mut state.backend),
                 grim_memory::elastic_slab::ReclaimOutcome::Reclaimed { .. }
             ) {
                 reclaimed += 1;
@@ -3662,8 +4521,10 @@ impl DecodeGraph {
             }
             self.boundary_extra[boundary].push(extra);
         }
-        self.boundary_extra_evs.resize_with(self.boundary_extra.len(), Vec::new);
-        self.boundary_extra_staging.resize_with(self.boundary_extra.len(), Vec::new);
+        self.boundary_extra_evs
+            .resize_with(self.boundary_extra.len(), Vec::new);
+        self.boundary_extra_staging
+            .resize_with(self.boundary_extra.len(), Vec::new);
     }
 
     /// Recompute the per-device segments from the layer placement. Every
@@ -3760,20 +4621,20 @@ impl DecodeGraph {
         self.boundary_extra_evs.clear();
         self.boundary_extra_staging.clear();
         for (seg, extras) in self.boundary_extra.iter().enumerate() {
-            let producer = self.segments.get(seg).map(|x| x.device).unwrap_or(self.ordinal);
+            let producer = self
+                .segments
+                .get(seg)
+                .map(|x| x.device)
+                .unwrap_or(self.ordinal);
             let mut evs = Vec::with_capacity(extras.len());
             let mut stages = Vec::with_capacity(extras.len());
             for extra in extras {
                 let _guard = crate::device::util::DeviceGuard::set(producer as i32);
                 let mut ev = std::ptr::null_mut();
-                let ok = unsafe {
-                    crate::device::handles::hipEventCreateWithFlags(&mut ev, 0x2)
-                };
+                let ok = unsafe { crate::device::handles::hipEventCreateWithFlags(&mut ev, 0x2) };
                 evs.push(if ok == 0 { ev } else { std::ptr::null_mut() });
                 let bytes = extra.src.bytes().max(65536);
-                stages.push(
-                    crate::p2p_route::HostStagingBuffer::with_flags(bytes, 0x1).ok(),
-                );
+                stages.push(crate::p2p_route::HostStagingBuffer::with_flags(bytes, 0x1).ok());
             }
             self.boundary_extra_evs.push(evs);
             self.boundary_extra_staging.push(stages);
@@ -4038,13 +4899,20 @@ impl DecodeGraph {
                     unsafe { crate::hipGraphGetNodes(graph, nodes.as_mut_ptr(), &mut n) },
                     crate::hipSuccess
                 );
-                let mut types: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+                let mut types: std::collections::BTreeMap<u32, usize> =
+                    std::collections::BTreeMap::new();
                 for node in &nodes {
-                    *types.entry(crate::device::handles::hip_graph_node_type(*node)).or_insert(0) += 1;
+                    *types
+                        .entry(crate::device::handles::hip_graph_node_type(*node))
+                        .or_insert(0) += 1;
                 }
-                eprintln!("[graph-nodes] seg {seg}: {} total nodes, types {:?}", n, types);
+                eprintln!(
+                    "[graph-nodes] seg {seg}: {} total nodes, types {:?}",
+                    n, types
+                );
                 let knodes = unsafe { crate::hipGraphGetKernelNodes(graph) };
-                let mut by_name: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+                let mut by_name: std::collections::BTreeMap<String, usize> =
+                    std::collections::BTreeMap::new();
                 for (_, func) in &knodes {
                     let name = crate::device::handles::hip_kernel_name(*func)
                         .unwrap_or_else(|| format!("func:{:p}", *func));
@@ -4167,7 +5035,8 @@ impl DecodeGraph {
             Ok("0" | "false" | "off")
         ) {
             for &dev_idx in &self.buffers.layer_devices {
-                let _ = crate::kernels::qkv_attention::prewarm_splitk_scratch_ordinal(dev_idx, 32, 256);
+                let _ =
+                    crate::kernels::qkv_attention::prewarm_splitk_scratch_ordinal(dev_idx, 32, 256);
             }
         }
         // Split path: publish the fp8 pad, then open segment 0's bracket. The
@@ -4628,6 +5497,35 @@ impl DecodeGraph {
         &self.buffers.head_output
     }
 
+    /// Tensor view over one per-layer input staging buffer.
+    ///
+    /// Used by a multi-segment driver capture to continue the trunk on the
+    /// consumer device after a segment boundary: the replay driver copies the
+    /// producing segment's boundary buffer into this buffer.
+    pub fn layer_input_view(
+        &self,
+        layer: usize,
+        shape: grim_tensor::Shape,
+    ) -> Result<grim_tensor::Tensor> {
+        let st = self.buffers.layer_input.get(layer).ok_or_else(|| {
+            Error::Backend(format!(
+                "layer_input_view: layer {layer} has no input buffer"
+            ))
+        })?;
+        let ord = st.device_ordinal();
+        let alias = st.non_owning_alias();
+        let dtype = alias.dtype();
+        let prov = alias.provenance();
+        let storage: Arc<dyn BackendStorage> = Arc::new(alias);
+        Ok(grim_tensor::Tensor::new(
+            storage,
+            shape,
+            dtype,
+            prov,
+            grim_tensor::Device::Rocm(ord),
+        ))
+    }
+
     /// Access live device-resident logits Tensor (zero-copy, zero D2H).
     pub fn logits_tensor(&self) -> Result<grim_tensor::Tensor> {
         use grim_tensor::backend::BackendStorage;
@@ -4865,6 +5763,377 @@ pub fn check_layer_topology(buffers: &DecodeGraphBuffers, layer_idx: usize) -> R
 mod tests {
     use super::*;
 
+    /// Small Qwen4 geometry exercising both layer kinds, a PLE layer and the
+    /// packed KV layout.
+    fn qwen4_test_geometry() -> Qwen4GraphGeometry {
+        Qwen4GraphGeometry {
+            rows: 4,
+            batch: 1,
+            max_ctx: 512,
+            num_layers: 6,
+            hidden: 8,
+            hc_count: 2,
+            n_heads: 2,
+            head_dim: 32,
+            n_kv_heads: 1,
+            gdn_value_heads: 3,
+            gdn_key_dim: 4,
+            gdn_value_dim: 4,
+            conv_dim: 6,
+            conv_taps: 3,
+            kv_layout: Qwen4KvLayout::K8V4,
+            idx_dim: 8,
+            compress_ratio: 4,
+            full_attn: vec![false, false, true, false, false, true],
+            ple_layers: vec![2],
+            ple_conv_elems: 24,
+            ple_dim: 5,
+            vocab: 32,
+            // A synthetic 2-device placement: both devices host both kinds.
+            layer_ordinals: vec![0, 0, 1, 1, 0, 0],
+            head_ordinal: 0,
+        }
+    }
+
+    #[test]
+    fn qwen4_geometry_rejects_every_zero_dimension() {
+        let base = qwen4_test_geometry();
+        assert!(base.validate().is_ok());
+        let cases: Vec<(&str, Box<dyn Fn(&mut Qwen4GraphGeometry)>)> = vec![
+            ("batch", Box::new(|g| g.batch = 0)),
+            ("max_ctx", Box::new(|g| g.max_ctx = 0)),
+            ("num_layers", Box::new(|g| g.num_layers = 0)),
+            ("hidden", Box::new(|g| g.hidden = 0)),
+            ("hc_count", Box::new(|g| g.hc_count = 0)),
+            ("n_heads", Box::new(|g| g.n_heads = 0)),
+            ("head_dim", Box::new(|g| g.head_dim = 0)),
+            ("n_kv_heads", Box::new(|g| g.n_kv_heads = 0)),
+            ("gdn_value_heads", Box::new(|g| g.gdn_value_heads = 0)),
+            ("gdn_key_dim", Box::new(|g| g.gdn_key_dim = 0)),
+            ("gdn_value_dim", Box::new(|g| g.gdn_value_dim = 0)),
+            ("conv_dim", Box::new(|g| g.conv_dim = 0)),
+            ("conv_taps", Box::new(|g| g.conv_taps = 0)),
+            ("idx_dim", Box::new(|g| g.idx_dim = 0)),
+            ("compress_ratio", Box::new(|g| g.compress_ratio = 0)),
+            ("ple_dim", Box::new(|g| g.ple_dim = 0)),
+            ("vocab", Box::new(|g| g.vocab = 0)),
+            ("rows", Box::new(|g| g.rows = 0)),
+        ];
+        for (name, mutate) in cases {
+            let mut g = base.clone();
+            mutate(&mut g);
+            let err = g.validate().expect_err(name);
+            assert!(
+                err.to_string().contains(name),
+                "the error names {name}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_geometry_rejects_bad_rows_and_layer_tables() {
+        let mut g = qwen4_test_geometry();
+        g.rows = Qwen4GraphGeometry::MAX_ROWS + 1;
+        assert!(g.validate().is_err(), "rows above the window are refused");
+
+        let mut g = qwen4_test_geometry();
+        g.full_attn.pop();
+        assert!(g.validate().is_err(), "full_attn must cover every layer");
+
+        let mut g = qwen4_test_geometry();
+        g.ple_layers = vec![g.num_layers];
+        assert!(g.validate().is_err(), "a PLE layer must exist");
+
+        let mut g = qwen4_test_geometry();
+        g.ple_conv_elems = 0;
+        assert!(
+            g.validate().is_err(),
+            "PLE conv state cannot be zero when PLE layers exist"
+        );
+
+        let mut g = qwen4_test_geometry();
+        g.head_dim = 8;
+        let err = g.validate().expect_err("unpacked head width");
+        assert!(
+            err.to_string().contains("head_dim"),
+            "the error names head_dim: {err}"
+        );
+
+        let mut g = qwen4_test_geometry();
+        g.layer_ordinals.pop();
+        let err = g.validate().expect_err("short placement table");
+        assert!(
+            err.to_string().contains("layer_ordinals"),
+            "the error names layer_ordinals: {err}"
+        );
+    }
+
+    /// T5b.2 (multi-segment): the segment planner puts a boundary at every
+    /// device change, tiles the layer range, and never emits an empty segment.
+    #[test]
+    fn qwen4_capture_segments_follow_every_device_change() {
+        let segs = qwen4_capture_segments(&[0, 0, 0, 1, 1, 0, 0]);
+        assert_eq!(
+            segs,
+            vec![
+                Qwen4CaptureSegment {
+                    ordinal: 0,
+                    layers: 0..3
+                },
+                Qwen4CaptureSegment {
+                    ordinal: 1,
+                    layers: 3..5
+                },
+                Qwen4CaptureSegment {
+                    ordinal: 0,
+                    layers: 5..7
+                },
+            ]
+        );
+        // Tiling: no gap, no overlap, no empty segment.
+        let mut next = 0;
+        for s in &segs {
+            assert_eq!(s.layers.start, next, "segments tile the layer range");
+            assert!(s.layers.start < s.layers.end, "no empty segment: {s:?}");
+            next = s.layers.end;
+        }
+        assert_eq!(next, 7);
+        // Every boundary is a device change.
+        for (k, w) in segs.windows(2).enumerate() {
+            assert_ne!(
+                w[0].ordinal, w[1].ordinal,
+                "boundary {k} is a device change"
+            );
+        }
+        // Layer -> segment.
+        assert_eq!(qwen4_segment_of(&segs, 0), Some(0));
+        assert_eq!(qwen4_segment_of(&segs, 4), Some(1));
+        assert_eq!(qwen4_segment_of(&segs, 6), Some(2));
+        assert_eq!(qwen4_segment_of(&segs, 7), None);
+        // Degenerate tables.
+        assert_eq!(qwen4_capture_segments(&[0; 4]).len(), 1);
+        assert!(qwen4_capture_segments(&[]).is_empty());
+    }
+
+    /// T5b.2 (multi-segment): every planned slot is on the device the layer
+    /// (or the head) lives on, so a segment never holds a cross-device pointer.
+    #[test]
+    fn qwen4_plan_slots_carry_their_layer_device() {
+        let g = qwen4_test_geometry();
+        let plan = g.plan();
+        for slot in &plan.slots {
+            assert!(
+                slot.ordinal == 0 || slot.ordinal == 1,
+                "{} has ordinal {} outside the placement",
+                slot.name,
+                slot.ordinal
+            );
+        }
+        for (l, &ord) in g.layer_ordinals.iter().enumerate() {
+            if g.full_attn[l] {
+                assert_eq!(plan.slot(&format!("kv_k_l{l}")).unwrap().ordinal, ord);
+                assert_eq!(plan.slot(&format!("kv_len_l{l}")).unwrap().ordinal, ord);
+            } else {
+                assert_eq!(plan.slot(&format!("gdn_ssm_l{l}")).unwrap().ordinal, ord);
+            }
+        }
+        for &l in &g.ple_layers {
+            assert_eq!(
+                plan.slot(&format!("ple_conv_l{l}")).unwrap().ordinal,
+                g.layer_ordinals[l]
+            );
+        }
+        assert_eq!(plan.slot("hidden_in").unwrap().ordinal, g.layer_ordinals[0]);
+        assert_eq!(plan.slot("logits").unwrap().ordinal, g.head_ordinal);
+        // The synthetic placement really uses both devices.
+        let ords: std::collections::HashSet<usize> = plan.slots.iter().map(|s| s.ordinal).collect();
+        assert_eq!(ords.len(), 2, "both devices own slots");
+    }
+
+    #[test]
+    fn qwen4_plan_slots_are_aligned_ordered_and_disjoint() {
+        let plan = qwen4_test_geometry().plan();
+        assert!(!plan.slots.is_empty());
+        let mut names = std::collections::HashSet::new();
+        let mut prev_end = 0usize;
+        for slot in &plan.slots {
+            assert!(
+                names.insert(slot.name.clone()),
+                "duplicate slot {}",
+                slot.name
+            );
+            assert_eq!(slot.offset % QWEN4_SLOT_ALIGN, 0, "{} unaligned", slot.name);
+            assert!(
+                slot.offset >= prev_end,
+                "{} at {} overlaps the previous slot ending at {prev_end}",
+                slot.name,
+                slot.offset
+            );
+            assert!(slot.bytes > 0, "{} is empty", slot.name);
+            assert_eq!(
+                slot.bytes,
+                slot.elems * slot.dtype.arith.byte_size(),
+                "{} byte/elem mismatch",
+                slot.name
+            );
+            prev_end = slot.offset + slot.bytes;
+        }
+        assert_eq!(
+            plan.total_bytes, prev_end,
+            "total is the end of the last slot"
+        );
+        // Deterministic: the same geometry produces the same plan.
+        assert_eq!(plan, qwen4_test_geometry().plan());
+    }
+
+    #[test]
+    fn qwen4_plan_sizes_follow_the_geometry() {
+        let g = qwen4_test_geometry();
+        let plan = g.plan();
+        let f32_bytes = |name: &str| plan.slot(name).unwrap_or_else(|| panic!("{name}")).bytes;
+
+        // I/O staging.
+        assert_eq!(f32_bytes("hidden_in"), g.rows * g.wide() * 4);
+        assert_eq!(f32_bytes("logits"), g.rows * g.vocab * 4);
+        assert_eq!(f32_bytes("token_ids"), g.rows * 4);
+
+        // GDN state (layer 0 is linear).
+        assert_eq!(f32_bytes("gdn_ssm_l0"), g.ssm_state_elems() * 4);
+        assert_eq!(f32_bytes("gdn_conv_l0"), g.conv_state_elems() * 4);
+        assert_eq!(f32_bytes("gdn_acc_l0"), g.acc_elems() * 4);
+        assert_eq!(f32_bytes("gdn_conv_out_l0"), g.conv_dim * 4);
+        assert_eq!(
+            plan.slots
+                .iter()
+                .filter(|s| s.name.starts_with("gdn_row_conv_l0_"))
+                .count(),
+            g.window_rows(),
+            "one saved conv row per committable window row"
+        );
+
+        // Packed KV arena (layer 2 is full attention).
+        let alloc = grim_memory::kv_arena::plan_arena(
+            grim_memory::kv_arena::KvArenaFormat::K8V4,
+            g.max_ctx,
+            g.n_kv_heads,
+            g.head_dim,
+            false,
+        );
+        assert_eq!(plan.slot("kv_k_l2").unwrap().bytes, alloc.k_bytes);
+        assert_eq!(plan.slot("kv_v_l2").unwrap().bytes, alloc.v_bytes);
+        assert_eq!(plan.slot("kv_k_l2").unwrap().dtype.arith, ArithType::U8);
+        assert_eq!(f32_bytes("kv_len_l2"), 4);
+        assert_eq!(
+            f32_bytes("qsa_pool_l2"),
+            g.qsa_pool_blocks() * g.idx_dim * 4
+        );
+        // A dense layout has no packed slot and a real mirror instead.
+        let mut dense = g.clone();
+        dense.kv_layout = Qwen4KvLayout::DenseF32;
+        let dplan = dense.plan();
+        assert!(dplan.slot("kv_k_l2").is_none());
+        assert_eq!(
+            dplan.slot("kv_kd_l2").unwrap().bytes,
+            dense.max_ctx * dense.kv_row_dim() * 4
+        );
+
+        // PLE state.
+        assert_eq!(f32_bytes("ple_conv_l2"), g.ple_conv_elems * 4);
+        assert_eq!(f32_bytes("ple_emb_l2"), g.rows * g.ple_dim * 4);
+
+        // The verify window really scales: 8 rows carry 7 saved rows.
+        let mut wide = g.clone();
+        wide.rows = Qwen4GraphGeometry::MAX_ROWS;
+        let wplan = wide.plan();
+        assert_eq!(wide.window_rows(), 7);
+        assert_eq!(
+            wplan
+                .slots
+                .iter()
+                .filter(|s| s.name.starts_with("gdn_row_ssm_l0_"))
+                .count(),
+            7
+        );
+        assert!(wplan.total_bytes > plan.total_bytes);
+    }
+
+    #[test]
+    fn qwen4_plan_is_deterministic() {
+        assert_eq!(qwen4_test_geometry().plan(), qwen4_test_geometry().plan());
+    }
+
+    /// T5b.2 GPU debt: on a ROCm host the arm allocates every planned slot at
+    /// a real address with the planned size, and the driver graph builds around
+    /// it. Runs only with `GRIM_RUN_GPU_TESTS=1` (Phase 4).
+    #[test]
+    fn qwen4_arm_allocates_every_planned_slot() {
+        if std::env::var("GRIM_RUN_GPU_TESTS").as_deref() != Ok("1") {
+            return;
+        }
+        let dev = RocmDevice::shared(0);
+        let geom = qwen4_test_geometry();
+        let graph = DecodeGraph::new_qwen4(&dev, geom.clone(), 1).expect("new_qwen4");
+        let arm = graph.buffers.qwen4.as_ref().expect("the arm is present");
+        assert_eq!(arm.plan, geom.plan());
+        for slot in &arm.plan.slots {
+            let buf = arm
+                .slot(&slot.name)
+                .unwrap_or_else(|| panic!("{} missing", slot.name));
+            assert!(
+                buf.device_ptr_u64().is_some(),
+                "{} has no device address",
+                slot.name
+            );
+            assert_eq!(buf.bytes(), slot.bytes, "{} size", slot.name);
+        }
+        assert!(arm.slot("logits").is_some());
+        assert!(
+            !arm.state.is_attached(),
+            "a fresh graph has no attached state"
+        );
+    }
+
+    /// T5b.2 (b): the staged PLE block is row-major, bounded by the capture
+    /// width, and the planned slot is exactly that block.
+    #[test]
+    fn qwen4_ple_row_mapping_is_row_major_and_bounded() {
+        let g = qwen4_test_geometry(); // rows 4, ple_dim 5
+        assert_eq!(g.ple_staged_elems(), 20);
+        let mut seen = std::collections::HashSet::new();
+        for row in 0..g.rows {
+            let off = g.ple_row_offset(row).expect("in range");
+            assert_eq!(off, row * g.ple_dim, "row-major");
+            assert!(seen.insert(off), "two rows alias at {off}");
+        }
+        // A row outside the capture width is refused, never wrapped.
+        for row in [g.rows, g.rows + 1, usize::MAX] {
+            let err = g.ple_row_offset(row).expect_err("out of range");
+            assert!(err.to_string().contains("outside"), "{err}");
+        }
+        // The plan reserves exactly the staged block for each PLE layer.
+        let plan = g.plan();
+        for &l in &g.ple_layers {
+            assert_eq!(
+                plan.slot(&format!("ple_emb_l{l}")).expect("slot").elems,
+                g.ple_staged_elems()
+            );
+        }
+    }
+
+    /// T5b.2 (c): the state handoff moves an opaque state in and back exactly
+    /// once, and `is_attached` follows it.
+    #[test]
+    fn qwen4_state_handoff_round_trips_once() {
+        let handoff = Qwen4StateHandoff::default();
+        assert!(!handoff.is_attached());
+        handoff.put(Box::new(7u32));
+        assert!(handoff.is_attached());
+        let got = handoff.take().expect("attached");
+        assert_eq!(*got.downcast::<u32>().expect("u32"), 7);
+        assert!(!handoff.is_attached(), "take empties the handoff");
+        assert!(handoff.take().is_none(), "a second take is empty");
+    }
+
     #[test]
     fn replay_ptrs_alternate_between_the_two_slots() {
         assert_eq!(replay_pair(0x100, 0x200, 0), (0x100, 0x200));
@@ -4988,7 +6257,7 @@ mod tests {
             0,
             0,
             0,
-                    false,   // skip_kv_arenas
+            false, // skip_kv_arenas
         )
         .expect("allocate");
         // Exactly one boundary (between layer 1 and layer 2).
@@ -5021,7 +6290,7 @@ mod tests {
             0,
             0,
             0,
-                    false,   // skip_kv_arenas
+            false, // skip_kv_arenas
         )
         .expect("allocate same-device");
         assert!(same.boundary_out.is_empty());

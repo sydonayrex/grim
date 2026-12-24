@@ -162,16 +162,16 @@ type MatmulPreferenceDestroyFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type MatmulPreferenceSetAttributeFn =
     unsafe extern "C" fn(*mut c_void, i32, *const c_void, usize) -> i32;
 type MatmulAlgoGetHeuristicFn = unsafe extern "C" fn(
-    *mut c_void,  // handle
-    *mut c_void,  // matmulDesc
-    *mut c_void,  // Adesc
-    *mut c_void,  // Bdesc
-    *mut c_void,  // Cdesc
-    *mut c_void,  // Ddesc
-    *mut c_void,  // pref
-    i32,          // requestedAlgoCount
+    *mut c_void, // handle
+    *mut c_void, // matmulDesc
+    *mut c_void, // Adesc
+    *mut c_void, // Bdesc
+    *mut c_void, // Cdesc
+    *mut c_void, // Ddesc
+    *mut c_void, // pref
+    i32,         // requestedAlgoCount
     *mut HipblasLtMatmulHeuristicResult,
-    *mut i32,     // returnAlgoCount
+    *mut i32, // returnAlgoCount
 ) -> i32;
 
 /// Raw hipblasLtMatmulAlgo_t (opaque, trivially copyable/serializable).
@@ -261,7 +261,9 @@ impl MatmulApi {
                         .get::<MatmulPreferenceDestroyFn>(b"hipblasLtMatmulPreferenceDestroy\0")
                         .map_err(|error| error.to_string())?,
                     pref_set_attribute: *library
-                        .get::<MatmulPreferenceSetAttributeFn>(b"hipblasLtMatmulPreferenceSetAttribute\0")
+                        .get::<MatmulPreferenceSetAttributeFn>(
+                            b"hipblasLtMatmulPreferenceSetAttribute\0",
+                        )
                         .map_err(|error| error.to_string())?,
                     algo_get_heuristic: *library
                         .get::<MatmulAlgoGetHeuristicFn>(b"hipblasLtMatmulAlgoGetHeuristic\0")
@@ -518,20 +520,28 @@ pub fn get_heuristic_algos_f32(
 
         let st = (api.create)(&mut handle);
         if st != 0 || handle.is_null() {
-            cleanup(handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api);
+            cleanup(
+                handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api,
+            );
             return Err(format!("hipblasLtCreate failed: {st}"));
         }
         let st = (api.desc_create)(&mut desc, 2, 0); // COMPUTE_32F, scale F32
         if st != 0 || desc.is_null() {
-            cleanup(handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api);
+            cleanup(
+                handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api,
+            );
             return Err(format!("hipblasLtMatmulDescCreate failed: {st}"));
         }
         if let Err(e) = api.set_desc_transpose(desc, 0, 111) {
-            cleanup(handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api);
+            cleanup(
+                handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api,
+            );
             return Err(e);
         }
         if let Err(e) = api.set_desc_transpose(desc, 1, 111) {
-            cleanup(handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api);
+            cleanup(
+                handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api,
+            );
             return Err(e);
         }
         // layouts: R_32F (0), column-major leading dims m,k,n,m
@@ -539,13 +549,27 @@ pub fn get_heuristic_algos_f32(
         let st_b = (api.layout_create)(&mut b_layout, 0, k as u64, n as u64, k as i64);
         let st_c = (api.layout_create)(&mut c_layout, 0, m as u64, n as u64, m as i64);
         let st_d = (api.layout_create)(&mut d_layout, 0, m as u64, n as u64, m as i64);
-        if st_a != 0 || st_b != 0 || st_c != 0 || st_d != 0 || a_layout.is_null() || b_layout.is_null() || c_layout.is_null() || d_layout.is_null() {
-            cleanup(handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api);
-            return Err(format!("hipblasLtMatrixLayoutCreate failed: A={st_a} B={st_b} C={st_c} D={st_d}"));
+        if st_a != 0
+            || st_b != 0
+            || st_c != 0
+            || st_d != 0
+            || a_layout.is_null()
+            || b_layout.is_null()
+            || c_layout.is_null()
+            || d_layout.is_null()
+        {
+            cleanup(
+                handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api,
+            );
+            return Err(format!(
+                "hipblasLtMatrixLayoutCreate failed: A={st_a} B={st_b} C={st_c} D={st_d}"
+            ));
         }
         let st = (api.pref_create)(&mut pref);
         if st != 0 || pref.is_null() {
-            cleanup(handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api);
+            cleanup(
+                handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api,
+            );
             return Err(format!("hipblasLtMatmulPreferenceCreate failed: {st}"));
         }
         // HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES = 1
@@ -557,13 +581,20 @@ pub fn get_heuristic_algos_f32(
             std::mem::size_of::<u64>(),
         );
         if st != 0 {
-            cleanup(handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api);
-            return Err(format!("hipblasLtMatmulPreferenceSetAttribute(MAX_WORKSPACE) failed: {st}"));
+            cleanup(
+                handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api,
+            );
+            return Err(format!(
+                "hipblasLtMatmulPreferenceSetAttribute(MAX_WORKSPACE) failed: {st}"
+            ));
         }
 
         let mut results: Vec<HipblasLtMatmulHeuristicResult> = vec![
             HipblasLtMatmulHeuristicResult {
-                algo: HipblasLtMatmulAlgo { data: [0u8; 16], max_workspace_bytes: 0 },
+                algo: HipblasLtMatmulAlgo {
+                    data: [0u8; 16],
+                    max_workspace_bytes: 0
+                },
                 workspace_size: 0,
                 state: 0,
                 waves_count: 0.0,
@@ -584,14 +615,17 @@ pub fn get_heuristic_algos_f32(
             results.as_mut_ptr(),
             &mut returned,
         );
-        cleanup(handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api);
+        cleanup(
+            handle, desc, a_layout, b_layout, c_layout, d_layout, pref, &api,
+        );
         if st != 0 {
             return Err(format!("hipblasLtMatmulAlgoGetHeuristic failed: {st}"));
         }
         let nret = (returned.max(0) as usize).min(results.len());
         let mut out = Vec::with_capacity(nret);
         for r in results.into_iter().take(nret) {
-            if r.state == 0 { // HIPBLAS_STATUS_SUCCESS
+            if r.state == 0 {
+                // HIPBLAS_STATUS_SUCCESS
                 out.push(BlasLtAlgoCandidate {
                     algo: r.algo,
                     workspace_size: r.workspace_size,

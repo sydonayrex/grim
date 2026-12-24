@@ -270,8 +270,15 @@ pub struct RocmDevice {
     pub(crate) retained_pins: Mutex<Vec<RocmPinnedBuffer<f32>>>,
     /// Phase-3 §3.1: device scratch pool — a thread-safe, power-of-2-bucketed [see: `hipMalloc`, `get_scratch`]
     pub(crate) scratch_pool: Arc<crate::memory::pool::DeviceScratchPool>,
+    /// Retained device buffer for grouped fp32 GEMV task descriptors
+    /// (`launch_fp32_gemv_grouped`): grow-only, and the lock serialises the
+    /// descriptor copy with its launch so a later copy cannot overwrite
+    /// descriptors a kernel is still reading.
+    pub(crate) grouped_gemv_desc: Mutex<Option<RocmStorage>>,
     /// Loaded HIP modules + resolved entry functions, cached per unique kernel entry. [see: `hipModuleLoad`, `hipModuleGetFunction`]
-    pub(crate) autotuner: Mutex<crate::autotune::Autotuner>,
+    /// Read-mostly: cache hits take a read lock; only a first-time tune records
+    /// under the write lock.
+    pub(crate) autotuner: RwLock<crate::autotune::Autotuner>,
     /// Tuning-mode + occupancy + tuning-solution store for this device.
     /// [salamander.md §3.6: TuningMode, BlockSizeBand, OccupancyTuning, tuning solution storage]
     #[allow(dead_code)]
@@ -426,29 +433,56 @@ impl RocmDevice {
     }
 
     /// Write a single `i32` scalar to device storage asynchronously on the active stream.
+    ///
+    /// The async copy's source must outlive the enqueue, and `val` lives on
+    /// this stack frame - so the value is staged into the thread's pinned H2D
+    /// ring first (whose slots are ordered by its event chain) and the copy
+    /// reads the ring slot, never the stack. [GPU-deferred] device check:
+    /// `GRIM_RUN_GPU_TEST=1 GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm
+    /// --test mtp_window_kernel_parity -- --ignored` (the MTP window kernels
+    /// consume these `len_r` scalars).
     pub fn write_i32_scalar(&self, dst: &RocmStorage, val: i32) -> Result<()> {
         let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let ptr = dst
             .device_ptr_u64()
             .ok_or_else(|| Error::Backend("write_i32_scalar: dst has no device ptr".into()))?
             as *mut c_void;
-        crate::check_hip("write_i32_scalar hipMemcpyAsync", unsafe {
+        let stream = self.active_stream();
+        // SAFETY: reading the 4 bytes of `val` for the duration of the staging
+        // copy (which copies them into the ring before returning).
+        let host_bytes = unsafe { std::slice::from_raw_parts(&val as *const i32 as *const u8, 4) };
+        let (src, pinned) = crate::memory::pinned::stage_h2d_pinned(self.ordinal, host_bytes);
+        if !pinned {
+            return Err(Error::Backend(
+                "write_i32_scalar: pinned H2D staging unavailable; refusing an async copy from \
+                 a stack source"
+                    .into(),
+            ));
+        }
+        let _ev = crate::memory::pinned::h2d_stage_order_event(self.ordinal, stream)?;
+        crate::memory::storage::count_h2d();
+        let res = crate::check_hip("write_i32_scalar hipMemcpyAsync", unsafe {
             crate::device::handles::hipMemcpyAsync(
                 ptr,
-                &val as *const i32 as *const c_void,
+                src as *const c_void,
                 std::mem::size_of::<i32>(),
                 crate::HipMemcpyKind::HostToDevice,
-                self.active_stream(),
+                stream,
             )
-        })
+        });
+        crate::memory::pinned::h2d_stage_record(self.ordinal, stream)?;
+        res
     }
 
     /// Write a single `f32` scalar to device storage at `elem_offset`
     /// asynchronously on the active stream (same contract as
-    /// `write_i32_scalar`, with an element offset).
+    /// `write_i32_scalar`, with an element offset: the value is staged through
+    /// the pinned H2D ring because an async copy cannot read this stack frame).
     ///
     /// GPU-unverified as of 2026-12-20 (no device run in that pass); the
-    /// ignored test `spec_verifier_point_mass_matches_host_rule` covers it.
+    /// ignored test `spec_verifier_point_mass_matches_host_rule` covers it:
+    /// `GRIM_GPU_TEST=1 GRIM_REQUIRE_GPU=1 cargo test -p grim-backend-rocm
+    /// --lib spec_verifier_point_mass -- --ignored`.
     pub fn write_f32_scalar_at(
         &self,
         dst: &RocmStorage,
@@ -459,15 +493,30 @@ impl RocmDevice {
         let base = dst
             .device_ptr_u64()
             .ok_or_else(|| Error::Backend("write_f32_scalar_at: dst has no device ptr".into()))?;
-        crate::check_hip("write_f32_scalar_at hipMemcpyAsync", unsafe {
+        let stream = self.active_stream();
+        // SAFETY: reading the 4 bytes of `val` while the staging copy runs.
+        let host_bytes = unsafe { std::slice::from_raw_parts(&val as *const f32 as *const u8, 4) };
+        let (src, pinned) = crate::memory::pinned::stage_h2d_pinned(self.ordinal, host_bytes);
+        if !pinned {
+            return Err(Error::Backend(
+                "write_f32_scalar_at: pinned H2D staging unavailable; refusing an async copy \
+                 from a stack source"
+                    .into(),
+            ));
+        }
+        let _ev = crate::memory::pinned::h2d_stage_order_event(self.ordinal, stream)?;
+        crate::memory::storage::count_h2d();
+        let res = crate::check_hip("write_f32_scalar_at hipMemcpyAsync", unsafe {
             crate::device::handles::hipMemcpyAsync(
                 (base + (elem_offset * 4) as u64) as *mut c_void,
-                &val as *const f32 as *const c_void,
+                src as *const c_void,
                 4,
                 crate::HipMemcpyKind::HostToDevice,
-                self.active_stream(),
+                stream,
             )
-        })
+        });
+        crate::memory::pinned::h2d_stage_record(self.ordinal, stream)?;
+        res
     }
 
     /// Allocate raw device bytes for an engine-owned persistent dispatch ring.
@@ -636,11 +685,14 @@ impl RocmDevice {
     /// Also merges the family's persisted autotuner layer over the arch seeds.
     pub fn install_small_m_policy(&self, handle: grim_core::small_m::SmallMPolicyHandle) {
         let flavor = handle.read().flavor;
-        *self.small_m_policy.write().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        *self
+            .small_m_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
         // Phase two: merge this family's measured layer (another family's
         // entries are never cleared).
         let arch: &'static str = Box::leak(self.gpu_target.clone().into_boxed_str());
-        let mut au = self.autotuner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut au = self.autotuner.write().unwrap_or_else(|e| e.into_inner());
         if let Ok(loaded) = crate::autotune::Autotuner::load_flavored(
             self.ordinal,
             arch,
@@ -661,7 +713,10 @@ impl RocmDevice {
 
     /// Drop the installed policy (model unload or idle eviction).
     pub fn clear_small_m_policy(&self) {
-        *self.small_m_policy.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .small_m_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn new(ordinal: usize) -> Self {
@@ -1147,7 +1202,8 @@ impl RocmDevice {
             blaslt_scratch: Mutex::new(None),
             retained_pins: Mutex::new(Vec::new()),
             scratch_pool: crate::memory::pool::DeviceScratchPool::new(ordinal),
-            autotuner: Mutex::new(autotuner),
+            grouped_gemv_desc: Mutex::new(None),
+            autotuner: RwLock::new(autotuner),
             // Tuning-mode + occupancy + tuning-solution store for this device.
             // [salamander.md §3.6: TuningMode, BlockSizeBand, OccupancyTuning, tuning solution storage]
             tuning: Mutex::new(crate::autotune::AutotunerConfig::default()),
@@ -3069,3 +3125,34 @@ pub use crate::device::gemm_tuning::{
 };
 
 // Re-exports that pulled up `pub use crate::graph_capture::*` etc. in [see: `pub use`]
+
+#[cfg(test)]
+mod autotuner_lock_tests {
+    use super::*;
+
+    /// T1.11/T1.12: the autotuner is read-mostly. A cache hit must take a
+    /// READ lock so concurrent attention calls do not serialise.
+    ///
+    /// The field anchor only coerces when `autotuner` is an `RwLock` (with the
+    /// old `Mutex` this test does not compile), and the runtime probe pins the
+    /// read-mostly behaviour: a second reader proceeds while one is held,
+    /// while a writer waits.
+    #[test]
+    fn autotuner_is_read_mostly_rwlock() {
+        let field: fn(&RocmDevice) -> &std::sync::RwLock<crate::autotune::Autotuner> =
+            |d| &d.autotuner;
+        let _ = field;
+        let tuner = std::sync::RwLock::new(crate::autotune::Autotuner::for_device(0, "gfx1201"));
+        let held = tuner.read().unwrap();
+        assert!(
+            tuner.try_read().is_ok(),
+            "a cache hit must not block another reader"
+        );
+        assert!(tuner.try_write().is_err(), "a writer must wait for readers");
+        drop(held);
+        assert!(
+            tuner.try_write().is_ok(),
+            "writers proceed once readers are gone"
+        );
+    }
+}

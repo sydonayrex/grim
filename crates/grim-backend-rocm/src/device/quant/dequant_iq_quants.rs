@@ -336,7 +336,7 @@ impl RocmDevice {
         )
     }
 
-        /// res0-T1 A/B wrapper for IQ2_XXS fused dequant GEMM.
+    /// res0-T1 A/B wrapper for IQ2_XXS fused dequant GEMM.
     pub fn launch_fused_dequant_gemm_iq2xxs_stock_for_ab(
         &self,
         a: &RocmStorage,
@@ -349,7 +349,7 @@ impl RocmDevice {
         self.launch_fused_dequant_gemm_iq2xxs(a, b, out, m, n, k)
     }
 
-pub(crate) fn launch_fused_dequant_gemm_iq2xxs(
+    pub(crate) fn launch_fused_dequant_gemm_iq2xxs(
         &self,
         a: &RocmStorage,
         b: &RocmStorage,
@@ -364,7 +364,14 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xxs(
         // wins 2.3x at m=16 and 6x+ by m=256). Prefill keeps the tiled path.
         if m <= 4 && k % 256 == 0 {
             return self.launch_fused_deq_gemm_simple(
-                "grim_fused_dequant_gemm_iq2xxs_v2", a, b, out, m, n, k, 1,
+                "grim_fused_dequant_gemm_iq2xxs_v2",
+                a,
+                b,
+                out,
+                m,
+                n,
+                k,
+                1,
             );
         }
         // Prefill: dequantize once to F16 and run the F16 WMMA GEMM, the route
@@ -396,7 +403,7 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xxs(
             );
         }
         // D2-2: group-hoisted kernel; scalar entry kept as the parity oracle.
-                if matches!(
+        if matches!(
             std::env::var("GRIM_IQ_WMMA").as_deref(),
             Ok("1" | "true" | "on")
         ) && m >= 16
@@ -404,7 +411,7 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xxs(
         {
             return self.launch_wmma_fused_dequant_iq2xxs(a, b, out, m, n, k);
         }
-self.launch_fused_deq_gemm_simple(
+        self.launch_fused_deq_gemm_simple(
             "grim_fused_dequant_gemm_iq2xxs_grouped",
             a,
             b,
@@ -450,7 +457,7 @@ self.launch_fused_deq_gemm_simple(
         )
     }
 
-        /// res0-T1 A/B wrapper for IQ2_XS fused dequant GEMM.
+    /// res0-T1 A/B wrapper for IQ2_XS fused dequant GEMM.
     pub fn launch_fused_dequant_gemm_iq2xs_stock_for_ab(
         &self,
         a: &RocmStorage,
@@ -463,7 +470,7 @@ self.launch_fused_deq_gemm_simple(
         self.launch_fused_dequant_gemm_iq2xs(a, b, out, m, n, k)
     }
 
-pub(crate) fn launch_fused_dequant_gemm_iq2xs(
+    pub(crate) fn launch_fused_dequant_gemm_iq2xs(
         &self,
         a: &RocmStorage,
         b: &RocmStorage,
@@ -479,7 +486,14 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
         // at m=256). Prefill keeps the tiled path.
         if m <= 4 && k % 256 == 0 {
             return self.launch_fused_deq_gemm_simple(
-                "grim_fused_dequant_gemm_iq2xs_v2", a, b, out, m, n, k, 1,
+                "grim_fused_dequant_gemm_iq2xs_v2",
+                a,
+                b,
+                out,
+                m,
+                n,
+                k,
+                1,
             );
         }
         // Prefill: dequantize once to F16 and run the F16 WMMA GEMM, the route
@@ -511,7 +525,7 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
             );
         }
         // D2-2: group-hoisted kernel; scalar entry kept as the parity oracle.
-                if matches!(
+        if matches!(
             std::env::var("GRIM_IQ_WMMA").as_deref(),
             Ok("1" | "true" | "on")
         ) && m >= 16
@@ -519,7 +533,7 @@ pub(crate) fn launch_fused_dequant_gemm_iq2xs(
         {
             return self.launch_wmma_fused_dequant_iq2xs(a, b, out, m, n, k);
         }
-self.launch_fused_deq_gemm_simple(
+        self.launch_fused_deq_gemm_simple(
             "grim_fused_dequant_gemm_iq2xs_grouped",
             a,
             b,
@@ -576,7 +590,7 @@ self.launch_fused_deq_gemm_simple(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-                if matches!(
+        if matches!(
             std::env::var("GRIM_IQ_WMMA").as_deref(),
             Ok("1" | "true" | "on")
         ) && m >= 16
@@ -584,7 +598,7 @@ self.launch_fused_deq_gemm_simple(
         {
             return self.launch_wmma_fused_dequant_iq2s(a, b, out, m, n, k);
         }
-self.launch_fused_deq_gemm_simple(
+        self.launch_fused_deq_gemm_simple(
             "grim_fused_dequant_gemm_iq2s_grouped_lds",
             a,
             b,
@@ -700,7 +714,7 @@ self.launch_fused_deq_gemm_simple(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-                if matches!(
+        if matches!(
             std::env::var("GRIM_IQ_WMMA").as_deref(),
             Ok("1" | "true" | "on")
         ) && m >= 16
@@ -708,7 +722,7 @@ self.launch_fused_deq_gemm_simple(
         {
             return self.launch_wmma_fused_dequant_iq3xxs(a, b, out, m, n, k);
         }
-self.launch_fused_deq_gemm_simple(
+        self.launch_fused_deq_gemm_simple(
             "grim_fused_dequant_gemm_iq3xxs_grouped_lds",
             a,
             b,
@@ -793,11 +807,7 @@ self.launch_fused_deq_gemm_simple(
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
-        if matches!(
-            std::env::var("GRIM_IQ_TILE_SHAPE").as_deref(),
-            Ok("wmma")
-        ) && k % 256 == 0
-        {
+        if matches!(std::env::var("GRIM_IQ_TILE_SHAPE").as_deref(), Ok("wmma")) && k % 256 == 0 {
             return self.launch_fused_dequant_gemm_iq3xxs_wmma_lds_for_ab(a, b, out, m, n, k);
         }
         // Prefill: dequantize once to F16 and run the F16 WMMA GEMM, the route
@@ -1007,7 +1017,6 @@ self.launch_fused_deq_gemm_simple(
         )
     }
 
-
     /// Scalar IQ3_XXS oracle for the grouped kernel's parity gate.
     #[cfg(test)]
     pub(crate) fn launch_fused_dequant_gemm_iq3xxs_scalar(
@@ -1100,16 +1109,21 @@ self.launch_fused_deq_gemm_simple(
         // (e.g. at down-proj n=5120, k=17408, each thread serially walks 68 super-blocks).
         // grim_fused_dequant_gemm_iq3s_decode distributes the K/256 super-blocks across
         // 32 lanes of a warp per column, reducing via shuffle.
-        if m == 1 && !matches!(std::env::var("GRIM_IQ3S_DECODE").as_deref(), Ok("0" | "false" | "off")) {
-            let a_ptr = a
-                .device_ptr
-                .ok_or_else(|| Error::Backend("launch_fused_dequant_gemm_iq3s: a has no device ptr".into()))?;
-            let b_ptr = b
-                .device_ptr
-                .ok_or_else(|| Error::Backend("launch_fused_dequant_gemm_iq3s: b has no device ptr".into()))?;
-            let out_ptr = out
-                .device_ptr
-                .ok_or_else(|| Error::Backend("launch_fused_dequant_gemm_iq3s: out has no device ptr".into()))?;
+        if m == 1
+            && !matches!(
+                std::env::var("GRIM_IQ3S_DECODE").as_deref(),
+                Ok("0" | "false" | "off")
+            )
+        {
+            let a_ptr = a.device_ptr.ok_or_else(|| {
+                Error::Backend("launch_fused_dequant_gemm_iq3s: a has no device ptr".into())
+            })?;
+            let b_ptr = b.device_ptr.ok_or_else(|| {
+                Error::Backend("launch_fused_dequant_gemm_iq3s: b has no device ptr".into())
+            })?;
+            let out_ptr = out.device_ptr.ok_or_else(|| {
+                Error::Backend("launch_fused_dequant_gemm_iq3s: out has no device ptr".into())
+            })?;
             // 64 threads per block (80 blocks at N=5120 across 64 CUs) + LDS codebook
             let grid_x = (n as u32).div_ceil(64);
             let mut aptr = a_ptr;
@@ -1379,7 +1393,7 @@ self.launch_fused_deq_gemm_simple(
             other => {
                 return Err(crate::Error::Backend(format!(
                     "iq1s bwd split: split={other} not in {{1,2,4,8}}"
-                )))
+                )));
             }
         };
         let mut dyp = dy
@@ -1791,8 +1805,15 @@ mod iq1s_grouped_parity {
                     KQuantScheme::IQ3S => {
                         dev.launch_fused_dequant_gemm_iq3s_scalar(&a, &w, &out_scalar, 1, n, k)
                             .expect("scalar launch");
-                        dev.launch_fused_dequant_gemm_iq3s_stock_for_ab(&a, &w, &out_grouped, 1, n, k)
-                            .expect("grouped launch");
+                        dev.launch_fused_dequant_gemm_iq3s_stock_for_ab(
+                            &a,
+                            &w,
+                            &out_grouped,
+                            1,
+                            n,
+                            k,
+                        )
+                        .expect("grouped launch");
                     }
                     KQuantScheme::IQ2S => {
                         dev.launch_fused_dequant_gemm_iq2s_scalar(&a, &w, &out_scalar, 1, n, k)
@@ -1898,23 +1919,38 @@ mod iq1s_grouped_parity {
             .downcast_ref::<crate::RocmStorage>()
             .expect("RocmStorage");
 
-        let out_decode_box = dev.zeros(&Shape::new(vec![1, n]), DType::F32).expect("out decode");
-        let out_oracle_box = dev.zeros(&Shape::new(vec![1, n]), DType::F32).expect("out oracle");
-        let out_decode = out_decode_box.as_any().downcast_ref::<crate::RocmStorage>().unwrap();
-        let out_oracle = out_oracle_box.as_any().downcast_ref::<crate::RocmStorage>().unwrap();
+        let out_decode_box = dev
+            .zeros(&Shape::new(vec![1, n]), DType::F32)
+            .expect("out decode");
+        let out_oracle_box = dev
+            .zeros(&Shape::new(vec![1, n]), DType::F32)
+            .expect("out oracle");
+        let out_decode = out_decode_box
+            .as_any()
+            .downcast_ref::<crate::RocmStorage>()
+            .unwrap();
+        let out_oracle = out_oracle_box
+            .as_any()
+            .downcast_ref::<crate::RocmStorage>()
+            .unwrap();
 
         // Run default (routes to grim_fused_dequant_gemm_iq3s_decode when m==1)
-        dev.launch_fused_dequant_gemm_iq3s(a, w, out_decode, 1, n, k).expect("launch decode");
+        dev.launch_fused_dequant_gemm_iq3s(a, w, out_decode, 1, n, k)
+            .expect("launch decode");
 
         // Run grouped oracle via A/B stock launcher
-        dev.launch_fused_dequant_gemm_iq3s_stock_for_ab(a, w, out_oracle, 1, n, k).expect("launch oracle");
+        dev.launch_fused_dequant_gemm_iq3s_stock_for_ab(a, w, out_oracle, 1, n, k)
+            .expect("launch oracle");
         dev.synchronize();
 
         let got_decode = out_decode.to_cpu_vec_f32().expect("read decode");
         let got_oracle = out_oracle.to_cpu_vec_f32().expect("read oracle");
         assert_eq!(got_decode.len(), n);
 
-        let scale = got_oracle.iter().fold(0f32, |x, v| x.max(v.abs())).max(1e-6);
+        let scale = got_oracle
+            .iter()
+            .fold(0f32, |x, v| x.max(v.abs()))
+            .max(1e-6);
         let mut max_abs_diff = 0.0f32;
         for i in 0..n {
             let diff = (got_decode[i] - got_oracle[i]).abs();

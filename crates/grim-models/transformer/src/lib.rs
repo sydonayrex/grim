@@ -216,13 +216,92 @@ pub mod qwen35moe;
 pub mod qwen3moe;
 pub mod qwen3next;
 pub mod qwen3vl;
+#[cfg(feature = "profile")]
 pub mod qwen4exp_baseline_probe;
+/// API-compatible stub of the Qwen3.8-Flash-Next stage probe, compiled when
+/// the `profile` feature is off. It keeps the call sites in the forward path
+/// and the CLI compiling while dropping the 600-line probe from release
+/// builds; `GRIM_FLASH_PROFILE=1` is refused loudly rather than ignored.
+#[cfg(not(feature = "profile"))]
+pub mod qwen4exp_baseline_probe {
+    use std::sync::Once;
+
+    /// Flash-Next forward sub-stages. Same variants as the real probe so call
+    /// sites name the same stages either way.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum ProbeStage {
+        Router,
+        ExpertStage,
+        Gdn,
+        Qsa,
+        LmHead,
+    }
+
+    impl ProbeStage {
+        pub const ALL: [ProbeStage; 5] = [
+            ProbeStage::Router,
+            ProbeStage::ExpertStage,
+            ProbeStage::Gdn,
+            ProbeStage::Qsa,
+            ProbeStage::LmHead,
+        ];
+
+        #[inline]
+        pub const fn name(self) -> &'static str {
+            match self {
+                ProbeStage::Router => "Router",
+                ProbeStage::ExpertStage => "ExpertStage",
+                ProbeStage::Gdn => "Gdn",
+                ProbeStage::Qsa => "Qsa",
+                ProbeStage::LmHead => "LmHead",
+            }
+        }
+    }
+
+    /// Always false: the probe is not compiled without the `profile` feature.
+    /// Setting `GRIM_FLASH_PROFILE=1` prints why once instead of silently
+    /// producing an empty report.
+    #[inline]
+    pub fn flash_profile_enabled() -> bool {
+        static WARNED: Once = Once::new();
+        if std::env::var("GRIM_FLASH_PROFILE").ok().as_deref() == Some("1") {
+            WARNED.call_once(|| {
+                eprintln!(
+                    "[profile] GRIM_FLASH_PROFILE=1 ignored: grim-models-transformer was built \
+                     without the `profile` feature"
+                )
+            });
+        }
+        false
+    }
+
+    #[inline]
+    pub fn span<T, F: FnOnce() -> T>(_stage: ProbeStage, f: F) -> T {
+        f()
+    }
+
+    #[inline]
+    pub fn record_d2h(_stage: ProbeStage, _bytes: usize) {}
+
+    #[inline]
+    pub fn record_h2d(_stage: ProbeStage, _bytes: usize) {}
+
+    pub fn reset_profile() {}
+
+    pub fn format_profile_report() -> String {
+        "[profile] stage report unavailable: grim-models-transformer was built without the \
+         `profile` feature"
+            .to_string()
+    }
+}
 pub mod qwen4exp_decode_graph;
 pub mod qwen4exp_gdn_device;
 pub mod qwen4exp_moe_device;
 pub mod qwen4_mtp;
 pub mod qwen4_ngram_constants;
+pub mod expert_folding;
 pub mod qwen4exp_flash_next;
+pub mod triangle_attention;
 pub mod qwen4exp_gdn;
 pub mod qwen4exp_qsa;
 pub mod qwen4exp_qsa_blocks;

@@ -44,6 +44,14 @@ pub trait MtpDepthProvider: Send + Sync {
         session: &mut dyn SessionT,
         base_logits: &Tensor,
     ) -> Result<Vec<u32>>;
+
+    /// Per-draft-token confidence from the most recent
+    /// [`MtpDepthProvider::predict_mtp_tokens_after_forward`] call (top-1
+    /// softmax probability of each draft row). Empty when the provider has no
+    /// estimate; callers fall back to 1.0.
+    fn last_draft_confidence(&self) -> Vec<f32> {
+        Vec::new()
+    }
 }
 
 /// A single Multi-Token Prediction (MTP) stage.
@@ -312,16 +320,30 @@ impl MtpDepthProvider for LlamaMtp {
     }
 }
 
-/// Returns `true` when `GRIM_FLASH_MTP` is truthy (`1` or `true`).
+/// Returns `true` when the Flash-Next MTP head should be loaded: `GRIM_FLASH_MTP`
+/// is truthy (`1` or `true`), or `GRIM_MTP` explicitly asks for MTP. `auto` is
+/// deliberately NOT enough: loading the head costs VRAM, and `auto` must not
+/// change a run that works without it.
 #[inline]
 pub fn flash_mtp_enabled() -> bool {
-    std::env::var("GRIM_FLASH_MTP")
-        .ok()
-        .map(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
+    flash_mtp_requested(
+        std::env::var("GRIM_FLASH_MTP").ok().as_deref(),
+        std::env::var("GRIM_MTP").ok().as_deref(),
+    )
+}
+
+/// Pure switch combination behind [`flash_mtp_enabled`], testable without the
+/// environment. `GRIM_MTP=on|1|true` is an explicit request; `auto` is not.
+pub fn flash_mtp_requested(flash: Option<&str>, mtp: Option<&str>) -> bool {
+    fn norm(v: Option<&str>) -> Option<String> {
+        v.map(|s| s.trim().to_ascii_lowercase())
+    }
+    let flash = norm(flash);
+    let mtp = norm(mtp);
+    // GRIM_FLASH_MTP keeps its historical polarity: 1/true only.
+    let flash_on = matches!(flash.as_deref(), Some("1" | "true"));
+    let mtp_on = matches!(mtp.as_deref(), Some("1" | "true" | "on"));
+    flash_on || mtp_on
 }
 
 /// Qwen3.8-Flash-Next model with genuine Multi-Token Prediction (MTP) layers
@@ -685,5 +707,25 @@ mod tests {
         );
         let h_dims = trunk_last_h.unwrap().shape().dims().to_vec();
         assert_eq!(h_dims, vec![2, 64]);
+    }
+}
+
+#[cfg(test)]
+mod flash_mtp_switch_tests {
+    use super::*;
+
+    /// The head-load switch table. `GRIM_MTP=on` is an explicit request (the
+    /// Qwen4 checkpoint carries its nextn block); `auto` stays opt-in.
+    #[test]
+    fn explicit_mtp_request_loads_the_head() {
+        assert!(flash_mtp_requested(Some("1"), None));
+        assert!(flash_mtp_requested(Some("true"), None));
+        assert!(!flash_mtp_requested(Some("0"), None));
+        assert!(flash_mtp_requested(None, Some("on")));
+        assert!(flash_mtp_requested(None, Some("1")));
+        assert!(flash_mtp_requested(None, Some("true")));
+        assert!(!flash_mtp_requested(None, Some("auto")));
+        assert!(!flash_mtp_requested(None, Some("off")));
+        assert!(!flash_mtp_requested(None, None));
     }
 }

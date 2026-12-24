@@ -56,6 +56,17 @@ Inherit the root chain (`../../TLDR.md`); this crate narrows it:
 - **MoE dispatch.** `moe-deterministic-dispatch` routes through `DeterministicTokenMap`
   (conflict-free prefix-sum addressing) so CPU reference and fused GPU mega-kernel share
   one path; `moe-mega-kernel` additionally requires `rocm-mem`.
+- **PLE offload is SSD-tiered with a bounded prefetcher.** `OffloadedPleTable`
+  (`ple_offload.rs`) reads individual rows of a file-backed GGUF PLE n-gram table on
+  demand through `SplitGgufProvider::get_range`, backed by an 8-way set-associative
+  packed DRAM row cache (`PleRowCache`). `GRIM_PLE_CACHE_MB` (default 64, clamped
+  1..=512) is the cache budget: row capacity is that budget - further capped at 1/16
+  of probed host RAM - divided by packed row size, clamped to 64..=2_097_152 rows.
+  `prefetch_rows` enqueues on a bounded background worker (`PlePrefetcher`, queue depth
+  4); enqueue is a `try_send` and never blocks - a full queue drops and counts the
+  request rather than stalling the forward. Cached rows decode in place through
+  `decode_row_into` (native F32/F16/BF16 rows allocate nothing; quantized rows still
+  allocate inside the canonical CPU codec).
 - **Features.** Default is `rocm-mem`; `cuda-mem`, `metal-mem`, and `vulkan-mem` are
   opt-in; `gpu-selection` enables all four.
 - **Inherited workspace rules.** Edition 2024, MSRV 1.86.0, and `[workspace.lints]`

@@ -15,16 +15,73 @@ use crate::qwen4exp_gdn_device::{gdn_decode_step_on_device, gdn_sequence_on_devi
 
 static GRAPH_TAG_GEN: AtomicU64 = AtomicU64::new(1);
 
-/// Returns `true` when `GRIM_FLASH_DECODE_GRAPH` is truthy (`1` or `true`).
+/// Returns `true` when the inner GDN fast-decode graph arm is on
+/// (`GRIM_FLASH_DECODE_GRAPH=1|true`, default off). The switch is parsed by
+/// `GraphEnv`, the one place the legacy graph switches are read (see
+/// `grim_core::graph_policy`).
 #[inline]
 pub fn flash_decode_graph_enabled() -> bool {
-    std::env::var("GRIM_FLASH_DECODE_GRAPH")
-        .ok()
-        .map(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
+    grim_core::graph_policy::GraphEnv::from_env().flash
+}
+
+/// Tuple key for one Flash-Next GDN decode graph.
+///
+/// Audit R7: the old key was a `format!` string built per layer per step. The
+/// identity is this tuple - `(tag, ordinal, layer, seq_len, MoE arm suffix)` -
+/// and only the `RocmDevice` capture boundary (still string-keyed) needs the
+/// string form, [`FlashGdnGraphKey::legacy_string`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FlashGdnGraphKey {
+    /// Per-process graph-state tag: distinct arenas never share a graph.
+    pub tag: u64,
+    /// Device ordinal the graph runs on.
+    pub ordinal: usize,
+    /// Transformer layer index.
+    pub layer: usize,
+    /// Window width: 1 for decode, 2..=8 for a verify window.
+    pub seq_len: usize,
+    /// Active MoE arm suffix (`_dec` / `_ver` / `_prf`): replay runs no host
+    /// code, so a graph captured under one arm must never replay under another.
+    pub moe_arm: &'static str,
+}
+
+impl FlashGdnGraphKey {
+    pub fn new(
+        tag: u64,
+        ordinal: usize,
+        layer: usize,
+        seq_len: usize,
+        moe_arm: &'static str,
+    ) -> Self {
+        Self {
+            tag,
+            ordinal,
+            layer,
+            seq_len,
+            moe_arm,
+        }
+    }
+
+    /// Key for the current step, carrying the thread's active MoE arm suffix
+    /// (`moe_arm::graph_key_suffix`).
+    pub fn current(tag: u64, ordinal: usize, layer: usize, seq_len: usize) -> Self {
+        Self::new(
+            tag,
+            ordinal,
+            layer,
+            seq_len,
+            grim_backend_rocm::device::routing::moe_arm::graph_key_suffix(),
+        )
+    }
+
+    /// The old string key, reproduced exactly. Only the string-keyed
+    /// `RocmDevice` capture registry needs it.
+    pub fn legacy_string(&self) -> String {
+        format!(
+            "flash_gdn_{:x}_d{}_l{}_m{}{}",
+            self.tag, self.ordinal, self.layer, self.seq_len, self.moe_arm
+        )
+    }
 }
 
 /// Fixed-address device I/O buffers for one window width `seq_len` (Basalt pattern).
@@ -79,7 +136,10 @@ pub struct FlashDecodeGraphState {
     n_v_heads: usize,
     val_dim: usize,
     width_bufs: HashMap<(usize, usize), WidthBuffers>,
-    captured_layers: HashSet<(usize, usize, usize)>,
+    captured_layers: HashSet<FlashGdnGraphKey>,
+    /// Memoized legacy string keys: the capture registry is string-keyed, but
+    /// the string is built once per tuple, never per decode step.
+    legacy_keys: HashMap<FlashGdnGraphKey, String>,
 }
 
 impl FlashDecodeGraphState {
@@ -100,6 +160,7 @@ impl FlashDecodeGraphState {
             val_dim,
             width_bufs,
             captured_layers: HashSet::new(),
+            legacy_keys: HashMap::new(),
         })
     }
 
@@ -119,11 +180,24 @@ impl FlashDecodeGraphState {
     }
 
     pub fn is_layer_captured(&self, layer_idx: usize) -> bool {
-        self.captured_layers.iter().any(|&(_, l, s)| l == layer_idx && s == 1)
+        self.captured_layers
+            .iter()
+            .any(|k| k.layer == layer_idx && k.seq_len == 1)
     }
 
     pub fn is_layer_width_captured(&self, ordinal: usize, layer_idx: usize, seq_len: usize) -> bool {
-        self.captured_layers.contains(&(ordinal, layer_idx, seq_len))
+        self.captured_layers
+            .iter()
+            .any(|k| k.ordinal == ordinal && k.layer == layer_idx && k.seq_len == seq_len)
+    }
+
+    /// Memoized legacy string key for `key` (the `RocmDevice` capture registry
+    /// is string-keyed). Built once per tuple, never per decode step.
+    fn legacy_key(&mut self, key: FlashGdnGraphKey) -> &str {
+        self.legacy_keys
+            .entry(key)
+            .or_insert_with(|| key.legacy_string())
+            .as_str()
     }
 }
 
@@ -224,14 +298,14 @@ pub fn capture_or_replay_gdn_step(
         gate.shape().elem_count(),
     )?;
 
-    // Mode- and width-aware key (Basalt `(layer_type, n_tokens)` pattern).
-    let key = format!(
-        "flash_gdn_{:x}_d{ordinal}_l{layer_idx}_m{seq_len}{}",
-        tag,
-        grim_backend_rocm::device::routing::moe_arm::graph_key_suffix()
-    );
-    if state.captured_layers.contains(&(ordinal, layer_idx, seq_len)) && rocm.has_captured_graph(&key) {
-        match rocm.replay_graph_force(&key) {
+    // Mode- and width-aware tuple key (Basalt `(layer_type, n_tokens)` pattern,
+    // audit R7): the old `format!` string is now built once per tuple by
+    // `legacy_key` and only at the string-keyed capture boundary.
+    let key = FlashGdnGraphKey::current(tag, ordinal, layer_idx, seq_len);
+    let captured = state.captured_layers.contains(&key);
+    let legacy_key = state.legacy_key(key);
+    if captured && rocm.has_captured_graph(legacy_key) {
+        match rocm.replay_graph_force(legacy_key) {
             Ok(true) => return Ok(wb.out_buf.clone()),
             Ok(false) => {}
             Err(err) => {
@@ -243,7 +317,7 @@ pub fn capture_or_replay_gdn_step(
 
     // Capture the GDN decode/verify step into `key`.
     let cap_res: Result<()> = (|| {
-        rocm.begin_graph_capture_force(&key)?;
+        rocm.begin_graph_capture_force(legacy_key)?;
         let qkv_r = as_rocm(&wb.qkv_in, "qkv_in")?;
         let alpha_r = as_rocm(&wb.alpha_in, "alpha_in")?;
         let beta_r = as_rocm(&wb.beta_in, "beta_in")?;
@@ -315,20 +389,90 @@ pub fn capture_or_replay_gdn_step(
             )?;
         }
         rocm.sigmoid_mul_into(wb.gate_in.storage().as_ref(), out_r)?;
-        rocm.end_graph_capture_force(&key)?;
+        rocm.end_graph_capture_force(legacy_key)?;
         Ok(())
     })();
 
     match cap_res {
         Ok(()) => {
-            state.captured_layers.insert((ordinal, layer_idx, seq_len));
-            rocm.replay_graph_force(&key)?;
+            let replay = rocm.replay_graph_force(legacy_key);
+            state.captured_layers.insert(key);
+            replay?;
             Ok(wb.out_buf.clone())
         }
         Err(err) => {
-            let _ = rocm.end_graph_capture_force(&key);
+            let _ = rocm.end_graph_capture_force(legacy_key);
             eprintln!("[flash-decode-graph] fallback: capture failed ({err})");
             eager_fallback(cache)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use grim_backend_rocm::device::routing::moe_arm::MoeArmMode;
+
+    /// Independent decoder for the OLD key format
+    /// `flash_gdn_{tag:x}_d{ordinal}_l{layer}_m{seq_len}{arm}`.
+    fn parse_legacy_key(s: &str) -> Option<FlashGdnGraphKey> {
+        let rest = s.strip_prefix("flash_gdn_")?;
+        let (tag, rest) = rest.split_once("_d")?;
+        let (ordinal, rest) = rest.split_once("_l")?;
+        let (layer, rest) = rest.split_once("_m")?;
+        let (seq_len, arm) = rest.split_at(rest.find('_')?);
+        Some(FlashGdnGraphKey::new(
+            u64::from_str_radix(tag, 16).ok()?,
+            ordinal.parse().ok()?,
+            layer.parse().ok()?,
+            seq_len.parse().ok()?,
+            match arm {
+                "_dec" => MoeArmMode::Decode.key_tag(),
+                "_ver" => MoeArmMode::Verify.key_tag(),
+                "_prf" => MoeArmMode::Prefill.key_tag(),
+                _ => return None,
+            },
+        ))
+    }
+
+    /// T5a.2b: the tuple key and the old `format!` string key are one-to-one
+    /// for every (tag, ordinal, layer, seq_len, MoE arm suffix).
+    #[test]
+    fn tuple_key_and_legacy_string_are_one_to_one() {
+        let tags = [0u64, 1, 0xdead_beef];
+        let ordinals = [0usize, 1, 2];
+        let layers = [0usize, 5, 39];
+        let seq_lens = [1usize, 2, 8];
+        let arms = [
+            MoeArmMode::Decode.key_tag(),
+            MoeArmMode::Verify.key_tag(),
+            MoeArmMode::Prefill.key_tag(),
+        ];
+        let mut seen = std::collections::HashMap::new();
+        for &tag in &tags {
+            for &ordinal in &ordinals {
+                for &layer in &layers {
+                    for &seq_len in &seq_lens {
+                        for &moe_arm in &arms {
+                            let key = FlashGdnGraphKey::new(tag, ordinal, layer, seq_len, moe_arm);
+                            let legacy = key.legacy_string();
+                            // The string is exactly the old key, component for component.
+                            assert_eq!(
+                                legacy,
+                                format!("flash_gdn_{tag:x}_d{ordinal}_l{layer}_m{seq_len}{moe_arm}")
+                            );
+                            // One-to-one: no two tuples share a string...
+                            if let Some(prev) = seen.insert(legacy.clone(), key) {
+                                panic!("{prev:?} and {key:?} both map to {legacy}");
+                            }
+                            // ...and the old string decodes back to the same tuple.
+                            assert_eq!(parse_legacy_key(&legacy), Some(key));
+                        }
+                    }
+                }
+            }
+        }
+        let expected = tags.len() * ordinals.len() * layers.len() * seq_lens.len() * arms.len();
+        assert_eq!(seen.len(), expected, "every tuple got its own string");
     }
 }

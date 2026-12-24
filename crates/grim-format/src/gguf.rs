@@ -470,6 +470,10 @@ impl GgufDType {
             // GGUF Q2_0 (tag 42) packs 64 weights per block (QK2_0), not 256. Prism
             // GSQRCO (tag 81) shares this geometry.
             GgufDType::Q2_0 | GgufDType::GsqRco3p5 => 64,
+            // GGML Q1_0 (tag 41, unimplemented — `type_size_per_block` returns 0 so
+            // the parser refuses before this value is used): QK1_0 = 128
+            // (llama1 `ggml-common.h:180`), NOT the `_ => 32` fallthrough.
+            GgufDType::Q1_0 => 128,
             // Prism-private: both are group-size 128.
             GgufDType::PQ2_0 => 128,
             // grim-native. WhiteCrow is the one framed payload: group-128 (64
@@ -589,6 +593,14 @@ pub const ALL_GGUF_DTYPES: &[GgufDType] = &[
     GgufDType::GsqRco3p5,
     GgufDType::PQ2_0,
     GgufDType::PTQ1_0,
+    // Tag 42 is fully implemented (dot4 GEMV, MMQ engine, backward GEMM,
+    // codec) — its absence here meant companion-JSON `override_dtype: "Q2_0"`
+    // was refused as unknown and mis-tag diagnosis could never propose it.
+    GgufDType::Q2_0,
+    // Name-parseable but unimplemented: the parser's type_size 0 refusal
+    // produces the clear per-dtype error; listing it here only lets the
+    // companion-JSON name resolve.
+    GgufDType::Q1_0,
 ];
 
 /// Byte size a tensor of `dtype` and `dims` must occupy, per gguf's own rule:
@@ -2708,7 +2720,9 @@ impl GgufDType {
             GgufDType::TQ2_0 => "TQ2_0",
             GgufDType::MXFP4 => "MXFP4",
             GgufDType::NVFP4 => "NVFP4",
-            GgufDType::GsqRco3p5 => "Q2_0",
+            // NOT "Q2_0": same geometry, different codebook ((q-2) vs (q-1)) and
+            // a private tag (81) — a metadata dump must be able to tell them apart.
+            GgufDType::GsqRco3p5 => "GsqRco3p5",
             GgufDType::PQ2_0 => "PQ2_0",
             GgufDType::PTQ1_0 => "PTQ1_0",
         }

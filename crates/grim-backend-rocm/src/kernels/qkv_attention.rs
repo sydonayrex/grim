@@ -270,7 +270,7 @@ pub fn parse_kv_arena_env(v: &str) -> Option<KvArenaFormat> {
         "f16" => Some(KvArenaFormat::F16),
         "int8" | "i8" | "q8" => Some(KvArenaFormat::Int8),
         "q8_1" | "q81" | "dot4_q81" => Some(KvArenaFormat::Q8_1),
-        "k8v4" | "q8v4" => Some(KvArenaFormat::K8V4),
+        "k8v4" | "q8v4" | "int8v4" => Some(KvArenaFormat::K8V4),
         "k6v4" => Some(KvArenaFormat::K6V4),
         "int4" | "i4" | "q4" => Some(KvArenaFormat::Int4),
         // WS-3A: asymmetric bits. Resolves, then every graph entry point
@@ -319,6 +319,32 @@ pub fn kv_arena_format() -> KvArenaFormat {
     resolve_kv_arena_format(arena.as_deref(), f16.as_deref())
 }
 
+/// Triangle attention (Track B / B1) kernel parameters `(sink, window)`.
+///
+/// Returns `(0, 0)` unless `GRIM_TRIANGLE_ATTENTION` is truthy. When enabled,
+/// `GRIM_TRIANGLE_SINK` (default 4) and `GRIM_TRIANGLE_WINDOW` (default 256)
+/// override the mask geometry. Kept in the backend crate (rather than reading
+/// the transformer's helper) so every kernel launcher sees the same knobs.
+pub fn triangle_mask_params() -> (i32, i32) {
+    let on = match std::env::var("GRIM_TRIANGLE_ATTENTION") {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"),
+        Err(_) => false,
+    };
+    if !on {
+        return (0, 0);
+    }
+    let parse = |name: &str, default: i32| -> i32 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(default)
+    };
+    (
+        parse("GRIM_TRIANGLE_SINK", 4),
+        parse("GRIM_TRIANGLE_WINDOW", 256),
+    )
+}
+
 /// HIP source for `grim_qkv_attention`. [see: `COMPUTE_KERNEL_SOURCE`, `lib.rs::RocmDevice::qkv_attention`, `j`, `__shared__`]
 pub const KERNEL_SOURCE: &str = r#"
 // HIPRTC compiles this unit standalone: provide the infinity constant the
@@ -351,7 +377,11 @@ void grim_qkv_attention(
     // ALiBi per-head slopes [num_heads]. When has_alibi != 0 the score for
     // query abs_i / key j gains slopes[h] * (j - abs_i). Pass null/0 to skip.
     const float* __restrict__ alibi_slopes,
-    int has_alibi
+    int has_alibi,
+    // Triangle attention (Track B / B1): keep key j for query abs_i iff
+    // j < triangle_sink || j >= abs_i - triangle_window + 1. Both <= 0 disables.
+    int triangle_sink,
+    int triangle_window
 ) {
     // grid = (seq_len, num_heads, 1); block = (blockDim.x, 1, 1).
     // The host launches block_dim_x = 128 on RDNA2 (gfx1036, Wave32: 4 wavefronts) or 256 on.
@@ -441,7 +471,10 @@ void grim_qkv_attention(
     }
 
     // Inner loop: online-softmax over assigned range [lo + j_start, lo + j_end)
+    const bool triangle_on = (triangle_sink > 0 || triangle_window > 0);
+    const int triangle_lo = (triangle_window > 0) ? (abs_i - triangle_window + 1) : 0;
     for (int j = lo + j_start; j < lo + j_end; ++j) {
+        if (triangle_on && j >= triangle_sink && j < triangle_lo) continue;
         // Sequential dot product Q.K on lane 0 using DOUBLE precision accumulation
         // (matching CPU reference which uses ggml_float=double for ggml_vec_dot_f32),
         // then broadcast score to all lanes. Replaces the __shfl_xor_sync butterfly
@@ -1407,7 +1440,9 @@ void grim_qkv_attention_f16kv(
     // ALiBi per-head slopes [num_heads]. When has_alibi != 0 the score for
     // query abs_i / key j gains slopes[h] * (j - abs_i). Pass null/0 to skip.
     const float* __restrict__ alibi_slopes,
-    int has_alibi
+    int has_alibi,
+    int triangle_sink,
+    int triangle_window
 ) {
     // grid = (seq_len, num_heads, 1); block = (blockDim.x, 1, 1).
     // The host launches block_dim_x = 128 on RDNA2 (gfx1036, Wave32: 4 wavefronts) or 256 on.
@@ -1510,7 +1545,10 @@ void grim_qkv_attention_f16kv(
     }
 
     // Inner loop: online-softmax over assigned range [lo + j_start, lo + j_end)
+    const bool triangle_on = (triangle_sink > 0 || triangle_window > 0);
+    const int triangle_lo = (triangle_window > 0) ? (abs_i - triangle_window + 1) : 0;
     for (int j = lo + j_start; j < lo + j_end; ++j) {
+        if (triangle_on && j >= triangle_sink && j < triangle_lo) continue;
         // Sequential dot product Q.K on lane 0 using DOUBLE precision accumulation
         // (matching CPU reference which uses ggml_float=double for ggml_vec_dot_f32),
         // then broadcast score to all lanes. Replaces __shfl_xor_sync butterfly
@@ -4289,7 +4327,9 @@ extern "C" __global__ void grim_qkv_attention_dev(
     int kv_f16,
     int cap_rows,  // Phase 3 ring capacity in token rows; <= 0 means unlimited
     const float* __restrict__ out_gate,  // T2.3: optional sigmoid-gate source
-    int fuse_gate   // T2.3: 1 folds out *= sigmoid(gate) into the epilogue
+    int fuse_gate,  // T2.3: 1 folds out *= sigmoid(gate) into the epilogue
+    int triangle_sink,
+    int triangle_window
 ) {
     // grid = (seq_len, num_heads, batch); block = (blockDim.x, 1, 1).
     // P3: blockIdx.z is the batch slot — every slot has its own arena region
@@ -4360,8 +4400,11 @@ extern "C" __global__ void grim_qkv_attention_dev(
             q_reg[c] = (idx < head_dim) ? q[q_offset + idx] : 0.0f;
         }
     }
+    const bool triangle_on = (triangle_sink > 0 || triangle_window > 0);
+    const int triangle_lo = (triangle_window > 0) ? (abs_i - triangle_window + 1) : 0;
     for (int j = j_start; j < j_end; ++j) {
         const int kv_idx = lo + j;
+        if (triangle_on && kv_idx >= triangle_sink && kv_idx < triangle_lo) continue;
         float score = 0.0f;
         for (int c = 0; c < 8; ++c) {
             int idx = d + c * wave_size;
@@ -9651,7 +9694,9 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
     const int* __restrict__ total_dev,
     int steps,
     float inv_sqrt_d,
-    int split_k
+    int split_k,
+    int triangle_sink,
+    int triangle_window
 ) {
     constexpr int HD = 256;
     constexpr int K_HEAD_BYTES = 288; // (256 / 32) * 36
@@ -9783,6 +9828,12 @@ extern "C" __global__ void grim_qkv_attention_dev_k8v4_gqa_splitk(
                     scores[m] = -1e30f;
                     continue;
                 }
+                if ((triangle_sink > 0 || triangle_window > 0)
+                    && cur_j >= triangle_sink
+                    && cur_j < (q_hi[m] - 1) - triangle_window + 1) {
+                    scores[m] = -1e30f;
+                    continue;
+                }
                 int idot = __builtin_amdgcn_sudot4(true, qpack0[m], true, k0, 0, false);
                 idot = __builtin_amdgcn_sudot4(true, qpack1[m], true, k1, idot, false);
                 float partial = (float)idot * (qd[m] * dk);
@@ -9876,7 +9927,9 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk_hd64(
     const int* __restrict__ total_dev,
     int steps,
     float inv_sqrt_d,
-    int split_k
+    int split_k,
+    int triangle_sink,
+    int triangle_window
 ) {
     constexpr int HD = 64;
     constexpr int K_HEAD_BYTES = 56; // (64 / 32) * 28 (K6V4)
@@ -10024,6 +10077,12 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk_hd64(
                     scores[m] = -1e30f;
                     continue;
                 }
+                if ((triangle_sink > 0 || triangle_window > 0)
+                    && cur_j >= triangle_sink
+                    && cur_j < (q_hi[m] - 1) - triangle_window + 1) {
+                    scores[m] = -1e30f;
+                    continue;
+                }
                 int idot = __builtin_amdgcn_sudot4(true, qpack0[m], true, k0, 0, false);
                 idot = __builtin_amdgcn_sudot4(true, qpack1[m], true, k1, idot, false);
                 float partial = (float)idot * (qd[m] * dk);
@@ -10112,7 +10171,9 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk_hd128(
     const int* __restrict__ total_dev,
     int steps,
     float inv_sqrt_d,
-    int split_k
+    int split_k,
+    int triangle_sink,
+    int triangle_window
 ) {
     constexpr int HD = 128;
     constexpr int K_HEAD_BYTES = 112; // (128 / 32) * 28 (K6V4)
@@ -10260,6 +10321,12 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk_hd128(
                     scores[m] = -1e30f;
                     continue;
                 }
+                if ((triangle_sink > 0 || triangle_window > 0)
+                    && cur_j >= triangle_sink
+                    && cur_j < (q_hi[m] - 1) - triangle_window + 1) {
+                    scores[m] = -1e30f;
+                    continue;
+                }
                 int idot = __builtin_amdgcn_sudot4(true, qpack0[m], true, k0, 0, false);
                 idot = __builtin_amdgcn_sudot4(true, qpack1[m], true, k1, idot, false);
                 float partial = (float)idot * (qd[m] * dk);
@@ -10348,7 +10415,9 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk_hd256(
     const int* __restrict__ total_dev,
     int steps,
     float inv_sqrt_d,
-    int split_k
+    int split_k,
+    int triangle_sink,
+    int triangle_window
 ) {
     constexpr int HD = 256;
     constexpr int K_HEAD_BYTES = 224; // (256 / 32) * 28 (K6V4)
@@ -10493,6 +10562,12 @@ extern "C" __global__ void grim_qkv_attention_dev_k6v4_gqa_splitk_hd256(
             #pragma unroll
             for (int m = 0; m < MAX_Q_PER_WAVE; ++m) {
                 if (cur_j < js[m] || cur_j >= je[m]) {
+                    scores[m] = -1e30f;
+                    continue;
+                }
+                if ((triangle_sink > 0 || triangle_window > 0)
+                    && cur_j >= triangle_sink
+                    && cur_j < (q_hi[m] - 1) - triangle_window + 1) {
                     scores[m] = -1e30f;
                     continue;
                 }
@@ -14142,20 +14217,18 @@ pub fn launch_kv_quantize_rows_q41(
     head_dim: usize,
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
     use crate::memory::storage::RocmStorage;
-    let src_s = src
-        .as_any()
-        .downcast_ref::<RocmStorage>()
-        .ok_or_else(|| crate::Error::Backend("kv_quantize_rows_q41: src must be RocmStorage".into()))?;
-    let dst_s = dst
-        .as_any()
-        .downcast_ref::<RocmStorage>()
-        .ok_or_else(|| crate::Error::Backend("kv_quantize_rows_q41: dst must be RocmStorage".into()))?;
-    let mut sptr = src_s
-        .device_ptr
-        .ok_or_else(|| crate::Error::Backend("kv_quantize_rows_q41: src has no device ptr".into()))?;
-    let mut dptr = dst_s
-        .device_ptr
-        .ok_or_else(|| crate::Error::Backend("kv_quantize_rows_q41: dst has no device ptr".into()))?;
+    let src_s = src.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
+        crate::Error::Backend("kv_quantize_rows_q41: src must be RocmStorage".into())
+    })?;
+    let dst_s = dst.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
+        crate::Error::Backend("kv_quantize_rows_q41: dst must be RocmStorage".into())
+    })?;
+    let mut sptr = src_s.device_ptr.ok_or_else(|| {
+        crate::Error::Backend("kv_quantize_rows_q41: src has no device ptr".into())
+    })?;
+    let mut dptr = dst_s.device_ptr.ok_or_else(|| {
+        crate::Error::Backend("kv_quantize_rows_q41: dst has no device ptr".into())
+    })?;
     let mut soff = src_off as i64;
     let mut doff = dst_off as i64;
     let mut nr = n_rows as i32;
@@ -14193,8 +14266,16 @@ pub fn launch_kv_quantize_rows_q81(
     head_dim: usize,
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
     launch_kv_quantize_rows_named(
-        "grim_kv_quantize_rows_q81", dev, src, src_off, dst, dst_off, n_rows, kv_stride,
-        nkv_heads, head_dim,
+        "grim_kv_quantize_rows_q81",
+        dev,
+        src,
+        src_off,
+        dst,
+        dst_off,
+        n_rows,
+        kv_stride,
+        nkv_heads,
+        head_dim,
     )
 }
 
@@ -14211,8 +14292,16 @@ pub fn launch_kv_quantize_rows_k6(
     head_dim: usize,
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
     launch_kv_quantize_rows_named(
-        "grim_kv_quantize_rows_k6", dev, src, src_off, dst, dst_off, n_rows, kv_stride,
-        nkv_heads, head_dim,
+        "grim_kv_quantize_rows_k6",
+        dev,
+        src,
+        src_off,
+        dst,
+        dst_off,
+        n_rows,
+        kv_stride,
+        nkv_heads,
+        head_dim,
     )
 }
 
@@ -14288,24 +14377,26 @@ fn launch_kv_quantize_rows_devidx(
     if scalars_ptr == 0 {
         return Err(crate::Error::Backend(format!("{kernel}: null scalars")));
     }
-    let src_s = src.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
-        crate::Error::Backend(format!("{kernel}: src must be RocmStorage"))
-    })?;
+    let src_s = src
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| crate::Error::Backend(format!("{kernel}: src must be RocmStorage")))?;
     if src_s.dtype.arith != ArithType::F32 {
         return Err(crate::Error::Backend(format!("{kernel}: src must be F32")));
     }
-    let dst_s = dst.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
-        crate::Error::Backend(format!("{kernel}: dst must be RocmStorage"))
-    })?;
+    let dst_s = dst
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| crate::Error::Backend(format!("{kernel}: dst must be RocmStorage")))?;
     if dst_s.dtype.arith != ArithType::U8 {
         return Err(crate::Error::Backend(format!("{kernel}: dst must be U8")));
     }
-    let mut sptr = src_s.device_ptr.ok_or_else(|| {
-        crate::Error::Backend(format!("{kernel}: src has no device ptr"))
-    })?;
-    let mut dptr = dst_s.device_ptr.ok_or_else(|| {
-        crate::Error::Backend(format!("{kernel}: dst has no device ptr"))
-    })?;
+    let mut sptr = src_s
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend(format!("{kernel}: src has no device ptr")))?;
+    let mut dptr = dst_s
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend(format!("{kernel}: dst has no device ptr")))?;
     let mut scp = scalars_ptr;
     let mut n_rows_i = n_rows as i32;
     let mut stride_i = kv_stride as i32;
@@ -14342,31 +14433,26 @@ fn launch_kv_quantize_rows_named(
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
     use crate::memory::storage::RocmStorage;
     use grim_tensor::dtype::ArithType;
-    let src_s = src.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
-        crate::Error::Backend(format!("{kernel}: src must be RocmStorage"))
-    })?;
+    let src_s = src
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| crate::Error::Backend(format!("{kernel}: src must be RocmStorage")))?;
     if src_s.dtype.arith != ArithType::F32 {
-        return Err(crate::Error::Backend(
-            format!("{kernel}: src must be F32"),
-        ));
+        return Err(crate::Error::Backend(format!("{kernel}: src must be F32")));
     }
     let dst_s = dst
         .as_any()
         .downcast_ref::<RocmStorage>()
-        .ok_or_else(|| {
-            crate::Error::Backend(format!("{kernel}: dst must be RocmStorage"))
-        })?;
+        .ok_or_else(|| crate::Error::Backend(format!("{kernel}: dst must be RocmStorage")))?;
     if dst_s.dtype.arith != ArithType::U8 {
-        return Err(crate::Error::Backend(
-            format!("{kernel}: dst must be U8"),
-        ));
+        return Err(crate::Error::Backend(format!("{kernel}: dst must be U8")));
     }
-    let mut sptr = src_s.device_ptr.ok_or_else(|| {
-        crate::Error::Backend(format!("{kernel}: src has no device ptr"))
-    })?;
-    let mut dptr = dst_s.device_ptr.ok_or_else(|| {
-        crate::Error::Backend(format!("{kernel}: dst has no device ptr"))
-    })?;
+    let mut sptr = src_s
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend(format!("{kernel}: src has no device ptr")))?;
+    let mut dptr = dst_s
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend(format!("{kernel}: dst has no device ptr")))?;
     let mut src_off_i = src_off as i32;
     let mut dst_off_i = dst_off as i32;
     let mut n_rows_i = n_rows as i32;
@@ -14890,14 +14976,12 @@ pub fn launch_rope_append_whitecrow_k(
         .ok_or_else(|| {
             crate::Error::Backend("rope_append_whitecrow_k: pos_base must be RocmStorage".into())
         })?;
-    let mut dst_ptr = dst_s
-        .device_ptr
-        .ok_or_else(|| crate::Error::Backend("rope_append_whitecrow_k: dst has no device ptr".into()))?;
-    let mut past_ptr = past_s
-        .device_ptr
-        .ok_or_else(|| {
-            crate::Error::Backend("rope_append_whitecrow_k: pos_base has no device ptr".into())
-        })?;
+    let mut dst_ptr = dst_s.device_ptr.ok_or_else(|| {
+        crate::Error::Backend("rope_append_whitecrow_k: dst has no device ptr".into())
+    })?;
+    let mut past_ptr = past_s.device_ptr.ok_or_else(|| {
+        crate::Error::Backend("rope_append_whitecrow_k: pos_base has no device ptr".into())
+    })?;
     let mut stride_i = kv_stride as i32;
     let mut nkv_i = nkv_heads as i32;
     let mut hd_i = head_dim as i32;
@@ -14966,7 +15050,9 @@ pub fn launch_kv_gather_f32(
     let ids = row_ids
         .as_any()
         .downcast_ref::<RocmStorage>()
-        .ok_or_else(|| crate::Error::Backend("kv_gather_f32: row_ids must be RocmStorage".into()))?;
+        .ok_or_else(|| {
+            crate::Error::Backend("kv_gather_f32: row_ids must be RocmStorage".into())
+        })?;
     let mut kp = ks
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("kv_gather_f32: k_src has no device ptr".into()))?;
@@ -15029,7 +15115,9 @@ pub fn launch_kv_gather_k8v4(
     let ids = row_ids
         .as_any()
         .downcast_ref::<RocmStorage>()
-        .ok_or_else(|| crate::Error::Backend("kv_gather_k8v4: row_ids must be RocmStorage".into()))?;
+        .ok_or_else(|| {
+            crate::Error::Backend("kv_gather_k8v4: row_ids must be RocmStorage".into())
+        })?;
     let mut kp = ks
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("kv_gather_k8v4: k_src has no device ptr".into()))?;
@@ -15107,7 +15195,11 @@ pub fn launch_qsa_prefill_gather_attend(
             .downcast_ref::<RocmStorage>()
             .and_then(|s| s.device_ptr)
             .map(|p| p as *mut std::ffi::c_void)
-            .ok_or_else(|| crate::Error::Backend(format!("qsa_prefill_gather_attend: {what} has no device ptr")))
+            .ok_or_else(|| {
+                crate::Error::Backend(format!(
+                    "qsa_prefill_gather_attend: {what} has no device ptr"
+                ))
+            })
     };
     let mut qp = ptr(q, "q")?;
     let mut kp = ptr(k_src, "k_src")?;
@@ -15173,7 +15265,11 @@ pub fn launch_qsa_prefill_gather_attend_k8v4(
             .downcast_ref::<RocmStorage>()
             .and_then(|s| s.device_ptr)
             .map(|p| p as *mut std::ffi::c_void)
-            .ok_or_else(|| crate::Error::Backend(format!("qsa_prefill_gather_attend_k8v4: {what} has no device ptr")))
+            .ok_or_else(|| {
+                crate::Error::Backend(format!(
+                    "qsa_prefill_gather_attend_k8v4: {what} has no device ptr"
+                ))
+            })
     };
     let mut qp = ptr(q, "q")?;
     let mut kp = ptr(k_src, "k_src")?;
@@ -15236,17 +15332,19 @@ pub fn launch_qsa_index_score_rows(
         t.as_any()
             .downcast_ref::<RocmStorage>()
             .and_then(|s| s.device_ptr)
-            .ok_or_else(|| crate::Error::Backend(format!("qsa_index_score_rows: {what} has no device ptr")))
+            .ok_or_else(|| {
+                crate::Error::Backend(format!("qsa_index_score_rows: {what} has no device ptr"))
+            })
     };
     let mut kp = ptr(keys, "keys")?;
     let mut qp = ptr(q_rows, "q_rows")?;
-    let mut sp = scores
-        .device_ptr
-        .ok_or_else(|| crate::Error::Backend("qsa_index_score_rows: scores has no device ptr".into()))?;
+    let mut sp = scores.device_ptr.ok_or_else(|| {
+        crate::Error::Backend("qsa_index_score_rows: scores has no device ptr".into())
+    })?;
     let mut lp = match limit {
-        Some(l) => l
-            .device_ptr
-            .ok_or_else(|| crate::Error::Backend("qsa_index_score_rows: limit has no device ptr".into()))?,
+        Some(l) => l.device_ptr.ok_or_else(|| {
+            crate::Error::Backend("qsa_index_score_rows: limit has no device ptr".into())
+        })?,
         None => 0u64,
     };
     let mut nc = n_cells as i32;
@@ -15325,10 +15423,18 @@ pub fn launch_qsa_kv_append(
     pos: usize,
     stride: usize,
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
-    let mut ksp = k_src.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_kv_append: k_src ptr".into()))?;
-    let mut vsp = v_src.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_kv_append: v_src ptr".into()))?;
-    let mut kap = k_arena.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_kv_append: k_arena ptr".into()))?;
-    let mut vap = v_arena.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_kv_append: v_arena ptr".into()))?;
+    let mut ksp = k_src
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("qsa_kv_append: k_src ptr".into()))?;
+    let mut vsp = v_src
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("qsa_kv_append: v_src ptr".into()))?;
+    let mut kap = k_arena
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("qsa_kv_append: k_arena ptr".into()))?;
+    let mut vap = v_arena
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("qsa_kv_append: v_arena ptr".into()))?;
     let mut p = pos as i32;
     let mut st = stride as i32;
     let grid_x = stride.div_ceil(256) as u32;
@@ -15362,11 +15468,19 @@ pub fn launch_qsa_indexer_append_pool(
     rms_eps: f32,
     rope_theta: f32,
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
-    let mut knp = k_new.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_new ptr".into()))?;
-    let mut ktp = k_tail.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_tail ptr".into()))?;
-    let mut kpp = k_pooled.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_pooled ptr".into()))?;
+    let mut knp = k_new
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_new ptr".into()))?;
+    let mut ktp = k_tail
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_tail ptr".into()))?;
+    let mut kpp = k_pooled
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_pooled ptr".into()))?;
     let mut nwp: u64 = match k_norm_w {
-        Some(w) => w.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_norm_w ptr".into()))?,
+        Some(w) => w
+            .device_ptr
+            .ok_or_else(|| crate::Error::Backend("qsa_indexer_append_pool: k_norm_w ptr".into()))?,
         None => 0u64,
     };
     let mut p = pos as i32;
@@ -15407,9 +15521,15 @@ pub fn launch_qsa_block_topk(
     out_cells: &crate::memory::storage::RocmStorage,
     out_count: &crate::memory::storage::RocmStorage,
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
-    let mut sp = scores.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_block_topk: scores ptr".into()))?;
-    let mut cp = out_cells.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_block_topk: out_cells ptr".into()))?;
-    let mut np = out_count.device_ptr.ok_or_else(|| crate::Error::Backend("qsa_block_topk: out_count ptr".into()))?;
+    let mut sp = scores
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("qsa_block_topk: scores ptr".into()))?;
+    let mut cp = out_cells
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("qsa_block_topk: out_cells ptr".into()))?;
+    let mut np = out_count
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("qsa_block_topk: out_count ptr".into()))?;
     let mut comp = complete as i32;
     let mut bud = block_budget as i32;
     let mut qp = q_pos as i32;
@@ -15453,15 +15573,21 @@ pub fn launch_kv_gather_q81(
     let k_a = k_arena
         .as_any()
         .downcast_ref::<RocmStorage>()
-        .ok_or_else(|| crate::Error::Backend("kv_gather_q81: k_arena must be RocmStorage".into()))?;
+        .ok_or_else(|| {
+            crate::Error::Backend("kv_gather_q81: k_arena must be RocmStorage".into())
+        })?;
     let v_a = v_arena
         .as_any()
         .downcast_ref::<RocmStorage>()
-        .ok_or_else(|| crate::Error::Backend("kv_gather_q81: v_arena must be RocmStorage".into()))?;
+        .ok_or_else(|| {
+            crate::Error::Backend("kv_gather_q81: v_arena must be RocmStorage".into())
+        })?;
     let ids = row_ids
         .as_any()
         .downcast_ref::<RocmStorage>()
-        .ok_or_else(|| crate::Error::Backend("kv_gather_q81: row_ids must be RocmStorage".into()))?;
+        .ok_or_else(|| {
+            crate::Error::Backend("kv_gather_q81: row_ids must be RocmStorage".into())
+        })?;
     let mut kp = k_a
         .device_ptr
         .ok_or_else(|| crate::Error::Backend("kv_gather_q81: k_arena has no device ptr".into()))?;
@@ -15480,9 +15606,8 @@ pub fn launch_kv_gather_q81(
     let mut n_i = n_ids as i32;
     let mut nkv_i = num_kv_heads as i32;
     let mut hd_i = head_dim as i32;
-    let mut slot_stride_i = i64::try_from(arena_slot_stride).map_err(|_| {
-        crate::Error::Backend("kv_gather_q81: arena_slot_stride overflow".into())
-    })?;
+    let mut slot_stride_i = i64::try_from(arena_slot_stride)
+        .map_err(|_| crate::Error::Backend("kv_gather_q81: arena_slot_stride overflow".into()))?;
     let mut dst_stride_i = (num_kv_heads * head_dim) as i32;
     let total = n_ids * num_kv_heads * head_dim;
     let block = crate::HipDim3::new(256, 1, 1);
@@ -15522,12 +15647,27 @@ pub fn launch_kv_append_q41(
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
     let _dg = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
     use crate::memory::storage::RocmStorage;
-    let vs = v_in.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| crate::Error::Backend("kv_append_q41: v_in".into()))?;
-    let ps = past_dev.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| crate::Error::Backend("kv_append_q41: past".into()))?;
-    let ds = dst.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| crate::Error::Backend("kv_append_q41: dst".into()))?;
-    let mut vp = vs.device_ptr.ok_or_else(|| crate::Error::Backend("kv_append_q41: v ptr".into()))?;
-    let mut pp = ps.device_ptr.ok_or_else(|| crate::Error::Backend("kv_append_q41: past ptr".into()))?;
-    let mut dp = ds.device_ptr.ok_or_else(|| crate::Error::Backend("kv_append_q41: dst ptr".into()))?;
+    let vs = v_in
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| crate::Error::Backend("kv_append_q41: v_in".into()))?;
+    let ps = past_dev
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| crate::Error::Backend("kv_append_q41: past".into()))?;
+    let ds = dst
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| crate::Error::Backend("kv_append_q41: dst".into()))?;
+    let mut vp = vs
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("kv_append_q41: v ptr".into()))?;
+    let mut pp = ps
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("kv_append_q41: past ptr".into()))?;
+    let mut dp = ds
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("kv_append_q41: dst ptr".into()))?;
     let mut st = kv_stride as i32;
     let mut nkv = nkv_heads as i32;
     let mut hd = head_dim as i32;
@@ -15542,8 +15682,17 @@ pub fn launch_kv_append_q41(
         crate::HipDim3::new(total, 1, 1),
         crate::HipDim3::new(32, 1, 1),
         &mut [
-            arg(&mut vp), arg(&mut pp), arg(&mut dp),
-            arg(&mut st), arg(&mut nkv), arg(&mut hd), arg(&mut stp), arg(&mut b), arg(&mut ss), arg(&mut cr), arg(&mut sr),
+            arg(&mut vp),
+            arg(&mut pp),
+            arg(&mut dp),
+            arg(&mut st),
+            arg(&mut nkv),
+            arg(&mut hd),
+            arg(&mut stp),
+            arg(&mut b),
+            arg(&mut ss),
+            arg(&mut cr),
+            arg(&mut sr),
         ],
     )
 }
@@ -15562,8 +15711,18 @@ pub fn launch_kv_append_q81(
     ring: KvRingPolicy,
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
     launch_kv_append_named(
-        "grim_kv_append_q81", dev, k_rot, past_dev, dst, kv_stride, nkv_heads, head_dim,
-        steps, batch, arena_slot_stride, ring,
+        "grim_kv_append_q81",
+        dev,
+        k_rot,
+        past_dev,
+        dst,
+        kv_stride,
+        nkv_heads,
+        head_dim,
+        steps,
+        batch,
+        arena_slot_stride,
+        ring,
     )
 }
 
@@ -15582,8 +15741,18 @@ pub fn launch_kv_append_k6(
     ring: KvRingPolicy,
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
     launch_kv_append_named(
-        "grim_kv_append_k6", dev, k_rot, past_dev, dst, kv_stride, nkv_heads, head_dim,
-        steps, batch, arena_slot_stride, ring,
+        "grim_kv_append_k6",
+        dev,
+        k_rot,
+        past_dev,
+        dst,
+        kv_stride,
+        nkv_heads,
+        head_dim,
+        steps,
+        batch,
+        arena_slot_stride,
+        ring,
     )
 }
 
@@ -15605,13 +15774,14 @@ fn launch_kv_append_named(
     let mut sink_rows_i = ring.sink_rows;
     use crate::memory::storage::RocmStorage;
     use grim_tensor::dtype::ArithType;
-    let dst_s = dst.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
-        crate::Error::Backend(format!("{kernel}: dst must be RocmStorage"))
-    })?;
+    let dst_s = dst
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| crate::Error::Backend(format!("{kernel}: dst must be RocmStorage")))?;
     if dst_s.dtype.arith != ArithType::U8 {
-        return Err(crate::Error::Backend(
-            format!("{kernel}: dst arena must be U8 (byte storage for packed KV blocks)"),
-        ));
+        return Err(crate::Error::Backend(format!(
+            "{kernel}: dst arena must be U8 (byte storage for packed KV blocks)"
+        )));
     }
     if head_dim == 0 || head_dim % 32 != 0 {
         return Err(crate::Error::Backend(format!(
@@ -15622,9 +15792,7 @@ fn launch_kv_append_named(
     let past_s = past_dev
         .as_any()
         .downcast_ref::<RocmStorage>()
-        .ok_or_else(|| {
-            crate::Error::Backend(format!("{kernel}: past_dev must be RocmStorage"))
-        })?;
+        .ok_or_else(|| crate::Error::Backend(format!("{kernel}: past_dev must be RocmStorage")))?;
     let mut dst_ptr = dst_s
         .device_ptr
         .ok_or_else(|| crate::Error::Backend(format!("{kernel}: dst has no device ptr")))?;
@@ -15640,11 +15808,7 @@ fn launch_kv_append_named(
         crate::Error::Backend(format!("{kernel}: arena_slot_stride exceeds i32::MAX"))
     })?;
     let num_blocks = head_dim / 32;
-    let grid = crate::HipDim3::new(
-        (batch.max(1) * steps * nkv_heads * num_blocks) as u32,
-        1,
-        1,
-    );
+    let grid = crate::HipDim3::new((batch.max(1) * steps * nkv_heads * num_blocks) as u32, 1, 1);
     let block = crate::HipDim3::new(32, 1, 1);
     dev.launch_compute_kernel(
         kernel,
@@ -15709,12 +15873,12 @@ pub fn launch_kv_append_whitecrow(
         .ok_or_else(|| {
             crate::Error::Backend("kv_append_whitecrow: past_dev must be RocmStorage".into())
         })?;
-    let mut dst_ptr = dst_s
-        .device_ptr
-        .ok_or_else(|| crate::Error::Backend("kv_append_whitecrow: dst has no device ptr".into()))?;
-    let mut past_ptr = past_s
-        .device_ptr
-        .ok_or_else(|| crate::Error::Backend("kv_append_whitecrow: past_dev has no device ptr".into()))?;
+    let mut dst_ptr = dst_s.device_ptr.ok_or_else(|| {
+        crate::Error::Backend("kv_append_whitecrow: dst has no device ptr".into())
+    })?;
+    let mut past_ptr = past_s.device_ptr.ok_or_else(|| {
+        crate::Error::Backend("kv_append_whitecrow: past_dev has no device ptr".into())
+    })?;
     let mut stride_i = kv_stride as i32;
     let mut nkv_i = nkv_heads as i32;
     let mut hd_i = head_dim as i32;
@@ -15838,9 +16002,31 @@ pub fn launch_qkv_attention_dev_batch(
     ring: KvRingPolicy,
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
     let (handle, _gate_fused) = launch_qkv_attention_dev_batch_inner(
-        dev, q, k_tensor, v_tensor, out, out_max, out_sum, total_dev, num_heads, num_kv_heads,
-        head_dim, seq_len, steps, inv_sqrt_d, window_lo, softcap, o_proj_w, o_dim, fuse_o,
-        alibi_slopes, has_alibi, batch, arena_slot_stride, ring, None,
+        dev,
+        q,
+        k_tensor,
+        v_tensor,
+        out,
+        out_max,
+        out_sum,
+        total_dev,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        seq_len,
+        steps,
+        inv_sqrt_d,
+        window_lo,
+        softcap,
+        o_proj_w,
+        o_dim,
+        fuse_o,
+        alibi_slopes,
+        has_alibi,
+        batch,
+        arena_slot_stride,
+        ring,
+        None,
     )?;
     Ok(handle)
 }
@@ -15879,9 +16065,31 @@ pub fn launch_qkv_attention_dev_batch_gated(
     ring: KvRingPolicy,
 ) -> Result<bool, crate::Error> {
     let (_handle, gate_fused) = launch_qkv_attention_dev_batch_inner(
-        dev, q, k_tensor, v_tensor, out, out_max, out_sum, total_dev, num_heads, num_kv_heads,
-        head_dim, seq_len, steps, inv_sqrt_d, window_lo, softcap, o_proj_w, o_dim, fuse_o,
-        alibi_slopes, has_alibi, batch, arena_slot_stride, ring, Some(gate),
+        dev,
+        q,
+        k_tensor,
+        v_tensor,
+        out,
+        out_max,
+        out_sum,
+        total_dev,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        seq_len,
+        steps,
+        inv_sqrt_d,
+        window_lo,
+        softcap,
+        o_proj_w,
+        o_dim,
+        fuse_o,
+        alibi_slopes,
+        has_alibi,
+        batch,
+        arena_slot_stride,
+        ring,
+        Some(gate),
     )?;
     Ok(gate_fused)
 }
@@ -16019,49 +16227,58 @@ fn launch_qkv_attention_dev_batch_inner(
     let f16_splitk_enabled = crate::device::compute::small_m_policy::attn_splitk(
         crate::device::compute::small_m_policy::SplitkArm::F16,
     );
-    if k_f16 && seq_len >= 1 && seq_len <= 3 && batch <= 1 && fuse_o == 0 && f16_splitk_enabled {
+    let (tri_sink_i, tri_window_i) = triangle_mask_params();
+    let triangle_active = tri_sink_i > 0 || tri_window_i > 0;
+    if k_f16
+        && !triangle_active
+        && seq_len >= 1
+        && seq_len <= 3
+        && batch <= 1
+        && fuse_o == 0
+        && f16_splitk_enabled
+    {
         const SPLIT_K: usize = 64; // unified: 64 measured 2.3-3x faster than 8 (32k-131k KV)
         let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
         if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
-        let mut split_k_i = SPLIT_K as i32;
-        let mut null_diag = 0u64;
-        let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
-        let split_block = crate::HipDim3::new(128, 1, 1);
-        // T2.4: the split kernel combines in its last-arriving block, so the
-        // separate combine launch is gone. The arrival counter lives in the
-        // module's device globals (no per-call allocation).
-        let handle = dev.launch_compute_kernel(
-            "grim_qkv_attention_dev_f16_splitk",
-            split_grid,
-            split_block,
-            &mut [
-                arg(&mut q_ptr),
-                arg(&mut k_ptr),
-                arg(&mut v_ptr),
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut o_ptr),
-                arg(&mut om_ptr),
-                arg(&mut os_ptr),
-                arg(&mut nh),
-                arg(&mut nkv),
-                arg(&mut hd),
-                arg(&mut sl),
-                arg(&mut tot_ptr),
-                arg(&mut steps_i),
-                arg(&mut isd),
-                arg(&mut wl),
-                arg(&mut sc),
-                arg(&mut asl),
-                arg(&mut ha),
-                arg(&mut cap_rows_i),
-                arg(&mut split_k_i),
-                arg(&mut null_diag),
-            ],
-        )?;
-        // T2.3: the split-K arm cannot carry the gate; the caller keeps it.
-        return Ok((handle, false));
+            let mut split_k_i = SPLIT_K as i32;
+            let mut null_diag = 0u64;
+            let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
+            let split_block = crate::HipDim3::new(128, 1, 1);
+            // T2.4: the split kernel combines in its last-arriving block, so the
+            // separate combine launch is gone. The arrival counter lives in the
+            // module's device globals (no per-call allocation).
+            let handle = dev.launch_compute_kernel(
+                "grim_qkv_attention_dev_f16_splitk",
+                split_grid,
+                split_block,
+                &mut [
+                    arg(&mut q_ptr),
+                    arg(&mut k_ptr),
+                    arg(&mut v_ptr),
+                    arg(&mut p_out_ptr),
+                    arg(&mut p_max_ptr),
+                    arg(&mut p_sum_ptr),
+                    arg(&mut o_ptr),
+                    arg(&mut om_ptr),
+                    arg(&mut os_ptr),
+                    arg(&mut nh),
+                    arg(&mut nkv),
+                    arg(&mut hd),
+                    arg(&mut sl),
+                    arg(&mut tot_ptr),
+                    arg(&mut steps_i),
+                    arg(&mut isd),
+                    arg(&mut wl),
+                    arg(&mut sc),
+                    arg(&mut asl),
+                    arg(&mut ha),
+                    arg(&mut cap_rows_i),
+                    arg(&mut split_k_i),
+                    arg(&mut null_diag),
+                ],
+            )?;
+            // T2.3: the split-K arm cannot carry the gate; the caller keeps it.
+            return Ok((handle, false));
         }
     }
     let gate_fused = gate.is_some() && fuse_o == 0;
@@ -16074,6 +16291,8 @@ fn launch_qkv_attention_dev_batch_inner(
         None => 0,
     };
     let mut fuse_gate_i = gate_fused as i32;
+    let mut tri_sink = tri_sink_i;
+    let mut tri_window = tri_window_i;
     let handle = dev.launch_compute_kernel(
         KERNEL,
         grid_dim,
@@ -16105,6 +16324,8 @@ fn launch_qkv_attention_dev_batch_inner(
             arg(&mut cap_rows_i),
             arg(&mut gate_ptr),
             arg(&mut fuse_gate_i),
+            arg(&mut tri_sink),
+            arg(&mut tri_window),
         ],
     )?;
     Ok((handle, gate_fused))
@@ -16254,54 +16475,54 @@ pub fn launch_qkv_attention_dev_batch_i8(
         let total_h = (seq_len as usize) * (num_heads as usize);
         let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
         if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
-        let mut split_k_i = SPLIT_K as i32;
-        let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
-        let split_block = crate::HipDim3::new(128, 1, 1);
-        dev.launch_compute_kernel(
-            "grim_qkv_attention_dev_q81_splitk",
-            split_grid,
-            split_block,
-            &mut [
-                arg(&mut q_ptr),
-                arg(&mut k_ptr),
-                arg(&mut v_ptr),
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut nh),
-                arg(&mut nkv),
-                arg(&mut hd),
-                arg(&mut tot_ptr),
-                arg(&mut steps_i),
-                arg(&mut isd),
-                arg(&mut wl),
-                arg(&mut sc),
-                arg(&mut asl),
-                arg(&mut ha),
-                arg(&mut slot_stride_i),
-                arg(&mut cap_rows_i),
-                arg(&mut split_k_i),
-            ],
-        )?;
-        let mut total_h_i = total_h as i32;
-        let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
-        let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
-        return dev.launch_compute_kernel(
-            "grim_qkv_attention_splitk_combine",
-            comb_grid,
-            comb_block,
-            &mut [
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut o_ptr),
-                arg(&mut om_ptr),
-                arg(&mut os_ptr),
-                arg(&mut total_h_i),
-                arg(&mut hd),
-                arg(&mut split_k_i),
-            ],
-        );
+            let mut split_k_i = SPLIT_K as i32;
+            let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
+            let split_block = crate::HipDim3::new(128, 1, 1);
+            dev.launch_compute_kernel(
+                "grim_qkv_attention_dev_q81_splitk",
+                split_grid,
+                split_block,
+                &mut [
+                    arg(&mut q_ptr),
+                    arg(&mut k_ptr),
+                    arg(&mut v_ptr),
+                    arg(&mut p_out_ptr),
+                    arg(&mut p_max_ptr),
+                    arg(&mut p_sum_ptr),
+                    arg(&mut nh),
+                    arg(&mut nkv),
+                    arg(&mut hd),
+                    arg(&mut tot_ptr),
+                    arg(&mut steps_i),
+                    arg(&mut isd),
+                    arg(&mut wl),
+                    arg(&mut sc),
+                    arg(&mut asl),
+                    arg(&mut ha),
+                    arg(&mut slot_stride_i),
+                    arg(&mut cap_rows_i),
+                    arg(&mut split_k_i),
+                ],
+            )?;
+            let mut total_h_i = total_h as i32;
+            let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
+            let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
+            return dev.launch_compute_kernel(
+                "grim_qkv_attention_splitk_combine",
+                comb_grid,
+                comb_block,
+                &mut [
+                    arg(&mut p_out_ptr),
+                    arg(&mut p_max_ptr),
+                    arg(&mut p_sum_ptr),
+                    arg(&mut o_ptr),
+                    arg(&mut om_ptr),
+                    arg(&mut os_ptr),
+                    arg(&mut total_h_i),
+                    arg(&mut hd),
+                    arg(&mut split_k_i),
+                ],
+            );
         }
     }
     let grid_dim = crate::HipDim3::new(sl as u32, nh as u32, batch.max(1) as u32);
@@ -16486,54 +16707,54 @@ pub fn launch_qkv_attention_dev_batch_i4(
         let total_h = (seq_len as usize) * (num_heads as usize);
         let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
         if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
-        let mut split_k_i = SPLIT_K as i32;
-        let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
-        let split_block = crate::HipDim3::new(128, 1, 1);
-        dev.launch_compute_kernel(
-            "grim_qkv_attention_dev_q81_splitk",
-            split_grid,
-            split_block,
-            &mut [
-                arg(&mut q_ptr),
-                arg(&mut k_ptr),
-                arg(&mut v_ptr),
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut nh),
-                arg(&mut nkv),
-                arg(&mut hd),
-                arg(&mut tot_ptr),
-                arg(&mut steps_i),
-                arg(&mut isd),
-                arg(&mut wl),
-                arg(&mut sc),
-                arg(&mut asl),
-                arg(&mut ha),
-                arg(&mut slot_stride_i),
-                arg(&mut cap_rows_i),
-                arg(&mut split_k_i),
-            ],
-        )?;
-        let mut total_h_i = total_h as i32;
-        let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
-        let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
-        return dev.launch_compute_kernel(
-            "grim_qkv_attention_splitk_combine",
-            comb_grid,
-            comb_block,
-            &mut [
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut o_ptr),
-                arg(&mut om_ptr),
-                arg(&mut os_ptr),
-                arg(&mut total_h_i),
-                arg(&mut hd),
-                arg(&mut split_k_i),
-            ],
-        );
+            let mut split_k_i = SPLIT_K as i32;
+            let split_grid = crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len as u32);
+            let split_block = crate::HipDim3::new(128, 1, 1);
+            dev.launch_compute_kernel(
+                "grim_qkv_attention_dev_q81_splitk",
+                split_grid,
+                split_block,
+                &mut [
+                    arg(&mut q_ptr),
+                    arg(&mut k_ptr),
+                    arg(&mut v_ptr),
+                    arg(&mut p_out_ptr),
+                    arg(&mut p_max_ptr),
+                    arg(&mut p_sum_ptr),
+                    arg(&mut nh),
+                    arg(&mut nkv),
+                    arg(&mut hd),
+                    arg(&mut tot_ptr),
+                    arg(&mut steps_i),
+                    arg(&mut isd),
+                    arg(&mut wl),
+                    arg(&mut sc),
+                    arg(&mut asl),
+                    arg(&mut ha),
+                    arg(&mut slot_stride_i),
+                    arg(&mut cap_rows_i),
+                    arg(&mut split_k_i),
+                ],
+            )?;
+            let mut total_h_i = total_h as i32;
+            let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
+            let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
+            return dev.launch_compute_kernel(
+                "grim_qkv_attention_splitk_combine",
+                comb_grid,
+                comb_block,
+                &mut [
+                    arg(&mut p_out_ptr),
+                    arg(&mut p_max_ptr),
+                    arg(&mut p_sum_ptr),
+                    arg(&mut o_ptr),
+                    arg(&mut om_ptr),
+                    arg(&mut os_ptr),
+                    arg(&mut total_h_i),
+                    arg(&mut hd),
+                    arg(&mut split_k_i),
+                ],
+            );
         }
     }
     let grid_dim = crate::HipDim3::new(sl as u32, nh as u32, batch.max(1) as u32);
@@ -16588,8 +16809,8 @@ struct K8v4QuestState {
     max_blocks: usize,
 }
 
-fn k8v4_quest_registry(
-) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, u64), K8v4QuestState>> {
+fn k8v4_quest_registry()
+-> &'static std::sync::Mutex<std::collections::HashMap<(usize, u64), K8v4QuestState>> {
     static REG: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<(usize, u64), K8v4QuestState>>,
     > = std::sync::OnceLock::new();
@@ -16614,7 +16835,9 @@ fn get_or_alloc_k8v4_quest_ptrs(
     use grim_tensor::{DType, Shape};
     let ord = dev.ordinal();
     let max_blocks = ((max_ctx as usize) + 31) / 32;
-    let mut map = k8v4_quest_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = k8v4_quest_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let entry = map.entry((ord, k_ptr));
     let st = match entry {
         std::collections::hash_map::Entry::Occupied(o) if o.get().max_blocks >= max_blocks => {
@@ -16864,8 +17087,20 @@ pub fn launch_qkv_attention_dev_batch_k8v4(
     launch_qkv_attention_dev_batch_splitk_named(
         "grim_qkv_attention_dev_k8v4_gqa_splitk",
         Some("grim_qkv_attention_dev_k8v4_gqa_splitk_sparse"),
-        dev, q, k_arena, v_arena, out, out_max, out_sum, total_dev,
-        num_heads, num_kv_heads, head_dim, seq_len, steps, inv_sqrt_d,
+        dev,
+        q,
+        k_arena,
+        v_arena,
+        out,
+        out_max,
+        out_sum,
+        total_dev,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        seq_len,
+        steps,
+        inv_sqrt_d,
     )
 }
 
@@ -16894,14 +17129,26 @@ pub fn launch_qkv_attention_dev_batch_k6v4(
         other => {
             return Err(crate::Error::Backend(format!(
                 "k6v4 splitk: head_dim {other} not in {{64,128,256}}"
-            )))
+            )));
         }
     };
     launch_qkv_attention_dev_batch_splitk_named(
         kernel,
         None,
-        dev, q, k_arena, v_arena, out, out_max, out_sum, total_dev,
-        num_heads, num_kv_heads, head_dim, seq_len, steps, inv_sqrt_d,
+        dev,
+        q,
+        k_arena,
+        v_arena,
+        out,
+        out_max,
+        out_sum,
+        total_dev,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        seq_len,
+        steps,
+        inv_sqrt_d,
     )
 }
 
@@ -16925,15 +17172,31 @@ fn launch_qkv_attention_dev_batch_splitk_named(
 ) -> Result<*mut std::ffi::c_void, crate::Error> {
     use crate::memory::storage::RocmStorage;
     fn dc<'a>(b: &'a dyn BackendStorage, w: &'static str) -> Result<&'a RocmStorage, crate::Error> {
-        b.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| crate::Error::Backend(format!("splitk: {w}")))
+        b.as_any()
+            .downcast_ref::<RocmStorage>()
+            .ok_or_else(|| crate::Error::Backend(format!("splitk: {w}")))
     }
-    let mut q_ptr = dc(q, "q")?.device_ptr.ok_or_else(|| crate::Error::Backend("q ptr".into()))?;
-    let mut k_ptr = dc(k_arena, "k")?.device_ptr.ok_or_else(|| crate::Error::Backend("k ptr".into()))?;
-    let mut v_ptr = dc(v_arena, "v")?.device_ptr.ok_or_else(|| crate::Error::Backend("v ptr".into()))?;
-    let mut o_ptr = dc(out, "o")?.device_ptr.ok_or_else(|| crate::Error::Backend("o ptr".into()))?;
-    let mut om_ptr = dc(out_max, "om")?.device_ptr.ok_or_else(|| crate::Error::Backend("om ptr".into()))?;
-    let mut os_ptr = dc(out_sum, "os")?.device_ptr.ok_or_else(|| crate::Error::Backend("os ptr".into()))?;
-    let mut tot_ptr = dc(total_dev, "tot")?.device_ptr.ok_or_else(|| crate::Error::Backend("tot ptr".into()))?;
+    let mut q_ptr = dc(q, "q")?
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("q ptr".into()))?;
+    let mut k_ptr = dc(k_arena, "k")?
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("k ptr".into()))?;
+    let mut v_ptr = dc(v_arena, "v")?
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("v ptr".into()))?;
+    let mut o_ptr = dc(out, "o")?
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("o ptr".into()))?;
+    let mut om_ptr = dc(out_max, "om")?
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("om ptr".into()))?;
+    let mut os_ptr = dc(out_sum, "os")?
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("os ptr".into()))?;
+    let mut tot_ptr = dc(total_dev, "tot")?
+        .device_ptr
+        .ok_or_else(|| crate::Error::Backend("tot ptr".into()))?;
     let mut nh = num_heads as i32;
     let mut nkv = num_kv_heads as i32;
     let mut hd = head_dim as i32;
@@ -16946,8 +17209,9 @@ fn launch_qkv_attention_dev_batch_splitk_named(
     let mut split_k_i = split_k as i32;
     let total_h = (seq_len as usize) * (num_heads as usize);
     let mut total_h_i = total_h as i32;
-    let (mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr) = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?
-        .ok_or_else(|| crate::Error::Backend(format!("{kernel}: scratch alloc failed")))?;
+    let (mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr) =
+        get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?
+            .ok_or_else(|| crate::Error::Backend(format!("{kernel}: scratch alloc failed")))?;
 
     // grid.z tiles the query rows in 12-slot CTAs (MAX_Q_PER_WAVE=3 x 4 waves).
     // It was hardcoded to 1, so every row past the first 12 was silently dropped:
@@ -16956,15 +17220,29 @@ fn launch_qkv_attention_dev_batch_splitk_named(
     // soak saw. M=2 (n_q=12) fit exactly.
     let q_tiles = (((num_heads as usize) * (seq_len as usize)) / (num_kv_heads.max(1) as usize))
         .div_ceil(12) as u32;
-    let pct = sparse_decode_pct();
+    // Triangle attention (B1) applies on the dense split-K kernel; skip the
+    // Quest block-sparse arm under it so the per-position mask is honored.
+    let (tri_sink_i, tri_window_i) = triangle_mask_params();
+    let pct = if tri_sink_i > 0 || tri_window_i > 0 {
+        0
+    } else {
+        sparse_decode_pct()
+    };
     if pct > 0 && head_dim == 256 && kernel_sparse.is_some() {
         let max_ctx = std::env::var("GRIM_KV_CACHE_LEN")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|&n| n >= 64)
             .unwrap_or(4096);
-        let (mut kmin_ptr, mut kmax_ptr, mut kscale_ptr, mut scores_ptr, mut bids_ptr, mut kkeep_ptr, max_blocks) =
-            get_or_alloc_k8v4_quest_ptrs(dev, k_ptr as u64, num_kv_heads, max_ctx)?;
+        let (
+            mut kmin_ptr,
+            mut kmax_ptr,
+            mut kscale_ptr,
+            mut scores_ptr,
+            mut bids_ptr,
+            mut kkeep_ptr,
+            max_blocks,
+        ) = get_or_alloc_k8v4_quest_ptrs(dev, k_ptr as u64, num_kv_heads, max_ctx)?;
         let mut max_b_i = max_blocks as i32;
         let mut pct_i = pct as i32;
         // 1b: refresh min/max for the 1-2 blocks this step appends into (rows
@@ -16986,8 +17264,13 @@ fn launch_qkv_attention_dev_batch_splitk_named(
                 crate::HipDim3::new(2, num_kv_heads, 1),
                 crate::HipDim3::new(256, 1, 1),
                 &mut [
-                    arg(&mut k_ptr), arg(&mut kmin_ptr), arg(&mut kmax_ptr), arg(&mut kscale_ptr),
-                    arg(&mut nkv), arg(&mut tot_ptr), arg(&mut steps_i),
+                    arg(&mut k_ptr),
+                    arg(&mut kmin_ptr),
+                    arg(&mut kmax_ptr),
+                    arg(&mut kscale_ptr),
+                    arg(&mut nkv),
+                    arg(&mut tot_ptr),
+                    arg(&mut steps_i),
                 ],
             )?;
         }
@@ -16996,8 +17279,16 @@ fn launch_qkv_attention_dev_batch_splitk_named(
             crate::HipDim3::new(max_blocks as u32, num_kv_heads, 1),
             crate::HipDim3::new(256, 1, 1),
             &mut [
-                arg(&mut q_ptr), arg(&mut kmin_ptr), arg(&mut kmax_ptr), arg(&mut kscale_ptr), arg(&mut scores_ptr),
-                arg(&mut tot_ptr), arg(&mut steps_i), arg(&mut nh), arg(&mut nkv), arg(&mut max_b_i),
+                arg(&mut q_ptr),
+                arg(&mut kmin_ptr),
+                arg(&mut kmax_ptr),
+                arg(&mut kscale_ptr),
+                arg(&mut scores_ptr),
+                arg(&mut tot_ptr),
+                arg(&mut steps_i),
+                arg(&mut nh),
+                arg(&mut nkv),
+                arg(&mut max_b_i),
             ],
         )?;
         dev.launch_compute_kernel(
@@ -17005,8 +17296,13 @@ fn launch_qkv_attention_dev_batch_splitk_named(
             crate::HipDim3::new(num_kv_heads, 1, 1),
             crate::HipDim3::new(256, 1, 1),
             &mut [
-                arg(&mut scores_ptr), arg(&mut bids_ptr), arg(&mut kkeep_ptr),
-                arg(&mut tot_ptr), arg(&mut steps_i), arg(&mut max_b_i), arg(&mut pct_i),
+                arg(&mut scores_ptr),
+                arg(&mut bids_ptr),
+                arg(&mut kkeep_ptr),
+                arg(&mut tot_ptr),
+                arg(&mut steps_i),
+                arg(&mut max_b_i),
+                arg(&mut pct_i),
             ],
         )?;
         dev.launch_compute_kernel(
@@ -17014,21 +17310,47 @@ fn launch_qkv_attention_dev_batch_splitk_named(
             crate::HipDim3::new(split_k as u32, num_kv_heads, q_tiles),
             crate::HipDim3::new(128, 1, 1),
             &mut [
-                arg(&mut q_ptr), arg(&mut k_ptr), arg(&mut v_ptr), arg(&mut bids_ptr), arg(&mut kkeep_ptr),
-                arg(&mut p_out_ptr), arg(&mut p_max_ptr), arg(&mut p_sum_ptr),
-                arg(&mut nh), arg(&mut nkv), arg(&mut sl), arg(&mut tot_ptr), arg(&mut steps_i),
-                arg(&mut isd), arg(&mut split_k_i), arg(&mut max_b_i),
+                arg(&mut q_ptr),
+                arg(&mut k_ptr),
+                arg(&mut v_ptr),
+                arg(&mut bids_ptr),
+                arg(&mut kkeep_ptr),
+                arg(&mut p_out_ptr),
+                arg(&mut p_max_ptr),
+                arg(&mut p_sum_ptr),
+                arg(&mut nh),
+                arg(&mut nkv),
+                arg(&mut sl),
+                arg(&mut tot_ptr),
+                arg(&mut steps_i),
+                arg(&mut isd),
+                arg(&mut split_k_i),
+                arg(&mut max_b_i),
             ],
         )?;
     } else {
+        let mut tri_sink = tri_sink_i;
+        let mut tri_window = tri_window_i;
         dev.launch_compute_kernel(
             kernel,
             crate::HipDim3::new(split_k as u32, num_kv_heads, q_tiles),
             crate::HipDim3::new(128, 1, 1),
             &mut [
-                arg(&mut q_ptr), arg(&mut k_ptr), arg(&mut v_ptr),
-                arg(&mut p_out_ptr), arg(&mut p_max_ptr), arg(&mut p_sum_ptr),
-                arg(&mut nh), arg(&mut nkv), arg(&mut sl), arg(&mut tot_ptr), arg(&mut steps_i), arg(&mut isd), arg(&mut split_k_i),
+                arg(&mut q_ptr),
+                arg(&mut k_ptr),
+                arg(&mut v_ptr),
+                arg(&mut p_out_ptr),
+                arg(&mut p_max_ptr),
+                arg(&mut p_sum_ptr),
+                arg(&mut nh),
+                arg(&mut nkv),
+                arg(&mut sl),
+                arg(&mut tot_ptr),
+                arg(&mut steps_i),
+                arg(&mut isd),
+                arg(&mut split_k_i),
+                arg(&mut tri_sink),
+                arg(&mut tri_window),
             ],
         )?;
     }
@@ -17037,9 +17359,15 @@ fn launch_qkv_attention_dev_batch_splitk_named(
         crate::HipDim3::new(total_h as u32, 1, 1),
         crate::HipDim3::new(head_dim, 1, 1),
         &mut [
-            arg(&mut p_out_ptr), arg(&mut p_max_ptr), arg(&mut p_sum_ptr),
-            arg(&mut o_ptr), arg(&mut om_ptr), arg(&mut os_ptr),
-            arg(&mut total_h_i), arg(&mut hd), arg(&mut split_k_i),
+            arg(&mut p_out_ptr),
+            arg(&mut p_max_ptr),
+            arg(&mut p_sum_ptr),
+            arg(&mut o_ptr),
+            arg(&mut om_ptr),
+            arg(&mut os_ptr),
+            arg(&mut total_h_i),
+            arg(&mut hd),
+            arg(&mut split_k_i),
         ],
     )
 }
@@ -17247,10 +17575,22 @@ pub fn launch_qkv_attention_dev_batch_q81(
         if rc == 0 && kv_host > 0 {
             let kv = kv_host as usize;
             let k_f16 = q81_arena_dequant_f16(
-                dev, kq, num_kv_heads as usize, head_dim as usize, kv, 0, arena_slot_stride,
+                dev,
+                kq,
+                num_kv_heads as usize,
+                head_dim as usize,
+                kv,
+                0,
+                arena_slot_stride,
             )?;
             let v_f16 = q81_arena_dequant_f16(
-                dev, vq, num_kv_heads as usize, head_dim as usize, kv, 0, arena_slot_stride,
+                dev,
+                vq,
+                num_kv_heads as usize,
+                head_dim as usize,
+                kv,
+                0,
+                arena_slot_stride,
             )?;
             let mut q_p = q_ptr;
             let mut k_p = k_f16
@@ -17310,17 +17650,57 @@ pub fn launch_qkv_attention_dev_batch_q81(
         let total_h = (seq_len as usize) * (num_heads as usize);
         let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
         if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
-        let mut split_k_i = split_k as i32;
-        if gqa_ok {
+            let mut split_k_i = split_k as i32;
+            if gqa_ok {
+                dev.launch_compute_kernel(
+                    "grim_qkv_attention_dev_q81_gqa_splitk",
+                    crate::HipDim3::new(
+                        split_k as u32,
+                        nkv as u32,
+                        (((nh as usize / nkv.max(1) as usize) * sl as usize).div_ceil(8 * 3)).max(1)
+                            as u32,
+                    ),
+                    crate::HipDim3::new(256, 1, 1),
+                    &mut [
+                        arg(&mut q_ptr),
+                        arg(&mut k_ptr),
+                        arg(&mut v_ptr),
+                        arg(&mut p_out_ptr),
+                        arg(&mut p_max_ptr),
+                        arg(&mut p_sum_ptr),
+                        arg(&mut nh),
+                        arg(&mut nkv),
+                        arg(&mut sl),
+                        arg(&mut tot_ptr),
+                        arg(&mut steps_i),
+                        arg(&mut isd),
+                        arg(&mut split_k_i),
+                    ],
+                )?;
+                let mut total_h_i = total_h as i32;
+                return dev.launch_compute_kernel(
+                    "grim_qkv_attention_splitk_combine",
+                    crate::HipDim3::new(total_h as u32, 1, 1),
+                    crate::HipDim3::new(head_dim, 1, 1),
+                    &mut [
+                        arg(&mut p_out_ptr),
+                        arg(&mut p_max_ptr),
+                        arg(&mut p_sum_ptr),
+                        arg(&mut o_ptr),
+                        arg(&mut om_ptr),
+                        arg(&mut os_ptr),
+                        arg(&mut total_h_i),
+                        arg(&mut hd),
+                        arg(&mut split_k_i),
+                    ],
+                );
+            }
+            let split_grid = crate::HipDim3::new(split_k as u32, nh as u32, seq_len as u32);
+            let split_block = crate::HipDim3::new(128, 1, 1);
             dev.launch_compute_kernel(
-                "grim_qkv_attention_dev_q81_gqa_splitk",
-                crate::HipDim3::new(
-                    split_k as u32,
-                    nkv as u32,
-                    (((nh as usize / nkv.max(1) as usize) * sl as usize).div_ceil(8 * 3))
-                        .max(1) as u32,
-                ),
-                crate::HipDim3::new(256, 1, 1),
+                "grim_qkv_attention_dev_q81_splitk",
+                split_grid,
+                split_block,
                 &mut [
                     arg(&mut q_ptr),
                     arg(&mut k_ptr),
@@ -17330,18 +17710,26 @@ pub fn launch_qkv_attention_dev_batch_q81(
                     arg(&mut p_sum_ptr),
                     arg(&mut nh),
                     arg(&mut nkv),
-                    arg(&mut sl),
+                    arg(&mut hd),
                     arg(&mut tot_ptr),
                     arg(&mut steps_i),
                     arg(&mut isd),
+                    arg(&mut wl),
+                    arg(&mut sc),
+                    arg(&mut asl),
+                    arg(&mut ha),
+                    arg(&mut slot_stride_i),
+                    arg(&mut cap_rows_i),
                     arg(&mut split_k_i),
                 ],
             )?;
             let mut total_h_i = total_h as i32;
+            let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
+            let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
             return dev.launch_compute_kernel(
                 "grim_qkv_attention_splitk_combine",
-                crate::HipDim3::new(total_h as u32, 1, 1),
-                crate::HipDim3::new(head_dim, 1, 1),
+                comb_grid,
+                comb_block,
                 &mut [
                     arg(&mut p_out_ptr),
                     arg(&mut p_max_ptr),
@@ -17354,54 +17742,6 @@ pub fn launch_qkv_attention_dev_batch_q81(
                     arg(&mut split_k_i),
                 ],
             );
-        }
-        let split_grid = crate::HipDim3::new(split_k as u32, nh as u32, seq_len as u32);
-        let split_block = crate::HipDim3::new(128, 1, 1);
-        dev.launch_compute_kernel(
-            "grim_qkv_attention_dev_q81_splitk",
-            split_grid,
-            split_block,
-            &mut [
-                arg(&mut q_ptr),
-                arg(&mut k_ptr),
-                arg(&mut v_ptr),
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut nh),
-                arg(&mut nkv),
-                arg(&mut hd),
-                arg(&mut tot_ptr),
-                arg(&mut steps_i),
-                arg(&mut isd),
-                arg(&mut wl),
-                arg(&mut sc),
-                arg(&mut asl),
-                arg(&mut ha),
-                arg(&mut slot_stride_i),
-                arg(&mut cap_rows_i),
-                arg(&mut split_k_i),
-            ],
-        )?;
-        let mut total_h_i = total_h as i32;
-        let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
-        let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
-        return dev.launch_compute_kernel(
-            "grim_qkv_attention_splitk_combine",
-            comb_grid,
-            comb_block,
-            &mut [
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut o_ptr),
-                arg(&mut om_ptr),
-                arg(&mut os_ptr),
-                arg(&mut total_h_i),
-                arg(&mut hd),
-                arg(&mut split_k_i),
-            ],
-        );
         }
     }
     let grid_dim = crate::HipDim3::new(sl as u32, nh as u32, batch.max(1) as u32);
@@ -17573,54 +17913,54 @@ pub fn launch_qkv_attention_dev_batch_whitecrow(
         let total_h = (seq_len as usize) * (num_heads as usize);
         let scratch_ptrs = get_or_alloc_splitk_scratch(dev, num_heads, head_dim)?;
         if let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) = scratch_ptrs {
-        let mut split_k_i = split_k as i32;
-        let split_grid = crate::HipDim3::new(split_k as u32, nh as u32, seq_len as u32);
-        let split_block = crate::HipDim3::new(128, 1, 1);
-        dev.launch_compute_kernel(
-            "grim_qkv_attention_dev_q81_splitk",
-            split_grid,
-            split_block,
-            &mut [
-                arg(&mut q_ptr),
-                arg(&mut k_ptr),
-                arg(&mut v_ptr),
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut nh),
-                arg(&mut nkv),
-                arg(&mut hd),
-                arg(&mut tot_ptr),
-                arg(&mut steps_i),
-                arg(&mut isd),
-                arg(&mut wl),
-                arg(&mut sc),
-                arg(&mut asl),
-                arg(&mut ha),
-                arg(&mut slot_stride_i),
-                arg(&mut cap_rows_i),
-                arg(&mut split_k_i),
-            ],
-        )?;
-        let mut total_h_i = total_h as i32;
-        let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
-        let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
-        return dev.launch_compute_kernel(
-            "grim_qkv_attention_splitk_combine",
-            comb_grid,
-            comb_block,
-            &mut [
-                arg(&mut p_out_ptr),
-                arg(&mut p_max_ptr),
-                arg(&mut p_sum_ptr),
-                arg(&mut o_ptr),
-                arg(&mut om_ptr),
-                arg(&mut os_ptr),
-                arg(&mut total_h_i),
-                arg(&mut hd),
-                arg(&mut split_k_i),
-            ],
-        );
+            let mut split_k_i = split_k as i32;
+            let split_grid = crate::HipDim3::new(split_k as u32, nh as u32, seq_len as u32);
+            let split_block = crate::HipDim3::new(128, 1, 1);
+            dev.launch_compute_kernel(
+                "grim_qkv_attention_dev_q81_splitk",
+                split_grid,
+                split_block,
+                &mut [
+                    arg(&mut q_ptr),
+                    arg(&mut k_ptr),
+                    arg(&mut v_ptr),
+                    arg(&mut p_out_ptr),
+                    arg(&mut p_max_ptr),
+                    arg(&mut p_sum_ptr),
+                    arg(&mut nh),
+                    arg(&mut nkv),
+                    arg(&mut hd),
+                    arg(&mut tot_ptr),
+                    arg(&mut steps_i),
+                    arg(&mut isd),
+                    arg(&mut wl),
+                    arg(&mut sc),
+                    arg(&mut asl),
+                    arg(&mut ha),
+                    arg(&mut slot_stride_i),
+                    arg(&mut cap_rows_i),
+                    arg(&mut split_k_i),
+                ],
+            )?;
+            let mut total_h_i = total_h as i32;
+            let comb_grid = crate::HipDim3::new(total_h as u32, 1, 1);
+            let comb_block = crate::HipDim3::new(hd as u32, 1, 1);
+            return dev.launch_compute_kernel(
+                "grim_qkv_attention_splitk_combine",
+                comb_grid,
+                comb_block,
+                &mut [
+                    arg(&mut p_out_ptr),
+                    arg(&mut p_max_ptr),
+                    arg(&mut p_sum_ptr),
+                    arg(&mut o_ptr),
+                    arg(&mut om_ptr),
+                    arg(&mut os_ptr),
+                    arg(&mut total_h_i),
+                    arg(&mut hd),
+                    arg(&mut split_k_i),
+                ],
+            );
         }
     }
     let grid_dim = crate::HipDim3::new(sl as u32, nh as u32, batch.max(1) as u32);
@@ -17726,7 +18066,9 @@ pub fn launch_qkv_attention_dev_batch_whitecrow_split(
         )));
     }
     if chunk_len == 0 {
-        return Err(crate::Error::Backend(format!("{SPLIT}: chunk_len must be > 0")));
+        return Err(crate::Error::Backend(format!(
+            "{SPLIT}: chunk_len must be > 0"
+        )));
     }
     let live_bound: usize = if ring.cap_rows > 0 {
         ring.cap_rows.max(1) as usize
@@ -17746,9 +18088,10 @@ pub fn launch_qkv_attention_dev_batch_whitecrow_split(
             .ok_or_else(|| crate::Error::Backend(format!("{SPLIT}: {what} has no device ptr")))
     };
     for (buf, what) in [(k_arena, "k_arena"), (v_arena, "v_arena")] {
-        let r = buf.as_any().downcast_ref::<RocmStorage>().ok_or_else(|| {
-            crate::Error::Backend(format!("{SPLIT}: {what} must be RocmStorage"))
-        })?;
+        let r = buf
+            .as_any()
+            .downcast_ref::<RocmStorage>()
+            .ok_or_else(|| crate::Error::Backend(format!("{SPLIT}: {what} must be RocmStorage")))?;
         if r.dtype.arith != ArithType::U8 {
             return Err(crate::Error::Backend(format!(
                 "{SPLIT}: {what} must be U8, got {:?}",
@@ -17774,11 +18117,7 @@ pub fn launch_qkv_attention_dev_batch_whitecrow_split(
     for (buf, what, need) in [
         (partial_m, "partial_m", need_pm),
         (partial_l, "partial_l", need_pm),
-        (
-            partial_o,
-            "partial_o",
-            need_pm * head_dim as usize,
-        ),
+        (partial_o, "partial_o", need_pm * head_dim as usize),
     ] {
         let r = buf
             .as_any()
@@ -18064,7 +18403,6 @@ pub fn launch_dot4_q80_q81_gemv_qkv4(
     )
 }
 
-
 /// ScytheRing head publish — fully on-device (no pinned staging, no H2D).
 /// Writes a single u32 head counter to head_dev. Launched as grid
 /// (1,1,1)/block (1,1,1): thread 0 writes the value. HIP-graph capturable.
@@ -18294,6 +18632,11 @@ mod tests {
         // as of the K2V4 kernels landing, reports itself implemented.
         assert_eq!(parse_kv_arena_env("int2v4"), Some(KvArenaFormat::Int2V4));
         assert_eq!(parse_kv_arena_env("k2v4"), Some(KvArenaFormat::Int2V4));
+        // K8V4 asymmetric (q8_1 K + q4_1 V): every spelling, including the
+        // strata `int8v4` alias, resolves to the same first-class format.
+        assert_eq!(parse_kv_arena_env("k8v4"), Some(KvArenaFormat::K8V4));
+        assert_eq!(parse_kv_arena_env("q8v4"), Some(KvArenaFormat::K8V4));
+        assert_eq!(parse_kv_arena_env("int8v4"), Some(KvArenaFormat::K8V4));
         assert!(KvArenaFormat::Int2V4.has_device_kernels());
         for f in [
             KvArenaFormat::F32,
@@ -19173,15 +19516,18 @@ mod tests {
             arith: ArithType::F32,
             storage: Storage::KQuant(grim_tensor::dtype::KQuantScheme::Q80),
         };
-        let w_st = MemoryOps::from_cpu_bytes(&dev, &packed, &Shape::new(vec![n, k]), q80)
-            .unwrap();
+        let w_st = MemoryOps::from_cpu_bytes(&dev, &packed, &Shape::new(vec![n, k]), q80).unwrap();
         let w = w_st.as_any().downcast_ref::<crate::RocmStorage>().unwrap();
 
         fn rocm<'a>(s: &'a dyn grim_tensor::BackendStorage) -> &'a crate::RocmStorage {
             s.as_any().downcast_ref::<crate::RocmStorage>().unwrap()
         }
         let read = |s: &dyn grim_tensor::BackendStorage| -> Vec<u32> {
-            s.to_cpu_vec_f32().unwrap().iter().map(|v| v.to_bits()).collect()
+            s.to_cpu_vec_f32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
         };
 
         for m in 1..=4usize {
@@ -19200,27 +19546,77 @@ mod tests {
                 .unwrap();
 
             // Reference: staged GEMV + 3 copies per row + Q|gate split.
-            let staged = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; m * n], &Shape::new(vec![m, n]), DType::F32).unwrap();
-            let q_buf = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; m * n_q], &Shape::new(vec![m, n_q]), DType::F32).unwrap();
-            let k_buf = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; m * n_k], &Shape::new(vec![m, n_k]), DType::F32).unwrap();
-            let v_buf = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; m * n_v], &Shape::new(vec![m, n_v]), DType::F32).unwrap();
-            let q_head_ref = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; m * half], &Shape::new(vec![m, half]), DType::F32).unwrap();
-            let q_gate_ref = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; m * half], &Shape::new(vec![m, half]), DType::F32).unwrap();
-
-            dev.reset_launch_count();
-            dev.launch_dot4_q80_q81_gemv(
-                rocm(act.as_ref()),
-                w,
-                rocm(staged.as_ref()),
-                m,
-                n,
-                k,
+            let staged = CoreTensorOps::from_cpu(
+                &dev,
+                &vec![0.0f32; m * n],
+                &Shape::new(vec![m, n]),
+                DType::F32,
             )
             .unwrap();
+            let q_buf = CoreTensorOps::from_cpu(
+                &dev,
+                &vec![0.0f32; m * n_q],
+                &Shape::new(vec![m, n_q]),
+                DType::F32,
+            )
+            .unwrap();
+            let k_buf = CoreTensorOps::from_cpu(
+                &dev,
+                &vec![0.0f32; m * n_k],
+                &Shape::new(vec![m, n_k]),
+                DType::F32,
+            )
+            .unwrap();
+            let v_buf = CoreTensorOps::from_cpu(
+                &dev,
+                &vec![0.0f32; m * n_v],
+                &Shape::new(vec![m, n_v]),
+                DType::F32,
+            )
+            .unwrap();
+            let q_head_ref = CoreTensorOps::from_cpu(
+                &dev,
+                &vec![0.0f32; m * half],
+                &Shape::new(vec![m, half]),
+                DType::F32,
+            )
+            .unwrap();
+            let q_gate_ref = CoreTensorOps::from_cpu(
+                &dev,
+                &vec![0.0f32; m * half],
+                &Shape::new(vec![m, half]),
+                DType::F32,
+            )
+            .unwrap();
+
+            dev.reset_launch_count();
+            dev.launch_dot4_q80_q81_gemv(rocm(act.as_ref()), w, rocm(staged.as_ref()), m, n, k)
+                .unwrap();
             for t in 0..m {
-                dev.copy_slice_range(rocm(q_buf.as_ref()), t * n_q, rocm(staged.as_ref()), t * n, n_q).unwrap();
-                dev.copy_slice_range(rocm(k_buf.as_ref()), t * n_k, rocm(staged.as_ref()), t * n + n_q, n_k).unwrap();
-                dev.copy_slice_range(rocm(v_buf.as_ref()), t * n_v, rocm(staged.as_ref()), t * n + n_q + n_k, n_v).unwrap();
+                dev.copy_slice_range(
+                    rocm(q_buf.as_ref()),
+                    t * n_q,
+                    rocm(staged.as_ref()),
+                    t * n,
+                    n_q,
+                )
+                .unwrap();
+                dev.copy_slice_range(
+                    rocm(k_buf.as_ref()),
+                    t * n_k,
+                    rocm(staged.as_ref()),
+                    t * n + n_q,
+                    n_k,
+                )
+                .unwrap();
+                dev.copy_slice_range(
+                    rocm(v_buf.as_ref()),
+                    t * n_v,
+                    rocm(staged.as_ref()),
+                    t * n + n_q + n_k,
+                    n_v,
+                )
+                .unwrap();
             }
             dev.launch_split_2d_halves(
                 rocm(q_buf.as_ref()),
@@ -19237,10 +19633,34 @@ mod tests {
             );
 
             // Fused: one GEMV writes q/gate/k/v directly.
-            let q_head = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; m * half], &Shape::new(vec![m, half]), DType::F32).unwrap();
-            let q_gate = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; m * half], &Shape::new(vec![m, half]), DType::F32).unwrap();
-            let k_out = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; m * n_k], &Shape::new(vec![m, n_k]), DType::F32).unwrap();
-            let v_out = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; m * n_v], &Shape::new(vec![m, n_v]), DType::F32).unwrap();
+            let q_head = CoreTensorOps::from_cpu(
+                &dev,
+                &vec![0.0f32; m * half],
+                &Shape::new(vec![m, half]),
+                DType::F32,
+            )
+            .unwrap();
+            let q_gate = CoreTensorOps::from_cpu(
+                &dev,
+                &vec![0.0f32; m * half],
+                &Shape::new(vec![m, half]),
+                DType::F32,
+            )
+            .unwrap();
+            let k_out = CoreTensorOps::from_cpu(
+                &dev,
+                &vec![0.0f32; m * n_k],
+                &Shape::new(vec![m, n_k]),
+                DType::F32,
+            )
+            .unwrap();
+            let v_out = CoreTensorOps::from_cpu(
+                &dev,
+                &vec![0.0f32; m * n_v],
+                &Shape::new(vec![m, n_v]),
+                DType::F32,
+            )
+            .unwrap();
             dev.reset_launch_count();
             launch_dot4_q80_q81_gemv_qkv4(
                 &dev,
@@ -19286,8 +19706,8 @@ mod tests {
             return;
         };
         let _lock = crate::device::util::gpu_test_lock();
-        use grim_tensor::dtype::DType;
         use grim_tensor::Shape;
+        use grim_tensor::dtype::DType;
 
         let num_heads = 24u32;
         let num_kv_heads = 4u32;
@@ -19299,7 +19719,9 @@ mod tests {
 
         let mut rng = 0x600df00d_1234_5678u64;
         let mut lcg = move || -> f32 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((((rng >> 40) as u32) as f32 / (1u32 << 24) as f32) * 2.0) - 1.0
         };
         let q_host: Vec<f32> = (0..q_n).map(|_| lcg() * 4.0).collect();
@@ -19307,33 +19729,105 @@ mod tests {
         let v_host: Vec<f32> = (0..kv_n).map(|_| lcg()).collect();
         let gate_host: Vec<f32> = (0..q_n).map(|_| lcg() * 3.0).collect();
 
-        let q_dev = dev.from_cpu(&q_host, &Shape::new(vec![q_n]), DType::F32).unwrap();
-        let k_dev = dev.from_cpu(&k_host, &Shape::new(vec![kv_n]), DType::F32).unwrap();
-        let v_dev = dev.from_cpu(&v_host, &Shape::new(vec![kv_n]), DType::F32).unwrap();
-        let gate_dev = dev.from_cpu(&gate_host, &Shape::new(vec![q_n]), DType::F32).unwrap();
-        let tot_dev = dev.from_cpu(&[f32::from_bits(kv_len as u32)], &Shape::new(vec![1]), DType::F32).unwrap();
-        let dummy = dev.from_cpu(&[0.0f32; 4], &Shape::new(vec![4]), DType::F32).unwrap();
+        let q_dev = dev
+            .from_cpu(&q_host, &Shape::new(vec![q_n]), DType::F32)
+            .unwrap();
+        let k_dev = dev
+            .from_cpu(&k_host, &Shape::new(vec![kv_n]), DType::F32)
+            .unwrap();
+        let v_dev = dev
+            .from_cpu(&v_host, &Shape::new(vec![kv_n]), DType::F32)
+            .unwrap();
+        let gate_dev = dev
+            .from_cpu(&gate_host, &Shape::new(vec![q_n]), DType::F32)
+            .unwrap();
+        let tot_dev = dev
+            .from_cpu(
+                &[f32::from_bits(kv_len as u32)],
+                &Shape::new(vec![1]),
+                DType::F32,
+            )
+            .unwrap();
+        let dummy = dev
+            .from_cpu(&[0.0f32; 4], &Shape::new(vec![4]), DType::F32)
+            .unwrap();
 
         let run = |fused: bool| -> (Vec<f32>, bool, usize) {
-            let out_dev = dev.from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), DType::F32).unwrap();
-            let om_dev = dev.from_cpu(&vec![0.0f32; num_heads as usize], &Shape::new(vec![num_heads as usize]), DType::F32).unwrap();
-            let os_dev = dev.from_cpu(&vec![0.0f32; num_heads as usize], &Shape::new(vec![num_heads as usize]), DType::F32).unwrap();
+            let out_dev = dev
+                .from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), DType::F32)
+                .unwrap();
+            let om_dev = dev
+                .from_cpu(
+                    &vec![0.0f32; num_heads as usize],
+                    &Shape::new(vec![num_heads as usize]),
+                    DType::F32,
+                )
+                .unwrap();
+            let os_dev = dev
+                .from_cpu(
+                    &vec![0.0f32; num_heads as usize],
+                    &Shape::new(vec![num_heads as usize]),
+                    DType::F32,
+                )
+                .unwrap();
             dev.reset_launch_count();
             let folded = if fused {
                 launch_qkv_attention_dev_batch_gated(
-                    &dev, q_dev.as_ref(), k_dev.as_ref(), v_dev.as_ref(),
-                    out_dev.as_ref(), om_dev.as_ref(), os_dev.as_ref(), tot_dev.as_ref(),
+                    &dev,
+                    q_dev.as_ref(),
+                    k_dev.as_ref(),
+                    v_dev.as_ref(),
+                    out_dev.as_ref(),
+                    om_dev.as_ref(),
+                    os_dev.as_ref(),
+                    tot_dev.as_ref(),
                     gate_dev.as_ref(),
-                    num_heads, num_kv_heads, head_dim, 1, 0, inv_sqrt_d, 0, 0.0,
-                    dummy.as_ref(), 0, 0, dummy.as_ref(), 0, 1, 0, KvRingPolicy::UNLIMITED,
-                ).unwrap()
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    1,
+                    0,
+                    inv_sqrt_d,
+                    0,
+                    0.0,
+                    dummy.as_ref(),
+                    0,
+                    0,
+                    dummy.as_ref(),
+                    0,
+                    1,
+                    0,
+                    KvRingPolicy::UNLIMITED,
+                )
+                .unwrap()
             } else {
                 launch_qkv_attention_dev_batch(
-                    &dev, q_dev.as_ref(), k_dev.as_ref(), v_dev.as_ref(),
-                    out_dev.as_ref(), om_dev.as_ref(), os_dev.as_ref(), tot_dev.as_ref(),
-                    num_heads, num_kv_heads, head_dim, 1, 0, inv_sqrt_d, 0, 0.0,
-                    dummy.as_ref(), 0, 0, dummy.as_ref(), 0, 1, 0, KvRingPolicy::UNLIMITED,
-                ).unwrap();
+                    &dev,
+                    q_dev.as_ref(),
+                    k_dev.as_ref(),
+                    v_dev.as_ref(),
+                    out_dev.as_ref(),
+                    om_dev.as_ref(),
+                    os_dev.as_ref(),
+                    tot_dev.as_ref(),
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    1,
+                    0,
+                    inv_sqrt_d,
+                    0,
+                    0.0,
+                    dummy.as_ref(),
+                    0,
+                    0,
+                    dummy.as_ref(),
+                    0,
+                    1,
+                    0,
+                    KvRingPolicy::UNLIMITED,
+                )
+                .unwrap();
                 let out_rocm = out_dev
                     .as_any()
                     .downcast_ref::<crate::memory::storage::RocmStorage>()
@@ -19348,8 +19842,14 @@ mod tests {
 
         let (want, _, launches_split) = run(false);
         let (got, folded, launches_fused) = run(true);
-        assert_eq!(launches_split, 2, "T2.3: attention + sigmoid_mul before folding");
-        assert_eq!(launches_fused, 1, "T2.3: one launch after folding (-1 node)");
+        assert_eq!(
+            launches_split, 2,
+            "T2.3: attention + sigmoid_mul before folding"
+        );
+        assert_eq!(
+            launches_fused, 1,
+            "T2.3: one launch after folding (-1 node)"
+        );
         assert!(folded, "T2.3: the main attention arm must fold the gate");
         assert_eq!(
             got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
@@ -19376,8 +19876,8 @@ mod tests {
             return;
         };
         let _lock = crate::device::util::gpu_test_lock();
-        use grim_tensor::dtype::DType;
         use grim_tensor::Shape;
+        use grim_tensor::dtype::DType;
 
         let nh = 4i32;
         let nkv = 2i32;
@@ -19390,7 +19890,9 @@ mod tests {
 
         let mut rng = 0x5eed_5eed_1234u64;
         let mut lcg = move || -> f32 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((((rng >> 40) as u32) as f32 / (1u32 << 24) as f32) * 2.0) - 1.0
         };
         let q_n = seq_len as usize * nh as usize * hd as usize;
@@ -19399,9 +19901,15 @@ mod tests {
         let k_host: Vec<f32> = (0..kv_n).map(|_| lcg()).collect();
         let v_host: Vec<f32> = (0..kv_n).map(|_| lcg()).collect();
 
-        let q_dev = dev.from_cpu(&q_host, &Shape::new(vec![q_n]), DType::F32).unwrap();
-        let k_dev = dev.from_cpu(&k_host, &Shape::new(vec![kv_n]), DType::F16).unwrap();
-        let v_dev = dev.from_cpu(&v_host, &Shape::new(vec![kv_n]), DType::F16).unwrap();
+        let q_dev = dev
+            .from_cpu(&q_host, &Shape::new(vec![q_n]), DType::F32)
+            .unwrap();
+        let k_dev = dev
+            .from_cpu(&k_host, &Shape::new(vec![kv_n]), DType::F16)
+            .unwrap();
+        let v_dev = dev
+            .from_cpu(&v_host, &Shape::new(vec![kv_n]), DType::F16)
+            .unwrap();
         let tot_dev = MemoryOps::from_cpu_bytes(
             &dev,
             as_u8_slice(&[kv_len as u32]),
@@ -19412,22 +19920,78 @@ mod tests {
 
         let p_out_n = max_split * total_h * hd as usize;
         let p_ms_n = max_split * total_h;
-        let p_out = dev.from_cpu(&vec![0.0f32; p_out_n], &Shape::new(vec![p_out_n]), DType::F32).unwrap();
-        let p_max = dev.from_cpu(&vec![0.0f32; p_ms_n], &Shape::new(vec![p_ms_n]), DType::F32).unwrap();
-        let p_sum = dev.from_cpu(&vec![0.0f32; p_ms_n], &Shape::new(vec![p_ms_n]), DType::F32).unwrap();
-        let out_fused = dev.from_cpu(&vec![0.0f32; total_h * hd as usize], &Shape::new(vec![total_h * hd as usize]), DType::F32).unwrap();
-        let om_fused = dev.from_cpu(&vec![0.0f32; total_h], &Shape::new(vec![total_h]), DType::F32).unwrap();
-        let os_fused = dev.from_cpu(&vec![0.0f32; total_h], &Shape::new(vec![total_h]), DType::F32).unwrap();
-        let out_ref = dev.from_cpu(&vec![0.0f32; total_h * hd as usize], &Shape::new(vec![total_h * hd as usize]), DType::F32).unwrap();
-        let om_ref = dev.from_cpu(&vec![0.0f32; total_h], &Shape::new(vec![total_h]), DType::F32).unwrap();
-        let os_ref = dev.from_cpu(&vec![0.0f32; total_h], &Shape::new(vec![total_h]), DType::F32).unwrap();
-        let diag = MemoryOps::from_cpu_bytes(&dev, as_u8_slice(&[0u32; 3]), &Shape::new(vec![3]), DType::U32).unwrap();
+        let p_out = dev
+            .from_cpu(
+                &vec![0.0f32; p_out_n],
+                &Shape::new(vec![p_out_n]),
+                DType::F32,
+            )
+            .unwrap();
+        let p_max = dev
+            .from_cpu(&vec![0.0f32; p_ms_n], &Shape::new(vec![p_ms_n]), DType::F32)
+            .unwrap();
+        let p_sum = dev
+            .from_cpu(&vec![0.0f32; p_ms_n], &Shape::new(vec![p_ms_n]), DType::F32)
+            .unwrap();
+        let out_fused = dev
+            .from_cpu(
+                &vec![0.0f32; total_h * hd as usize],
+                &Shape::new(vec![total_h * hd as usize]),
+                DType::F32,
+            )
+            .unwrap();
+        let om_fused = dev
+            .from_cpu(
+                &vec![0.0f32; total_h],
+                &Shape::new(vec![total_h]),
+                DType::F32,
+            )
+            .unwrap();
+        let os_fused = dev
+            .from_cpu(
+                &vec![0.0f32; total_h],
+                &Shape::new(vec![total_h]),
+                DType::F32,
+            )
+            .unwrap();
+        let out_ref = dev
+            .from_cpu(
+                &vec![0.0f32; total_h * hd as usize],
+                &Shape::new(vec![total_h * hd as usize]),
+                DType::F32,
+            )
+            .unwrap();
+        let om_ref = dev
+            .from_cpu(
+                &vec![0.0f32; total_h],
+                &Shape::new(vec![total_h]),
+                DType::F32,
+            )
+            .unwrap();
+        let os_ref = dev
+            .from_cpu(
+                &vec![0.0f32; total_h],
+                &Shape::new(vec![total_h]),
+                DType::F32,
+            )
+            .unwrap();
+        let diag = MemoryOps::from_cpu_bytes(
+            &dev,
+            as_u8_slice(&[0u32; 3]),
+            &Shape::new(vec![3]),
+            DType::U32,
+        )
+        .unwrap();
 
         fn rocm<'a>(s: &'a dyn grim_tensor::BackendStorage) -> &'a crate::RocmStorage {
             s.as_any().downcast_ref::<crate::RocmStorage>().unwrap()
         }
         let bits = |s: &dyn grim_tensor::BackendStorage| -> Vec<u32> {
-            s.to_cpu_vec_f32().unwrap().iter().map(|v| v.to_bits()).collect()
+            s.to_cpu_vec_f32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
         };
 
         let ptrs = |split_k: i32| {
@@ -19450,23 +20014,55 @@ mod tests {
         let zero_alibi = 0u64;
         for rep in 0..100usize {
             let split_k = [8usize, 16, 32, 64][rep % 4];
-            let (mut q_p, mut k_p, mut v_p, mut po_p, mut pm_p, mut ps_p, mut o_p, mut om_p, mut os_p, mut tot_p, mut dg_p, mut sk_i) = ptrs(split_k as i32);
-            let (mut nh_i, mut nkv_i, mut hd_i, mut sl_i, mut steps_i, mut cap_i) = (nh, nkv, hd, seq_len, 0i32, 0i32);
-            let (mut isd, mut wl, mut sc, mut asl, mut ha) = (inv_sqrt_d, 0i32, 0.0f32, zero_alibi, 0i32);
+            let (
+                mut q_p,
+                mut k_p,
+                mut v_p,
+                mut po_p,
+                mut pm_p,
+                mut ps_p,
+                mut o_p,
+                mut om_p,
+                mut os_p,
+                mut tot_p,
+                mut dg_p,
+                mut sk_i,
+            ) = ptrs(split_k as i32);
+            let (mut nh_i, mut nkv_i, mut hd_i, mut sl_i, mut steps_i, mut cap_i) =
+                (nh, nkv, hd, seq_len, 0i32, 0i32);
+            let (mut isd, mut wl, mut sc, mut asl, mut ha) =
+                (inv_sqrt_d, 0i32, 0.0f32, zero_alibi, 0i32);
             dev.launch_compute_kernel(
                 "grim_qkv_attention_dev_f16_splitk",
                 crate::HipDim3::new(split_k as u32, nh as u32, seq_len as u32),
                 crate::HipDim3::new(128, 1, 1),
                 &mut [
-                    arg(&mut q_p), arg(&mut k_p), arg(&mut v_p),
-                    arg(&mut po_p), arg(&mut pm_p), arg(&mut ps_p),
-                    arg(&mut o_p), arg(&mut om_p), arg(&mut os_p),
-                    arg(&mut nh_i), arg(&mut nkv_i), arg(&mut hd_i), arg(&mut sl_i),
-                    arg(&mut tot_p), arg(&mut steps_i), arg(&mut isd),
-                    arg(&mut wl), arg(&mut sc), arg(&mut asl), arg(&mut ha),
-                    arg(&mut cap_i), arg(&mut sk_i), arg(&mut dg_p),
+                    arg(&mut q_p),
+                    arg(&mut k_p),
+                    arg(&mut v_p),
+                    arg(&mut po_p),
+                    arg(&mut pm_p),
+                    arg(&mut ps_p),
+                    arg(&mut o_p),
+                    arg(&mut om_p),
+                    arg(&mut os_p),
+                    arg(&mut nh_i),
+                    arg(&mut nkv_i),
+                    arg(&mut hd_i),
+                    arg(&mut sl_i),
+                    arg(&mut tot_p),
+                    arg(&mut steps_i),
+                    arg(&mut isd),
+                    arg(&mut wl),
+                    arg(&mut sc),
+                    arg(&mut asl),
+                    arg(&mut ha),
+                    arg(&mut cap_i),
+                    arg(&mut sk_i),
+                    arg(&mut dg_p),
                 ],
-            ).unwrap();
+            )
+            .unwrap();
             // Reference: the separate combine kernel over the same partials.
             let (mut ro_p, mut rm_p, mut rs_p) = (po_p, pm_p, ps_p);
             let (mut ro, mut rom, mut ros) = (
@@ -19480,22 +20076,51 @@ mod tests {
                 crate::HipDim3::new(total_h as u32, 1, 1),
                 crate::HipDim3::new(hd as u32, 1, 1),
                 &mut [
-                    arg(&mut ro_p), arg(&mut rm_p), arg(&mut rs_p),
-                    arg(&mut ro), arg(&mut rom), arg(&mut ros),
-                    arg(&mut th_i), arg(&mut hd2_i), arg(&mut sk_i),
+                    arg(&mut ro_p),
+                    arg(&mut rm_p),
+                    arg(&mut rs_p),
+                    arg(&mut ro),
+                    arg(&mut rom),
+                    arg(&mut ros),
+                    arg(&mut th_i),
+                    arg(&mut hd2_i),
+                    arg(&mut sk_i),
                 ],
-            ).unwrap();
+            )
+            .unwrap();
             dev.synchronize();
 
-            assert_eq!(bits(out_fused.as_ref()), bits(out_ref.as_ref()), "T2.4 out mismatch at rep {rep} (split_k={split_k})");
-            assert_eq!(bits(om_fused.as_ref()), bits(om_ref.as_ref()), "T2.4 out_max mismatch at rep {rep}");
-            assert_eq!(bits(os_fused.as_ref()), bits(os_ref.as_ref()), "T2.4 out_sum mismatch at rep {rep}");
+            assert_eq!(
+                bits(out_fused.as_ref()),
+                bits(out_ref.as_ref()),
+                "T2.4 out mismatch at rep {rep} (split_k={split_k})"
+            );
+            assert_eq!(
+                bits(om_fused.as_ref()),
+                bits(om_ref.as_ref()),
+                "T2.4 out_max mismatch at rep {rep}"
+            );
+            assert_eq!(
+                bits(os_fused.as_ref()),
+                bits(os_ref.as_ref()),
+                "T2.4 out_sum mismatch at rep {rep}"
+            );
             let dg = rocm(diag.as_ref()).copy_to_host().unwrap();
-            let rdiag = |i: usize| i32::from_le_bytes([dg[4 * i], dg[4 * i + 1], dg[4 * i + 2], dg[4 * i + 3]]);
+            let rdiag = |i: usize| {
+                i32::from_le_bytes([dg[4 * i], dg[4 * i + 1], dg[4 * i + 2], dg[4 * i + 3]])
+            };
             let total_blocks = (split_k * nh as usize * seq_len as usize) as i32;
-            assert_eq!(rdiag(0), total_blocks - 1, "T2.4 winner must observe the launch's last increment (rep {rep})");
+            assert_eq!(
+                rdiag(0),
+                total_blocks - 1,
+                "T2.4 winner must observe the launch's last increment (rep {rep})"
+            );
             assert_eq!(rdiag(1), 0, "T2.4 no desync detections (rep {rep})");
-            assert_eq!(rdiag(2), 0, "T2.4 arrival counter must self-reset (rep {rep})");
+            assert_eq!(
+                rdiag(2),
+                0,
+                "T2.4 arrival counter must self-reset (rep {rep})"
+            );
         }
     }
 
@@ -19638,7 +20263,10 @@ mod tests {
             "a decode-attention split-K site still hardcodes 64"
         );
         assert!(
-            !src.contains(concat!("let split_k: usize = if gqa_ok { ", "64 } else { 8 };")),
+            !src.contains(concat!(
+                "let split_k: usize = if gqa_ok { ",
+                "64 } else { 8 };"
+            )),
             "the Q8_1 GQA split-K site still hardcodes its factors"
         );
     }
@@ -19683,8 +20311,7 @@ static SPLITK_CAPTURE_SKIP_WARNED: std::sync::atomic::AtomicBool =
 /// Bytes of split-KV scratch deliberately retained (never freed) because a
 /// captured graph may still reference the old pointers. Visibility only -
 /// printed under `GRIM_ALLOC_TRACE`; nothing is changed by it.
-static SPLITK_SCRATCH_RETAINED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static SPLITK_SCRATCH_RETAINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn get_or_alloc_splitk_scratch(
     dev: &crate::RocmDevice,
@@ -19714,8 +20341,8 @@ fn get_or_alloc_splitk_scratch(
         }
         Ok(ptr as u64)
     };
-    let map = SPLITK_SCRATCH_POOL
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let map =
+        SPLITK_SCRATCH_POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap();
     let dev_idx = dev.ordinal();
     if let Some(&(po, pm, ps, cap)) = guard.get(&dev_idx) {
@@ -19780,8 +20407,8 @@ pub fn prewarm_splitk_scratch_ordinal(
     let alloc_h = max_q_rows * (num_heads as usize); // rows: max seq_len covered
     let need_out_bytes = SPLIT_K * alloc_h * (head_dim as usize) * std::mem::size_of::<f32>();
     let need_ms_bytes = SPLIT_K * alloc_h * std::mem::size_of::<f32>();
-    let map = SPLITK_SCRATCH_POOL
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let map =
+        SPLITK_SCRATCH_POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap();
     if let Some(&(_, _, _, cap)) = guard.get(&dev_idx) {
         if cap >= need_out_bytes {
@@ -19834,13 +20461,16 @@ pub fn launch_qkv_attention_eager_f16_splitk(
     let Some((mut p_out_ptr, mut p_max_ptr, mut p_sum_ptr)) =
         get_or_alloc_splitk_scratch(dev, num_heads as u32, head_dim as u32)?
     else {
-        return Err(crate::Error::Backend("eager splitk skipped during capture".into()));
+        return Err(crate::Error::Backend(
+            "eager splitk skipped during capture".into(),
+        ));
     };
     static TOT_DEV_POOL: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<(usize, u64), u64>>,
     > = std::sync::OnceLock::new();
     let mut tot_ptr = {
-        let map = TOT_DEV_POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let map =
+            TOT_DEV_POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut guard = map.lock().unwrap();
         let dev_idx = dev.ordinal();
         // Per (device, stream): see the sibling Q8_1 pool comment - a per-device
@@ -19853,7 +20483,9 @@ pub fn launch_qkv_attention_eager_f16_splitk(
             let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
             let rc = unsafe { crate::hipMalloc(&mut ptr, 4) };
             if rc != 0 {
-                return Err(crate::Error::Backend(format!("eager splitk tot hipMalloc failed: {rc}")));
+                return Err(crate::Error::Backend(format!(
+                    "eager splitk tot hipMalloc failed: {rc}"
+                )));
             }
             let p = ptr as u64;
             guard.insert(skey, p);
@@ -19872,7 +20504,9 @@ pub fn launch_qkv_attention_eager_f16_splitk(
         )
     };
     if rc != 0 {
-        return Err(crate::Error::Backend(format!("eager splitk tot H2D failed: {rc}")));
+        return Err(crate::Error::Backend(format!(
+            "eager splitk tot H2D failed: {rc}"
+        )));
     }
     let mut q_p = q_ptr;
     let mut k_p = k_ptr;
@@ -19912,8 +20546,8 @@ pub fn launch_qkv_attention_eager_f16_splitk(
         // grid.z tiles the query rows: each CTA still holds MAX_Q_PER_WAVE=3
         // slots (4 waves -> 12 rows), and ceil(n_q/12) CTAs cover seq_len>2
         // without raising register pressure (raising it regressed M=1/M=2).
-        let q_tiles = (((nh as usize / nkv.max(1) as usize) * sl as usize).div_ceil(4 * 3))
-            .max(1) as u32;
+        let q_tiles =
+            (((nh as usize / nkv.max(1) as usize) * sl as usize).div_ceil(4 * 3)).max(1) as u32;
         dev.launch_compute_kernel(
             "grim_qkv_attention_dev_f16_gqa_splitk",
             crate::HipDim3::new(split_k as u32, nkv as u32, q_tiles),
@@ -19956,13 +20590,29 @@ pub fn launch_qkv_attention_eager_f16_splitk(
         crate::HipDim3::new(SPLIT_K as u32, nh as u32, sl as u32),
         crate::HipDim3::new(128, 1, 1),
         &mut [
-            arg(&mut q_p), arg(&mut k_p), arg(&mut v_p),
-            arg(&mut p_out_ptr), arg(&mut p_max_ptr), arg(&mut p_sum_ptr),
-            arg(&mut o_p), arg(&mut om_p), arg(&mut os_p),
-            arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl),
-            arg(&mut tot_ptr), arg(&mut steps_i), arg(&mut isd),
-            arg(&mut wl), arg(&mut sc), arg(&mut asl), arg(&mut ha),
-            arg(&mut cap_rows_i), arg(&mut split_k_i), arg(&mut null_diag),
+            arg(&mut q_p),
+            arg(&mut k_p),
+            arg(&mut v_p),
+            arg(&mut p_out_ptr),
+            arg(&mut p_max_ptr),
+            arg(&mut p_sum_ptr),
+            arg(&mut o_p),
+            arg(&mut om_p),
+            arg(&mut os_p),
+            arg(&mut nh),
+            arg(&mut nkv),
+            arg(&mut hd),
+            arg(&mut sl),
+            arg(&mut tot_ptr),
+            arg(&mut steps_i),
+            arg(&mut isd),
+            arg(&mut wl),
+            arg(&mut sc),
+            arg(&mut asl),
+            arg(&mut ha),
+            arg(&mut cap_rows_i),
+            arg(&mut split_k_i),
+            arg(&mut null_diag),
         ],
     )
 }
@@ -20070,10 +20720,19 @@ pub fn launch_qkv_attention_eager_q81_gqa_splitk(
         ),
         crate::HipDim3::new(256, 1, 1),
         &mut [
-            arg(&mut q_p), arg(&mut k_p), arg(&mut v_p),
-            arg(&mut p_out_ptr), arg(&mut p_max_ptr), arg(&mut p_sum_ptr),
-            arg(&mut nh), arg(&mut nkv), arg(&mut sl),
-            arg(&mut tot_ptr), arg(&mut steps_i), arg(&mut isd), arg(&mut split_k_i),
+            arg(&mut q_p),
+            arg(&mut k_p),
+            arg(&mut v_p),
+            arg(&mut p_out_ptr),
+            arg(&mut p_max_ptr),
+            arg(&mut p_sum_ptr),
+            arg(&mut nh),
+            arg(&mut nkv),
+            arg(&mut sl),
+            arg(&mut tot_ptr),
+            arg(&mut steps_i),
+            arg(&mut isd),
+            arg(&mut split_k_i),
         ],
     )?;
     dev.launch_compute_kernel(
@@ -20081,9 +20740,15 @@ pub fn launch_qkv_attention_eager_q81_gqa_splitk(
         crate::HipDim3::new(total_h as u32, 1, 1),
         crate::HipDim3::new(hd as u32, 1, 1),
         &mut [
-            arg(&mut p_out_ptr), arg(&mut p_max_ptr), arg(&mut p_sum_ptr),
-            arg(&mut o_p), arg(&mut om_p), arg(&mut os_p),
-            arg(&mut total_h_i), arg(&mut hd), arg(&mut split_k_i),
+            arg(&mut p_out_ptr),
+            arg(&mut p_max_ptr),
+            arg(&mut p_sum_ptr),
+            arg(&mut o_p),
+            arg(&mut om_p),
+            arg(&mut os_p),
+            arg(&mut total_h_i),
+            arg(&mut hd),
+            arg(&mut split_k_i),
         ],
     )
 }
@@ -20157,11 +20822,13 @@ mod kv_arena_dtype_tests {
     }
 
     fn lcg_f32(state: &mut u64) -> f32 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let bits = ((*state >> 40) as u32) as f32 / (1u32 << 24) as f32;
         bits * 2.0 - 1.0
     }
-    use super::{arg, launch_qkv_attention_dev_batch, KvRingPolicy};
+    use super::{KvRingPolicy, arg, launch_qkv_attention_dev_batch};
     use grim_tensor::MemoryOps;
 
     #[test]
@@ -20170,8 +20837,8 @@ mod kv_arena_dtype_tests {
             eprintln!("[SKIP] requires GPU");
             return;
         };
-        use grim_tensor::dtype::DType;
         use grim_tensor::Shape;
+        use grim_tensor::dtype::DType;
 
         let num_heads = 24u32;
         let num_kv_heads = 4u32;
@@ -20181,32 +20848,99 @@ mod kv_arena_dtype_tests {
         let f16_dt = || DType::F16;
 
         let mut rng = 0x1234_5678_9abc_def0u64;
-        for &(seq_len, kv_len) in &[(1u32, 19usize), (2, 19), (3, 19), (1, 517), (2, 517), (3, 517)] {
+        for &(seq_len, kv_len) in &[
+            (1u32, 19usize),
+            (2, 19),
+            (3, 19),
+            (1, 517),
+            (2, 517),
+            (3, 517),
+        ] {
             let q_n = (seq_len * num_heads * head_dim) as usize;
             let kv_n = kv_len * (num_kv_heads * head_dim) as usize;
             let q_host: Vec<f32> = (0..q_n).map(|_| lcg_f32(&mut rng) * 4.0).collect();
             let k_host: Vec<f32> = (0..kv_n).map(|_| lcg_f32(&mut rng) * 0.5).collect();
             let v_host: Vec<f32> = (0..kv_n).map(|_| lcg_f32(&mut rng) * 0.5).collect();
 
-            let q_dev = dev.from_cpu(&q_host, &Shape::new(vec![q_n]), f32_dt()).unwrap();
-            let k_dev = dev.from_cpu(&k_host, &Shape::new(vec![kv_n]), f16_dt()).unwrap();
-            let v_dev = dev.from_cpu(&v_host, &Shape::new(vec![kv_n]), f16_dt()).unwrap();
-            let tot_dev = dev.from_cpu(&[f32::from_bits(kv_len as u32)], &Shape::new(vec![1]), f32_dt()).unwrap();
-            let dummy = dev.from_cpu(&[0.0f32; 4], &Shape::new(vec![4]), f32_dt()).unwrap();
+            let q_dev = dev
+                .from_cpu(&q_host, &Shape::new(vec![q_n]), f32_dt())
+                .unwrap();
+            let k_dev = dev
+                .from_cpu(&k_host, &Shape::new(vec![kv_n]), f16_dt())
+                .unwrap();
+            let v_dev = dev
+                .from_cpu(&v_host, &Shape::new(vec![kv_n]), f16_dt())
+                .unwrap();
+            let tot_dev = dev
+                .from_cpu(
+                    &[f32::from_bits(kv_len as u32)],
+                    &Shape::new(vec![1]),
+                    f32_dt(),
+                )
+                .unwrap();
+            let dummy = dev
+                .from_cpu(&[0.0f32; 4], &Shape::new(vec![4]), f32_dt())
+                .unwrap();
             let ms_n = (seq_len * num_heads) as usize;
 
             let run_once = |use_splitk: bool| -> Vec<f32> {
-                let out_dev = dev.from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), f32_dt()).unwrap();
-                let om_dev = dev.from_cpu(&vec![0.0f32; ms_n], &Shape::new(vec![ms_n]), f32_dt()).unwrap();
-                let os_dev = dev.from_cpu(&vec![0.0f32; ms_n], &Shape::new(vec![ms_n]), f32_dt()).unwrap();
-                let mut q_ptr = q_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut k_ptr = k_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut v_ptr = v_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut o_ptr = out_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut om_ptr = om_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut os_ptr = os_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut tot_ptr = tot_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut dum_ptr = dummy.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
+                let out_dev = dev
+                    .from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), f32_dt())
+                    .unwrap();
+                let om_dev = dev
+                    .from_cpu(&vec![0.0f32; ms_n], &Shape::new(vec![ms_n]), f32_dt())
+                    .unwrap();
+                let os_dev = dev
+                    .from_cpu(&vec![0.0f32; ms_n], &Shape::new(vec![ms_n]), f32_dt())
+                    .unwrap();
+                let mut q_ptr = q_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut k_ptr = k_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut v_ptr = v_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut o_ptr = out_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut om_ptr = om_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut os_ptr = os_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut tot_ptr = tot_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut dum_ptr = dummy
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
                 let mut nh = num_heads as i32;
                 let mut nkv = num_kv_heads as i32;
                 let mut hd = head_dim as i32;
@@ -20252,6 +20986,8 @@ mod kv_arena_dtype_tests {
                     let mut slot_stride_i = 0i32;
                     let mut f16_flag = 1i32;
                     let mut fuse_gate = 0i32;
+                    let mut ts = 0i32;
+                    let mut tw = 0i32;
                     let grid_dim = crate::HipDim3::new(sl as u32, nh as u32, 1);
                     let block_dim = crate::HipDim3::new(128, 1, 1);
                     dev.launch_compute_kernel(
@@ -20287,6 +21023,8 @@ mod kv_arena_dtype_tests {
                             // matching the kernel's last two parameters.
                             arg(&mut dum_ptr),
                             arg(&mut fuse_gate),
+                            arg(&mut ts),
+                            arg(&mut tw),
                         ],
                     )
                     .unwrap();
@@ -20308,7 +21046,9 @@ mod kv_arena_dtype_tests {
                 .zip(sk_out1.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            eprintln!("[splitk-parity] seq_len={seq_len} kv_len={kv_len}: max_abs_err={max_err:.3e}");
+            eprintln!(
+                "[splitk-parity] seq_len={seq_len} kv_len={kv_len}: max_abs_err={max_err:.3e}"
+            );
             assert!(
                 max_err <= 1e-5,
                 "split-KV vs serial max_abs_err={max_err} > 1e-5 (seq_len={seq_len}, kv_len={kv_len})"
@@ -20346,17 +21086,27 @@ mod kv_arena_dtype_tests {
             eprintln!("[SKIP] requires GPU");
             return;
         };
-        use grim_tensor::dtype::{ArithType, DType, Storage};
         use grim_tensor::Shape;
+        use grim_tensor::dtype::{ArithType, DType, Storage};
 
         let num_heads = 24u32;
         let num_kv_heads = 4u32;
         let head_dim = 256u32;
         let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
-        let u8_dt = DType { arith: ArithType::U8, storage: Storage::Native };
+        let u8_dt = DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        };
 
         let mut rng = 0x9876_5432_10fe_dcba_u64;
-        for &(seq_len, kv_len) in &[(1u32, 19usize), (2, 19), (3, 19), (1, 517), (2, 517), (3, 517)] {
+        for &(seq_len, kv_len) in &[
+            (1u32, 19usize),
+            (2, 19),
+            (3, 19),
+            (1, 517),
+            (2, 517),
+            (3, 517),
+        ] {
             let q_n = (seq_len * num_heads * head_dim) as usize;
             let kv_n = kv_len * (num_kv_heads * head_dim) as usize;
             let q_host: Vec<f32> = (0..q_n).map(|_| lcg_f32(&mut rng) * 4.0).collect();
@@ -20365,25 +21115,85 @@ mod kv_arena_dtype_tests {
             let k_bytes = pack_q81_bytes(&k_host);
             let v_bytes = pack_q81_bytes(&v_host);
 
-            let q_dev = dev.from_cpu(&q_host, &Shape::new(vec![q_n]), DType::F32).unwrap();
-            let k_dev = dev.from_cpu_bytes(&k_bytes, &Shape::new(vec![k_bytes.len()]), u8_dt.clone()).unwrap();
-            let v_dev = dev.from_cpu_bytes(&v_bytes, &Shape::new(vec![v_bytes.len()]), u8_dt.clone()).unwrap();
-            let tot_dev = dev.from_cpu(&[f32::from_bits(kv_len as u32)], &Shape::new(vec![1]), DType::F32).unwrap();
-            let dummy = dev.from_cpu(&[0.0f32; 4], &Shape::new(vec![4]), DType::F32).unwrap();
+            let q_dev = dev
+                .from_cpu(&q_host, &Shape::new(vec![q_n]), DType::F32)
+                .unwrap();
+            let k_dev = dev
+                .from_cpu_bytes(&k_bytes, &Shape::new(vec![k_bytes.len()]), u8_dt.clone())
+                .unwrap();
+            let v_dev = dev
+                .from_cpu_bytes(&v_bytes, &Shape::new(vec![v_bytes.len()]), u8_dt.clone())
+                .unwrap();
+            let tot_dev = dev
+                .from_cpu(
+                    &[f32::from_bits(kv_len as u32)],
+                    &Shape::new(vec![1]),
+                    DType::F32,
+                )
+                .unwrap();
+            let dummy = dev
+                .from_cpu(&[0.0f32; 4], &Shape::new(vec![4]), DType::F32)
+                .unwrap();
             let ms_n = (seq_len * num_heads) as usize;
 
             let run_once = |use_splitk: bool| -> Vec<f32> {
-                let out_dev = dev.from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), DType::F32).unwrap();
-                let om_dev = dev.from_cpu(&vec![0.0f32; ms_n], &Shape::new(vec![ms_n]), DType::F32).unwrap();
-                let os_dev = dev.from_cpu(&vec![0.0f32; ms_n], &Shape::new(vec![ms_n]), DType::F32).unwrap();
-                let mut q_ptr = q_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut k_ptr = k_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut v_ptr = v_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut o_ptr = out_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut om_ptr = om_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut os_ptr = os_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut tot_ptr = tot_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                let mut dum_ptr = dummy.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
+                let out_dev = dev
+                    .from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), DType::F32)
+                    .unwrap();
+                let om_dev = dev
+                    .from_cpu(&vec![0.0f32; ms_n], &Shape::new(vec![ms_n]), DType::F32)
+                    .unwrap();
+                let os_dev = dev
+                    .from_cpu(&vec![0.0f32; ms_n], &Shape::new(vec![ms_n]), DType::F32)
+                    .unwrap();
+                let mut q_ptr = q_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut k_ptr = k_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut v_ptr = v_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut o_ptr = out_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut om_ptr = om_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut os_ptr = os_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut tot_ptr = tot_dev
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
+                let mut dum_ptr = dummy
+                    .as_any()
+                    .downcast_ref::<crate::memory::storage::RocmStorage>()
+                    .unwrap()
+                    .device_ptr
+                    .unwrap();
                 let mut nh = num_heads as i32;
                 let mut nkv = num_kv_heads as i32;
                 let mut hd = head_dim as i32;
@@ -20398,38 +21208,91 @@ mod kv_arena_dtype_tests {
                 if use_splitk {
                     const SPLIT_K: usize = 8;
                     let total_h = (seq_len * num_heads) as usize;
-                    let po_dev = dev.from_cpu(&vec![0.0f32; SPLIT_K * total_h * head_dim as usize], &Shape::new(vec![SPLIT_K * total_h * head_dim as usize]), DType::F32).unwrap();
-                    let pm_dev = dev.from_cpu(&vec![0.0f32; SPLIT_K * total_h], &Shape::new(vec![SPLIT_K * total_h]), DType::F32).unwrap();
-                    let ps_dev = dev.from_cpu(&vec![0.0f32; SPLIT_K * total_h], &Shape::new(vec![SPLIT_K * total_h]), DType::F32).unwrap();
-                    let mut po_ptr = po_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                    let mut pm_ptr = pm_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-                    let mut ps_ptr = ps_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
+                    let po_dev = dev
+                        .from_cpu(
+                            &vec![0.0f32; SPLIT_K * total_h * head_dim as usize],
+                            &Shape::new(vec![SPLIT_K * total_h * head_dim as usize]),
+                            DType::F32,
+                        )
+                        .unwrap();
+                    let pm_dev = dev
+                        .from_cpu(
+                            &vec![0.0f32; SPLIT_K * total_h],
+                            &Shape::new(vec![SPLIT_K * total_h]),
+                            DType::F32,
+                        )
+                        .unwrap();
+                    let ps_dev = dev
+                        .from_cpu(
+                            &vec![0.0f32; SPLIT_K * total_h],
+                            &Shape::new(vec![SPLIT_K * total_h]),
+                            DType::F32,
+                        )
+                        .unwrap();
+                    let mut po_ptr = po_dev
+                        .as_any()
+                        .downcast_ref::<crate::memory::storage::RocmStorage>()
+                        .unwrap()
+                        .device_ptr
+                        .unwrap();
+                    let mut pm_ptr = pm_dev
+                        .as_any()
+                        .downcast_ref::<crate::memory::storage::RocmStorage>()
+                        .unwrap()
+                        .device_ptr
+                        .unwrap();
+                    let mut ps_ptr = ps_dev
+                        .as_any()
+                        .downcast_ref::<crate::memory::storage::RocmStorage>()
+                        .unwrap()
+                        .device_ptr
+                        .unwrap();
                     let mut split_k_i = SPLIT_K as i32;
                     dev.launch_compute_kernel(
                         "grim_qkv_attention_dev_q81_splitk",
                         crate::HipDim3::new(SPLIT_K as u32, nh as u32, seq_len),
                         crate::HipDim3::new(128, 1, 1),
                         &mut [
-                            arg(&mut q_ptr), arg(&mut k_ptr), arg(&mut v_ptr),
-                            arg(&mut po_ptr), arg(&mut pm_ptr), arg(&mut ps_ptr),
-                            arg(&mut nh), arg(&mut nkv), arg(&mut hd),
-                            arg(&mut tot_ptr), arg(&mut steps_i), arg(&mut isd),
-                            arg(&mut wl), arg(&mut sc), arg(&mut dum_ptr),
-                            arg(&mut ha), arg(&mut slot_stride_i), arg(&mut cap),
+                            arg(&mut q_ptr),
+                            arg(&mut k_ptr),
+                            arg(&mut v_ptr),
+                            arg(&mut po_ptr),
+                            arg(&mut pm_ptr),
+                            arg(&mut ps_ptr),
+                            arg(&mut nh),
+                            arg(&mut nkv),
+                            arg(&mut hd),
+                            arg(&mut tot_ptr),
+                            arg(&mut steps_i),
+                            arg(&mut isd),
+                            arg(&mut wl),
+                            arg(&mut sc),
+                            arg(&mut dum_ptr),
+                            arg(&mut ha),
+                            arg(&mut slot_stride_i),
+                            arg(&mut cap),
                             arg(&mut split_k_i),
                         ],
-                    ).unwrap();
+                    )
+                    .unwrap();
                     let mut total_h_i = total_h as i32;
                     dev.launch_compute_kernel(
                         "grim_qkv_attention_splitk_combine",
                         crate::HipDim3::new(total_h as u32, 1, 1),
                         crate::HipDim3::new(hd as u32, 1, 1),
                         &mut [
-                            arg(&mut po_ptr), arg(&mut pm_ptr), arg(&mut ps_ptr),
-                            arg(&mut o_ptr), arg(&mut om_ptr), arg(&mut os_ptr),
-                            arg(&mut total_h_i), arg(&mut hd), arg(&mut split_k_i),
+                            arg(&mut po_ptr),
+                            arg(&mut pm_ptr),
+                            arg(&mut ps_ptr),
+                            arg(&mut o_ptr),
+                            arg(&mut om_ptr),
+                            arg(&mut os_ptr),
+                            arg(&mut total_h_i),
+                            arg(&mut hd),
+                            arg(&mut split_k_i),
                         ],
-                    ).unwrap();
+                    )
+                    .unwrap();
                 } else {
                     let mut od = 0i32;
                     let mut fo = 0i32;
@@ -20439,16 +21302,32 @@ mod kv_arena_dtype_tests {
                         crate::HipDim3::new(sl as u32, nh as u32, 1),
                         crate::HipDim3::new(128, 1, 1),
                         &mut [
-                            arg(&mut q_ptr), arg(&mut k_ptr), arg(&mut v_ptr),
-                            arg(&mut o_ptr), arg(&mut om_ptr), arg(&mut os_ptr),
-                            arg(&mut nh), arg(&mut nkv), arg(&mut hd),
-                            arg(&mut sl), arg(&mut tot_ptr), arg(&mut steps_i),
-                            arg(&mut isd), arg(&mut wl), arg(&mut sc),
-                            arg(&mut dum_ptr), arg(&mut od), arg(&mut fo),
-                            arg(&mut dum_ptr), arg(&mut ha), arg(&mut batch_i),
-                            arg(&mut slot_stride_i), arg(&mut cap),
+                            arg(&mut q_ptr),
+                            arg(&mut k_ptr),
+                            arg(&mut v_ptr),
+                            arg(&mut o_ptr),
+                            arg(&mut om_ptr),
+                            arg(&mut os_ptr),
+                            arg(&mut nh),
+                            arg(&mut nkv),
+                            arg(&mut hd),
+                            arg(&mut sl),
+                            arg(&mut tot_ptr),
+                            arg(&mut steps_i),
+                            arg(&mut isd),
+                            arg(&mut wl),
+                            arg(&mut sc),
+                            arg(&mut dum_ptr),
+                            arg(&mut od),
+                            arg(&mut fo),
+                            arg(&mut dum_ptr),
+                            arg(&mut ha),
+                            arg(&mut batch_i),
+                            arg(&mut slot_stride_i),
+                            arg(&mut cap),
                         ],
-                    ).unwrap();
+                    )
+                    .unwrap();
                 }
                 dev.synchronize();
                 out_dev.to_cpu_vec_f32().unwrap()
@@ -20467,7 +21346,9 @@ mod kv_arena_dtype_tests {
                 .zip(sk_out1.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            eprintln!("[q81-splitk-parity] seq_len={seq_len} kv_len={kv_len}: max_abs_err={max_err:.3e}");
+            eprintln!(
+                "[q81-splitk-parity] seq_len={seq_len} kv_len={kv_len}: max_abs_err={max_err:.3e}"
+            );
             assert!(
                 max_err <= 1e-5,
                 "Q8_1 split-KV vs serial max_abs_err={max_err} > 1e-5 (seq_len={seq_len}, kv_len={kv_len})"
@@ -20484,15 +21365,18 @@ mod kv_arena_dtype_tests {
         // Serialize with the other GPU tests in this binary: without it this
         // test failed only under the parallel suite and passed alone.
         let _lock = crate::device::util::gpu_test_lock();
-        use grim_tensor::dtype::{ArithType, DType, Storage};
         use grim_tensor::Shape;
+        use grim_tensor::dtype::{ArithType, DType, Storage};
 
         let num_heads = 24u32;
         let num_kv_heads = 4u32;
         let head_dim = 256u32;
         let kv_len = 517usize;
         let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
-        let u8_dt = DType { arith: ArithType::U8, storage: Storage::Native };
+        let u8_dt = DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        };
 
         let mut rng = 0xfeed_face_cafe_babeu64;
         let q_n = (num_heads * head_dim) as usize;
@@ -20511,40 +21395,128 @@ mod kv_arena_dtype_tests {
         let k_q81_bytes = pack_q81_bytes(&k_f32_host);
         let v_q81_bytes = pack_q81_bytes(&v_f32_host);
 
-        let q_dev = dev.from_cpu(&q_host, &Shape::new(vec![q_n]), DType::F32).unwrap();
-        let tot_dev = dev.from_cpu(&[f32::from_bits(kv_len as u32)], &Shape::new(vec![1]), DType::F32).unwrap();
-        let dummy = dev.from_cpu(&[0.0f32; 4], &Shape::new(vec![4]), DType::F32).unwrap();
+        let q_dev = dev
+            .from_cpu(&q_host, &Shape::new(vec![q_n]), DType::F32)
+            .unwrap();
+        let tot_dev = dev
+            .from_cpu(
+                &[f32::from_bits(kv_len as u32)],
+                &Shape::new(vec![1]),
+                DType::F32,
+            )
+            .unwrap();
+        let dummy = dev
+            .from_cpu(&[0.0f32; 4], &Shape::new(vec![4]), DType::F32)
+            .unwrap();
 
         // 1. Reference: real F32 KV kernel (`grim_qkv_attention_dev`, f16_flag=0)
         let ref_out = {
-            let k_dev = dev.from_cpu(&k_f32_host, &Shape::new(vec![kv_n]), DType::F32).unwrap();
-            let v_dev = dev.from_cpu(&v_f32_host, &Shape::new(vec![kv_n]), DType::F32).unwrap();
-            let out_dev = dev.from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), DType::F32).unwrap();
-            let om_dev = dev.from_cpu(&vec![0.0f32; num_heads as usize], &Shape::new(vec![num_heads as usize]), DType::F32).unwrap();
-            let os_dev = dev.from_cpu(&vec![0.0f32; num_heads as usize], &Shape::new(vec![num_heads as usize]), DType::F32).unwrap();
+            let k_dev = dev
+                .from_cpu(&k_f32_host, &Shape::new(vec![kv_n]), DType::F32)
+                .unwrap();
+            let v_dev = dev
+                .from_cpu(&v_f32_host, &Shape::new(vec![kv_n]), DType::F32)
+                .unwrap();
+            let out_dev = dev
+                .from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), DType::F32)
+                .unwrap();
+            let om_dev = dev
+                .from_cpu(
+                    &vec![0.0f32; num_heads as usize],
+                    &Shape::new(vec![num_heads as usize]),
+                    DType::F32,
+                )
+                .unwrap();
+            let os_dev = dev
+                .from_cpu(
+                    &vec![0.0f32; num_heads as usize],
+                    &Shape::new(vec![num_heads as usize]),
+                    DType::F32,
+                )
+                .unwrap();
             launch_qkv_attention_dev_batch(
-                &dev, q_dev.as_ref(), k_dev.as_ref(), v_dev.as_ref(),
-                out_dev.as_ref(), om_dev.as_ref(), os_dev.as_ref(), tot_dev.as_ref(),
-                num_heads, num_kv_heads, head_dim, 1, 0, inv_sqrt_d, 0, 0.0,
-                dummy.as_ref(), 0, 0, dummy.as_ref(), 0, 1, 0, KvRingPolicy::UNLIMITED,
-            ).unwrap();
+                &dev,
+                q_dev.as_ref(),
+                k_dev.as_ref(),
+                v_dev.as_ref(),
+                out_dev.as_ref(),
+                om_dev.as_ref(),
+                os_dev.as_ref(),
+                tot_dev.as_ref(),
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                1,
+                0,
+                inv_sqrt_d,
+                0,
+                0.0,
+                dummy.as_ref(),
+                0,
+                0,
+                dummy.as_ref(),
+                0,
+                1,
+                0,
+                KvRingPolicy::UNLIMITED,
+            )
+            .unwrap();
             dev.synchronize();
             out_dev.to_cpu_vec_f32().unwrap()
         };
 
         // 2. Real F16 split-KV kernel
         let f16_out = {
-            let k_dev = dev.from_cpu(&k_f32_host, &Shape::new(vec![kv_n]), DType::F16).unwrap();
-            let v_dev = dev.from_cpu(&v_f32_host, &Shape::new(vec![kv_n]), DType::F16).unwrap();
-            let out_dev = dev.from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), DType::F32).unwrap();
-            let om_dev = dev.from_cpu(&vec![0.0f32; num_heads as usize], &Shape::new(vec![num_heads as usize]), DType::F32).unwrap();
-            let os_dev = dev.from_cpu(&vec![0.0f32; num_heads as usize], &Shape::new(vec![num_heads as usize]), DType::F32).unwrap();
+            let k_dev = dev
+                .from_cpu(&k_f32_host, &Shape::new(vec![kv_n]), DType::F16)
+                .unwrap();
+            let v_dev = dev
+                .from_cpu(&v_f32_host, &Shape::new(vec![kv_n]), DType::F16)
+                .unwrap();
+            let out_dev = dev
+                .from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), DType::F32)
+                .unwrap();
+            let om_dev = dev
+                .from_cpu(
+                    &vec![0.0f32; num_heads as usize],
+                    &Shape::new(vec![num_heads as usize]),
+                    DType::F32,
+                )
+                .unwrap();
+            let os_dev = dev
+                .from_cpu(
+                    &vec![0.0f32; num_heads as usize],
+                    &Shape::new(vec![num_heads as usize]),
+                    DType::F32,
+                )
+                .unwrap();
             launch_qkv_attention_dev_batch(
-                &dev, q_dev.as_ref(), k_dev.as_ref(), v_dev.as_ref(),
-                out_dev.as_ref(), om_dev.as_ref(), os_dev.as_ref(), tot_dev.as_ref(),
-                num_heads, num_kv_heads, head_dim, 1, 0, inv_sqrt_d, 0, 0.0,
-                dummy.as_ref(), 0, 0, dummy.as_ref(), 0, 1, 0, KvRingPolicy::UNLIMITED,
-            ).unwrap();
+                &dev,
+                q_dev.as_ref(),
+                k_dev.as_ref(),
+                v_dev.as_ref(),
+                out_dev.as_ref(),
+                om_dev.as_ref(),
+                os_dev.as_ref(),
+                tot_dev.as_ref(),
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                1,
+                0,
+                inv_sqrt_d,
+                0,
+                0.0,
+                dummy.as_ref(),
+                0,
+                0,
+                dummy.as_ref(),
+                0,
+                1,
+                0,
+                KvRingPolicy::UNLIMITED,
+            )
+            .unwrap();
             dev.synchronize();
             out_dev.to_cpu_vec_f32().unwrap()
         };
@@ -20552,25 +21524,124 @@ mod kv_arena_dtype_tests {
         // 3. Real Q8_1 split-KV kernel (packed 36-byte Q8_1 blocks decoded on GPU)
         let q81_out = {
             const SPLIT_K: usize = 8;
-            let k_dev = dev.from_cpu_bytes(&k_q81_bytes, &Shape::new(vec![k_q81_bytes.len()]), u8_dt.clone()).unwrap();
-            let v_dev = dev.from_cpu_bytes(&v_q81_bytes, &Shape::new(vec![v_q81_bytes.len()]), u8_dt.clone()).unwrap();
-            let out_dev = dev.from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), DType::F32).unwrap();
-            let om_dev = dev.from_cpu(&vec![0.0f32; num_heads as usize], &Shape::new(vec![num_heads as usize]), DType::F32).unwrap();
-            let os_dev = dev.from_cpu(&vec![0.0f32; num_heads as usize], &Shape::new(vec![num_heads as usize]), DType::F32).unwrap();
-            let po_dev = dev.from_cpu(&vec![0.0f32; SPLIT_K * q_n], &Shape::new(vec![SPLIT_K * q_n]), DType::F32).unwrap();
-            let pm_dev = dev.from_cpu(&vec![0.0f32; SPLIT_K * num_heads as usize], &Shape::new(vec![SPLIT_K * num_heads as usize]), DType::F32).unwrap();
-            let ps_dev = dev.from_cpu(&vec![0.0f32; SPLIT_K * num_heads as usize], &Shape::new(vec![SPLIT_K * num_heads as usize]), DType::F32).unwrap();
-            let mut q_ptr = q_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-            let mut k_ptr = k_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-            let mut v_ptr = v_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-            let mut po_ptr = po_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-            let mut pm_ptr = pm_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-            let mut ps_ptr = ps_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-            let mut o_ptr = out_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-            let mut om_ptr = om_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-            let mut os_ptr = os_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-            let mut tot_ptr = tot_dev.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
-            let mut dum_ptr = dummy.as_any().downcast_ref::<crate::memory::storage::RocmStorage>().unwrap().device_ptr.unwrap();
+            let k_dev = dev
+                .from_cpu_bytes(
+                    &k_q81_bytes,
+                    &Shape::new(vec![k_q81_bytes.len()]),
+                    u8_dt.clone(),
+                )
+                .unwrap();
+            let v_dev = dev
+                .from_cpu_bytes(
+                    &v_q81_bytes,
+                    &Shape::new(vec![v_q81_bytes.len()]),
+                    u8_dt.clone(),
+                )
+                .unwrap();
+            let out_dev = dev
+                .from_cpu(&vec![0.0f32; q_n], &Shape::new(vec![q_n]), DType::F32)
+                .unwrap();
+            let om_dev = dev
+                .from_cpu(
+                    &vec![0.0f32; num_heads as usize],
+                    &Shape::new(vec![num_heads as usize]),
+                    DType::F32,
+                )
+                .unwrap();
+            let os_dev = dev
+                .from_cpu(
+                    &vec![0.0f32; num_heads as usize],
+                    &Shape::new(vec![num_heads as usize]),
+                    DType::F32,
+                )
+                .unwrap();
+            let po_dev = dev
+                .from_cpu(
+                    &vec![0.0f32; SPLIT_K * q_n],
+                    &Shape::new(vec![SPLIT_K * q_n]),
+                    DType::F32,
+                )
+                .unwrap();
+            let pm_dev = dev
+                .from_cpu(
+                    &vec![0.0f32; SPLIT_K * num_heads as usize],
+                    &Shape::new(vec![SPLIT_K * num_heads as usize]),
+                    DType::F32,
+                )
+                .unwrap();
+            let ps_dev = dev
+                .from_cpu(
+                    &vec![0.0f32; SPLIT_K * num_heads as usize],
+                    &Shape::new(vec![SPLIT_K * num_heads as usize]),
+                    DType::F32,
+                )
+                .unwrap();
+            let mut q_ptr = q_dev
+                .as_any()
+                .downcast_ref::<crate::memory::storage::RocmStorage>()
+                .unwrap()
+                .device_ptr
+                .unwrap();
+            let mut k_ptr = k_dev
+                .as_any()
+                .downcast_ref::<crate::memory::storage::RocmStorage>()
+                .unwrap()
+                .device_ptr
+                .unwrap();
+            let mut v_ptr = v_dev
+                .as_any()
+                .downcast_ref::<crate::memory::storage::RocmStorage>()
+                .unwrap()
+                .device_ptr
+                .unwrap();
+            let mut po_ptr = po_dev
+                .as_any()
+                .downcast_ref::<crate::memory::storage::RocmStorage>()
+                .unwrap()
+                .device_ptr
+                .unwrap();
+            let mut pm_ptr = pm_dev
+                .as_any()
+                .downcast_ref::<crate::memory::storage::RocmStorage>()
+                .unwrap()
+                .device_ptr
+                .unwrap();
+            let mut ps_ptr = ps_dev
+                .as_any()
+                .downcast_ref::<crate::memory::storage::RocmStorage>()
+                .unwrap()
+                .device_ptr
+                .unwrap();
+            let mut o_ptr = out_dev
+                .as_any()
+                .downcast_ref::<crate::memory::storage::RocmStorage>()
+                .unwrap()
+                .device_ptr
+                .unwrap();
+            let mut om_ptr = om_dev
+                .as_any()
+                .downcast_ref::<crate::memory::storage::RocmStorage>()
+                .unwrap()
+                .device_ptr
+                .unwrap();
+            let mut os_ptr = os_dev
+                .as_any()
+                .downcast_ref::<crate::memory::storage::RocmStorage>()
+                .unwrap()
+                .device_ptr
+                .unwrap();
+            let mut tot_ptr = tot_dev
+                .as_any()
+                .downcast_ref::<crate::memory::storage::RocmStorage>()
+                .unwrap()
+                .device_ptr
+                .unwrap();
+            let mut dum_ptr = dummy
+                .as_any()
+                .downcast_ref::<crate::memory::storage::RocmStorage>()
+                .unwrap()
+                .device_ptr
+                .unwrap();
             let mut nh = num_heads as i32;
             let mut nkv = num_kv_heads as i32;
             let mut hd = head_dim as i32;
@@ -20587,25 +21658,45 @@ mod kv_arena_dtype_tests {
                 crate::HipDim3::new(SPLIT_K as u32, nh as u32, 1),
                 crate::HipDim3::new(128, 1, 1),
                 &mut [
-                    arg(&mut q_ptr), arg(&mut k_ptr), arg(&mut v_ptr),
-                    arg(&mut po_ptr), arg(&mut pm_ptr), arg(&mut ps_ptr),
-                    arg(&mut nh), arg(&mut nkv), arg(&mut hd),
-                    arg(&mut tot_ptr), arg(&mut steps_i), arg(&mut isd),
-                    arg(&mut wl), arg(&mut sc), arg(&mut dum_ptr),
-                    arg(&mut ha), arg(&mut slot_stride_i), arg(&mut cap),
+                    arg(&mut q_ptr),
+                    arg(&mut k_ptr),
+                    arg(&mut v_ptr),
+                    arg(&mut po_ptr),
+                    arg(&mut pm_ptr),
+                    arg(&mut ps_ptr),
+                    arg(&mut nh),
+                    arg(&mut nkv),
+                    arg(&mut hd),
+                    arg(&mut tot_ptr),
+                    arg(&mut steps_i),
+                    arg(&mut isd),
+                    arg(&mut wl),
+                    arg(&mut sc),
+                    arg(&mut dum_ptr),
+                    arg(&mut ha),
+                    arg(&mut slot_stride_i),
+                    arg(&mut cap),
                     arg(&mut split_k_i),
                 ],
-            ).unwrap();
+            )
+            .unwrap();
             dev.launch_compute_kernel(
                 "grim_qkv_attention_splitk_combine",
                 crate::HipDim3::new(nh as u32, 1, 1),
                 crate::HipDim3::new(hd as u32, 1, 1),
                 &mut [
-                    arg(&mut po_ptr), arg(&mut pm_ptr), arg(&mut ps_ptr),
-                    arg(&mut o_ptr), arg(&mut om_ptr), arg(&mut os_ptr),
-                    arg(&mut nh), arg(&mut hd), arg(&mut split_k_i),
+                    arg(&mut po_ptr),
+                    arg(&mut pm_ptr),
+                    arg(&mut ps_ptr),
+                    arg(&mut o_ptr),
+                    arg(&mut om_ptr),
+                    arg(&mut os_ptr),
+                    arg(&mut nh),
+                    arg(&mut hd),
+                    arg(&mut split_k_i),
                 ],
-            ).unwrap();
+            )
+            .unwrap();
             dev.synchronize();
             out_dev.to_cpu_vec_f32().unwrap()
         };
@@ -20615,18 +21706,27 @@ mod kv_arena_dtype_tests {
             let mut mse = 0.0f64;
             for (a, b) in ref_out.iter().zip(out.iter()) {
                 let d = (a - b).abs();
-                if d > max_err { max_err = d; }
+                if d > max_err {
+                    max_err = d;
+                }
                 mse += (d as f64) * (d as f64);
             }
             ((mse / ref_out.len() as f64).sqrt(), max_err)
         };
         let (f16_rmse, f16_max) = metrics(&f16_out);
         let (q81_rmse, q81_max) = metrics(&q81_out);
-        eprintln!("[kv-f32-ref] F16 split-KV vs F32: rmse={f16_rmse:.6e}  max_abs_err={f16_max:.6e}");
-        eprintln!("[kv-f32-ref] Q8_1 split-KV vs F32: rmse={q81_rmse:.6e}  max_abs_err={q81_max:.6e}");
+        eprintln!(
+            "[kv-f32-ref] F16 split-KV vs F32: rmse={f16_rmse:.6e}  max_abs_err={f16_max:.6e}"
+        );
+        eprintln!(
+            "[kv-f32-ref] Q8_1 split-KV vs F32: rmse={q81_rmse:.6e}  max_abs_err={q81_max:.6e}"
+        );
         assert!(f16_rmse < 5e-4, "F16 KV RMSE {f16_rmse} too high vs F32");
         assert!(q81_rmse < 5e-3, "Q8_1 KV RMSE {q81_rmse} too high vs F32");
-        assert!(f16_rmse < q81_rmse, "expected F16 RMSE ({f16_rmse}) < Q8_1 RMSE ({q81_rmse})");
+        assert!(
+            f16_rmse < q81_rmse,
+            "expected F16 RMSE ({f16_rmse}) < Q8_1 RMSE ({q81_rmse})"
+        );
     }
 
     #[test]
@@ -20668,10 +21768,14 @@ pub fn launch_kv_append_f32_devidx(
         s.as_any()
             .downcast_ref::<RocmStorage>()
             .and_then(|r| r.device_ptr)
-            .ok_or_else(|| crate::Error::Backend(format!("kv_append_devidx: {name} not a GPU buffer")))
+            .ok_or_else(|| {
+                crate::Error::Backend(format!("kv_append_devidx: {name} not a GPU buffer"))
+            })
     };
     if scalars_ptr == 0 {
-        return Err(crate::Error::Backend("kv_append_devidx: null scalars".into()));
+        return Err(crate::Error::Backend(
+            "kv_append_devidx: null scalars".into(),
+        ));
     }
     let mut ksp = grab(k_src, "k_src")?;
     let mut vsp = grab(v_src, "v_src")?;
@@ -20686,7 +21790,13 @@ pub fn launch_kv_append_f32_devidx(
         )));
     }
     let _dg = crate::device::util::DeviceGuard::set(dev.ordinal as i32);
-    for (name, p) in [("k_src", ksp), ("v_src", vsp), ("k_dst", kdp), ("v_dst", vdp), ("scalars", scp)] {
+    for (name, p) in [
+        ("k_src", ksp),
+        ("v_src", vsp),
+        ("k_dst", kdp),
+        ("v_dst", vdp),
+        ("scalars", scp),
+    ] {
         crate::device::util::residency_check_raw_ptr(name, p, dev.ordinal as usize)?;
     }
     let grid = crate::HipDim3::new(seq.max(1) as u32, 1, 1);

@@ -246,7 +246,9 @@ mod tests {
             packed[off + 2] = dmin[0];
             packed[off + 3] = dmin[1];
             for i in 4..176 {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 packed[off + i] = (s >> 33) as u8;
             }
         }

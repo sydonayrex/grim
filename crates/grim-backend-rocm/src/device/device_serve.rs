@@ -16,6 +16,71 @@ use crate::{
     dtype_f32, hipMemcpy, hipMemcpyAsync, hipSuccess,
 };
 
+/// One verify round's accept result, packed so a single device-to-host copy
+/// returns both the count and the emitted ids.
+///
+/// Device layout, one row per batch entry:
+/// `[accepted_len, id0, id1, ...]` - `PackedAccept::row_stride` u32 words per
+/// row, of which at most `max_ids` are ids. The accept kernel
+/// (`grim_speculative_rejection_sample_packed`) writes it; [`from_row`]
+/// reads it back strictly (a short buffer or an out-of-range length is an
+/// error, never a truncation).
+///
+/// [`from_row`]: PackedAccept::from_row
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedAccept {
+    /// Number of emitted ids: accepted drafts plus the residual/bonus token.
+    pub accepted_len: u32,
+    /// The emitted ids, `accepted_len` of them.
+    pub emitted_ids: Vec<u32>,
+}
+
+impl PackedAccept {
+    /// u32 words per batch row for `num_draft_tokens` drafts.
+    pub fn row_stride(num_draft_tokens: usize) -> usize {
+        num_draft_tokens + 2
+    }
+
+    /// Maximum number of emitted ids in one row.
+    pub fn max_ids(num_draft_tokens: usize) -> usize {
+        num_draft_tokens + 1
+    }
+
+    /// The kernel layout for this result: `[accepted_len, id0, ...]`.
+    pub fn to_words(&self) -> Vec<u32> {
+        let mut words = Vec::with_capacity(self.emitted_ids.len() + 1);
+        words.push(self.accepted_len);
+        words.extend_from_slice(&self.emitted_ids);
+        words
+    }
+
+    /// Unpack row `row` of a `[batch][accepted_len, ids...]` readback.
+    pub fn from_row(words: &[u32], row: usize, num_draft_tokens: usize) -> Result<Self> {
+        let stride = Self::row_stride(num_draft_tokens);
+        let max_ids = Self::max_ids(num_draft_tokens);
+        let base = row
+            .checked_mul(stride)
+            .ok_or_else(|| Error::Backend(format!("PackedAccept: row {row} overflows")))?;
+        let row_words = words.get(base..base + stride).ok_or_else(|| {
+            Error::Backend(format!(
+                "PackedAccept: readback has {} words, need {} for row {row} (stride {stride})",
+                words.len(),
+                base + stride
+            ))
+        })?;
+        let accepted_len = row_words[0] as usize;
+        if accepted_len > max_ids {
+            return Err(Error::Backend(format!(
+                "PackedAccept: accepted_len {accepted_len} exceeds the {max_ids} ids one round can emit (truncated readback?)"
+            )));
+        }
+        Ok(Self {
+            accepted_len: accepted_len as u32,
+            emitted_ids: row_words[1..1 + accepted_len].to_vec(),
+        })
+    }
+}
+
 impl CollectiveOps for RocmDevice {
     /// SCYTHE-2 WI-5: BackendDevice::all_reduce for RocmDevice.
     /// [see: `RowParallelLinear::forward`, `BackendDevice::all_reduce`] Performs the sum collective entirely on the ROCm device: - Cross-GPU: when.
@@ -339,8 +404,7 @@ impl CollectiveOps for RocmDevice {
                     let n_cols = s.shape().dims().get(1).copied().unwrap_or(0);
                     for row in 0..m {
                         let src = (partial_ptr + row * n_cols * elem_bytes) as *const c_void;
-                        let dst = (out_ptr_usize
-                            + (row * n_total + col_offset) * elem_bytes)
+                        let dst = (out_ptr_usize + (row * n_total + col_offset) * elem_bytes)
                             as *mut c_void;
                         check_hip("hipMemcpy(D2D) comm_fuse", unsafe {
                             crate::hipMemcpy(
@@ -692,7 +756,10 @@ impl MemoryOps for RocmDevice {
                 seam_stream,
             )
         };
-        crate::device::compute::kernel_infra::trace_capture_state("copy_bytes_into(D2D)", seam_stream);
+        crate::device::compute::kernel_infra::trace_capture_state(
+            "copy_bytes_into(D2D)",
+            seam_stream,
+        );
         if st != hipSuccess && self.is_capturing() {
             // During a capture bracket a failed async D2D used to fall through
             // to a SYNCHRONOUS hipMemcpy on the null stream: the copy EXECUTES
@@ -831,6 +898,98 @@ impl RocmDevice {
         )
     }
 
+    /// Launch the rejection sampler and read the whole accept result back in
+    /// ONE device-to-host copy.
+    ///
+    /// The packed kernel writes `[accepted_len, id0, id1, ...]` per batch row,
+    /// so the count and the emitted ids arrive together (the caller used to
+    /// need `al.to_cpu_vec_f32()` plus `at.to_cpu_vec_f32()` - two host
+    /// round-trips per verify round). `packed_out_storage` must hold
+    /// `batch_size * PackedAccept::row_stride(num_draft_tokens)` u32 words.
+    ///
+    /// The launch stream is synchronized before the readback: the copies are
+    /// on a non-blocking stream, so a synchronous D2H is not implicitly
+    /// ordered behind the kernel.
+    pub fn launch_speculative_rejection_sample_packed(
+        &self,
+        target_probs_storage: &RocmStorage,
+        draft_probs_storage: &RocmStorage,
+        draft_tokens_storage: &RocmStorage,
+        uniform_rands_storage: &RocmStorage,
+        packed_out_storage: &RocmStorage,
+        batch_size: usize,
+        num_draft_tokens: usize,
+        vocab_size: usize,
+    ) -> Result<Vec<PackedAccept>> {
+        if batch_size == 0 || vocab_size == 0 {
+            return Err(Error::Backend(format!(
+                "spec_sample: empty geometry batch={batch_size} vocab={vocab_size}"
+            )));
+        }
+        let stride = PackedAccept::row_stride(num_draft_tokens);
+        let need = batch_size
+            .checked_mul(stride)
+            .and_then(|w| w.checked_mul(4))
+            .ok_or_else(|| {
+                Error::Backend("spec_sample: packed readback geometry overflows".into())
+            })?;
+        if packed_out_storage.bytes() < need {
+            return Err(Error::Backend(format!(
+                "spec_sample: packed readback has {} B < {need} B for batch {batch_size} x stride {stride}",
+                packed_out_storage.bytes()
+            )));
+        }
+        let tp_ptr = target_probs_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("spec_sample: target_probs has no device ptr".into()))?;
+        let dp_ptr = draft_probs_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("spec_sample: draft_probs has no device ptr".into()))?;
+        let dt_ptr = draft_tokens_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("spec_sample: draft_tokens has no device ptr".into()))?;
+        let ur_ptr = uniform_rands_storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("spec_sample: uniform_rands has no device ptr".into()))?;
+        let pk_ptr = packed_out_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("spec_sample: packed readback has no device ptr".into())
+        })?;
+
+        let block_dim = HipDim3::new(256, 1, 1);
+        let grid_dim = HipDim3::new(batch_size as u32, 1, 1);
+        let mut tpptr = tp_ptr;
+        let mut dpptr = dp_ptr;
+        let mut dtptr = dt_ptr;
+        let mut urptr = ur_ptr;
+        let mut pkptr = pk_ptr;
+        let mut bs = batch_size as i32;
+        let mut ndt = num_draft_tokens as i32;
+        let mut vs = vocab_size as i32;
+        let stream = self.launch_compute_kernel(
+            "grim_speculative_rejection_sample_packed",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut tpptr),
+                arg(&mut dpptr),
+                arg(&mut dtptr),
+                arg(&mut urptr),
+                arg(&mut pkptr),
+                arg(&mut bs),
+                arg(&mut ndt),
+                arg(&mut vs),
+            ],
+        )?;
+        check_hip("spec_sample: stream sync before packed readback", unsafe {
+            crate::hipStreamSynchronize(stream)
+        })?;
+        // Exactly one D2H for the whole accept result.
+        let words = packed_out_storage.to_cpu_vec_u32()?;
+        (0..batch_size)
+            .map(|row| PackedAccept::from_row(&words, row, num_draft_tokens))
+            .collect()
+    }
+
     /// Launch GPU stochastic sampler (WI-X3): temperature + top-k + Gumbel-max
     /// on device; only the chosen token id crosses back to host.
     pub fn launch_sample_stochastic(
@@ -925,5 +1084,62 @@ impl RocmDevice {
         blob.extend_from_slice(&(zr.len() as u64).to_le_bytes());
         blob.extend_from_slice(&zr);
         Some(blob)
+    }
+}
+
+#[cfg(test)]
+mod packed_accept_tests {
+    use super::*;
+
+    /// Round trip through the kernel layout.
+    #[test]
+    fn packed_accept_round_trips() {
+        let a = PackedAccept {
+            accepted_len: 3,
+            emitted_ids: vec![7, 8, 9],
+        };
+        let words = a.to_words();
+        assert_eq!(words, vec![3, 7, 8, 9], "len at offset 0, then the ids");
+        assert_eq!(PackedAccept::from_row(&words, 0, 2).unwrap(), a);
+    }
+
+    /// A length larger than a round can emit is refused, not truncated.
+    #[test]
+    fn packed_accept_refuses_an_out_of_range_len() {
+        // max_ids = 3 for two drafts, but the kernel word says 4.
+        let words = [4u32, 1, 2, 3];
+        let err = PackedAccept::from_row(&words, 0, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("accepted_len"), "{err}");
+    }
+
+    /// A short readback is an explicit error, never a silent partial result.
+    #[test]
+    fn packed_accept_refuses_a_short_buffer() {
+        let words = [3u32, 1, 2]; // stride is 4, only 3 words present
+        assert!(PackedAccept::from_row(&words, 0, 2).is_err());
+        let empty: [u32; 0] = [];
+        assert!(PackedAccept::from_row(&empty, 0, 2).is_err());
+    }
+
+    /// Rows are read at their stride, independently.
+    #[test]
+    fn packed_accept_reads_each_row_at_its_stride() {
+        let words = [1u32, 42, 0, 0, 2, 7, 8, 0];
+        let row0 = PackedAccept::from_row(&words, 0, 2).unwrap();
+        assert_eq!((row0.accepted_len, row0.emitted_ids), (1, vec![42]));
+        let row1 = PackedAccept::from_row(&words, 1, 2).unwrap();
+        assert_eq!((row1.accepted_len, row1.emitted_ids), (2, vec![7, 8]));
+        assert!(PackedAccept::from_row(&words, 2, 2).is_err());
+    }
+
+    /// The full round can accept: len == max_ids is legal.
+    #[test]
+    fn packed_accept_allows_the_full_round() {
+        let words = [3u32, 5, 6, 7];
+        let a = PackedAccept::from_row(&words, 0, 2).unwrap();
+        assert_eq!(a.accepted_len, 3);
+        assert_eq!(a.emitted_ids.len(), PackedAccept::max_ids(2));
     }
 }

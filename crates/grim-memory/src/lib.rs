@@ -50,6 +50,15 @@ pub mod kv_mirror;
 
 pub use kv_mirror::{KvDeviceMirror, KvDeviceMirrorConfig, MirrorSyncState};
 
+/// Host reference of the decode-time KV arena layouts: packed block codecs,
+/// per-token sizing and the logical-to-physical page table.
+pub mod kv_arena;
+
+pub use kv_arena::{
+    ArenaAllocation, K8_BLOCK_BYTES, KVQ_HEAD_BLOCK, KvArenaFormat, KvPageTable, V4_BLOCK_BYTES,
+    plan_arena,
+};
+
 /// NVMe disk persistence for cross-process hybrid prefix checkpoints (Phase E).
 pub mod prefix_store;
 

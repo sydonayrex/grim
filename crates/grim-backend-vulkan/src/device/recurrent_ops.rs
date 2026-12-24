@@ -1,7 +1,7 @@
 //! `RecurrentOps` implementation for VulkanDevice.
 //! Extracted from lib.rs (modularization): trait impls live in `device/`, dispatch plumbing in `kernel.rs`, buffers in.
 
-use grim_tensor::backend::ComputeHandle;
+use grim_tensor::backend::{ComputeHandle, MemoryOps};
 use grim_tensor::dtype::DType;
 use grim_tensor::error::{Error, Result};
 use grim_tensor::{BackendStorage, CoreTensorOps, RecurrentOps, Shape};
@@ -18,7 +18,7 @@ impl RecurrentOps for VulkanDevice {
         b: &dyn BackendStorage,
         c: &dyn BackendStorage,
         d: &dyn BackendStorage,
-        _state: &dyn BackendStorage,
+        state: &dyn BackendStorage,
         batch: usize,
         dim_dstate: usize,
         dim_dinner: usize,
@@ -32,11 +32,20 @@ impl RecurrentOps for VulkanDevice {
         let b_v = b.to_cpu_vec_f32()?;
         let c_v = c.to_cpu_vec_f32()?;
         let d_v = d.to_cpu_vec_f32()?;
+        // State is in/out (the ROCm kernel treats it as h_in_out): read the
+        // prior recurrent state and write the final one back below.
+        let mut state_v = state.to_cpu_vec_f32()?;
 
         let mut out = vec![0.0f32; batch * seq_len * dim_dinner];
         for b_idx in 0..batch {
             for d_idx in 0..dim_dinner {
+                let h_off = (b_idx * dim_dinner + d_idx) * dim_dstate;
                 let mut h = vec![0.0f32; dim_dstate];
+                for (s, h_s) in h.iter_mut().enumerate() {
+                    if h_off + s < state_v.len() {
+                        *h_s = state_v[h_off + s];
+                    }
+                }
                 let d_val = if d_v.len() > d_idx { d_v[d_idx] } else { 0.0 };
 
                 for t in 0..seq_len {
@@ -66,7 +75,18 @@ impl RecurrentOps for VulkanDevice {
                     }
                     out[x_idx] = y_t;
                 }
+                for (s, h_s) in h.iter().enumerate() {
+                    if h_off + s < state_v.len() {
+                        state_v[h_off + s] = *h_s;
+                    }
+                }
             }
+        }
+
+        // Publish the final state into the caller's in/out buffer.
+        if !state_v.is_empty() {
+            let staging = self.from_cpu(&state_v, state.shape(), DType::F32)?;
+            self.copy_slice_into(state, staging.as_ref(), 0, state_v.len())?;
         }
 
         let out_storage = self.from_cpu(&out, out_shape, x.dtype())?;

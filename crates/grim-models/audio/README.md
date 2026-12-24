@@ -61,7 +61,7 @@ use grim_models_audio::{Whisper, WhisperConfig};
 - `Whisper::decode_step` enforces `max_text_len`; `encode` enforces `n_mels`
   and `max_audio_len`.
 - Weight loading for Kokoro/MeanVC2/Vocos from `.pth` (torch pickle) and
-  JIT-traced `.pt` archives is not implemented — those formats need a torch
+  JIT-traced `.pt` archives is not implemented; those formats need a torch
   pickle reader in `grim-format` before the reference checkpoints can load
   directly. Safetensors (e.g. `meanvc2_*.safetensors`) flows through the
   standard provider path.

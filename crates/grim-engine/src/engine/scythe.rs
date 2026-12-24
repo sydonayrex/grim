@@ -136,7 +136,10 @@ impl Engine {
             }
         }
         if let Some(drafter) = drafter {
-            self.register_speculative(id, primary, Some(drafter), None, None);
+            // Settings are resolved once at startup; clone to release the
+            // `self.config` borrow before the `&mut self` call.
+            let settings = self.config.settings.clone();
+            self.register_speculative(id, primary, Some(drafter), None, None, &settings);
         } else {
             self.register_model(id, primary);
         }
@@ -273,10 +276,8 @@ impl Engine {
         };
         let chosen = placement.ranks.first().copied();
         // WI-SB1 load spreading: ON by default since the P1-3 guard sweep fixed cross-device FFI (verification 2026-08-23f: rank-1 pins served cleanly, GPU1 sampled at 88-93 % under sustained load, 18/17 rank split over 35 live requests).
-        // Opt out with GRIM_SCYTHE_SPREAD=0.
-        let spread_enabled = std::env::var("GRIM_SCYTHE_SPREAD")
-            .map(|v| v != "0")
-            .unwrap_or(true);
+        // Opt out with GRIM_SCYTHE_SPREAD=0 (resolved once into `EngineSettings`).
+        let spread_enabled = self.config.settings.scythe_spread;
         let chosen = match chosen {
             Some(r) if r != 0 && !spread_enabled => {
                 log::info!(

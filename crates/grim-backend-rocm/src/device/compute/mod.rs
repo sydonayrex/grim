@@ -100,11 +100,11 @@ impl FusedGateUpQ4KWeights {
 pub mod autograd_ops;
 pub mod core_tensor_ops;
 pub mod dot_gemv;
-pub mod gemv_dispatch_table;
 pub mod elementwise_ops;
 pub mod fused_ops;
 pub mod fusion_ops;
 pub mod gemm_launchers;
+pub mod gemv_dispatch_table;
 pub mod gla_launchers;
 pub mod gla_mega_launchers;
 pub mod kernel_infra;

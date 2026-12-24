@@ -1,0 +1,128 @@
+{"id": "k001", "stem": 0, "form": 0, "prompt": "Explain a B-tree index in a relational database in a paragraph."}
+{"id": "k002", "stem": 0, "form": 1, "prompt": "List five key facts about a B-tree index in a relational database."}
+{"id": "k003", "stem": 0, "form": 2, "prompt": "Compare a B-tree index in a relational database with its closest alternative."}
+{"id": "k004", "stem": 0, "form": 3, "prompt": "Write a short beginner's guide to a B-tree index in a relational database."}
+{"id": "k005", "stem": 0, "form": 4, "prompt": "What are the three most common mistakes people make with a B-tree index in a relational database?"}
+{"id": "k006", "stem": 0, "form": 5, "prompt": "Summarize a B-tree index in a relational database in three bullet points."}
+{"id": "k007", "stem": 0, "form": 6, "prompt": "Describe a B-tree index in a relational database as if teaching a ten-year-old."}
+{"id": "k008", "stem": 0, "form": 7, "prompt": "Write a 150-word essay introduction about a B-tree index in a relational database."}
+{"id": "k009", "stem": 1, "form": 0, "prompt": "Explain the water cycle in a paragraph."}
+{"id": "k010", "stem": 1, "form": 1, "prompt": "List five key facts about the water cycle."}
+{"id": "k011", "stem": 1, "form": 2, "prompt": "Compare the water cycle with its closest alternative."}
+{"id": "k012", "stem": 1, "form": 3, "prompt": "Write a short beginner's guide to the water cycle."}
+{"id": "k013", "stem": 1, "form": 4, "prompt": "What are the three most common mistakes people make with the water cycle?"}
+{"id": "k014", "stem": 1, "form": 5, "prompt": "Summarize the water cycle in three bullet points."}
+{"id": "k015", "stem": 1, "form": 6, "prompt": "Describe the water cycle as if teaching a ten-year-old."}
+{"id": "k016", "stem": 1, "form": 7, "prompt": "Write a 150-word essay introduction about the water cycle."}
+{"id": "k017", "stem": 2, "form": 0, "prompt": "Explain how a transformer's attention mechanism works in a paragraph."}
+{"id": "k018", "stem": 2, "form": 1, "prompt": "List five key facts about how a transformer's attention mechanism works."}
+{"id": "k019", "stem": 2, "form": 2, "prompt": "Compare how a transformer's attention mechanism works with its closest alternative."}
+{"id": "k020", "stem": 2, "form": 3, "prompt": "Write a short beginner's guide to how a transformer's attention mechanism works."}
+{"id": "k021", "stem": 2, "form": 4, "prompt": "What are the three most common mistakes people make with how a transformer's attention mechanism works?"}
+{"id": "k022", "stem": 2, "form": 5, "prompt": "Summarize how a transformer's attention mechanism works in three bullet points."}
+{"id": "k023", "stem": 2, "form": 6, "prompt": "Describe how a transformer's attention mechanism works as if teaching a ten-year-old."}
+{"id": "k024", "stem": 2, "form": 7, "prompt": "Write a 150-word essay introduction about how a transformer's attention mechanism works."}
+{"id": "k025", "stem": 3, "form": 0, "prompt": "Explain mergesort versus quicksort in a paragraph."}
+{"id": "k026", "stem": 3, "form": 1, "prompt": "List five key facts about mergesort versus quicksort."}
+{"id": "k027", "stem": 3, "form": 2, "prompt": "Compare mergesort versus quicksort with its closest alternative."}
+{"id": "k028", "stem": 3, "form": 3, "prompt": "Write a short beginner's guide to mergesort versus quicksort."}
+{"id": "k029", "stem": 3, "form": 4, "prompt": "What are the three most common mistakes people make with mergesort versus quicksort?"}
+{"id": "k030", "stem": 3, "form": 5, "prompt": "Summarize mergesort versus quicksort in three bullet points."}
+{"id": "k031", "stem": 3, "form": 6, "prompt": "Describe mergesort versus quicksort as if teaching a ten-year-old."}
+{"id": "k032", "stem": 3, "form": 7, "prompt": "Write a 150-word essay introduction about mergesort versus quicksort."}
+{"id": "k033", "stem": 4, "form": 0, "prompt": "Explain the history of the printing press in a paragraph."}
+{"id": "k034", "stem": 4, "form": 1, "prompt": "List five key facts about the history of the printing press."}
+{"id": "k035", "stem": 4, "form": 2, "prompt": "Compare the history of the printing press with its closest alternative."}
+{"id": "k036", "stem": 4, "form": 3, "prompt": "Write a short beginner's guide to the history of the printing press."}
+{"id": "k037", "stem": 4, "form": 4, "prompt": "What are the three most common mistakes people make with the history of the printing press?"}
+{"id": "k038", "stem": 4, "form": 5, "prompt": "Summarize the history of the printing press in three bullet points."}
+{"id": "k039", "stem": 4, "form": 6, "prompt": "Describe the history of the printing press as if teaching a ten-year-old."}
+{"id": "k040", "stem": 4, "form": 7, "prompt": "Write a 150-word essay introduction about the history of the printing press."}
+{"id": "k041", "stem": 5, "form": 0, "prompt": "Explain sourdough fermentation in a paragraph."}
+{"id": "k042", "stem": 5, "form": 1, "prompt": "List five key facts about sourdough fermentation."}
+{"id": "k043", "stem": 5, "form": 2, "prompt": "Compare sourdough fermentation with its closest alternative."}
+{"id": "k044", "stem": 5, "form": 3, "prompt": "Write a short beginner's guide to sourdough fermentation."}
+{"id": "k045", "stem": 5, "form": 4, "prompt": "What are the three most common mistakes people make with sourdough fermentation?"}
+{"id": "k046", "stem": 5, "form": 5, "prompt": "Summarize sourdough fermentation in three bullet points."}
+{"id": "k047", "stem": 5, "form": 6, "prompt": "Describe sourdough fermentation as if teaching a ten-year-old."}
+{"id": "k048", "stem": 5, "form": 7, "prompt": "Write a 150-word essay introduction about sourdough fermentation."}
+{"id": "k049", "stem": 6, "form": 0, "prompt": "Explain the rules of chess in a paragraph."}
+{"id": "k050", "stem": 6, "form": 1, "prompt": "List five key facts about the rules of chess."}
+{"id": "k051", "stem": 6, "form": 2, "prompt": "Compare the rules of chess with its closest alternative."}
+{"id": "k052", "stem": 6, "form": 3, "prompt": "Write a short beginner's guide to the rules of chess."}
+{"id": "k053", "stem": 6, "form": 4, "prompt": "What are the three most common mistakes people make with the rules of chess?"}
+{"id": "k054", "stem": 6, "form": 5, "prompt": "Summarize the rules of chess in three bullet points."}
+{"id": "k055", "stem": 6, "form": 6, "prompt": "Describe the rules of chess as if teaching a ten-year-old."}
+{"id": "k056", "stem": 6, "form": 7, "prompt": "Write a 150-word essay introduction about the rules of chess."}
+{"id": "k057", "stem": 7, "form": 0, "prompt": "Explain how vaccines train the immune system in a paragraph."}
+{"id": "k058", "stem": 7, "form": 1, "prompt": "List five key facts about how vaccines train the immune system."}
+{"id": "k059", "stem": 7, "form": 2, "prompt": "Compare how vaccines train the immune system with its closest alternative."}
+{"id": "k060", "stem": 7, "form": 3, "prompt": "Write a short beginner's guide to how vaccines train the immune system."}
+{"id": "k061", "stem": 7, "form": 4, "prompt": "What are the three most common mistakes people make with how vaccines train the immune system?"}
+{"id": "k062", "stem": 7, "form": 5, "prompt": "Summarize how vaccines train the immune system in three bullet points."}
+{"id": "k063", "stem": 7, "form": 6, "prompt": "Describe how vaccines train the immune system as if teaching a ten-year-old."}
+{"id": "k064", "stem": 7, "form": 7, "prompt": "Write a 150-word essay introduction about how vaccines train the immune system."}
+{"id": "k065", "stem": 8, "form": 0, "prompt": "Explain compound interest in a paragraph."}
+{"id": "k066", "stem": 8, "form": 1, "prompt": "List five key facts about compound interest."}
+{"id": "k067", "stem": 8, "form": 2, "prompt": "Compare compound interest with its closest alternative."}
+{"id": "k068", "stem": 8, "form": 3, "prompt": "Write a short beginner's guide to compound interest."}
+{"id": "k069", "stem": 8, "form": 4, "prompt": "What are the three most common mistakes people make with compound interest?"}
+{"id": "k070", "stem": 8, "form": 5, "prompt": "Summarize compound interest in three bullet points."}
+{"id": "k071", "stem": 8, "form": 6, "prompt": "Describe compound interest as if teaching a ten-year-old."}
+{"id": "k072", "stem": 8, "form": 7, "prompt": "Write a 150-word essay introduction about compound interest."}
+{"id": "k073", "stem": 9, "form": 0, "prompt": "Explain TCP congestion control in a paragraph."}
+{"id": "k074", "stem": 9, "form": 1, "prompt": "List five key facts about TCP congestion control."}
+{"id": "k075", "stem": 9, "form": 2, "prompt": "Compare TCP congestion control with its closest alternative."}
+{"id": "k076", "stem": 9, "form": 3, "prompt": "Write a short beginner's guide to TCP congestion control."}
+{"id": "k077", "stem": 9, "form": 4, "prompt": "What are the three most common mistakes people make with TCP congestion control?"}
+{"id": "k078", "stem": 9, "form": 5, "prompt": "Summarize TCP congestion control in three bullet points."}
+{"id": "k079", "stem": 9, "form": 6, "prompt": "Describe TCP congestion control as if teaching a ten-year-old."}
+{"id": "k080", "stem": 9, "form": 7, "prompt": "Write a 150-word essay introduction about TCP congestion control."}
+{"id": "k081", "stem": 10, "form": 0, "prompt": "Explain the solar system in a paragraph."}
+{"id": "k082", "stem": 10, "form": 1, "prompt": "List five key facts about the solar system."}
+{"id": "k083", "stem": 10, "form": 2, "prompt": "Compare the solar system with its closest alternative."}
+{"id": "k084", "stem": 10, "form": 3, "prompt": "Write a short beginner's guide to the solar system."}
+{"id": "k085", "stem": 10, "form": 4, "prompt": "What are the three most common mistakes people make with the solar system?"}
+{"id": "k086", "stem": 10, "form": 5, "prompt": "Summarize the solar system in three bullet points."}
+{"id": "k087", "stem": 10, "form": 6, "prompt": "Describe the solar system as if teaching a ten-year-old."}
+{"id": "k088", "stem": 10, "form": 7, "prompt": "Write a 150-word essay introduction about the solar system."}
+{"id": "k089", "stem": 11, "form": 0, "prompt": "Explain jazz harmony in a paragraph."}
+{"id": "k090", "stem": 11, "form": 1, "prompt": "List five key facts about jazz harmony."}
+{"id": "k091", "stem": 11, "form": 2, "prompt": "Compare jazz harmony with its closest alternative."}
+{"id": "k092", "stem": 11, "form": 3, "prompt": "Write a short beginner's guide to jazz harmony."}
+{"id": "k093", "stem": 11, "form": 4, "prompt": "What are the three most common mistakes people make with jazz harmony?"}
+{"id": "k094", "stem": 11, "form": 5, "prompt": "Summarize jazz harmony in three bullet points."}
+{"id": "k095", "stem": 11, "form": 6, "prompt": "Describe jazz harmony as if teaching a ten-year-old."}
+{"id": "k096", "stem": 11, "form": 7, "prompt": "Write a 150-word essay introduction about jazz harmony."}
+{"id": "k097", "stem": 12, "form": 0, "prompt": "Explain hiking in the Alps in a paragraph."}
+{"id": "k098", "stem": 12, "form": 1, "prompt": "List five key facts about hiking in the Alps."}
+{"id": "k099", "stem": 12, "form": 2, "prompt": "Compare hiking in the Alps with its closest alternative."}
+{"id": "k100", "stem": 12, "form": 3, "prompt": "Write a short beginner's guide to hiking in the Alps."}
+{"id": "k101", "stem": 12, "form": 4, "prompt": "What are the three most common mistakes people make with hiking in the Alps?"}
+{"id": "k102", "stem": 12, "form": 5, "prompt": "Summarize hiking in the Alps in three bullet points."}
+{"id": "k103", "stem": 12, "form": 6, "prompt": "Describe hiking in the Alps as if teaching a ten-year-old."}
+{"id": "k104", "stem": 12, "form": 7, "prompt": "Write a 150-word essay introduction about hiking in the Alps."}
+{"id": "k105", "stem": 13, "form": 0, "prompt": "Explain the Rust borrow checker in a paragraph."}
+{"id": "k106", "stem": 13, "form": 1, "prompt": "List five key facts about the Rust borrow checker."}
+{"id": "k107", "stem": 13, "form": 2, "prompt": "Compare the Rust borrow checker with its closest alternative."}
+{"id": "k108", "stem": 13, "form": 3, "prompt": "Write a short beginner's guide to the Rust borrow checker."}
+{"id": "k109", "stem": 13, "form": 4, "prompt": "What are the three most common mistakes people make with the Rust borrow checker?"}
+{"id": "k110", "stem": 13, "form": 5, "prompt": "Summarize the Rust borrow checker in three bullet points."}
+{"id": "k111", "stem": 13, "form": 6, "prompt": "Describe the Rust borrow checker as if teaching a ten-year-old."}
+{"id": "k112", "stem": 13, "form": 7, "prompt": "Write a 150-word essay introduction about the Rust borrow checker."}
+{"id": "k113", "stem": 14, "form": 0, "prompt": "Explain how film editing shapes a scene in a paragraph."}
+{"id": "k114", "stem": 14, "form": 1, "prompt": "List five key facts about how film editing shapes a scene."}
+{"id": "k115", "stem": 14, "form": 2, "prompt": "Compare how film editing shapes a scene with its closest alternative."}
+{"id": "k116", "stem": 14, "form": 3, "prompt": "Write a short beginner's guide to how film editing shapes a scene."}
+{"id": "k117", "stem": 14, "form": 4, "prompt": "What are the three most common mistakes people make with how film editing shapes a scene?"}
+{"id": "k118", "stem": 14, "form": 5, "prompt": "Summarize how film editing shapes a scene in three bullet points."}
+{"id": "k119", "stem": 14, "form": 6, "prompt": "Describe how film editing shapes a scene as if teaching a ten-year-old."}
+{"id": "k120", "stem": 14, "form": 7, "prompt": "Write a 150-word essay introduction about how film editing shapes a scene."}
+{"id": "k121", "stem": 15, "form": 0, "prompt": "Explain container gardening in a paragraph."}
+{"id": "k122", "stem": 15, "form": 1, "prompt": "List five key facts about container gardening."}
+{"id": "k123", "stem": 15, "form": 2, "prompt": "Compare container gardening with its closest alternative."}
+{"id": "k124", "stem": 15, "form": 3, "prompt": "Write a short beginner's guide to container gardening."}
+{"id": "k125", "stem": 15, "form": 4, "prompt": "What are the three most common mistakes people make with container gardening?"}
+{"id": "k126", "stem": 15, "form": 5, "prompt": "Summarize container gardening in three bullet points."}
+{"id": "k127", "stem": 15, "form": 6, "prompt": "Describe container gardening as if teaching a ten-year-old."}
+{"id": "k128", "stem": 15, "form": 7, "prompt": "Write a 150-word essay introduction about container gardening."}

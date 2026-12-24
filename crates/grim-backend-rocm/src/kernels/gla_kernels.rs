@@ -185,7 +185,6 @@ extern "C" __global__ void grim_gdn_state_update_d128_f32(
 }
 "#;
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

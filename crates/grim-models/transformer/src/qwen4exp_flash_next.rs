@@ -361,6 +361,68 @@ fn gather_rows_into_linear(
 
 // Config
 
+/// POP (B2): resolve the number of trunk layers executed during prefill.
+///
+/// `requested` comes from `GRIM_PREFILL_LAYERS`. Decode (seq_len <= 1) always
+/// runs the full stack, and an out-of-range request is ignored.
+pub fn resolve_prefill_pop_layers(
+    seq_len: usize,
+    num_layers: usize,
+    requested: Option<usize>,
+) -> usize {
+    if seq_len <= 1 {
+        return num_layers;
+    }
+    requested
+        .filter(|&n| n > 0 && n < num_layers)
+        .unwrap_or(num_layers)
+}
+
+/// POP (B2): `GRIM_PREFILL_LAYERS` read from the environment.
+pub fn prefill_pop_layers(seq_len: usize, num_layers: usize) -> usize {
+    let requested = std::env::var("GRIM_PREFILL_LAYERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    resolve_prefill_pop_layers(seq_len, num_layers, requested)
+}
+
+/// SPEED (B3): resolve the prefill KV write depth. Layers below the depth
+/// write the shared KV cache; layers at/above it do not.
+pub fn resolve_prefill_kv_depth(
+    seq_len: usize,
+    num_layers: usize,
+    requested: Option<usize>,
+) -> Option<usize> {
+    if seq_len <= 1 {
+        None
+    } else {
+        requested.filter(|&n| n > 0 && n < num_layers)
+    }
+}
+
+/// SPEED (B3): `GRIM_PREFILL_DEPTH` read from the environment.
+pub fn prefill_kv_depth(seq_len: usize, num_layers: usize) -> Option<usize> {
+    let requested = std::env::var("GRIM_PREFILL_DEPTH")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    resolve_prefill_kv_depth(seq_len, num_layers, requested)
+}
+
+/// SPEED (B3): whether `layer_idx` writes the shared KV cache this call.
+///
+/// Decode (seq_len <= 1) always writes. During prefill, only layers below the
+/// prefill depth write when a depth is configured.
+pub fn layer_writes_kv(
+    layer_idx: usize,
+    seq_len: usize,
+    prefill_depth: Option<usize>,
+) -> bool {
+    if seq_len <= 1 {
+        return true;
+    }
+    prefill_depth.map(|d| layer_idx < d).unwrap_or(true)
+}
+
 /// Configuration for Qwen3.8-Flash-Next architecture (matching HuggingFace `qwen4_exp_text`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Qwen38FlashNextConfig {
@@ -1419,44 +1481,90 @@ impl Qwen38MoeBlock {
         if num_experts == 0 {
             return;
         }
-
-        // Run all experts on a dummy input to get their outputs
         let hidden_dim = self.gate.weight.shape().dims().get(1).copied().unwrap_or(2048);
-        let dummy_input = grim_backend_cpu::cpu_tensor(
-            vec![0.01f32; hidden_dim],
+        // Calibration sample: deterministic but feature-rich (unlike a constant
+        // vector, which gives every expert the same activation direction).
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut input = Vec::with_capacity(hidden_dim);
+        for _ in 0..hidden_dim {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((state >> 33) as u32) as f32 / (u32::MAX as f32);
+            input.push((u * 2.0 - 1.0) * 0.5);
+        }
+        let sample = grim_backend_cpu::cpu_tensor(
+            input,
             grim_tensor::Shape::new(vec![1, hidden_dim]),
         );
+        if let Err(e) = self.calibrate_exfold_from_sample(&sample) {
+            eprintln!("[exfold] calibration failed: {e}");
+        }
+    }
+
+    /// Calibrate ExFold projectors by running every expert on a real sample
+    /// input and taking the cosine similarity of the resulting expert outputs.
+    ///
+    /// `sample` is a hidden-state tensor `[rows, hidden]` (typically the
+    /// embedding of a real prompt token). Returns the number of experts
+    /// calibrated.
+    pub fn calibrate_exfold_from_sample(&mut self, sample: &Tensor) -> Result<usize> {
+        let num_experts = match &self.experts {
+            Qwen38MoeExperts::Bank(bank) => bank.num_experts(),
+            Qwen38MoeExperts::Individual(v) => v.len(),
+            Qwen38MoeExperts::Offloaded(store) => store.num_experts(),
+        };
+        if num_experts == 0 {
+            return Ok(0);
+        }
+        let hidden_dim = self.gate.weight.shape().dims().get(1).copied().unwrap_or(2048);
+        // Make sure the calibration sample lives where the experts live; a
+        // host tensor against device weights would make every expert fail.
+        let sample_owned;
+        let sample = if sample.device().is_cpu() && !self.gate.weight.device().is_cpu() {
+            sample_owned = grim_nn::modules::move_to_device(sample, self.gate.weight.device())?;
+            &sample_owned
+        } else {
+            sample
+        };
         let mut expert_outputs: Vec<Vec<f32>> = Vec::with_capacity(num_experts);
         for idx in 0..num_experts {
-            match self.forward_expert(idx, &dummy_input) {
+            match self.forward_expert(idx, sample) {
                 Ok(out) => {
-                    expert_outputs.push(out.to_vec_f32().unwrap_or_default());
+                    // Collapse rows to a mean vector if the sample is batched.
+                    let vals = out.to_vec_f32()?;
+                    let rows = vals.len() / hidden_dim.max(1);
+                    if rows <= 1 {
+                        expert_outputs.push(vals);
+                    } else {
+                        let mut acc = vec![0.0f32; hidden_dim];
+                        for r in 0..rows {
+                            for d in 0..hidden_dim {
+                                acc[d] += vals[r * hidden_dim + d] / rows as f32;
+                            }
+                        }
+                        expert_outputs.push(acc);
+                    }
                 }
-                Err(_) => {
-                    expert_outputs.push(vec![0.0f32; hidden_dim]);
-                }
+                Err(_) => expert_outputs.push(vec![0.0f32; hidden_dim]),
             }
         }
-
-        // Calibrate: top-k retained (K from GRIM_EXFOLD_K or default 4),
-        // rest excluded. But for generality, calibrate all pairs (N x N).
         let k = std::env::var("GRIM_EXFOLD_K")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(4)
-            .min(num_experts);
-
-        // Retained = first K, excluded = rest
+            .clamp(1, num_experts);
         let retained: Vec<Vec<f32>> = (0..k).map(|i| expert_outputs[i].clone()).collect();
         let excluded: Vec<Vec<f32>> = (k..num_experts).map(|i| expert_outputs[i].clone()).collect();
-
-        let projectors = crate::expert_folding::ProjectorMatrix::calibrate(&retained, &excluded);
+        let projectors =
+            crate::expert_folding::ProjectorMatrix::calibrate_from_expert_outputs(&retained, &excluded);
         self.exfold_projectors = Some(projectors);
         eprintln!(
-            "[exfold] calibrated projectors: {} retained, {} excluded",
+            "[exfold] calibrated projectors: {} retained, {} excluded (real expert outputs)",
             k,
             num_experts - k
         );
+        Ok(num_experts)
     }
 
     /// Calibrate ExFold scalar projectors from expert output pairs.
@@ -2161,16 +2269,9 @@ impl Qwen38MoeBlock {
                     }
                     // ExFold (arXiv:2608.24938): when projectors are calibrated,
                     // fold excluded expert contributions into retained experts.
-                    let fold_scale = if let Some(ref proj) = self.exfold_projectors {
-                        let mut scale = 1.0f32;
-                        for j in 0..proj.num_excluded {
-                            if i < proj.num_retained && j < proj.projectors[i].len() {
-                                scale += proj.projectors[i][j].scale;
-                            }
-                        }
-                        scale
-                    } else {
-                        1.0
+                    let fold_scale = match self.exfold_projectors {
+                        Some(ref proj) => proj.scale_for_retained(i),
+                        None => 1.0,
                     };
                     for d in 0..hidden_dim {
                         out_vec[s * hidden_dim + d] += w * exp_out[d] * fold_scale;
@@ -2871,6 +2972,106 @@ impl Qwen38FlashNextBlock {
         }
     }
 
+    /// Project K (post-norm, post-RoPE) and V for a full-attention layer
+    /// without running the attention or MoE sub-layer.
+    ///
+    /// POP (Track B / B2): skipped prefill layers still need their KV cache
+    /// populated so decode can attend to the prefix. Returns `None` for
+    /// linear-attention (GDN) layers, which have no KV cache.
+    pub fn kv_project(
+        &self,
+        x: &Tensor,
+        positions: &[u32],
+        pos3: Option<&[[u32; 3]]>,
+        cfg: &Qwen38FlashNextConfig,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        let seq_len = x.shape().dims()[0];
+        // Mirror the attention input path: HC prepare when the hidden width is
+        // not the model width, otherwise the plain attention norm.
+        let branch_attn = if x.shape().dims().last() == Some(&cfg.hidden_size) {
+            self.attn_norm.forward(x)?
+        } else {
+            let (_, branch) = self.hc_attn.prepare(x, cfg)?;
+            branch
+        };
+        let Qwen38Attention::Full {
+            wk,
+            wv,
+            k_norm,
+            num_kv_heads,
+            head_dim,
+            ..
+        } = &self.attn
+        else {
+            return Ok(None);
+        };
+        let k = wk.forward(&branch_attn)?;
+        let v = wv.forward(&branch_attn)?;
+        let mut k = k;
+        if let Some(kn) = k_norm {
+            let nh = *num_kv_heads;
+            let hd = *head_dim;
+            let v = crate::block::reshaped_view(&k, &Shape::new(vec![seq_len * nh, hd]))?;
+            let n = kn.forward(&v)?;
+            k = crate::block::reshaped_view(&n, &Shape::new(vec![seq_len, nh * hd]))?;
+        }
+        // Partial rotary at the checkpoint's own base frequency, NeoX pairing.
+        let dev = grim_nn::modules::pick_device_for_storage_device(x.device());
+        let rotary_dim = ((*head_dim as f32) * cfg.partial_rotary_factor) as usize;
+        let mut rope_cfg = grim_tensor::RopeConfig::new(*head_dim, cfg.rope_theta);
+        rope_cfg.rotary_dim = rotary_dim.min(*head_dim);
+        rope_cfg.interleaved = false;
+        let mut pos_ext = Vec::with_capacity(seq_len * *num_kv_heads);
+        for &pos in positions {
+            for _ in 0..*num_kv_heads {
+                pos_ext.push(pos);
+            }
+        }
+        let t3 = crate::block::reshaped_view(
+            &k,
+            &Shape::new(vec![1, seq_len * *num_kv_heads, *head_dim]),
+        )?;
+        let k_rope = match dev.rope(t3.storage().as_ref(), &pos_ext, &rope_cfg, t3.shape()) {
+            Ok((rope_s, _h)) => {
+                let roped = Tensor::new(
+                    rope_s.into(),
+                    t3.shape().clone(),
+                    grim_tensor::DType::F32,
+                    k.provenance().clone(),
+                    k.device().clone(),
+                );
+                crate::block::reshaped_view(
+                    &roped,
+                    &Shape::new(vec![seq_len, *num_kv_heads * *head_dim]),
+                )?
+            }
+            Err(_) => {
+                let mut vec = k.to_vec_f32()?;
+                match pos3 {
+                    Some(p3) => apply_mrope_neox_partial(
+                        &mut vec,
+                        p3,
+                        *num_kv_heads,
+                        *head_dim,
+                        rope_cfg.rotary_dim,
+                        cfg.rope_theta,
+                        [cfg.mrope_section[0], cfg.mrope_section[1], cfg.mrope_section[2]],
+                    ),
+                    None => apply_rope_neox_partial(
+                        &mut vec,
+                        positions,
+                        *num_kv_heads,
+                        *head_dim,
+                        rope_cfg.rotary_dim,
+                        cfg.rope_theta,
+                    ),
+                }
+                cpu_tensor(vec, k.shape().clone())
+            }
+        };
+        Ok(Some((k_rope, v)))
+    }
+
     /// Forward one block.
     ///
     /// `cfg` is the model's real config, not a default: the previous signature
@@ -2923,6 +3124,43 @@ impl Qwen38FlashNextBlock {
             kv_v,
             dev_kv,
             None,
+            true,
+        )
+    }
+
+    /// SPEED (Track B / B3): forward one block with explicit KV-cache write
+    /// control. When `write_kv` is false the shared KV cache is left untouched
+    /// and attention runs over a transient buffer of the current tokens only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_dev_gdn_opts(
+        &self,
+        x: &Tensor,
+        positions: &[u32],
+        pos3: Option<&[[u32; 3]]>,
+        cfg: &Qwen38FlashNextConfig,
+        gdn_cache: &mut crate::qwen4exp_gdn::Qwen38GdnCache,
+        dev_gdn_cache: Option<&mut Option<crate::qwen4exp_gdn_device::Qwen38GdnDeviceCache>>,
+        decode_graph: Option<&mut Option<crate::qwen4exp_decode_graph::FlashDecodeGraphState>>,
+        qsa_keys: &mut Vec<f32>,
+        kv_k: &mut Vec<f32>,
+        kv_v: &mut Vec<f32>,
+        dev_kv: Option<&mut Option<Qwen38DevKvArena>>,
+        write_kv: bool,
+    ) -> Result<Tensor> {
+        self.forward_with_dev_gdn_and_loras(
+            x,
+            positions,
+            pos3,
+            cfg,
+            gdn_cache,
+            dev_gdn_cache,
+            decode_graph,
+            qsa_keys,
+            kv_k,
+            kv_v,
+            dev_kv,
+            None,
+            write_kv,
         )
     }
 
@@ -2941,6 +3179,7 @@ impl Qwen38FlashNextBlock {
         kv_v: &mut Vec<f32>,
         mut dev_kv: Option<&mut Option<Qwen38DevKvArena>>,
         pass_loras: Option<&grim_loops::LayerLoraBank>,
+        write_kv: bool,
     ) -> Result<Tensor> {
         let seq_len = x.shape().dims()[0];
 
@@ -3295,6 +3534,16 @@ impl Qwen38FlashNextBlock {
                 wqkv_q80_fused,
             } => {
                 probe::span(ProbeStage::Qsa, || -> Result<Tensor> {
+                // SPEED (B3): when the layer is past the prefill depth, keep
+                // the shared KV cache read-only and attend over a transient
+                // buffer holding only this call's tokens.
+                let mut kv_k_local: Vec<f32> = Vec::new();
+                let mut kv_v_local: Vec<f32> = Vec::new();
+                let (kv_k, kv_v): (&mut Vec<f32>, &mut Vec<f32>) = if write_kv {
+                    (kv_k, kv_v)
+                } else {
+                    (&mut kv_k_local, &mut kv_v_local)
+                };
                 let (mut q, mut k, v) = match wqkv_q80_fused.as_ref() {
                     Some(fused) if seq_len == 1 => {
                         crate::shared_attention::fused_qkv_project_raw(&branch_attn, fused)?
@@ -3417,7 +3666,7 @@ impl Qwen38FlashNextBlock {
                     std::env::var("GRIM_QSA_HOST_FALLBACK").as_deref(),
                     Ok("1" | "true" | "on")
                 );
-                let dev_arena_ok = if !x.device().is_cpu() && !force_host_fallback {
+                let dev_arena_ok = if write_kv && !x.device().is_cpu() && !force_host_fallback {
                     if let Some(slot) = dev_kv.as_deref_mut() {
                         if slot.is_none() {
                             *slot = Qwen38DevKvArena::new_empty(
@@ -4225,11 +4474,12 @@ impl Qwen38FlashNextBlock {
                                 *num_kv_heads,
                                 kv_len,
                                 (kv_len.saturating_sub(1)) as u32,
-                                if std::env::var_os("GRIM_TRIANGLE_ATTENTION").is_some() && seq_len > 1 {
-                                    Some(256)
-                                } else {
-                                    None
-                                },
+                                // Triangle attention (B1) is applied inside the
+                                // attention kernels from `GRIM_TRIANGLE_*`
+                                // (sink + recent window). Passing a sliding
+                                // window here would drop the sink rows, so the
+                                // causal range stays `None`.
+                                None,
                                 &out_shape,
                                 None,
                                 None,
@@ -6664,8 +6914,14 @@ impl Qwen38FlashNext {
             .unwrap_or(self.layers.len())
     }
 
-    /// Load ExFold scalar projectors for all MoE blocks from GRIM_EXFOLD_PROJECTORS.
+    /// Load ExFold scalar projectors for all MoE blocks at model load time.
+    ///
+    /// Calibration runs every expert on a sample input, so it is gated on
+    /// `GRIM_EXFOLD_CALIBRATE` (B5).
     pub fn load_exfold_projectors(&mut self) {
+        if !crate::expert_folding::exfold_calibrate_enabled() {
+            return;
+        }
         for layer in &mut self.layers {
             layer.moe_block_mut().load_exfold_projectors();
         }
@@ -7014,6 +7270,7 @@ impl grim_loops::LoopableBackbone for Qwen38FlashNext {
             kv_v,
             dev_kv,
             pass_loras,
+            true,
         )?;
         session.set_model_state(Box::new(gdn_state));
         Ok(out)
@@ -7294,15 +7551,11 @@ impl Qwen38FlashNext {
             let mut i = 0usize;
             // POP/SPEED: when GRIM_PREFILL_LAYERS is set and seq_len > 1 (prefill),
             // only run the first N layers.
-            let pop_layers = if seq_len > 1 {
-                std::env::var("GRIM_PREFILL_LAYERS")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .filter(|&n| n > 0 && n < self.layers.len())
-            } else {
-                None
-            };
-            let max_layers = pop_layers.unwrap_or(self.layers.len());
+            let max_layers = prefill_pop_layers(seq_len, self.layers.len());
+            // SPEED (B3): during prefill, layers at or past `prefill_depth`
+            // attend over the current tokens but do not write the shared KV
+            // cache. Decode (seq_len == 1) always writes every layer.
+            let prefill_depth = prefill_kv_depth(seq_len, self.layers.len());
             while i < max_layers {
                 // Cross-device hop and PLE injection run BEFORE any capture attempt for
                 // this layer: the n-gram lookup/conv is host work that cannot be captured,
@@ -7468,7 +7721,8 @@ impl Qwen38FlashNext {
                 let kv_k = gdn_state.kv_k.get_mut(i).expect("kv sized above");
                 let kv_v = gdn_state.kv_v.get_mut(i).expect("kv sized above");
                 let dev_kv = gdn_state.dev_kv.get_mut(i);
-                h = layer.forward_with_dev_gdn(
+                let layer_write_kv = layer_writes_kv(i, seq_len, prefill_depth);
+                h = layer.forward_with_dev_gdn_opts(
                     &h,
                     &pos_u32,
                     pos3.as_deref(),
@@ -7480,11 +7734,57 @@ impl Qwen38FlashNext {
                     kv_k,
                     kv_v,
                     dev_kv,
+                    layer_write_kv,
                 )?;
                 if seq_len == 1 || seq_len == 2 {
                     lay_dump_probe("post", i, seq_len, session.current_pos(), &h);
                 }
                 i += 1;
+            }
+            // POP (B2): layers skipped by `GRIM_PREFILL_LAYERS` still populate
+            // their KV cache via independent K/V projections from the trunk's
+            // final hidden state, so decode can attend the prefilled prefix.
+            if max_layers < self.layers.len() {
+                let kv_row = self.cfg.num_kv_heads * self.cfg.head_dim;
+                for idx in max_layers..self.layers.len() {
+                    let layer = &self.layers[idx];
+                    let Some((k_rope, v)) =
+                        layer.kv_project(&h, &pos_u32, pos3.as_deref(), &self.cfg)?
+                    else {
+                        continue;
+                    };
+                    let dev_arena_ok = if !h.device().is_cpu() {
+                        if let Some(slot) = gdn_state.dev_kv.get_mut(idx) {
+                            if slot.is_none() {
+                                *slot = Qwen38DevKvArena::new_empty(
+                                    h.device(),
+                                    kv_row,
+                                    self.cfg.num_kv_heads,
+                                    self.cfg.head_dim,
+                                )
+                                .ok();
+                            }
+                            match slot.as_mut() {
+                                Some(arena) => arena.append(&k_rope, &v, seq_len).is_ok(),
+                                None => false,
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !dev_arena_ok || seq_len > 8 {
+                        let k_cur = k_rope.to_vec_f32()?;
+                        let v_cur = v.to_vec_f32()?;
+                        if let Some(kk) = gdn_state.kv_k.get_mut(idx) {
+                            kk.extend_from_slice(&k_cur);
+                        }
+                        if let Some(vv) = gdn_state.kv_v.get_mut(idx) {
+                            vv.extend_from_slice(&v_cur);
+                        }
+                    }
+                }
             }
             if seq_len == 1 {
                 gdn_state.decode_steps_seen += 1;
@@ -9680,5 +9980,52 @@ mod prefill_gemm_wiring_tests {
         );
         assert!(max_abs.is_finite() && max_rel.is_finite());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod track_b_full_tests {
+    use super::*;
+
+    #[test]
+    fn pop_preserves_full_stack_on_decode() {
+        assert_eq!(resolve_prefill_pop_layers(1, 40, Some(30)), 40);
+        assert_eq!(prefill_pop_layers(1, 40), 40);
+    }
+
+    #[test]
+    fn pop_runs_requested_prefix_during_prefill() {
+        assert_eq!(resolve_prefill_pop_layers(512, 40, Some(30)), 30);
+        assert_eq!(resolve_prefill_pop_layers(512, 40, Some(0)), 40);
+        assert_eq!(resolve_prefill_pop_layers(512, 40, Some(40)), 40);
+        assert_eq!(resolve_prefill_pop_layers(512, 40, None), 40);
+    }
+
+    #[test]
+    fn shallow_prefill_depth_bounds_kv_writes() {
+        let depth = resolve_prefill_kv_depth(512, 40, Some(30));
+        assert_eq!(depth, Some(30));
+        assert!(layer_writes_kv(0, 512, depth));
+        assert!(layer_writes_kv(29, 512, depth));
+        assert!(!layer_writes_kv(30, 512, depth));
+        assert!(!layer_writes_kv(39, 512, depth));
+    }
+
+    #[test]
+    fn shallow_prefill_decode_always_writes_kv() {
+        let depth = resolve_prefill_kv_depth(1, 40, Some(30));
+        assert_eq!(depth, None);
+        for layer in 0..40 {
+            assert!(layer_writes_kv(layer, 1, depth));
+        }
+    }
+
+    #[test]
+    fn shallow_prefill_without_depth_writes_all() {
+        let depth = resolve_prefill_kv_depth(512, 40, None);
+        assert_eq!(depth, None);
+        for layer in 0..40 {
+            assert!(layer_writes_kv(layer, 512, depth));
+        }
     }
 }

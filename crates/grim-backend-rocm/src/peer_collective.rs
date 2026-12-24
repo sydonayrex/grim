@@ -78,12 +78,12 @@ pub fn all_reduce_weighted_2rank(
         }
     }
 
-    let peer_ptr = peer
-        .device_ptr_u64()
-        .ok_or_else(|| Error::Backend("all_reduce_weighted_2rank: peer has no device ptr".into()))?;
-    let scratch_ptr = scratch
-        .device_ptr_u64()
-        .ok_or_else(|| Error::Backend("all_reduce_weighted_2rank: scratch has no device ptr".into()))?;
+    let peer_ptr = peer.device_ptr_u64().ok_or_else(|| {
+        Error::Backend("all_reduce_weighted_2rank: peer has no device ptr".into())
+    })?;
+    let scratch_ptr = scratch.device_ptr_u64().ok_or_else(|| {
+        Error::Backend("all_reduce_weighted_2rank: scratch has no device ptr".into())
+    })?;
 
     let _guard = crate::device::util::DeviceGuard::set(local_ord as i32);
     // The peer's buffer into local scratch. Synchronous before any arithmetic,
@@ -114,6 +114,8 @@ pub fn all_reduce_weighted_2rank(
     let sum = sum
         .into_any()
         .downcast::<crate::RocmStorage>()
-        .map_err(|_| Error::Backend("all_reduce_weighted_2rank: result is not ROCm storage".into()))?;
+        .map_err(|_| {
+            Error::Backend("all_reduce_weighted_2rank: result is not ROCm storage".into())
+        })?;
     Ok(*sum)
 }

@@ -1449,6 +1449,13 @@ struct LayerGpuExpertBank {
 pub struct Inkling2Loop {
     pub cfg: Inkling2LoopConfig,
     pub device: Device,
+    /// Repeat-penalty realign (rp>1.0): when the pipeline commits a token
+    /// other than the raw argmax the drafter conditioned on, the next window's
+    /// drafts must extend the COMMITTED token. The wrapper's
+    /// `realign_after_emission` seam lands here; consumed (and cleared) by
+    /// `predict_mtp_tokens_after_forward`. Every penalty flip otherwise
+    /// poisons a whole verify window (drafts extend a token never emitted).
+    emitted_override: std::sync::Mutex<Option<u32>>,
     embed: Embedding,     // [vocab, H] (device-resident in ROCm VRAM)
     embed_norm: Vec<f32>, // [H]
     embed_norm_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
@@ -3839,6 +3846,7 @@ impl Inkling2Loop {
                 std::sync::atomic::AtomicU64::new(0),
             ],
             capture_scratch: std::sync::Mutex::new(Vec::new()),
+            emitted_override: std::sync::Mutex::new(None),
             capture_placement,
             w13_interleaved_default,
             mtp_head,
@@ -8723,6 +8731,16 @@ impl Inkling2Loop {
 
     /// Layers captured into the graph MTP taps: `GRIM_INKLING2_TAP_LAYERS`
     /// (comma-separated) when set, else the MTP head's target layers.
+    /// Repeat-penalty realign: record the token the pipeline actually
+    /// committed. `predict_mtp_tokens_after_forward` anchors its next draft
+    /// block on this token instead of the raw base-row argmax (which the
+    /// penalty may have overridden). Cleared on consumption.
+    pub fn inkling2_set_emitted_override(&self, emitted: u32) {
+        if let Ok(mut g) = self.emitted_override.lock() {
+            *g = Some(emitted);
+        }
+    }
+
     pub fn mtp_tap_layers(&self) -> Vec<usize> {
         std::env::var("GRIM_INKLING2_TAP_LAYERS")
             .ok()
@@ -10856,6 +10874,19 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             .max_by(|a, b| a.1.total_cmp(b.1))
             .map(|(i, _)| i as u32)
             .unwrap_or(0);
+        // Repeat-penalty realign: if the pipeline committed a token other than
+        // this raw argmax, anchor the draft block on the committed token - the
+        // verify window extends it, so the drafts must too (a raw-argmax anchor
+        // under a flip conditions the drafter on a token never emitted, and
+        // every flipped window rejects its whole draft).
+        if let Ok(mut g) = self.emitted_override.lock() {
+            if let Some(emitted) = g.take() {
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some() && emitted != cur_tok {
+                    eprintln!("[realign] draft anchor {cur_tok} -> committed {emitted}");
+                }
+                cur_tok = emitted;
+            }
+        }
 
         // DSpark block: slot 0 is the anchor token, slots 1..=depth are mask_embed.
         let emb_t = self.embed.forward(&[cur_tok], 1, h)?;

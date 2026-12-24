@@ -219,7 +219,8 @@ pub struct LruResidencyTracker {
     key_to_slot: std::collections::HashMap<(usize, usize), usize>,
     /// Monotonic logical clock for access recency.
     clock: u64,
-    /// Optional per-layer quota + adaptive LRU/LFU + ForesightSwap cache (`GRIM_MOE_LAYER_QUOTA=1`).
+    /// Optional per-layer quota + adaptive LRU/LFU + ForesightSwap cache
+    /// (`GRIM_STRATA_MOE_QUOTA=1` or its alias `GRIM_MOE_LAYER_QUOTA=1`).
     strata_cache: Option<LayerQuotaExpertCache>,
 }
 
@@ -1830,9 +1831,21 @@ impl OffloadMoeCache {
     }
 }
 
-/// Returns `true` when `GRIM_MOE_LAYER_QUOTA=1` is set (default OFF).
+/// Pure core of [`moe_layer_quota_enabled`]: `GRIM_STRATA_MOE_QUOTA` (the
+/// strata knob) or `GRIM_MOE_LAYER_QUOTA` (the original name) turns the
+/// per-layer quota cache on. Kept pure so the mapping is testable without the
+/// process-global environment.
+fn strata_moe_quota_requested(strata: Option<&str>, legacy: Option<&str>) -> bool {
+    strata == Some("1") || legacy == Some("1")
+}
+
+/// Returns `true` when `GRIM_STRATA_MOE_QUOTA=1` or `GRIM_MOE_LAYER_QUOTA=1`
+/// is set (default OFF). The two names are aliases: the strata spelling is the
+/// plan's, the layer-quota spelling predates it.
 pub fn moe_layer_quota_enabled() -> bool {
-    std::env::var("GRIM_MOE_LAYER_QUOTA").ok().as_deref() == Some("1")
+    let strata = std::env::var("GRIM_STRATA_MOE_QUOTA").ok();
+    let legacy = std::env::var("GRIM_MOE_LAYER_QUOTA").ok();
+    strata_moe_quota_requested(strata.as_deref(), legacy.as_deref())
 }
 
 /// ForesightSwap window:
@@ -2264,6 +2277,17 @@ mod tests {
         assert_eq!(tracker.lookup(0, 5), Some(0));
         assert_eq!(tracker.lookup(0, 12), None);
         assert_eq!(tracker.lookup(1, 3), Some(1));
+    }
+
+    #[test]
+    fn strata_moe_quota_env_aliases() {
+        // Default OFF, either name enables, anything but "1" does not.
+        assert!(!strata_moe_quota_requested(None, None));
+        assert!(strata_moe_quota_requested(Some("1"), None));
+        assert!(strata_moe_quota_requested(None, Some("1")));
+        assert!(strata_moe_quota_requested(Some("1"), Some("1")));
+        assert!(!strata_moe_quota_requested(Some("0"), Some("0")));
+        assert!(!strata_moe_quota_requested(Some("true"), None));
     }
 
     #[test]

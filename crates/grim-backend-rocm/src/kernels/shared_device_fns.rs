@@ -187,10 +187,43 @@ extern "C" {
         return __builtin_amdgcn_perm(y, x, s);
     }
 
-    // Reduces 4 float accumulators across Wave32
-    // in 6 VALU ops instead of 20 ds_bpermute_b32 instructions, bit-identical to __shfl_xor.
+    // Reduces 4 float accumulators across Wave32 with the transposed butterfly:
+    // the xor16, xor8 and xor4 steps fold the four registers onto lane bits 3
+    // and 2, then two scalar steps finish. On gfx12 the cross-lane moves are
+    // VALU `v_permlanex16` / `v_dpp` row_xmask adds instead of the LDS-routed
+    // `ds_bpermute_b32` that `__shfl_xor` lowers to. Every move exchanges the
+    // same lane pair, with the same operand order, as the `__shfl_xor` tree it
+    // replaces, so the result stays bit-identical (the parity gate is
+    // tests/tsum_and_barrier_oracle.rs).
     __device__ inline void grim_tsum4_wave32(float& s0, float& s1, float& s2, float& s3) {
         const int lane = threadIdx.x & 31;
+    #if defined(__gfx1200__) || defined(__gfx1201__)
+        // xor 16: swap the 16-lane halves (identity byte selection).
+        #define GRIM_TSUM_XOR16(v) (v += __uint_as_float(__builtin_amdgcn_permlanex16( \
+            __float_as_uint(v), __float_as_uint(v), 0x76543210u, 0xFEDCBA98u, false, false)))
+        #define GRIM_TSUM_DPP(v, OP) (v += __uint_as_float((unsigned int)__builtin_amdgcn_update_dpp( \
+            0, (int)__float_as_uint(v), (OP), 0xf, 0xf, true)))
+        GRIM_TSUM_XOR16(s0);
+        GRIM_TSUM_XOR16(s1);
+        GRIM_TSUM_XOR16(s2);
+        GRIM_TSUM_XOR16(s3);
+        float a01 = (lane & 8) ? s1 : s0;
+        float b01 = (lane & 8) ? s0 : s1;
+        GRIM_TSUM_DPP(b01, 0x168);  // row_xmask xor 8
+        float p01 = a01 + b01;
+        float a23 = (lane & 8) ? s3 : s2;
+        float b23 = (lane & 8) ? s2 : s3;
+        GRIM_TSUM_DPP(b23, 0x168);
+        float p23 = a23 + b23;
+        float a = (lane & 4) ? p23 : p01;
+        float b = (lane & 4) ? p01 : p23;
+        GRIM_TSUM_DPP(b, 0x164);  // row_xmask xor 4
+        float q = a + b;
+        GRIM_TSUM_DPP(q, 0x162);  // row_xmask xor 2
+        GRIM_TSUM_DPP(q, 0x161);  // row_xmask xor 1
+        #undef GRIM_TSUM_XOR16
+        #undef GRIM_TSUM_DPP
+    #else
         s0 += __shfl_xor(s0, 16);
         s1 += __shfl_xor(s1, 16);
         s2 += __shfl_xor(s2, 16);
@@ -206,6 +239,9 @@ extern "C" {
         float q = a + b;
         q += __shfl_xor(q, 2);
         q += __shfl_xor(q, 1);
+    #endif
+        // Column c's sum lands on lane (c & 1) * 8 + (c >> 1) * 4; broadcast so
+        // lane 0 holds all four (the GEMV store is lane-0 only).
         s0 = __shfl(q, 0);
         s1 = __shfl(q, 8);
         s2 = __shfl(q, 4);

@@ -37,7 +37,10 @@ pub fn rocm_version_string() -> Option<String> {
             }
         }
     }
-    if let Ok(out) = std::process::Command::new("hipconfig").arg("--version").output() {
+    if let Ok(out) = std::process::Command::new("hipconfig")
+        .arg("--version")
+        .output()
+    {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).to_string();
             let first = s.lines().next().unwrap_or("").trim().to_string();

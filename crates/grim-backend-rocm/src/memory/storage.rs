@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use grim_tensor::backend::BackendStorage;
@@ -14,7 +15,9 @@ use crate::{
     check_hip, hipMallocManaged, hipMemPrefetchAsync, hipMemcpy, hipSuccess,
 };
 
-/// BLOCKING device-to-host copies, process-wide.
+// ── Copy ledger (D2) ────────────────────────────────────────────────────────
+
+/// Host copies per step, by kind: H2D, D2H, and blocking D2H.
 ///
 /// A blocking D2H is a HOST ROUND-TRIP: it cannot complete until the device
 /// has finished everything queued before it, so every one of these drains the
@@ -28,7 +31,85 @@ use crate::{
 /// copies happen on whichever storage the caller holds, and the question the
 /// A/B asks is "how many host round-trips did this step cost", which is a
 /// property of the step and not of one device.
-static BLOCKING_D2H_COUNTER: AtomicU64 = AtomicU64::new(0);
+///
+/// Every add sits behind [`copy_ledger_enabled`] (latched), so turning the
+/// diagnostic off leaves one relaxed branch per copy.
+#[derive(Debug)]
+pub struct CopyLedger {
+    h2d: AtomicU64,
+    d2h: AtomicU64,
+    blocking: AtomicU64,
+}
+
+static COPY_LEDGER: CopyLedger = CopyLedger::new();
+
+impl CopyLedger {
+    const fn new() -> Self {
+        Self {
+            h2d: AtomicU64::new(0),
+            d2h: AtomicU64::new(0),
+            blocking: AtomicU64::new(0),
+        }
+    }
+
+    fn note_h2d(&self, enabled: bool) {
+        if enabled {
+            self.h2d.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn note_d2h(&self, enabled: bool) {
+        if enabled {
+            self.d2h.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn note_blocking(&self, enabled: bool) {
+        if enabled {
+            self.blocking.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `(h2d, d2h, blocking)` copies since the last reset.
+    pub fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.h2d.load(Ordering::Relaxed),
+            self.d2h.load(Ordering::Relaxed),
+            self.blocking.load(Ordering::Relaxed),
+        )
+    }
+
+    fn reset(&self) {
+        self.h2d.store(0, Ordering::Relaxed);
+        self.d2h.store(0, Ordering::Relaxed);
+        self.blocking.store(0, Ordering::Relaxed);
+    }
+}
+
+/// The copy-ledger policy: on unless explicitly `0`/`false`/`off`.
+///
+/// Default-on keeps the pre-existing blocking-D2H counter (consumed by the
+/// Inkling2 and Qwen4 decode diagnostics) exact; the latch makes the whole
+/// ledger turn-off-able at one relaxed branch.
+fn copy_ledger_enabled_for(raw: Option<&str>) -> bool {
+    !matches!(raw, Some("0" | "false" | "off"))
+}
+
+/// Process-latched copy-ledger switch.
+fn copy_ledger_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| copy_ledger_enabled_for(std::env::var("GRIM_COPY_LEDGER").ok().as_deref()))
+}
+
+/// Count one host-to-device copy.
+pub fn count_h2d() {
+    COPY_LEDGER.note_h2d(copy_ledger_enabled());
+}
+
+/// Count one device-to-host copy.
+pub fn count_d2h() {
+    COPY_LEDGER.note_d2h(copy_ledger_enabled());
+}
 
 /// Count one blocking device-to-host copy.
 ///
@@ -38,17 +119,207 @@ static BLOCKING_D2H_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// on is the same host round-trip as a blocking one). The count is what
 /// makes the drain visible; the copies themselves are unchanged.
 pub fn count_blocking_d2h() {
-    BLOCKING_D2H_COUNTER.fetch_add(1, Ordering::Relaxed);
+    COPY_LEDGER.note_blocking(copy_ledger_enabled());
+}
+
+/// Copy-ledger snapshot `(h2d, d2h, blocking)`.
+pub fn copy_ledger_snapshot() -> (u64, u64, u64) {
+    COPY_LEDGER.snapshot()
+}
+
+/// Reset every copy-ledger counter.
+pub fn reset_copy_ledger() {
+    COPY_LEDGER.reset();
 }
 
 /// Blocking device-to-host copies since the last [`reset_blocking_d2h_count`].
 pub fn blocking_d2h_count() -> u64 {
-    BLOCKING_D2H_COUNTER.load(Ordering::Relaxed)
+    COPY_LEDGER.blocking.load(Ordering::Relaxed)
 }
 
 /// Reset the blocking-D2H counter to zero.
 pub fn reset_blocking_d2h_count() {
-    BLOCKING_D2H_COUNTER.store(0, Ordering::Relaxed);
+    COPY_LEDGER.blocking.store(0, Ordering::Relaxed);
+}
+
+// ── Pinned host staging for storage copies ──────────────────────────────────
+//
+// The copy engine must never touch pageable host memory: a D2H into a
+// caller's `Vec` (or an H2D from one) is the SDMA-on-host-VA fault class the
+// KMD reports as `Faulty UTCL2 client ID: SDMA0` on an unmapped HOST VA.
+// Every storage copy stages through pinned memory instead and moves the bytes
+// across on the CPU; the public APIs keep their blocking contract.
+
+thread_local! {
+    /// Reusable pinned readback stage, tagged with the device ordinal it was
+    /// registered against (pinned memory is context-bound).
+    static D2H_STAGE: std::cell::RefCell<Option<(usize, crate::memory::pinned::RocmPinnedBuffer<u8>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Largest pinned stage for one D2H chunk. Readbacks above this copy in
+/// chunks: big readbacks are cold, and one huge pinned allocation can exceed
+/// the process locked-memory limit.
+const D2H_STAGE_MAX_CHUNK: usize = 8 << 20;
+
+/// Mirrors the pinned H2D ring's per-call maximum (`STAGE_RING_MAX_BYTES` in
+/// `memory::pinned`), so every H2D chunk is served from that ring.
+const H2D_STAGE_CHUNK: usize = 64 << 10;
+
+/// Stream for storage host copies: the legacy default stream.
+///
+/// The synchronous `hipMemcpy` these paths replace ran on the legacy default
+/// stream, and the device's own streams are created non-blocking, so staying
+/// on the default stream preserves the original ordering exactly. The staged
+/// copy is drained before it returns either way.
+fn host_copy_stream() -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+/// Whether the cached stage can serve `bytes` on `ordinal` without a new pin.
+fn stage_is_reusable(cached: Option<(usize, usize)>, ordinal: usize, bytes: usize) -> bool {
+    matches!(cached, Some((o, cap)) if o == ordinal && cap >= bytes)
+}
+
+/// Order one staged D2H: copy into the pinned stage, drain the stream, and
+/// only then publish to the caller's buffer.
+///
+/// Split from the HIP calls so a test can pin the order (copy -> sync ->
+/// publish) and the failure behaviour (a failed copy or drain publishes
+/// nothing) with doubles.
+fn staged_d2h_publish(
+    dst: &mut [u8],
+    stage: &mut [u8],
+    copy: impl FnOnce(*mut u8) -> Result<()>,
+    sync: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let stage_len = stage.len();
+    let stage = stage.get_mut(..dst.len()).ok_or_else(|| {
+        Error::Backend(format!(
+            "D2H staging too short: {stage_len} B < {} B",
+            dst.len()
+        ))
+    })?;
+    copy(stage.as_mut_ptr())?;
+    sync()?;
+    // The stream is drained and the copy wrote the pinned stage, so the bytes
+    // are stable: publish them to the caller.
+    dst.copy_from_slice(stage);
+    Ok(())
+}
+
+/// Device-to-host copy through pinned staging, ordered on `stream` and
+/// complete on return (the caller's `dst` is only written after the drain).
+fn staged_copy_d2h(
+    ordinal: usize,
+    stream: *mut c_void,
+    dst: &mut [u8],
+    src_dev: u64,
+) -> Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let _guard = crate::device::util::DeviceGuard::set(ordinal as i32);
+    let stage_bytes = dst.len().min(D2H_STAGE_MAX_CHUNK);
+    D2H_STAGE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let cached = slot.as_ref().map(|(o, b)| (*o, b.len()));
+        if !stage_is_reusable(cached, ordinal, stage_bytes) {
+            let buf = crate::memory::pinned::RocmPinnedBuffer::<u8>::alloc_on(ordinal, stage_bytes)
+                .map_err(|e| {
+                    Error::Backend(format!(
+                        "D2H staging unavailable for {stage_bytes} B on rocm:{ordinal}: {e}"
+                    ))
+                })?;
+            *slot = Some((ordinal, buf));
+        }
+        let (_, buf) = slot
+            .as_mut()
+            .ok_or_else(|| Error::Backend("D2H staging lost after allocation".to_string()))?;
+        let stage = &mut buf.as_mut_slice()[..stage_bytes];
+        let mut off = 0;
+        while off < dst.len() {
+            let chunk = (dst.len() - off).min(stage.len());
+            let src = src_dev + off as u64;
+            staged_d2h_publish(
+                &mut dst[off..off + chunk],
+                &mut stage[..chunk],
+                |p| {
+                    count_d2h();
+                    check_hip("staged D2H hipMemcpyAsync", unsafe {
+                        crate::hipMemcpyAsync(
+                            p as *mut c_void,
+                            src as *const c_void,
+                            chunk,
+                            HipMemcpyKind::DeviceToHost,
+                            stream,
+                        )
+                    })
+                },
+                || {
+                    check_hip("staged D2H stream sync", unsafe {
+                        crate::hipStreamSynchronize(stream)
+                    })
+                },
+            )?;
+            off += chunk;
+        }
+        Ok(())
+    })
+}
+
+/// Order one staged H2D: stage the bytes into pinned memory, then copy from
+/// there to the device.
+///
+/// A missing stage is an explicit error - never a pageable fallback.
+fn staged_h2d_from_ring(
+    src: &[u8],
+    stage: impl FnOnce(&[u8]) -> (*const u8, bool),
+    copy: impl FnOnce(*const u8, usize) -> Result<()>,
+) -> Result<()> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let (ptr, pinned) = stage(src);
+    if !pinned {
+        return Err(Error::Backend(format!(
+            "H2D staging unavailable for {} B: refusing a pageable copy",
+            src.len()
+        )));
+    }
+    copy(ptr, src.len())
+}
+
+/// Host-to-device copy through the pinned H2D ring (chunked at the ring's
+/// per-call maximum), keeping the blocking contract of the `hipMemcpy` it
+/// replaces.
+fn staged_copy_h2d(ordinal: usize, dst_dev: u64, src: &[u8]) -> Result<()> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let _guard = crate::device::util::DeviceGuard::set(ordinal as i32);
+    for chunk in src.chunks(H2D_STAGE_CHUNK) {
+        let offset = (chunk.as_ptr() as usize - src.as_ptr() as usize) as u64;
+        staged_h2d_from_ring(
+            chunk,
+            |c| crate::memory::pinned::stage_h2d_pinned(ordinal, c),
+            |ptr, len| {
+                count_h2d();
+                check_hip("staged H2D hipMemcpy", unsafe {
+                    hipMemcpy(
+                        (dst_dev + offset) as *mut c_void,
+                        ptr as *const c_void,
+                        len,
+                        HipMemcpyKind::HostToDevice,
+                    )
+                })
+            },
+        )?;
+    }
+    Ok(())
 }
 
 static NEXT_STORAGE_UID: AtomicU64 = AtomicU64::new(1);
@@ -220,7 +491,7 @@ impl RocmStorage {
         }
         // GRIM_ALLOC_TRACE: name every large allocation so per-token churn is
         // attributable (the 27B 16 MiB-per-decode-step hunt).
-        if bytes >= 8 * 1024 * 1024 && std::env::var_os("GRIM_ALLOC_TRACE").is_some() {
+        if bytes >= 8 * 1024 * 1024 && crate::device::util::alloc_trace_enabled() {
             eprintln!(
                 "[alloc-big] {} bytes={} shape={:?}",
                 alloc_label(&dtype, shape),
@@ -246,7 +517,7 @@ impl RocmStorage {
             );
             return Ok(RocmStorage {
                 uid: next_storage_uid(),
-            device_ptr: Some(ptr as u64),
+                device_ptr: Some(ptr as u64),
                 bytes,
                 shape: shape.clone(),
                 dtype,
@@ -254,8 +525,8 @@ impl RocmStorage {
                 ordinal,
                 allocator: Arc::clone(allocator),
                 managed: true,
-            alias: false,
-            released: std::sync::atomic::AtomicBool::new(false),
+                alias: false,
+                released: std::sync::atomic::AtomicBool::new(false),
             });
         }
         let dev_ptr_void = match allocator.alloc(bytes) {
@@ -283,7 +554,7 @@ impl RocmStorage {
                     );
                     return Ok(RocmStorage {
                         uid: next_storage_uid(),
-            device_ptr: Some(ptr as u64),
+                        device_ptr: Some(ptr as u64),
                         bytes,
                         shape: shape.clone(),
                         dtype,
@@ -291,8 +562,8 @@ impl RocmStorage {
                         ordinal,
                         allocator: Arc::clone(allocator),
                         managed: true,
-            alias: false,
-            released: std::sync::atomic::AtomicBool::new(false),
+                        alias: false,
+                        released: std::sync::atomic::AtomicBool::new(false),
                     });
                 }
                 return Err(vram_error);
@@ -342,23 +613,13 @@ impl RocmStorage {
                 self.bytes, need
             )));
         }
-        let dev_ptr_void = self.device_ptr_checked()? as *mut c_void;
-        let _ctx = crate::device::util::DeviceGuard::set(self.ordinal as i32);
-        let res = unsafe {
-            hipMemcpy(
-                dev_ptr_void,
-                host.as_ptr() as *const c_void,
-                need,
-                HipMemcpyKind::HostToDevice,
-            )
-        };
-        if res != hipSuccess {
-            return Err(Error::Backend(format!(
-                "write_host_f32: hipMemcpy failed {}",
-                res
-            )));
-        }
-        Ok(())
+        let dev_ptr_void = self.device_ptr_checked()?;
+        // Stage through pinned memory: the copy engine never reads the
+        // caller's pageable slice.
+        // SAFETY: reinterpreting `[f32]` as the same number of bytes; the
+        // staged copy reads them synchronously.
+        let host_bytes = unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, need) };
+        staged_copy_h2d(self.ordinal, dev_ptr_void, host_bytes)
     }
 
     /// Async H2D overwrite, no host sync. Caller must ensure `host` outlives
@@ -407,6 +668,7 @@ impl RocmStorage {
             // present', coredump 707667 + stage traces). Synchronous pinned
             // copies remove the entire in-flight class.
             let res = unsafe {
+                count_h2d();
                 hipMemcpy(
                     dev_ptr_void,
                     src_ptr as *const c_void,
@@ -421,11 +683,10 @@ impl RocmStorage {
                 )));
             }
         } else {
-            if std::env::var("GRIM_ALLOC_TRACE").is_ok() {
+            if crate::device::util::alloc_trace_enabled() {
                 eprintln!(
                     "[stage-fallback] ordinal {} SYNC copy of {} bytes (oversized for stage ring)",
-                    self.ordinal,
-                    need
+                    self.ordinal, need
                 );
             }
             // OVERSIZED fallback (> STAGE_RING_MAX_BYTES): the source is the
@@ -433,22 +694,11 @@ impl RocmStorage {
             // hipMemcpyAsync from a temporary is not safe on this driver
             // (the copy engine can read the pages after the Vec is dropped —
             // 'page not present' faults at heap segment boundaries, caught
-            // via coredump 707667). Use the synchronous copy: the caller's
-            // slice is alive for the whole call.
-            let res = unsafe {
-                hipMemcpy(
-                    dev_ptr_void,
-                    src_ptr as *const c_void,
-                    need,
-                    HipMemcpyKind::HostToDevice,
-                )
-            };
-            if res != hipSuccess {
-                return Err(Error::Backend(format!(
-                    "write_host_f32_async: sync hipMemcpy failed {}",
-                    res
-                )));
-            }
+            // via coredump 707667). Chunk through the pinned ring instead: the
+            // copy engine only ever reads registered memory, and each chunk's
+            // synchronous transfer completes before the slot is recycled.
+            let bytes = unsafe { std::slice::from_raw_parts(src_ptr, need) };
+            staged_copy_h2d(self.ordinal, dev_ptr_void as u64, bytes)?;
         }
         Ok(())
     }
@@ -460,7 +710,7 @@ impl RocmStorage {
         allocator: &Arc<RocmCachingAllocator>,
         ordinal: usize,
     ) -> Result<Self> {
-        if std::env::var("GRIM_ALLOC_TRACE").is_ok() {
+        if crate::device::util::alloc_trace_enabled() {
             eprintln!(
                 "[alloc-trace] copy_from_host bytes={} shape={:?}",
                 host_data.len() * 4,
@@ -489,32 +739,24 @@ impl RocmStorage {
         // Pin the owning ordinal or a drifted thread writes the tensor onto another device's memory.
         let _ctx = crate::device::util::DeviceGuard::set(ordinal as i32);
         // F16/BF16: the host provides f32 values but the device buffer holds
-        let upload_result = match arith {
+        let upload_result: Result<()> = match arith {
             grim_tensor::ArithType::F16 => {
                 let f16_vec: Vec<half::f16> =
                     host_data.iter().map(|&f| half::f16::from_f32(f)).collect();
                 let bytes = f16_vec.len() * 2;
-                unsafe {
-                    hipMemcpy(
-                        dev_ptr_void,
-                        f16_vec.as_ptr() as *const c_void,
-                        bytes,
-                        HipMemcpyKind::HostToDevice,
-                    )
-                }
+                // SAFETY: reinterpreting the f16 vec as bytes for the staged copy.
+                let src =
+                    unsafe { std::slice::from_raw_parts(f16_vec.as_ptr() as *const u8, bytes) };
+                staged_copy_h2d(ordinal, dev_ptr_void as u64, src)
             }
             grim_tensor::ArithType::BF16 => {
                 let bf16_vec: Vec<half::bf16> =
                     host_data.iter().map(|&f| half::bf16::from_f32(f)).collect();
                 let bytes = bf16_vec.len() * 2;
-                unsafe {
-                    hipMemcpy(
-                        dev_ptr_void,
-                        bf16_vec.as_ptr() as *const c_void,
-                        bytes,
-                        HipMemcpyKind::HostToDevice,
-                    )
-                }
+                // SAFETY: reinterpreting the bf16 vec as bytes for the staged copy.
+                let src =
+                    unsafe { std::slice::from_raw_parts(bf16_vec.as_ptr() as *const u8, bytes) };
+                staged_copy_h2d(ordinal, dev_ptr_void as u64, src)
             }
             // F32 and integer types: direct memcpy (source is already f32 bytes).
             _ => {
@@ -529,23 +771,19 @@ impl RocmStorage {
                         shape.dims()
                     )));
                 }
-                unsafe {
-                    hipMemcpy(
-                        dev_ptr_void,
-                        host_data.as_ptr() as *const c_void,
-                        storage.bytes,
-                        HipMemcpyKind::HostToDevice,
-                    )
-                }
+                // SAFETY: the f32 slice is `storage.bytes` long (checked above).
+                let src = unsafe {
+                    std::slice::from_raw_parts(host_data.as_ptr() as *const u8, storage.bytes)
+                };
+                staged_copy_h2d(ordinal, dev_ptr_void as u64, src)
             }
         };
 
-        if upload_result != hipSuccess {
+        if let Err(upload_error) = upload_result {
             storage.allocator.free(dev_ptr_void, storage.bytes);
             storage.device_ptr = None;
             return Err(Error::Backend(format!(
-                "hipMemcpyHostToDevice failed with error code {}",
-                upload_result
+                "hipMemcpyHostToDevice failed: {upload_error}"
             )));
         }
 
@@ -587,20 +825,15 @@ impl RocmStorage {
             alias: false,
             released: std::sync::atomic::AtomicBool::new(false),
         };
-        let result = unsafe {
-            hipMemcpy(
-                ptr,
-                host_data.as_ptr() as *const c_void,
-                bytes,
-                HipMemcpyKind::HostToDevice,
-            )
-        };
-        if result != hipSuccess {
+        // SAFETY: the f32 slice is `bytes` long (one f32 per element).
+        let src = unsafe { std::slice::from_raw_parts(host_data.as_ptr() as *const u8, bytes) };
+        let result = staged_copy_h2d(ordinal, ptr as u64, src);
+        if let Err(result) = result {
             unsafe {
                 let _ = crate::hipFree(ptr);
             }
             return Err(Error::Backend(format!(
-                "hipMemcpyHostToDevice for managed storage failed with error code {result}"
+                "hipMemcpyHostToDevice for managed storage failed: {result}"
             )));
         }
         Ok(storage)
@@ -617,25 +850,25 @@ impl RocmStorage {
         // IQ2_XXS zero-padding repack: convert 66B/block (d@0, qs[64]@2) to
         // 80B/block (d@0, pad[14]@2, qs[64]@16) at ROCm upload so every qs load
         // is 16-byte aligned across all ROCm IQ2_XXS kernels.
-        let repacked_iq2xxs: Option<Vec<u8>> =
-            if dtype.storage == grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2XXS)
-                && shape.elem_count() % 256 == 0
-                && host_bytes.len() == (shape.elem_count() / 256) * 66
-            {
-                let n_blocks = shape.elem_count() / 256;
-                let mut dst = vec![0u8; n_blocks * 80];
-                for b in 0..n_blocks {
-                    let s = &host_bytes[b * 66..(b + 1) * 66];
-                    let d = &mut dst[b * 80..(b + 1) * 80];
-                    d[0..2].copy_from_slice(&s[0..2]);
-                    d[16..80].copy_from_slice(&s[2..66]);
-                }
-                Some(dst)
-            } else {
-                None
-            };
+        let repacked_iq2xxs: Option<Vec<u8>> = if dtype.storage
+            == grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2XXS)
+            && shape.elem_count() % 256 == 0
+            && host_bytes.len() == (shape.elem_count() / 256) * 66
+        {
+            let n_blocks = shape.elem_count() / 256;
+            let mut dst = vec![0u8; n_blocks * 80];
+            for b in 0..n_blocks {
+                let s = &host_bytes[b * 66..(b + 1) * 66];
+                let d = &mut dst[b * 80..(b + 1) * 80];
+                d[0..2].copy_from_slice(&s[0..2]);
+                d[16..80].copy_from_slice(&s[2..66]);
+            }
+            Some(dst)
+        } else {
+            None
+        };
         let host_bytes: &[u8] = repacked_iq2xxs.as_deref().unwrap_or(host_bytes);
-        if std::env::var("GRIM_ALLOC_TRACE").is_ok() {
+        if crate::device::util::alloc_trace_enabled() {
             eprintln!(
                 "[alloc-trace] raw_bytes len={} shape={:?}",
                 host_bytes.len(),
@@ -651,25 +884,18 @@ impl RocmStorage {
             check_hip("hipMallocManaged", unsafe {
                 hipMallocManaged(&mut ptr, bytes, 1)
             })?;
-            let result = unsafe {
-                hipMemcpy(
-                    ptr,
-                    host_bytes.as_ptr() as *const c_void,
-                    bytes,
-                    HipMemcpyKind::HostToDevice,
-                )
-            };
-            if result != hipSuccess {
+            let result = staged_copy_h2d(ordinal, ptr as u64, host_bytes);
+            if let Err(result) = result {
                 unsafe {
                     let _ = crate::hipFree(ptr);
                 }
                 return Err(Error::Backend(format!(
-                    "hipMemcpyHostToDevice for managed raw storage failed with error code {result}"
+                    "hipMemcpyHostToDevice for managed raw storage failed: {result}"
                 )));
             }
             return Ok(RocmStorage {
                 uid: next_storage_uid(),
-            device_ptr: Some(ptr as u64),
+                device_ptr: Some(ptr as u64),
                 bytes,
                 shape: shape.clone(),
                 dtype,
@@ -677,8 +903,8 @@ impl RocmStorage {
                 ordinal,
                 allocator: Arc::clone(allocator),
                 managed: true,
-            alias: false,
-            released: std::sync::atomic::AtomicBool::new(false),
+                alias: false,
+                released: std::sync::atomic::AtomicBool::new(false),
             });
         }
         let dev_ptr_void = match allocator.alloc(bytes) {
@@ -696,18 +922,10 @@ impl RocmStorage {
                 let _ctx = crate::device::util::DeviceGuard::set(ordinal as i32);
                 let mut ptr = std::ptr::null_mut();
                 if unsafe { hipMallocManaged(&mut ptr, bytes, 1) } == hipSuccess {
-                    let result = unsafe {
-                        hipMemcpy(
-                            ptr,
-                            host_bytes.as_ptr() as *const c_void,
-                            bytes,
-                            HipMemcpyKind::HostToDevice,
-                        )
-                    };
-                    if result == hipSuccess {
+                    if staged_copy_h2d(ordinal, ptr as u64, host_bytes).is_ok() {
                         return Ok(RocmStorage {
                             uid: next_storage_uid(),
-            device_ptr: Some(ptr as u64),
+                            device_ptr: Some(ptr as u64),
                             bytes,
                             shape: shape.clone(),
                             dtype,
@@ -715,8 +933,8 @@ impl RocmStorage {
                             ordinal,
                             allocator: Arc::clone(allocator),
                             managed: true,
-            alias: false,
-            released: std::sync::atomic::AtomicBool::new(false),
+                            alias: false,
+                            released: std::sync::atomic::AtomicBool::new(false),
                         });
                     }
                     unsafe {
@@ -749,20 +967,12 @@ impl RocmStorage {
                 );
             }
         }
-        let upload_result = unsafe {
-            hipMemcpy(
-                dev_ptr_void,
-                host_bytes.as_ptr() as *const c_void,
-                bytes,
-                HipMemcpyKind::HostToDevice,
-            )
-        };
+        let upload_result = staged_copy_h2d(ordinal, dev_ptr_void as u64, host_bytes);
 
-        if upload_result != hipSuccess {
+        if let Err(upload_result) = upload_result {
             allocator.free(dev_ptr_void, bytes);
             return Err(Error::Backend(format!(
-                "hipMemcpyHostToDevice raw bytes failed with error code {}",
-                upload_result
+                "hipMemcpyHostToDevice raw bytes failed: {upload_result}"
             )));
         }
 
@@ -783,19 +993,13 @@ impl RocmStorage {
 
     /// Read the raw device buffer bytes back to host.
     pub fn copy_to_host(&self) -> Result<Vec<u8>> {
-        let dev_ptr_void = self.device_ptr_checked()? as *mut c_void;
-        let _ctx = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let dev_ptr = self.device_ptr_checked()?;
         let mut raw = vec![0u8; self.bytes];
+        // A pending native AQL batch may be the producer of these bytes.
+        crate::device::aql::bridge::flush_pending_blocking();
         // BLOCKING D2H: a host round-trip that drains the pipeline (see `blocking_d2h_count`).
         count_blocking_d2h();
-        check_hip("hipMemcpyDtoH raw bytes", unsafe {
-            hipMemcpy(
-                raw.as_mut_ptr() as *mut c_void,
-                dev_ptr_void,
-                self.bytes,
-                HipMemcpyKind::DeviceToHost,
-            )
-        })?;
+        staged_copy_d2h(self.ordinal, host_copy_stream(), &mut raw, dev_ptr)?;
         Ok(raw)
     }
 }
@@ -809,7 +1013,7 @@ impl Drop for RocmStorage {
             // GRIM_ALLOC_AUDIT=1: per-drop provenance for the duplicate-owner
             // hunt — every drop of a 16 KB-class block prints a backtrace so
             // the two owners of a double-freed pointer can be diffed.
-            if std::env::var("GRIM_ALLOC_AUDIT").as_deref() == Ok("1")
+            if crate::memory::allocator::alloc_audit_enabled()
                 && RocmCachingAllocator::size_class_of(self.bytes) >= 16384
             {
                 static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -876,17 +1080,14 @@ impl BackendStorage for RocmStorage {
             )));
         }
         let mut raw = vec![0u8; need as usize];
-        let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         // BLOCKING D2H: a host round-trip that drains the pipeline (see `blocking_d2h_count`).
         count_blocking_d2h();
-        crate::check_hip("hipMemcpyDtoH (u32)", unsafe {
-            hipMemcpy(
-                raw.as_mut_ptr() as *mut c_void,
-                dev_ptr_void,
-                need as usize,
-                crate::HipMemcpyKind::DeviceToHost,
-            )
-        })?;
+        staged_copy_d2h(
+            self.ordinal,
+            host_copy_stream(),
+            &mut raw,
+            dev_ptr_void as u64,
+        )?;
         Ok(raw
             .chunks_exact(4)
             .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
@@ -943,14 +1144,12 @@ impl BackendStorage for RocmStorage {
             let mut raw = vec![0u8; self.bytes];
             // BLOCKING D2H: a host round-trip that drains the pipeline (see `blocking_d2h_count`).
             count_blocking_d2h();
-            check_hip("hipMemcpyDtoH (quantized/packed)", unsafe {
-                hipMemcpy(
-                    raw.as_mut_ptr() as *mut c_void,
-                    dev_ptr_void,
-                    self.bytes,
-                    HipMemcpyKind::DeviceToHost,
-                )
-            })?;
+            staged_copy_d2h(
+                self.ordinal,
+                host_copy_stream(),
+                &mut raw,
+                dev_ptr_void as u64,
+            )?;
 
             let dev = RocmDevice::shared(self.ordinal);
             let gpu_deq = match self.dtype.storage {
@@ -1023,14 +1222,12 @@ impl BackendStorage for RocmStorage {
                 prefault_writable_pages(raw.as_mut_ptr(), raw.len());
                 // BLOCKING D2H: a host round-trip that drains the pipeline (see `blocking_d2h_count`).
                 count_blocking_d2h();
-                check_hip("hipMemcpyDtoH (f16)", unsafe {
-                    hipMemcpy(
-                        raw.as_mut_ptr() as *mut c_void,
-                        dev_ptr_void,
-                        copy_bytes,
-                        HipMemcpyKind::DeviceToHost,
-                    )
-                })?;
+                staged_copy_d2h(
+                    self.ordinal,
+                    host_copy_stream(),
+                    &mut raw,
+                    dev_ptr_void as u64,
+                )?;
                 // Reinterpret the byte buffer as f16 (little-endian) and convert.
                 let f16_slice: &[half::f16] = unsafe {
                     std::slice::from_raw_parts(raw.as_ptr() as *const half::f16, elem_count)
@@ -1042,14 +1239,12 @@ impl BackendStorage for RocmStorage {
                 prefault_writable_pages(raw.as_mut_ptr(), raw.len());
                 // BLOCKING D2H: a host round-trip that drains the pipeline (see `blocking_d2h_count`).
                 count_blocking_d2h();
-                check_hip("hipMemcpyDtoH (bf16)", unsafe {
-                    hipMemcpy(
-                        raw.as_mut_ptr() as *mut c_void,
-                        dev_ptr_void,
-                        copy_bytes,
-                        HipMemcpyKind::DeviceToHost,
-                    )
-                })?;
+                staged_copy_d2h(
+                    self.ordinal,
+                    host_copy_stream(),
+                    &mut raw,
+                    dev_ptr_void as u64,
+                )?;
                 let bf16_slice: &[half::bf16] = unsafe {
                     std::slice::from_raw_parts(raw.as_ptr() as *const half::bf16, elem_count)
                 };
@@ -1060,14 +1255,12 @@ impl BackendStorage for RocmStorage {
                 prefault_writable_pages(raw.as_mut_ptr(), raw.len());
                 // BLOCKING D2H: a host round-trip that drains the pipeline (see `blocking_d2h_count`).
                 count_blocking_d2h();
-                check_hip("hipMemcpyDtoH (u8)", unsafe {
-                    hipMemcpy(
-                        raw.as_mut_ptr() as *mut c_void,
-                        dev_ptr_void,
-                        copy_bytes,
-                        HipMemcpyKind::DeviceToHost,
-                    )
-                })?;
+                staged_copy_d2h(
+                    self.ordinal,
+                    host_copy_stream(),
+                    &mut raw,
+                    dev_ptr_void as u64,
+                )?;
                 Ok(raw.iter().map(|&b| b as f32).collect())
             }
             // F32 and integer types: direct memcpy into f32 buffer.
@@ -1079,14 +1272,15 @@ impl BackendStorage for RocmStorage {
                 );
                 // BLOCKING D2H: a host round-trip that drains the pipeline (see `blocking_d2h_count`).
                 count_blocking_d2h();
-                check_hip("hipMemcpyDtoH", unsafe {
-                    hipMemcpy(
-                        host_data.as_mut_ptr() as *mut c_void,
-                        dev_ptr_void,
-                        copy_bytes,
-                        HipMemcpyKind::DeviceToHost,
-                    )
-                })?;
+                let host_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(host_data.as_mut_ptr() as *mut u8, copy_bytes)
+                };
+                staged_copy_d2h(
+                    self.ordinal,
+                    host_copy_stream(),
+                    host_bytes,
+                    dev_ptr_void as u64,
+                )?;
                 Ok(host_data)
             }
         }
@@ -1226,7 +1420,6 @@ pub(crate) fn dequant_cpu(raw: &[u8], elem_count: usize, dtype: &DType) -> Resul
     result
 }
 
-
 /// Decode-graph capture scratch (single capture at a time, one device).
 /// Armed by the inkling2 graph capture before the bracket; every
 /// `alloc_gpu_with_bytes` while armed carves deterministically from the arena
@@ -1245,7 +1438,12 @@ static CAPTURE_SCRATCH: std::sync::Mutex<Option<CaptureScratch>> = std::sync::Mu
 /// the graph lifetime) and reset the bump offset. Returns total capacity.
 pub fn capture_scratch_arm(ptr: u64, total: usize, ordinal: usize) -> usize {
     let mut g = CAPTURE_SCRATCH.lock().unwrap();
-    *g = Some(CaptureScratch { ptr, total, offset: 0, ordinal });
+    *g = Some(CaptureScratch {
+        ptr,
+        total,
+        offset: 0,
+        ordinal,
+    });
     total
 }
 
@@ -1355,6 +1553,176 @@ mod capture_scratch_tests {
             storage: grim_tensor::Storage::KQuant(grim_tensor::KQuantScheme::IQ2XXS),
         };
         let got_f32 = dequant_cpu(&repacked80, elem_count, &dt).expect("repacked dequant");
-        assert_eq!(got_f32, ref_f32, "80B repacked IQ2_XXS must unpack bit-identically to 66B");
+        assert_eq!(
+            got_f32, ref_f32,
+            "80B repacked IQ2_XXS must unpack bit-identically to 66B"
+        );
+    }
+}
+
+#[cfg(test)]
+mod copy_ledger_tests {
+    use super::*;
+
+    /// T1.13: the counters exist and only move when the latched flag is on.
+    #[test]
+    fn copy_ledger_counts_only_when_enabled() {
+        let ledger = CopyLedger::new();
+        ledger.note_h2d(false);
+        ledger.note_d2h(false);
+        ledger.note_blocking(false);
+        assert_eq!(
+            ledger.snapshot(),
+            (0, 0, 0),
+            "off: one branch, no counter moves"
+        );
+        ledger.note_h2d(true);
+        ledger.note_h2d(true);
+        ledger.note_d2h(true);
+        ledger.note_blocking(true);
+        assert_eq!(ledger.snapshot(), (2, 1, 1));
+        ledger.reset();
+        assert_eq!(ledger.snapshot(), (0, 0, 0));
+    }
+
+    /// The latch policy: on by default (the pre-existing blocking-D2H counter
+    /// keeps working), off only for the documented values.
+    #[test]
+    fn copy_ledger_latch_policy() {
+        assert!(copy_ledger_enabled_for(None));
+        assert!(copy_ledger_enabled_for(Some("1")));
+        assert!(!copy_ledger_enabled_for(Some("0")));
+        assert!(!copy_ledger_enabled_for(Some("false")));
+        assert!(!copy_ledger_enabled_for(Some("off")));
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    /// The cached stage is reused only for the same device and enough bytes:
+    /// pinned memory is context-bound and a short stage would truncate.
+    #[test]
+    fn stage_reuse_requires_same_ordinal_and_capacity() {
+        assert!(stage_is_reusable(Some((0, 64)), 0, 64));
+        assert!(stage_is_reusable(Some((0, 64)), 0, 1));
+        assert!(
+            !stage_is_reusable(Some((0, 64)), 0, 65),
+            "too small must re-pin"
+        );
+        assert!(
+            !stage_is_reusable(Some((0, 64)), 1, 1),
+            "pinned memory is context-bound"
+        );
+        assert!(!stage_is_reusable(None, 0, 1));
+    }
+
+    /// The publish order is copy -> drain -> read, and the caller's buffer is
+    /// only written after the drain.
+    #[test]
+    fn staged_d2h_publishes_only_after_the_drain() {
+        let mut dst = [0u8; 4];
+        let mut stage = [0u8; 4];
+        let calls = std::cell::RefCell::new(Vec::new());
+        staged_d2h_publish(
+            &mut dst,
+            &mut stage,
+            |p| {
+                calls.borrow_mut().push("copy");
+                // SAFETY: `p` is the 4-byte stage the caller passed.
+                unsafe { std::ptr::copy_nonoverlapping([9u8, 8, 7, 6].as_ptr(), p, 4) };
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("sync");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            ["copy", "sync"],
+            "the drain must follow the copy"
+        );
+        assert_eq!(
+            dst,
+            [9, 8, 7, 6],
+            "the caller sees the bytes only after the drain"
+        );
+    }
+
+    /// A failed copy or a failed drain publishes nothing - no partial or
+    /// stale bytes reach the caller.
+    #[test]
+    fn staged_d2h_failure_publishes_nothing() {
+        let mut dst = [1u8; 4];
+        let mut stage = [0u8; 4];
+        assert!(
+            staged_d2h_publish(
+                &mut dst,
+                &mut stage,
+                |_| Err(Error::Backend("copy failed".into())),
+                || Ok(()),
+            )
+            .is_err()
+        );
+        assert_eq!(dst, [1u8; 4], "a failed copy must not publish garbage");
+
+        assert!(
+            staged_d2h_publish(
+                &mut dst,
+                &mut stage,
+                |p| {
+                    // SAFETY: `p` is the 4-byte stage the caller passed.
+                    unsafe { std::ptr::write_bytes(p, 5, 4) };
+                    Ok(())
+                },
+                || Err(Error::Backend("drain failed".into())),
+            )
+            .is_err()
+        );
+        assert_eq!(dst, [1u8; 4], "a failed drain must not publish the stage");
+    }
+
+    /// A stage shorter than the copy is refused, never truncated.
+    #[test]
+    fn staged_d2h_refuses_a_short_stage() {
+        let mut dst = [0u8; 8];
+        let mut stage = [0u8; 4];
+        let err = staged_d2h_publish(&mut dst, &mut stage, |_| Ok(()), || Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("staging too short"), "{err}");
+    }
+
+    /// H2D refuses a pageable fallback and copies from the staged pointer.
+    #[test]
+    fn staged_h2d_refuses_pageable_and_copies_from_pinned() {
+        let src = [1u8, 2, 3, 4];
+        let mut copied = None;
+        let err = staged_h2d_from_ring(
+            &src,
+            |_| (src.as_ptr(), false),
+            |p, len| {
+                copied = Some((p, len));
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("staging unavailable"), "{err}");
+        assert!(copied.is_none(), "no copy may run without staging");
+
+        staged_h2d_from_ring(
+            &src,
+            |_| (src.as_ptr(), true),
+            |p, len| {
+                copied = Some((p, len));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(copied, Some((src.as_ptr(), src.len())));
     }
 }
