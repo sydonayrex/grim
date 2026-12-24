@@ -4678,6 +4678,12 @@ impl SpeculativeCausalLm {
     /// re-draft from the recovered state. `recurrent` selects the
     /// snapshot/plane recovery from the plain KV-commit path.
     fn commit_partial_accept(&self, w: WindowCtx<'_>) -> Result<CommitTiming> {
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!(
+                "[partial-accept] enter: recurrent={} plane={} m2graph={} eager_fb={} accepted={}",
+                w.recurrent, w.commit_plane, w.use_m2_graph, w.eager_fallback, w.accepted_count
+            );
+        }
         let WindowCtx {
             session,
             mtp,
@@ -5006,6 +5012,11 @@ impl SpeculativeCausalLm {
                     }
                     if reject_dump {
                         dump_graph(&mut g_guard, "after rollback");
+                    }
+                    if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                        eprintln!(
+                            "[partial-accept] m2 rollback: recovered={recovered} base={base_pos_rec} accepted={accepted_count}"
+                        );
                     }
                     recovered
                 } else {

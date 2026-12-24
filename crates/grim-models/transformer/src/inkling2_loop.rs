@@ -9188,6 +9188,21 @@ impl CausalLm for Inkling2Loop {
         Box::new(grim_core::session::Session::new(self.device.clone()))
     }
 
+    // DELIBERATELY does NOT override `has_recurrent_state` (stays `false`).
+    // Inkling2Loop DOES carry short-conv rings + KV arenas, but the speculative
+    // wrapper's recurrent path can NOT roll this model back exactly yet: the
+    // M=n graph rollback only holds the PRE-WINDOW ring snapshot
+    // (`ring_snap_dev`), while the committed prefix is base+accepted —
+    // restoring it leaves the ring phase one row behind the KV frontier, and
+    // the next verify window produces garbage (measured 2026-12-24: first
+    // reject at base=41 -> next window row0 argmax 0, degenerate output).
+    // Fixing it needs per-row (mid-window) ring snapshots in the capture walk
+    // (batched sconv kernel updates rings once per window, so "after row r"
+    // is not materialized). Until then the wrapper's non-recurrent path is
+    // the honest one: KV-only rollback, rings left in place (the model
+    // tolerates the one-row tail; measured accept 30.6% graph / 42.4% eager,
+    // sane text both arms).
+
     fn small_m_flavor(&self) -> Option<grim_core::small_m::ModelFlavor> {
         grim_core::small_m::ModelFlavor::resolve(
             grim_core::ModelArchitecture::Inkling2Loop,
