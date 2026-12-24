@@ -763,7 +763,11 @@ pub struct SpeculativeCausalLm {
     /// astrum P5: optional E/cost draft-source policy (output-neutral observation; default OFF).
     astrum_draft_policy: Option<Mutex<crate::draft_policy::DraftPolicy>>,
     /// Trigram suffix prompt-lookup drafter paired with `astrum_draft_policy`.
+    /// Note: scoped to single-request-serialized wrapper instances; concurrent
+    /// serving should move ring + AIMD state onto the session.
     astrum_suffix_drafter: Mutex<crate::suffix_drafter::SuffixDrafter>,
+    /// AIMD controller for bucketed wide suffix verify (`GRIM_WIDE_SUFFIX_VERIFY=1`).
+    wide_suffix_aimd: Mutex<crate::suffix_drafter::WideSuffixAimd>,
     /// Wall-clock cost of the most recently produced draft, used by the
     /// E/cost source policy (only read when that policy is enabled).
     astum_last_draft_ms: Mutex<f64>,
@@ -967,6 +971,7 @@ impl SpeculativeCausalLm {
             depth_tuner: Mutex::new(DepthController::from_env()),
             astrum_draft_policy: crate::draft_policy::DraftPolicy::from_env().map(std::sync::Mutex::new),
             astrum_suffix_drafter: Mutex::new(crate::suffix_drafter::SuffixDrafter::new(8192)),
+            wide_suffix_aimd: Mutex::new(crate::suffix_drafter::WideSuffixAimd::new(16)),
             astum_last_draft_ms: Mutex::new(0.0),
             width_controller: crate::verify_width::WidthController::from_env().map(std::sync::Mutex::new),
             replay_ring: replay_state_enabled()
@@ -1026,6 +1031,7 @@ impl SpeculativeCausalLm {
             depth_tuner: Mutex::new(DepthController::Pid(depth_tuner)),
             astrum_draft_policy: crate::draft_policy::DraftPolicy::from_env().map(std::sync::Mutex::new),
             astrum_suffix_drafter: Mutex::new(crate::suffix_drafter::SuffixDrafter::new(8192)),
+            wide_suffix_aimd: Mutex::new(crate::suffix_drafter::WideSuffixAimd::new(16)),
             astum_last_draft_ms: Mutex::new(0.0),
             width_controller: crate::verify_width::WidthController::from_env().map(std::sync::Mutex::new),
             replay_ring: replay_state_enabled()
@@ -1062,6 +1068,7 @@ impl SpeculativeCausalLm {
             depth_tuner: Mutex::new(DepthController::from_env()),
             astrum_draft_policy: crate::draft_policy::DraftPolicy::from_env().map(std::sync::Mutex::new),
             astrum_suffix_drafter: Mutex::new(crate::suffix_drafter::SuffixDrafter::new(8192)),
+            wide_suffix_aimd: Mutex::new(crate::suffix_drafter::WideSuffixAimd::new(16)),
             astum_last_draft_ms: Mutex::new(0.0),
             width_controller: crate::verify_width::WidthController::from_env().map(std::sync::Mutex::new),
             replay_ring: replay_state_enabled()
@@ -1294,28 +1301,43 @@ impl SpeculativeCausalLm {
             suffix_cost_ms,
             window_ms,
         } = outcome;
-        // `window_ms` is the MEASURED cost of this verify window (the step
-        // ledger's `draft_ms + verify_ms`). It must never be a floor: the
-        // bandit prices depth by time, and a fabricated 1.0 ms made a slow
-        // depth look free (the draft usually came from the previous step, so
-        // no timing was attributed to it at all).
-        self.depth_tuner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record(drafted, accepted, window_ms);
-        if let Some(fallback) = Self::spec_fallback(session) {
-            fallback.observe(accepted, drafted);
-        }
+        // Always commit the replay ring so recurrent/GDN state stays aligned
+        // on both MTP and suffix rounds.
         if let Some(ring) = self.replay_ring.as_ref() {
             ring.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .commit(accepted);
         }
-        if let Some(width) = self.width_controller.as_ref() {
-            width
+        // Suffix rounds must not skew MTP depth/fallback/width tuners.
+        if !used_suffix {
+            // `window_ms` is the MEASURED cost of this verify window (the step
+            // ledger's `draft_ms + verify_ms`). It must never be a floor: the
+            // bandit prices depth by time, and a fabricated 1.0 ms made a slow
+            // depth look free (the draft usually came from the previous step, so
+            // no timing was attributed to it at all).
+            self.depth_tuner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(drafted, accepted, window_ms);
+            if let Some(fallback) = Self::spec_fallback(session) {
+                fallback.observe(accepted, drafted);
+            }
+            if let Some(width) = self.width_controller.as_ref() {
+                width
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe(accepted, drafted);
+            }
+        } else if crate::suffix_drafter::wide_suffix_enabled() {
+            self.wide_suffix_aimd
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .observe(accepted, drafted);
+            if std::env::var_os("GRIM_WIDE_SUFFIX_DEBUG").is_some() {
+                eprintln!(
+                    "[wide-verify] used_suffix=true verify_len={drafted} accepted={accepted}"
+                );
+            }
         }
         if let Some(policy) = self.astrum_draft_policy.as_ref() {
             let src = if used_suffix {
@@ -1323,7 +1345,12 @@ impl SpeculativeCausalLm {
             } else {
                 crate::draft_policy::DraftSource::Mtp
             };
-            let cost = if used_suffix {
+            // Charge measured window wall time to both arms for apples-to-apples
+            // comparison; fall back to draft cost / 1.0 only if window_ms is unset.
+            let _ = suffix_cost_ms;
+            let cost = if window_ms > 0.0 {
+                window_ms
+            } else if used_suffix {
                 suffix_cost_ms
             } else {
                 *self
@@ -1331,14 +1358,35 @@ impl SpeculativeCausalLm {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
             };
-            // A missing timing means the draft was produced before this step;
-            // a positive floor keeps the EMA well-defined.
             let cost = if cost > 0.0 { cost } else { 1.0 };
             policy
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .observe_and_select(src, ctx_len, accepted + 1, cost);
         }
+    }
+
+    /// Append committed tokens to the per-request suffix ring.
+    pub fn append_suffix_committed(&self, tokens: &[u32]) {
+        if tokens.is_empty() {
+            return;
+        }
+        self.astrum_suffix_drafter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append(tokens);
+    }
+
+    /// Reset the per-request suffix ring, index, and wide-suffix AIMD state.
+    pub fn reset_suffix_drafter(&self) {
+        self.astrum_suffix_drafter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+        self.wide_suffix_aimd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
     }
 
     /// Append committed tokens to the suffix ring and draft from `SuffixDrafter`
@@ -2253,6 +2301,7 @@ impl SpeculativeCausalLm {
                 // rolling it back here would desync the token stream.
                 let emitted = accepted_count + 1;
                 self.note_step(verify_len, accepted_count, emitted);
+                self.append_suffix_committed(&verification.emitted_tokens);
                 session.set_emitted_token_ids(verification.emitted_tokens);
                 if context_len == 0 {
                     return Err(Error::Session(
@@ -2414,6 +2463,7 @@ impl SpeculativeCausalLm {
                     ))
                 })?;
         }
+        self.append_suffix_committed(&verification.emitted_tokens);
         session.set_emitted_token_ids(verification.emitted_tokens.clone());
         session.set_last_accepted_tokens(verification.emitted_tokens.len().max(1));
         session.advance_pos(verification.emitted_tokens.len().max(1));
@@ -2771,6 +2821,15 @@ impl SpeculativeCausalLm {
             let out = if context_len == 1 && !session.skip_output_projection() {
                 self.plain_step_after_draft_disable(session, input_ids, positions, adapters)?
             } else {
+                if context_len > 1 {
+                    if let Ok(vals) = input_ids.to_vec_f32() {
+                        let toks: Vec<u32> = vals.into_iter().map(|v| v as u32).collect();
+                        self.astrum_suffix_drafter
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .seed_prompt(&toks);
+                    }
+                }
                 self.target.forward(session, input_ids, positions, adapters)?
             };
             let t_pf_ms = t_pf0.elapsed().as_secs_f64() * 1000.0;
@@ -2847,7 +2906,69 @@ impl SpeculativeCausalLm {
             ),
             crate::draft_policy::DraftSource::Suffix
         ) {
-            if let Some((block, cost_ms)) =
+            if crate::suffix_drafter::wide_suffix_enabled() && session.sampling_greedy() {
+                let t0 = std::time::Instant::now();
+                let mut sfx = self
+                    .astrum_suffix_drafter
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                // Single authoritative source: sync only new delta tokens from
+                // session.generated_history() (no double-append with input_ids).
+                sfx.sync_from_history(session.generated_history());
+                let forced_width = std::env::var("GRIM_TEST_FORCE_SUFFIX_WIDTH")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&w| matches!(w, 16 | 32 | 64));
+                let mut aimd = self
+                    .wide_suffix_aimd
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let blk = if let Some(fw) = forced_width {
+                    let temp = crate::suffix_drafter::WideSuffixAimd::new(fw);
+                    sfx.draft_wide_bucketed(
+                        crate::suffix_drafter::WIDE_SUFFIX_MIN_MATCH,
+                        &temp,
+                        None,
+                    )
+                } else {
+                    sfx.draft_wide_bucketed(
+                        crate::suffix_drafter::WIDE_SUFFIX_MIN_MATCH,
+                        &aimd,
+                        None,
+                    )
+                };
+                let cost_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if std::env::var_os("GRIM_WIDE_SUFFIX_DEBUG").is_some() {
+                    let (ml, probe) = sfx.draft_with_match(3, 64);
+                    eprintln!(
+                        "[wide-suffix] ctx={context_len} ring={} match={ml} probe_len={} wide_len={} paused={} aimd={}",
+                        sfx.ring_len(),
+                        probe.tokens.len(),
+                        blk.tokens.len(),
+                        aimd.is_paused(),
+                        aimd.current_len(),
+                    );
+                }
+                if !blk.is_empty() {
+                    // Qualifying wide suffix draft always wins over pending MTP draft.
+                    pending_draft = Some(blk);
+                    suffix_cost_ms = cost_ms;
+                    used_suffix = true;
+                } else {
+                    if aimd.is_paused() {
+                        aimd.tick_pause();
+                    }
+                    // Narrow fallback when wide does not qualify and MTP has nothing pending.
+                    if pending_draft.is_none() {
+                        let narrow = sfx.draft(3, depth.max(1));
+                        if !narrow.is_empty() {
+                            pending_draft = Some(narrow);
+                            suffix_cost_ms = cost_ms;
+                            used_suffix = true;
+                        }
+                    }
+                }
+            } else if let Some((block, cost_ms)) =
                 self.astrum_suffix_draft_for_step(input_ids, context_len, depth.max(1))
             {
                 pending_draft = Some(block);
@@ -2861,6 +2982,7 @@ impl SpeculativeCausalLm {
         // DIFFERENT token streams (measured 2026-12-19: 100-token A/B hashes
         // differ at depth 2, are IDENTICAL at depth 1), so gate it exactly.
         let chain_pending = draft_chain_enabled()
+            && !used_suffix
             && self.chained_active.load(std::sync::atomic::Ordering::Acquire)
             && depth == 1
             && mtp_1pass;
@@ -2980,6 +3102,7 @@ impl SpeculativeCausalLm {
                 )?
             };
             let accepted_count = verification.accepted_count;
+            self.append_suffix_committed(&verification.emitted_tokens);
             session.set_emitted_token_ids(verification.emitted_tokens);
             if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                 let dtok = draft_tokens[0];
@@ -3103,6 +3226,21 @@ impl SpeculativeCausalLm {
         if let Some(draft_block) = pending_draft.filter(|_| allow_verify) {
             let verify_len = if Self::m1_verify_enabled() {
                 1
+            } else if used_suffix
+                && crate::suffix_drafter::wide_suffix_enabled()
+                && session.sampling_greedy()
+            {
+                let forced = std::env::var("GRIM_TEST_FORCE_SUFFIX_WIDTH")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&w| matches!(w, 16 | 32 | 64));
+                let cap = forced.unwrap_or_else(|| {
+                    self.wide_suffix_aimd
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .tier_cap()
+                });
+                draft_block.tokens.len().min(cap)
             } else {
                 self.choose_verify_width(
                     &draft_block.confidence,
@@ -3801,6 +3939,7 @@ impl SpeculativeCausalLm {
                 if let Some(&last) = verification.emitted_tokens.last() {
                     session.set_last_sampled_token(Some(last));
                 }
+                self.append_suffix_committed(&verification.emitted_tokens);
                 session.set_emitted_token_ids(verification.emitted_tokens);
                 if let Some(gate_mtx) = &self.may_verify {
                     gate_mtx
@@ -4225,6 +4364,7 @@ impl SpeculativeCausalLm {
         if accepted_count < accepted_before_stop {
             emitted_tokens.truncate(accepted_count);
         }
+        self.append_suffix_committed(&emitted_tokens);
         session.set_emitted_token_ids(emitted_tokens);
         tr_stage(&format!("accept-count done (accepted={accepted_count})"));
 
@@ -5352,6 +5492,7 @@ impl CausalLm for SpeculativeCausalLm {
     }
 
     fn prepare_session(&self, session: &mut dyn SessionT) {
+        self.reset_suffix_drafter();
         self.target.prepare_session(session)
     }
 

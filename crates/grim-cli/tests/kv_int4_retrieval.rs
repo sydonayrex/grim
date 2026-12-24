@@ -480,7 +480,8 @@ fn compare_arm(name: &str, arm: &[Vec<f32>], reference: &[Vec<f32>]) -> (f64, f6
     for (pos, (a, r)) in arm.iter().zip(reference).enumerate() {
         let la = log_softmax_f64(a);
         let lr = log_softmax_f64(r);
-        kls.push(kl_div(&la, &lr));
+        let kl = kl_div(&la, &lr);
+        kls.push(kl);
         if argmax(a) == argmax(r) {
             agree += 1;
         } else {
@@ -495,6 +496,7 @@ fn compare_arm(name: &str, arm: &[Vec<f32>], reference: &[Vec<f32>]) -> (f64, f6
             .zip(r)
             .map(|(x, y)| (*x as f64 - *y as f64).abs())
             .fold(0.0f64, f64::max);
+        eprintln!("[kl-pos] {name} pos={pos} kl={kl:.3e} max_abs={ma:.4}");
         maxabs = maxabs.max(ma);
     }
     let mean = kls.iter().sum::<f64>() / kls.len() as f64;

@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>grim · T3 status</title>
+<style>
+  :root {
+    --bg: #0d1017;
+    --panel: #131824;
+    --panel-2: #0f1420;
+    --line: #232b3d;
+    --text: #d7dce6;
+    --muted: #8b93a7;
+    --accent: #7aa2ff;
+    --open: #f0b35a;
+    --done: #57c98d;
+    --mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background:
+      radial-gradient(1200px 500px at 85% -10%, rgba(122,162,255,.10), transparent 60%),
+      var(--bg);
+    color: var(--text);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  main { max-width: 860px; margin: 0 auto; padding: 56px 24px 72px; }
+  .kicker {
+    display: flex; align-items: center; gap: 10px;
+    color: var(--muted); font-size: 13px; letter-spacing: .12em; text-transform: uppercase;
+  }
+  .kicker .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+  h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.15; margin: 14px 0 10px; letter-spacing: -0.02em; }
+  .lede { color: var(--muted); margin: 0 0 40px; font-size: 17px; }
+  .lede code, .meta code { font-family: var(--mono); font-size: .92em; color: #b8c1d6; background: var(--panel-2); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; }
+
+  section {
+    background: linear-gradient(180deg, var(--panel), var(--panel-2));
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 26px 28px;
+    margin: 0 0 22px;
+  }
+  .head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 4px; }
+  .num { font-family: var(--mono); color: var(--muted); font-size: 14px; }
+  h2 { font-size: 20px; margin: 0; letter-spacing: -0.01em; flex: 1 1 auto; }
+  .badge {
+    font-size: 11px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase;
+    padding: 3px 9px; border-radius: 999px; border: 1px solid;
+  }
+  .badge.open { color: var(--open); border-color: rgba(240,179,90,.4); background: rgba(240,179,90,.08); }
+  .badge.done { color: var(--done); border-color: rgba(87,201,141,.4); background: rgba(87,201,141,.08); }
+
+  dl { margin: 18px 0 0; }
+  dt {
+    font-size: 12px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase;
+    color: var(--muted); margin: 18px 0 6px;
+  }
+  dt:first-child { margin-top: 0; }
+  dd { margin: 0; color: var(--text); }
+  code {
+    font-family: var(--mono); font-size: .88em; color: #c6cfe2;
+    background: #0a0e16; border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px;
+    overflow-wrap: anywhere;
+  }
+  ul { margin: 6px 0 0; padding-left: 20px; }
+  li { margin: 3px 0; }
+  li::marker { color: var(--muted); }
+  .metric { color: #e8ecf4; font-variant-numeric: tabular-nums; }
+
+  footer {
+    margin-top: 44px; padding-top: 18px; border-top: 1px solid var(--line);
+    color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 6px 18px;
+  }
+  @media (max-width: 520px) { section { padding: 20px; } main { padding: 40px 16px 56px; } }
+</style>
+</head>
+<body>
+<main>
+  <div class="kicker"><span class="dot"></span> grim · ROCm inference engine · status note</div>
+  <h1>T3 &mdash; what is actually left</h1>
+  <p class="lede">Small-M policy work: the open defect and what has been closed out. Snapshot taken 2026-12-16.</p>
+
+  <section>
+    <div class="head">
+      <span class="num">1</span>
+      <h2>Inkling 2 mini M-row message-pipeline defect</h2>
+      <span class="badge open">Open</span>
+    </div>
+
+    <dl>
+      <dt>Symptom</dt>
+      <dd>The multi-row (verify) path is not decode-equivalent. Graph-free repro: <code>inkling2_eager_multi_row_matches_chain</code> measures <span class="metric">1.275e-1</span> relative error between a 2-row forward's last row and two sequential 1-row forwards.</dd>
+
+      <dt>Localized</dt>
+      <dd>Pass 0 is bitwise exact at all 24 layer applications; the first divergence is the pass-1 message build (<code>m0..m3</code> differ <span class="metric">~2.2e-2</span>); <code>msg_blocks</code> valid-row residual is <span class="metric">9.8e-3</span>.</dd>
+
+      <dt>Eliminated with evidence</dt>
+      <dd>
+        <ul>
+          <li>Both attention kernels (eager all-rows CPU oracle, including <code>max_kv_len &gt;&gt; kv_len</code>)</li>
+          <li>All ten projection formats at M=8</li>
+          <li>KV append indexing · block pooling · message gates</li>
+          <li>RoPE position staging · ring-snapshot overwrite</li>
+          <li>Short-conv indexing · row-exact MoE</li>
+        </ul>
+      </dd>
+
+      <dt>Mitigated in production (verified)</dt>
+      <dd>Multi-row M=n is refused by default, so MTP verify falls back to the correct eager path; <code>seq=1</code> remains exact. Opt-in: <code>GRIM_INKLING2_PAD_REPLAY=1</code>.</dd>
+
+      <dt>Next steps</dt>
+      <dd>Dump <code>m_pooled</code> alongside <code>m0..m3</code>; bisect the remaining <code>block_attn</code> inputs (queries, RMS normalization, eps); fix; re-run the gate until green.</dd>
+    </dl>
+  </section>
+
+  <section>
+    <div class="head">
+      <span class="num">2</span>
+      <h2>Qwen 3.5 MoE parity</h2>
+      <span class="badge done">Done</span>
+    </div>
+    <dl>
+      <dt>Done</dt>
+      <dd>The synthetic fixture was built and passes &mdash; rows 1 / 2 / 4: <span class="metric">4.5e-8 / 5.4e-4 / 5.9e-4</span> vs CPU.</dd>
+    </dl>
+  </section>
+
+  <footer>
+    <span>grim &middot; Rust + HIP inference engine</span>
+    <span>RDNA4 &middot; gfx1201 + gfx1200</span>
+    <span>2026-12-16</span>
+  </footer>
+</main>
+</body>
+</html>

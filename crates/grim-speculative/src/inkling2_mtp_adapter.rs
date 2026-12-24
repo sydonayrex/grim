@@ -132,6 +132,14 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
 }
 
 impl M2GraphProvider for Inkling2MtpGraphAdapter {
+    /// Repeat-penalty realign seam: anchor the next draft block on the token
+    /// the pipeline actually committed (see `Inkling2Loop::
+    /// inkling2_set_emitted_override`).
+    fn realign_after_emission(&self, emitted: u32) -> Result<()> {
+        self.inner.inkling2_set_emitted_override(emitted);
+        Ok(())
+    }
+
     fn rollback_m2_graph_to_accepted(
         &self,
         graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,

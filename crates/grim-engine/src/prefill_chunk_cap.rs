@@ -1,53 +1,50 @@
-//! VRAM-measured prefill chunk cap (Seppia borrowing).
+//! Shared VRAM-measured prefill chunk cap ladder (P1a / borrowings plan).
 //!
-//! Applies a hard cap from `free_vram - headroom` at the engine/scheduler
-//! boundary after `tune_all()`, so the tuner cannot raise the chunk above
-//! measured VRAM.  CLI planned-KV subtraction remains a pre-KV hint; the
-//! engine cap is authoritative.
+//! Single authoritative VRAM -> chunk_size function for both `grim-engine` and
+//! `grim-cli`: floor 512, gfx12 ceiling 32768, default ceiling 4096, 512 MiB
+//! headroom.
 
-/// Ceiling for gfx12 (RDNA4) architectures.
-pub const PREFILL_CHUNK_CEILING_GFX12: usize = 32768;
-/// Default ceiling for other architectures.
-pub const PREFILL_CHUNK_CEILING_DEFAULT: usize = 4096;
-/// VRAM headroom in bytes (512 MiB).
+/// Ceiling for RDNA4 (`gfx1200` / `gfx1201`) cards.
+pub const PREFILL_CHUNK_CEILING_GFX12: usize = 32_768;
+/// Default ceiling for other GPU architectures.
+pub const PREFILL_CHUNK_CEILING_DEFAULT: usize = 4_096;
+/// Explicit free-VRAM headroom retained before clamping (512 MiB).
 pub const PREFILL_VRAM_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
-/// Minimum chunk size when VRAM is tight.
+/// Floor chunk size so long-context KV never collapses chunks below 512.
 pub const MIN_VRAM_CLAMPED_CHUNK: usize = 512;
 
-/// Ceiling chunk size for a given GCN architecture.
+/// Architecture-dependent prefill chunk ceiling.
 pub fn chunk_ceiling_for_arch(gcn_arch: &str) -> usize {
-    if gcn_arch.starts_with("gfx12") {
-        PREFILL_CHUNK_CEILING_GFX12
-    } else {
-        PREFILL_CHUNK_CEILING_DEFAULT
+    match gcn_arch {
+        "gfx1200" | "gfx1201" => PREFILL_CHUNK_CEILING_GFX12,
+        _ => PREFILL_CHUNK_CEILING_DEFAULT,
     }
 }
 
-/// Ladder: map free VRAM (in MiB) to a chunk size for a given arch.
-pub fn chunk_for_free_mb(free_mb: usize, gcn_arch: &str) -> usize {
+/// Pure VRAM -> chunk_size ladder with explicit `>= 512` floor.
+pub fn chunk_for_free_mb(min_free_mb: u64, gcn_arch: &str) -> usize {
     let ceiling = chunk_ceiling_for_arch(gcn_arch);
-    if free_mb >= 2560 {
+    if min_free_mb >= 2560 {
         ceiling
-    } else if free_mb >= 1200 {
+    } else if min_free_mb >= 1200 {
         2048
-    } else if free_mb >= 640 {
+    } else if min_free_mb >= 640 {
         1024
     } else {
         MIN_VRAM_CLAMPED_CHUNK
     }
 }
 
-/// Clamp a chunk size based on available free VRAM (in MiB) and arch.
-pub fn clamp_chunk_for_vram(chunk: usize, free_mb: usize, gcn_arch: &str) -> usize {
-    let capped = chunk_for_free_mb(free_mb, gcn_arch);
-    chunk.min(capped).max(MIN_VRAM_CLAMPED_CHUNK)
+/// Clamp `requested` chunk size against live `free_bytes` (minus headroom).
+pub fn clamp_chunk_for_vram(requested: usize, free_bytes: u64, gcn_arch: &str) -> usize {
+    let usable_mb = free_bytes.saturating_sub(PREFILL_VRAM_HEADROOM_BYTES) / (1024 * 1024);
+    let cap = chunk_for_free_mb(usable_mb, gcn_arch);
+    requested.min(cap).max(MIN_VRAM_CLAMPED_CHUNK)
 }
 
-/// Probe free VRAM on ROCm device 0 (in bytes). Returns None on non-ROCm.
-pub fn min_free_rocm_bytes() -> Option<u64> {
-    // Delegate to grim-engine's free_device_memory if available.
-    // For now, return None (probe not available in this crate without device).
-    None
+/// Subtract planned per-card KV MiB from pre-KV free VRAM, then apply ladder.
+pub fn clamp_after_planned_kv(min_free_mb: u64, planned_kv_mb: u64, gcn_arch: &str) -> usize {
+    chunk_for_free_mb(min_free_mb.saturating_sub(planned_kv_mb), gcn_arch)
 }
 
 #[cfg(test)]
@@ -55,29 +52,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ladder_matches_cli_shape_and_floor() {
-        assert_eq!(chunk_ceiling_for_arch("gfx1201"), 32768);
-        assert_eq!(chunk_ceiling_for_arch("gfx1200"), 32768);
-        assert_eq!(chunk_ceiling_for_arch("gfx1100"), 4096);
-        assert_eq!(chunk_ceiling_for_arch(""), 4096);
-        assert_eq!(chunk_for_free_mb(2560, "gfx1201"), 32768);
-        assert_eq!(chunk_for_free_mb(2559, "gfx1201"), 2048);
-        assert_eq!(chunk_for_free_mb(1200, "gfx1100"), 2048);
-        assert_eq!(chunk_for_free_mb(640, "gfx1100"), 1024);
-        assert_eq!(chunk_for_free_mb(639, "gfx1100"), 512);
+    fn ladder_matches_gfx12_and_default_ceilings_and_floor() {
+        assert_eq!(chunk_for_free_mb(20_480, "gfx1201"), 32_768);
+        assert_eq!(chunk_for_free_mb(2_560, "gfx1201"), 32_768);
+        assert_eq!(chunk_for_free_mb(2_559, "gfx1201"), 2_048);
+        assert_eq!(chunk_for_free_mb(1_200, "gfx1200"), 2_048);
+        assert_eq!(chunk_for_free_mb(1_199, "gfx1200"), 1_024);
+        assert_eq!(chunk_for_free_mb(640, "gfx1201"), 1_024);
+        assert_eq!(chunk_for_free_mb(639, "gfx1201"), 512);
+        assert_eq!(chunk_for_free_mb(0, "gfx1201"), 512);
+
+        assert_eq!(chunk_for_free_mb(4_096, "gfx1100"), 4_096);
+        assert_eq!(chunk_for_free_mb(2_000, "gfx1100"), 2_048);
+        assert_eq!(chunk_for_free_mb(1_000, "gfx1100"), 1_024);
+        assert_eq!(chunk_for_free_mb(500, "gfx1100"), 512);
     }
 
     #[test]
-    fn headroom_is_subtracted_before_the_ladder() {
-        // 4096 MiB raw free - 512 MiB headroom = 3584 MiB -> still ceiling on gfx12.
-        let free_mb = 4096 - 512;
-        assert_eq!(chunk_for_free_mb(free_mb, "gfx1201"), 32768);
-    }
-
-    #[test]
-    fn clamp_never_below_floor() {
-        assert_eq!(clamp_chunk_for_vram(100, 100, "gfx1201"), 512);
-        assert_eq!(clamp_chunk_for_vram(4096, 2560, "gfx1201"), 4096);
-        assert_eq!(clamp_chunk_for_vram(4096, 100, "gfx1201"), 512);
+    fn clamp_subtracts_headroom_and_planned_kv() {
+        let mib = 1024 * 1024;
+        // 1600 MiB free - 512 MiB headroom = 1088 MiB -> cap 1024
+        assert_eq!(clamp_chunk_for_vram(4096, 1600 * mib, "gfx1201"), 1024);
+        // 4096 - 3600 = 496 MiB -> floor 512
+        assert_eq!(clamp_after_planned_kv(4096, 3600, "gfx1100"), 512);
     }
 }

@@ -9328,7 +9328,8 @@ extern "C" __global__ void grim_qkv_attention_wmma_k8v4_v2(
     const int* __restrict__ block_ids, // nullptr => dense, else [n_q_tiles, num_kv_heads, k_keep]
     float* __restrict__ out,
     int num_heads, int num_kv_heads, int head_dim, int seq_len, int kv_seq_len,
-    int cache_offset, float inv_sqrt_d, int k_keep
+    int cache_offset, float inv_sqrt_d, int k_keep,
+    const float* __restrict__ v_sink0 // optional pinned F32 V[0] ([num_kv_heads, head_dim])
 ) {
     constexpr int BR = 16;
     constexpr int BC = 32;
@@ -9472,12 +9473,16 @@ extern "C" __global__ void grim_qkv_attention_wmma_k8v4_v2(
             const int vj = j0 + c;
             _Float16 val = (_Float16)0.0f;
             if (vj < hi) {
-                const unsigned char* bp = v_arena + (long long)vj * v_row_bytes + (long long)kv_head * v_head_bytes + blk * 20;
-                const float d_scale = __half2float(*reinterpret_cast<const __half*>(bp));
-                const float m_off = __half2float(*reinterpret_cast<const __half*>(bp + 2));
-                const unsigned char packed = bp[4 + (lane & 15)];
-                const int nib = (lane < 16) ? (packed & 0x0F) : ((packed >> 4) & 0x0F);
-                val = (_Float16)(d_scale * (float)nib + m_off);
+                if (vj == 0 && v_sink0 != nullptr) {
+                    val = (_Float16)v_sink0[(long long)kv_head * head_dim + blk * 32 + lane];
+                } else {
+                    const unsigned char* bp = v_arena + (long long)vj * v_row_bytes + (long long)kv_head * v_head_bytes + blk * 20;
+                    const float d_scale = __half2float(*reinterpret_cast<const __half*>(bp));
+                    const float m_off = __half2float(*reinterpret_cast<const __half*>(bp + 2));
+                    const unsigned char packed = bp[4 + (lane & 15)];
+                    const int nib = (lane < 16) ? (packed & 0x0F) : ((packed >> 4) & 0x0F);
+                    val = (_Float16)(d_scale * (float)nib + m_off);
+                }
             }
             sKV.vt[blk * 32 + lane][c] = val;
         }
@@ -12623,6 +12628,176 @@ extern "C" __global__ void grim_inkling2_sconv_static(
             if (back <= prev_len) val = ring[prev_len - back];
         }
         state[(long long)i * dim + c] = val;
+    }
+}
+
+// Fused RMSNorm(h) + RMSNorm(m) + Concat2D([hn, mn]) on GPU.
+// Grid: (seq * 2, 1, 1) — blockIdx.y/even-odd: blockIdx.x = s * 2 + (0=h, 1=m).
+// Eliminates 2 intermediate allocations and 2 kernel launches per msg_gate call.
+extern "C" __global__ void grim_inkling2_rmsnorm_pair_concat(
+    const float* __restrict__ h,
+    const float* __restrict__ m,
+    float* __restrict__ out, // [seq, 2 * dim]
+    int seq, int dim, float eps
+) {
+    const int idx = blockIdx.x;
+    if (idx >= seq * 2) return;
+    const int s = idx >> 1;
+    const int which = idx & 1; // 0 = h, 1 = m
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const float* xr = (which == 0 ? h : m) + (long long)s * dim;
+    float* orow = out + (long long)s * (2 * dim) + (long long)which * dim;
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off);
+    __shared__ float s_wave[8];
+    if (lane == 0) s_wave[wave] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        const int nw = blockDim.x >> 5;
+        for (int j = 0; j < nw; ++j) tot += s_wave[j];
+        s_wave[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = s_wave[0];
+    for (int i = tid; i < dim; i += blockDim.x) {
+        orow[i] = xr[i] * inv;
+    }
+}
+
+// Fused add_inplace(a, b) + rmsnorm(a, w) -> out.
+// Updates a[i] += b[i] in-place and writes out[i] = rmsnorm(a, w).
+// Grid: (rows, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void grim_inkling2_add_rmsnorm(
+    float* __restrict__ a,
+    const float* __restrict__ b,
+    const float* __restrict__ w, // nullable
+    float* __restrict__ out,
+    int rows, int dim, float eps
+) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    float* ar = a + (long long)row * dim;
+    const float* br = b + (long long)row * dim;
+    float* orow = out + (long long)row * dim;
+    float ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = ar[i] + br[i];
+        ar[i] = v;
+        ss += v * v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off);
+    __shared__ float s_wave[8];
+    if (lane == 0) s_wave[wave] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        const int nw = blockDim.x >> 5;
+        for (int j = 0; j < nw; ++j) tot += s_wave[j];
+        s_wave[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = s_wave[0];
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = ar[i] * inv;
+        if (w != nullptr) v *= w[i];
+        orow[i] = v;
+    }
+}
+
+// Fused static short-conv + per-(token, head) unweighted L2 clip.
+// Grid: (num_heads, 1, 1), Block: (min(head_dim, 128), 1, 1).
+// Eliminates the separate grim_inkling2_l2_clip launch on k_conv.
+extern "C" __global__ void grim_inkling2_sconv_static_l2_clip(
+    const float* __restrict__ x,
+    const float* __restrict__ w_static,
+    float* __restrict__ state,
+    float* __restrict__ out,
+    int seq, int num_heads, int head_dim, int k, int prev_len,
+    float threshold,
+    const int* __restrict__ scalars
+) {
+    const int h = blockIdx.x;
+    if (h >= num_heads) return;
+    const int dim = num_heads * head_dim;
+    const int tid = threadIdx.x;
+    const float norm = rsqrtf((float)k + 1.0f);
+    const int hist = k - 1;
+    const int eff_seq = (scalars != nullptr && scalars[2] >= 0 && scalars[2] < seq) ? scalars[2] : seq;
+    const int new_len = (prev_len + eff_seq < hist) ? (prev_len + eff_seq) : hist;
+
+    // 1. Run static short-conv per channel owned by this thread.
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        const int c = h * head_dim + d;
+        float ring[8];
+        for (int i = 0; i < hist && i < 8; ++i) {
+            ring[i] = (i < prev_len) ? state[(long long)i * dim + c] : 0.0f;
+        }
+        for (int s = 0; s < seq; ++s) {
+            const float cur = x[(long long)s * dim + c];
+            float acc = cur;
+            for (int tap = 0; tap < k; ++tap) {
+                float src = 0.0f;
+                if (tap == 0) {
+                    src = cur;
+                } else if (tap <= s) {
+                    src = x[(long long)(s - tap) * dim + c];
+                } else {
+                    const int back = tap - s;
+                    if (back <= prev_len && back <= hist) {
+                        src = ring[prev_len - back];
+                    }
+                }
+                acc += src * w_static[(long long)tap * dim + c];
+            }
+            out[(long long)s * dim + c] = acc * norm;
+        }
+        for (int i = 0; i < new_len; ++i) {
+            const int age = new_len - 1 - i;
+            float val = 0.0f;
+            if (age < eff_seq) {
+                val = x[(long long)(eff_seq - 1 - age) * dim + c];
+            } else {
+                const int back = age - eff_seq + 1;
+                if (back <= prev_len) val = ring[prev_len - back];
+            }
+            state[(long long)i * dim + c] = val;
+        }
+    }
+
+    // 2. Per-token unweighted L2 clip in-place on out[s, h, :].
+    __shared__ float s_sum[128];
+    for (int s = 0; s < seq; ++s) {
+        float* row_ptr = out + (long long)s * dim + (long long)h * head_dim;
+        float local_sq = 0.0f;
+        for (int d = tid; d < head_dim; d += blockDim.x) {
+            float v = row_ptr[d];
+            local_sq += v * v;
+        }
+        s_sum[tid] = local_sq;
+        __syncthreads();
+        for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+            if (tid < off) s_sum[tid] += s_sum[tid + off];
+            __syncthreads();
+        }
+        const float fac = fminf(threshold / (sqrtf(s_sum[0]) + 1e-6f), 1.0f);
+        if (fac < 1.0f) {
+            for (int d = tid; d < head_dim; d += blockDim.x) {
+                row_ptr[d] *= fac;
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -16809,10 +16984,10 @@ struct K8v4QuestState {
     max_blocks: usize,
 }
 
-fn k8v4_quest_registry()
--> &'static std::sync::Mutex<std::collections::HashMap<(usize, u64), K8v4QuestState>> {
+fn k8v4_quest_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, u64, u64), K8v4QuestState>> {
     static REG: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(usize, u64), K8v4QuestState>>,
+        std::sync::Mutex<std::collections::HashMap<(usize, u64, u64), K8v4QuestState>>,
     > = std::sync::OnceLock::new();
     REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -16835,10 +17010,9 @@ fn get_or_alloc_k8v4_quest_ptrs(
     use grim_tensor::{DType, Shape};
     let ord = dev.ordinal();
     let max_blocks = ((max_ctx as usize) + 31) / 32;
-    let mut map = k8v4_quest_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let entry = map.entry((ord, k_ptr));
+    let mut map = k8v4_quest_registry().lock().unwrap_or_else(|e| e.into_inner());
+    // E3: key by (device, k_ptr, stream) so concurrent streams never alias Quest metadata.
+    let entry = map.entry((ord, k_ptr, dev.active_stream() as u64));
     let st = match entry {
         std::collections::hash_map::Entry::Occupied(o) if o.get().max_blocks >= max_blocks => {
             o.into_mut()
@@ -20303,10 +20477,8 @@ mod kv_kernel_source_structure_tests {
 }
 
 static SPLITK_SCRATCH_POOL: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<usize, (u64, u64, u64, usize)>>,
+    std::sync::Mutex<std::collections::HashMap<(usize, u64), (u64, u64, u64, usize)>>,
 > = std::sync::OnceLock::new();
-static SPLITK_CAPTURE_SKIP_WARNED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 /// Bytes of split-KV scratch deliberately retained (never freed) because a
 /// captured graph may still reference the old pointers. Visibility only -
@@ -20323,11 +20495,23 @@ fn get_or_alloc_splitk_scratch(
     // the partial-slot index (`split_id * total_h + g_h`) once a launch ran more
     // rows - a 14-token prefill faulted on the next agent's VA. The pool
     // re-checks `cap` per call, so raising this reallocates at most once.
+    let default_splitk_max: usize = if matches!(
+        std::env::var("GRIM_WIDE_SUFFIX_VERIFY").as_deref(),
+        Ok("1" | "true" | "on" | "TRUE" | "ON")
+    ) {
+        if std::env::var("GRIM_TEST_FORCE_SUFFIX_WIDTH").as_deref() == Ok("64") {
+            64
+        } else {
+            32
+        }
+    } else {
+        8
+    };
     let max_q_rows: usize = std::env::var("GRIM_SPLITK_MAX_Q_ROWS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(8)
-        .max(8);
+        .unwrap_or(default_splitk_max)
+        .max(default_splitk_max);
     let alloc_h = max_q_rows * (num_heads as usize); // rows: max seq_len covered
     let need_out_bytes = SPLIT_K * alloc_h * (head_dim as usize) * std::mem::size_of::<f32>();
     let need_ms_bytes = SPLIT_K * alloc_h * std::mem::size_of::<f32>();
@@ -20345,25 +20529,25 @@ fn get_or_alloc_splitk_scratch(
         SPLITK_SCRATCH_POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap();
     let dev_idx = dev.ordinal();
-    if let Some(&(po, pm, ps, cap)) = guard.get(&dev_idx) {
+    // E3: key by (device, stream) matching TOT_DEV_POOL/Q81_TOT_DEV_POOL so
+    // concurrent streams on the same device never alias split-KV partials.
+    let skey = (dev_idx, dev.active_stream() as u64);
+    if let Some(&(po, pm, ps, cap)) = guard.get(&skey) {
         if cap >= need_out_bytes {
             return Ok(Some((po, pm, ps)));
         }
     }
-    if dev.is_capturing() {
-        if !SPLITK_CAPTURE_SKIP_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!(
-                "[grim] WARNING: split-KV skipped during stream capture on dev{dev_idx} (scratch not pre-warmed)"
-            );
-        }
-        return Ok(None);
-    }
+    // Capture runs in RELAXED mode (hipStreamBeginCapture mode 2), which
+    // explicitly permits hipMalloc; the pool entry is keyed by the capture
+    // stream and is never freed, so a captured graph can safely keep the
+    // pointer. Failing the launch here aborted the whole graph capture and
+    // left the decode step corrupted (token-0 loop from the capture step on).
     let _g = crate::device::util::DeviceGuard::set(dev_idx as i32);
     let po_new = alloc_dev(need_out_bytes)?;
     let pm_new = alloc_dev(need_ms_bytes)?;
     let ps_new = alloc_dev(need_ms_bytes)?;
     // Do not hipFree old pointers: a previously captured graph may still reference them.
-    if let Some(&(_, _, _, old_cap)) = guard.get(&dev_idx) {
+    if let Some(&(_, _, _, old_cap)) = guard.get(&skey) {
         let hd = (head_dim as usize).max(1);
         let leaked = old_cap + 2 * (old_cap / hd); // out + max + sum
         let total = SPLITK_SCRATCH_RETAINED
@@ -20378,7 +20562,7 @@ fn get_or_alloc_splitk_scratch(
             );
         }
     }
-    guard.insert(dev_idx, (po_new, pm_new, ps_new, need_out_bytes));
+    guard.insert(skey, (po_new, pm_new, ps_new, need_out_bytes));
     Ok(Some((po_new, pm_new, ps_new)))
 }
 
@@ -20399,18 +20583,31 @@ pub fn prewarm_splitk_scratch_ordinal(
     // the partial-slot index (`split_id * total_h + g_h`) once a launch ran more
     // rows - a 14-token prefill faulted on the next agent's VA. The pool
     // re-checks `cap` per call, so raising this reallocates at most once.
+    let default_splitk_max: usize = if matches!(
+        std::env::var("GRIM_WIDE_SUFFIX_VERIFY").as_deref(),
+        Ok("1" | "true" | "on" | "TRUE" | "ON")
+    ) {
+        if std::env::var("GRIM_TEST_FORCE_SUFFIX_WIDTH").as_deref() == Ok("64") {
+            64
+        } else {
+            32
+        }
+    } else {
+        8
+    };
     let max_q_rows: usize = std::env::var("GRIM_SPLITK_MAX_Q_ROWS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(8)
-        .max(8);
+        .unwrap_or(default_splitk_max)
+        .max(default_splitk_max);
     let alloc_h = max_q_rows * (num_heads as usize); // rows: max seq_len covered
     let need_out_bytes = SPLIT_K * alloc_h * (head_dim as usize) * std::mem::size_of::<f32>();
     let need_ms_bytes = SPLIT_K * alloc_h * std::mem::size_of::<f32>();
     let map =
         SPLITK_SCRATCH_POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap();
-    if let Some(&(_, _, _, cap)) = guard.get(&dev_idx) {
+    let skey = (dev_idx, crate::RocmDevice::shared(dev_idx).active_stream() as u64);
+    if let Some(&(_, _, _, cap)) = guard.get(&skey) {
         if cap >= need_out_bytes {
             return Ok(());
         }
@@ -20429,7 +20626,7 @@ pub fn prewarm_splitk_scratch_ordinal(
     let po_new = alloc_dev(need_out_bytes)?;
     let pm_new = alloc_dev(need_ms_bytes)?;
     let ps_new = alloc_dev(need_ms_bytes)?;
-    guard.insert(dev_idx, (po_new, pm_new, ps_new, need_out_bytes));
+    guard.insert(skey, (po_new, pm_new, ps_new, need_out_bytes));
     Ok(())
 }
 

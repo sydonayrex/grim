@@ -497,6 +497,10 @@ impl Engine {
     }
 
     pub fn finish_request(&mut self, id: u64) {
+        if let Err(err) = self.emit_and_check_fastpath(id) {
+            // Preserve non-panicking finish_request signature while surfacing strict-mode failure loudly.
+            tracing::error!("{err}");
+        }
         self.scheduler.finish(id);
         // Layer 1.5: release this request's radix-tree claims BEFORE the KV
         // rollback below — the tree's refcounts (+1 per seeded claim, +1 per

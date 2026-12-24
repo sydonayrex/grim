@@ -342,6 +342,76 @@ impl Engine {
         };
         Some((self.effective_model_id(id, &base), 0))
     }
+
+    /// T1: build the per-request fast-path telemetry summary covering the four
+    /// required paths (`decode_graph`, `mtp`, `restricted_draft_vocab`,
+    /// `prefix_reuse`) plus observed latency/acceptance metrics.
+    pub fn fastpath_summary(&self, request_id: u64) -> grim_core::FastPathCollector {
+        let mut fp = grim_core::FastPathCollector::new();
+
+        // 1. decode_graph
+        let graph_capture_on = grim_backend_rocm::RocmDevice::shared(0).graph_capture_enabled();
+        if !graph_capture_on {
+            fp.record_off("decode_graph", "capture_disabled");
+        } else if self.decode_graphs.is_empty() {
+            fp.record_off("decode_graph", "no_stored_graph");
+        } else {
+            fp.record_on("decode_graph");
+        }
+
+        // 2. mtp
+        let strategy = self
+            .model_for_request(request_id)
+            .and_then(|(mid, _)| self.strategy_for(&mid));
+        match strategy {
+            Some(Strategy::NativeMtp) => fp.record_on("mtp"),
+            Some(other) => fp.record_off("mtp", format!("strategy_{other:?}").to_lowercase()),
+            None => fp.record_off("mtp", "no_model_for_request"),
+        }
+
+        // 3. restricted_draft_vocab
+        let draft_vocab_n: usize = std::env::var("GRIM_MTP_DRAFT_VOCAB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let multi_gpu = self.config.tp_size > 1
+            || std::env::var("GRIM_GPUS")
+                .map(|v| v.split(',').filter(|s| !s.trim().is_empty()).count() > 1)
+                .unwrap_or(false);
+        if draft_vocab_n == 0 {
+            fp.record_off("restricted_draft_vocab", "env_unset_or_zero");
+        } else if multi_gpu {
+            fp.record_off("restricted_draft_vocab", "cross_device_head");
+        } else {
+            fp.record_on("restricted_draft_vocab");
+            fp.confidence_slice_local = true;
+        }
+
+        // 4. prefix_reuse
+        if !self.radix_enabled {
+            fp.record_off("prefix_reuse", "radix_disabled");
+        } else if self.model_uses_hybrid_kv(request_id) {
+            fp.record_partial("prefix_reuse", "hybrid_recurrent_gate");
+        } else {
+            fp.record_on("prefix_reuse");
+        }
+
+        fp.ttft_ms = self.last_ttft_ms;
+        fp.decode_ms = self.last_itl_ms;
+        fp
+    }
+
+    /// T1: emit the one-line fast-path summary at request end and enforce
+    /// `GRIM_STRICT_FASTPATH=1` when enabled.
+    pub fn emit_and_check_fastpath(&self, request_id: u64) -> std::result::Result<String, String> {
+        let fp = self.fastpath_summary(request_id);
+        let line = fp.format_line(request_id);
+        if std::env::var("GRIM_FASTPATH_LOG").as_deref() != Ok("0") {
+            eprintln!("{line}");
+        }
+        fp.check_strict_env(request_id)?;
+        Ok(line)
+    }
 }
 
 #[cfg(test)]
@@ -378,5 +448,22 @@ mod debug_snapshot_tests {
         assert!(v["fallback_counters"]["fused_backward_fallbacks"].is_u64());
         assert!(v["graph_state"]["capture_enabled"].is_boolean());
         assert!(v["graph_state"]["stored_decode_graphs"].is_array());
+    }
+
+    #[test]
+    fn fastpath_summary_reports_all_four_paths_and_strict_mode() {
+        let engine = Engine::new(EngineConfig::default());
+        let fp = engine.fastpath_summary(99);
+        let line = fp.format_line(99);
+        assert!(line.contains("decode_graph="), "missing decode_graph: {line}");
+        assert!(line.contains("mtp="), "missing mtp: {line}");
+        assert!(
+            line.contains("restricted_draft_vocab="),
+            "missing restricted_draft_vocab: {line}"
+        );
+        assert!(line.contains("prefix_reuse="), "missing prefix_reuse: {line}");
+        // Fresh engine with no model and no graph must fail strict mode.
+        assert!(fp.enforce_strict(99, true).is_err());
+        assert!(fp.enforce_strict(99, false).is_ok());
     }
 }

@@ -134,6 +134,7 @@ re-read the process environment.
 | `GRIM_CPU_SAMPLER` | CLI: `set` forces the CPU sampler; server: `1` / `true` forces it | off (GPU sampler eligible) | grim-cli, grim-server |
 | `GRIM_CTX_TOKENS` | integer prompt-pad target for the long-context harness | unset | grim-cli |
 | `GRIM_DEBUG_LOGITS_PATH` | path; final-step logits dumped as raw f32 bytes | unset | grim-cli |
+| `GRIM_DUMP_TOP2` | path; per-step emitted tokens + top1/top2 logits (`sN:tok,top1,top2;...`) for E1 near-tie forensics | unset | grim-cli |
 | `GRIM_DEFAULT_MODEL` | model name string | `default` | grim-cli |
 | `GRIM_DOCTOR_METRICS_URL` | URL for the `/metrics` GPU-verdict probe | `http://127.0.0.1:11434/metrics` | grim-cli |
 | `GRIM_EVAL_MAX_WINDOWS` | integer deterministic prefix cap (recorded in metrics JSON) | unset (uncapped) | grim-cli |
@@ -158,6 +159,8 @@ re-read the process environment.
 | `GRIM_CONFIG_DIR` | config directory override | `~/.grim` or `/etc/grim` | grim-core |
 | `GRIM_CONTEXT` | integer context tokens | model default | grim-core |
 | `GRIM_FALLBACK_LOG` | `1` / `json` / `true` emits one machine-readable JSON line per fallback to stderr | off | grim-core |
+| `GRIM_FASTPATH_LOG` | on unless `== "0"`; emits one `[fastpath]` summary line per request at completion | on | grim-engine |
+| `GRIM_STRICT_FASTPATH` | `1` / `true` / `on` returns an error when any fast path reports `OFF(reason)` | off | grim-core, grim-engine |
 | `GRIM_HOST` | bind IP | `127.0.0.1` | grim-cli, grim-core |
 | `GRIM_INSECURE_TLS` | `1` / `true`; debug builds only (release always verifies) | off | grim-core |
 | `GRIM_KERNEL_TIMEOUT` | integer seconds | `300` | grim-core |
@@ -207,7 +210,8 @@ re-read the process environment.
 | `GRIM_EXFOLD_CALIBRATE` | `1` / `true` / `on` runs load-time ExFold projector calibration | off | grim-models |
 | `GRIM_PREFILL_DEPTH` | integer; during prefill only the first N layers write the shared KV cache (decode always writes all) | unset (all) | grim-models |
 | `GRIM_PREFILL_LAYERS` | integer; during prefill only the first N layers run (POP) | unset (all) | grim-models |
-| `GRIM_MTP_VERIFY_GRAPH` | on unless `0` / `false` / `off` / `no`; folded into `GraphPolicy` - warns once, kept one phase | on | grim-core, grim-speculative |
+| `GRIM_MTP_VOCAB_TIERS` | `1` / `true` / `on` enables adaptive draft-vocab tiering (explicit `GRIM_MTP_DRAFT_VOCAB` always wins) | off | grim-speculative, grim-models |
+| `GRIM_WIDE_SUFFIX_VERIFY` | `1` / `true` / `on` enables bucketed wide suffix verify with AIMD length control | off | grim-speculative |
 | `GRIM_MXFP4_PARITY_DEBUG` | `set` enables the plain-F32 harness-isolation leg | off | grim-models |
 | `GRIM_QSA_KV_F32` | `1` / `true` / `on` forces the dense f32 KV arena at head_dim 256 (debug override) | off | grim-models |
 | `GRIM_QWEN4_DECODE_GRAPH` | on unless `0` / `false` / `off` / `no`; Qwen4 per-layer block graph; folded into `GraphPolicy` - warns once, kept one phase | on | grim-models |

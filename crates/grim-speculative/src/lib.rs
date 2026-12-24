@@ -6,6 +6,7 @@ pub mod confidence_scheduler;
 pub mod depth_tuner;
 pub mod distill;
 pub mod draft_backbone;
+pub mod draft_vocab_tiers;
 pub mod eagle3_drafter;
 pub mod entropy_confidence_head;
 pub mod hooks;
@@ -46,6 +47,7 @@ pub use mtp_provider_adapter::MtpProviderAdapter;
 pub use mtp_draft_backbone::MtpDraftBackbone;
 pub use distill::{compress_distill_report, train_speculative_draft};
 pub use draft_backbone::{DraftBackbone, DraftBlock};
+pub use draft_vocab_tiers::{vocab_tiers_enabled, DraftVocabTiers, MIN_TIER_OBSERVATIONS};
 pub use draft_tree::{
     path_q, verify_tree_greedy, verify_tree_stochastic, DraftTree, DraftTreeNode, TreeBuildConfig,
     TreeVerification,

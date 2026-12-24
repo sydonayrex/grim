@@ -122,6 +122,7 @@ pub mod dflash;
 pub mod diffusion_gemma;
 pub mod dots1;
 pub mod dots3_note;
+pub mod draft_head;
 pub mod eagle3;
 pub mod ernie45;
 pub mod ernie4_5_moe;
