@@ -2112,9 +2112,15 @@ impl SpeculativeCausalLm {
                 }
             }),
             Strategy::DSpark => {
-                let draft = self.draft.as_ref().unwrap();
-                let markov = self.markov.as_ref().unwrap();
-                let confidence = self.confidence.as_ref().unwrap();
+                let draft = self.draft.as_ref().ok_or_else(|| {
+                    Error::Config("DSpark strategy requires a draft backbone".into())
+                })?;
+                let markov = self.markov.as_ref().ok_or_else(|| {
+                    Error::Config("DSpark strategy requires a Markov head".into())
+                })?;
+                let confidence = self.confidence.as_ref().ok_or_else(|| {
+                    Error::Config("DSpark strategy requires a confidence head".into())
+                })?;
 
                 let step_t0 = std::time::Instant::now();
                 // WS-1: sole propose-depth authority (`AdaptiveDepthBandit` default,
@@ -2151,7 +2157,12 @@ impl SpeculativeCausalLm {
                 let verify_len = verify_len.min(scored.tokens.len());
                 // Sparse verification (ACL 2026, MSA2): prune low-confidence
                 // drafts before verification to reduce the dominant cost.
-                let verify_len = if crate::hooks::verify::sparse_verify_enabled() {
+                // Capture the flag once: the previous code mutated the process
+                // environment around `target.forward` to publish this setting,
+                // which is unsound under concurrent verify calls. The session
+                // flag below is the supported path.
+                let sparse_enabled = crate::hooks::verify::sparse_verify_enabled();
+                let verify_len = if sparse_enabled {
                     crate::hooks::verify::sparse_verify_depth(&scored, 0.05)
                         .min(verify_len)
                 } else {
@@ -2180,21 +2191,14 @@ impl SpeculativeCausalLm {
                 session.set_full_output_logits(true);
                 // Sparse verification: when enabled, reduce the target's indexer
                 // top_k during verify to cut the dominant attention cost.
-                let sparse_was_set = std::env::var_os("GRIM_SPARSE_VERIFY").is_some();
-                if crate::hooks::verify::sparse_verify_enabled() && !sparse_was_set {
-                    unsafe { std::env::set_var("GRIM_SPARSE_VERIFY", "1"); }
-                }
-                // Also set the session-level flag for forward paths that can
-                // access the session.
+                // Publish the flag through the session only (no process-global
+                // env mutation).
                 let prev_sparse = session.sparse_verify();
-                session.set_sparse_verify(crate::hooks::verify::sparse_verify_enabled());
+                session.set_sparse_verify(sparse_enabled);
                 let target_forward = self
                     .target
                     .forward(session, &extended_input, &extended_positions, adapters);
                 session.set_sparse_verify(prev_sparse);
-                if crate::hooks::verify::sparse_verify_enabled() && !sparse_was_set {
-                    unsafe { std::env::remove_var("GRIM_SPARSE_VERIFY"); }
-                }
                 session.set_full_output_logits(prev_full_logits);
                 let target_logits = target_forward?;
                 let vocab_size = scored.base_logits.shape().dims()[1];
@@ -2676,7 +2680,9 @@ impl SpeculativeCausalLm {
         positions: &Tensor,
         adapters: &[AdapterHandle],
     ) -> Result<Tensor> {
-        let mtp = self.mtp_target.as_ref().unwrap();
+        let mtp = self.mtp_target.as_ref().ok_or_else(|| {
+            Error::Config("NativeMtp strategy requires an MTP target".into())
+        })?;
         if replay_state_enabled() && !mtp.supports_replay_binding() {
             return Err(Error::Unimplemented(
                 "GRIM_SPEC_REPLAY_STATE=1 requires a model with device replay binding (GDL unsupported)"
@@ -3487,7 +3493,11 @@ impl SpeculativeCausalLm {
                             *g1 = Some(g);
                         }
                         {
-                            let g = g1.as_mut().unwrap();
+                            let g = g1.as_mut().ok_or_else(|| {
+                                grim_core::error::Error::Backend(
+                                    "m1 graph capture left no graph state".into(),
+                                )
+                            })?;
                             qwen.forward_replay(g, base_tok)?;
                             grim_models_transformer::decode_graph::advance_graph_cursor(g, 1);
                             if std::env::var_os("GRIM_M1_DEBUG").is_some() {
@@ -3506,6 +3516,9 @@ impl SpeculativeCausalLm {
                                     let Some(p) = arena.device_ptr_u64() else { continue };
                                     let n = (64 * 1024).min(arena.bytes());
                                     let mut host = vec![0u8; n];
+                                    // SAFETY: `p` is the live arena's device base
+                                    // pointer and `n` is clamped to its byte length;
+                                    // `host` is exactly `n` bytes. D2H copies into it.
                                     unsafe {
                                         let _ = grim_backend_rocm::hipMemcpy(
                                             host.as_mut_ptr() as *mut std::ffi::c_void,
@@ -3586,8 +3599,12 @@ impl SpeculativeCausalLm {
                                 let kd = g.buffers.kda[0].as_ref().map(|k| &k.state);
                                 use grim_tensor::BackendStorage as _;
                                 let mut sc4 = [0f32; 4];
-                                if let Some(p) = sc.device_ptr() {
-                                    unsafe { grim_backend_rocm::hipMemcpy(sc4.as_mut_ptr() as *mut std::ffi::c_void, p as *const std::ffi::c_void, 16, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                                if sc.bytes() >= 16 {
+                                    if let Some(p) = sc.device_ptr() {
+                                        // SAFETY: live RocmStorage with >= 16 bytes
+                                        // (checked) copied D2H into a 16-byte host buffer.
+                                        unsafe { grim_backend_rocm::hipMemcpy(sc4.as_mut_ptr() as *mut std::ffi::c_void, p as *const std::ffi::c_void, 16, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                                    }
                                 }
                                 eprintln!(
                                     "[m1state] cursor={} base={} sc4={:?} kda_len={}",
@@ -3941,6 +3958,17 @@ impl SpeculativeCausalLm {
                 }
                 self.append_suffix_committed(&verification.emitted_tokens);
                 session.set_emitted_token_ids(verification.emitted_tokens);
+                // rp realign, at the point the emitted ids are FINAL: the
+                // commit-path seam fired earlier (on stale session ids) and
+                // never on rejects. The drafter's next block must extend the
+                // token the pipeline actually committed - under a penalty flip
+                // that is not the raw argmax it anchored on, and every flipped
+                // window then rejects its whole draft.
+                if session.repeat_penalty() > 1.0 {
+                    if let Some(&committed) = session.emitted_token_ids().last() {
+                        let _ = mtp.realign_after_emission(committed);
+                    }
+                }
                 if let Some(gate_mtx) = &self.may_verify {
                     gate_mtx
                         .lock()
@@ -5142,7 +5170,18 @@ impl SpeculativeCausalLm {
                                     .iter()
                                     .enumerate()
                                 {
+                                    // Guard the raw device offset against the arena
+                                    // extent: a position past the ring capacity must
+                                    // not read past the allocation.
+                                    let r = *r;
+                                    if stride == 0 || r >= rows {
+                                        continue;
+                                    }
                                     let mut host = vec![0u8; stride];
+                                    // SAFETY: `r < rows` and `stride =
+                                    // arena.bytes()/rows` were checked above, so
+                                    // `r*stride + stride <= arena.bytes()`. `host`
+                                    // has exactly `stride` bytes.
                                     let res: grim_backend_rocm::HipErrorT = unsafe {
                                         grim_backend_rocm::hipMemcpy(
                                             host.as_mut_ptr() as *mut std::ffi::c_void,
@@ -7220,10 +7259,10 @@ mod tests {
                 point_mass: true,
             })
         }
-    }
-
-    impl crate::m2_graph_provider::M2GraphProvider for WindowMock {
-    fn supports_m2_graph(&self) -> bool {
+        // The M2 hooks live on NativeMtp since the 2026-12-24 merge folded
+        // them back onto the trait (the old M2GraphProvider split is gone);
+        // these were unreachable from `&dyn NativeMtp` under the old impl.
+        fn supports_m2_graph(&self) -> bool {
             true
         }
         fn prewarm_m2_graph(

@@ -7,7 +7,9 @@ use grim_tensor::Tensor;
 use crate::draft_backbone::DraftBlock;
 
 /// Implemented directly by a target model that was trained with its own
-/// multi-token-prediction head(s).
+/// multi-token-prediction head(s). Carries the M2-graph / realign / GDN hooks
+/// (the 2026-12-24 merge folded them back onto this trait; the leftover
+/// `m2_graph_provider.rs` duplicate stays out of scope).
 pub trait NativeMtp: grim_core::CausalLm {
     /// Returns the causal LM trait reference.
     fn as_causal_lm(&self) -> &dyn grim_core::CausalLm;
@@ -218,6 +220,40 @@ pub trait NativeMtp: grim_core::CausalLm {
         &self,
         _graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
         _accepted_tokens: &[u32],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether the LAST `forward_m2_graph` window was served by an in-adapter
+    /// per-row eager fallback (already advanced the session; the commit must
+    /// normalise absolutely). Default: never.
+    fn m2_graph_served_eager(&self) -> bool {
+        false
+    }
+
+    /// Repeat-penalty realign (rp > 1.0): when the pipeline commits a token
+    /// other than the raw argmax the drafter conditioned on, the next window's
+    /// drafts must extend the COMMITTED token. Default: no-op (models whose
+    /// drafter is stateless per window lose only the flipped window's drafts).
+    fn realign_after_emission(&self, _emitted: u32) -> Result<()> {
+        Ok(())
+    }
+
+    /// Snapshot the drafter/model recurrent state alongside a KV rollback
+    /// (Mamba-family targets; `None` = nothing to save). Default: no state.
+    fn gdn_state_snapshot(
+        &self,
+        _session: &mut dyn grim_core::session::SessionT,
+    ) -> Result<Option<crate::mamba_speculative::MambaStepState>> {
+        Ok(None)
+    }
+
+    /// Restore a state snapshot produced by [`Self::gdn_state_snapshot`].
+    /// Default: nothing to restore.
+    fn gdn_state_restore(
+        &self,
+        _session: &mut dyn grim_core::session::SessionT,
+        _snapshot: &crate::mamba_speculative::MambaStepState,
     ) -> Result<()> {
         Ok(())
     }

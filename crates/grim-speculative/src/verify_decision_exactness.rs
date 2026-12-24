@@ -21,7 +21,6 @@ use grim_core::session::SessionT;
 use grim_tensor::{Device, Shape, Tensor};
 
 use crate::draft_backbone::DraftBlock;
-use crate::m2_graph_provider::M2GraphProvider;
 use crate::native_mtp::NativeMtp;
 use crate::speculative_wrapper::SpeculativeCausalLm;
 
@@ -303,9 +302,9 @@ impl NativeMtp for FakeMtp {
     ) -> CoreResult<DraftBlock> {
         self.take_draft()
     }
-}
-
-impl M2GraphProvider for FakeMtp {
+    // The M2 hooks moved onto NativeMtp in the 2026-12-24 merge (the
+    // M2GraphProvider split is gone); recording must live here or the
+    // wrapper's `&dyn NativeMtp` calls hit the no-op defaults.
     fn reset_for_new_session(
         &self,
         _graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,

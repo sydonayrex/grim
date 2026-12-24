@@ -11,7 +11,6 @@ use grim_models_transformer::{Inkling2Loop, MtpDepthProvider};
 use grim_tensor::{DType, Device, QuantProvenance, Shape, Tensor};
 
 use crate::draft_backbone::DraftBlock;
-use crate::m2_graph_provider::M2GraphProvider;
 use crate::native_mtp::NativeMtp;
 
 /// True while an `Inkling2MtpGraphAdapter` was constructed this process: the
@@ -85,6 +84,14 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
         self.inner.as_ref()
     }
 
+    /// Repeat-penalty realign seam: anchor the next draft block on the token
+    /// the pipeline actually committed (see `Inkling2Loop::
+    /// inkling2_set_emitted_override`).
+    fn realign_after_emission(&self, emitted: u32) -> Result<()> {
+        self.inner.inkling2_set_emitted_override(emitted);
+        Ok(())
+    }
+
     fn mtp_depth(&self) -> usize {
         self.inner.mtp_depth()
     }
@@ -129,16 +136,9 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
         })
     }
 
-}
-
-impl M2GraphProvider for Inkling2MtpGraphAdapter {
-    /// Repeat-penalty realign seam: anchor the next draft block on the token
-    /// the pipeline actually committed (see `Inkling2Loop::
-    /// inkling2_set_emitted_override`).
-    fn realign_after_emission(&self, emitted: u32) -> Result<()> {
-        self.inner.inkling2_set_emitted_override(emitted);
-        Ok(())
-    }
+    // ─── M2 graph hooks ─────────────────────────────────────────────────
+    // Folded onto NativeMtp in the 2026-12-24 merge (the M2GraphProvider
+    // split is gone); they were unreachable through `&dyn NativeMtp` before.
 
     fn rollback_m2_graph_to_accepted(
         &self,

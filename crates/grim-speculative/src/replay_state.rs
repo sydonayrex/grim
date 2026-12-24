@@ -58,10 +58,13 @@ impl<T: Clone> ReplayRing<T> {
     /// Append draft records after the committed frontier. Pre-existing
     /// speculative records are overwritten (that *is* the rollback).
     pub fn append_draft(&mut self, drafts: &[T]) {
+        if drafts.is_empty() {
+            return;
+        }
         let start = self.committed;
         let end = start + drafts.len();
         if self.records.len() < end {
-            self.records.resize(end, drafts.first().cloned().unwrap());
+            self.records.resize(end, drafts[0].clone());
         }
         for (slot, rec) in self.records[start..end].iter_mut().zip(drafts.iter()) {
             *slot = rec.clone();

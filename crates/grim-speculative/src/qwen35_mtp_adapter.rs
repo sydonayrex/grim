@@ -10,7 +10,6 @@ use grim_models_transformer::Qwen35;
 use grim_tensor::{DType, Device, QuantProvenance, Shape, Tensor};
 
 use crate::draft_backbone::DraftBlock;
-use crate::m2_graph_provider::M2GraphProvider;
 use crate::native_mtp::NativeMtp;
 
 /// M1+ adapter wrapping a Qwen3.5/3.8 model that has a loaded nextn block.
@@ -309,9 +308,9 @@ impl NativeMtp for Qwen35MtpAdapter {
     }
 
 
-}
-
-impl M2GraphProvider for Qwen35MtpAdapter {
+    // ─── M2 graph hooks ────────────────────────────────────
+    // Folded onto NativeMtp in the 2026-12-24 merge (the M2GraphProvider
+    // split is gone); unreachable through &dyn NativeMtp before.
     fn supports_m2_graph(&self) -> bool {
         true
     }
@@ -342,13 +341,23 @@ impl M2GraphProvider for Qwen35MtpAdapter {
             if let Some(g) = graph_slot.as_mut().and_then(|a| a.downcast_mut::<grim_backend_rocm::FullDecodeGraph>()) {
                 use grim_tensor::BackendStorage as _;
                 let mut sc4 = [0f32; 4];
-                if let Some(p) = g.buffers.sc_state[0].device_ptr() {
-                    unsafe { grim_backend_rocm::hipMemcpy(sc4.as_mut_ptr() as *mut std::ffi::c_void, p as *const std::ffi::c_void, 16, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                if g.buffers.sc_state[0].bytes() >= 16 {
+                    if let Some(p) = g.buffers.sc_state[0].device_ptr() {
+                        // SAFETY: `p` is the device pointer of a live RocmStorage
+                        // whose byte length is >= 16 (checked above); `sc4` is a
+                        // 16-byte host buffer, and D2H copy size matches both.
+                        unsafe { grim_backend_rocm::hipMemcpy(sc4.as_mut_ptr() as *mut std::ffi::c_void, p as *const std::ffi::c_void, 16, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                    }
                 }
                 let mut kd4 = [0f32; 4];
                 if let Some(k0) = g.buffers.kda[0].as_ref() {
-                    if let Some(p) = k0.state.device_ptr() {
-                        unsafe { grim_backend_rocm::hipMemcpy(kd4.as_mut_ptr() as *mut std::ffi::c_void, p as *const std::ffi::c_void, 16, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                    if k0.state.bytes() >= 16 {
+                        if let Some(p) = k0.state.device_ptr() {
+                            // SAFETY: `p` is the device pointer of a live
+                            // RocmStorage with >= 16 bytes (checked above);
+                            // `kd4` is a 16-byte host buffer.
+                            unsafe { grim_backend_rocm::hipMemcpy(kd4.as_mut_ptr() as *mut std::ffi::c_void, p as *const std::ffi::c_void, 16, grim_backend_rocm::HipMemcpyKind::DeviceToHost) };
+                        }
                     }
                 }
                 eprintln!("[m2state] cursor={} sc4={:?} kd4={:?}",

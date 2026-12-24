@@ -66,6 +66,20 @@ impl<M: CausalLm + MtpDepthProvider + 'static> NativeMtp for MtpProviderAdapter<
         self.inner.as_ref()
     }
 
+    /// Repeat-penalty realign seam: forward to the Inkling2 drafter when the
+    /// wrapped model is one (default no-op for every other model - the Qwen4
+    /// nextn drafters implement their own through their adapters).
+    fn realign_after_emission(&self, emitted: u32) -> Result<()> {
+        if let Some(ink) = self
+            .inner
+            .as_any()
+            .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+        {
+            ink.inkling2_set_emitted_override(emitted);
+        }
+        Ok(())
+    }
+
     fn mtp_depth(&self) -> usize {
         self.inner.mtp_depth()
     }

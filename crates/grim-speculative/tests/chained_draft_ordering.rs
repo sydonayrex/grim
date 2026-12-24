@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 
 use grim_backend_cpu::cpu_tensor;
 use grim_core::error::Result;
+use grim_speculative::{NativeMtp, SpeculativeCausalLm};
 use grim_core::model::AdapterHandle;
 use grim_core::session::{Inner, SessionT};
 use grim_core::{CausalLm, KvCache, Model, ModelConfig};
 use grim_models_transformer::LlamaConfig;
-use grim_speculative::{M2GraphProvider, NativeMtp, SpeculativeCausalLm};
 use grim_tensor::{ArithType, Device, Shape, Tensor};
 
 const VOCAB: usize = 8;
@@ -198,9 +198,6 @@ impl NativeMtp for ChainMock {
             point_mass: true,
         })
     }
-}
-
-impl M2GraphProvider for ChainMock {
     fn forward_m2_graph_chained(
         &self,
         _graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,

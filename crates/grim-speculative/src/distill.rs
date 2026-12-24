@@ -66,11 +66,9 @@ pub fn refresh_draft(
         )));
     }
 
-    if input.target_hidden_states.is_none() {
+    let Some(states) = input.target_hidden_states.as_ref() else {
         return Ok(DraftRefreshOutcome::SkippedNoHiddenStates);
-    }
-
-    let states = input.target_hidden_states.as_ref().unwrap();
+    };
     draft.update_weights(states, &input.draft_tokens, &input.accepted_mask)?;
     Ok(DraftRefreshOutcome::Applied)
 }

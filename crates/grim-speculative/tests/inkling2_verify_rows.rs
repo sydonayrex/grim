@@ -15,7 +15,7 @@ use grim_models_transformer::inkling2_loop::Inkling2Loop;
 use grim_models_transformer::Inkling2LoopConfig;
 use grim_nn::WeightSource;
 use grim_speculative::Inkling2MtpGraphAdapter;
-use grim_speculative::M2GraphProvider;
+use grim_speculative::NativeMtp;
 use grim_tensor::{Device, Shape, Tensor};
 
 fn load_model(device: Device) -> std::result::Result<Inkling2Loop, Box<dyn std::error::Error>> {
