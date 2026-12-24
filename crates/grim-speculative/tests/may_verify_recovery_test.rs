@@ -8,11 +8,13 @@ use grim_speculative::may_verify::{spec_may_verify_enabled, MayVerifyGate};
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
-fn env_flag_defaults_off_and_parses_truthy() {
+fn env_flag_defaults_on_and_0_disables() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var("GRIM_SPEC_MAY_VERIFY").ok();
     unsafe { std::env::remove_var("GRIM_SPEC_MAY_VERIFY") };
-    assert!(!spec_may_verify_enabled());
+    assert!(spec_may_verify_enabled(), "PROVISIONAL 2026-12-23: default-on");
+    unsafe { std::env::set_var("GRIM_SPEC_MAY_VERIFY", "0") };
+    assert!(!spec_may_verify_enabled(), "kill-switch 0 disables");
     unsafe { std::env::set_var("GRIM_SPEC_MAY_VERIFY", "1") };
     assert!(spec_may_verify_enabled());
     unsafe {
