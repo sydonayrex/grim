@@ -2353,7 +2353,7 @@ pub struct Inkling2GraphState {
     /// capture walk's own ring advance does not shift every replay one K-1
     /// step out of phase with the reference.
     pub state_snapshot: Option<(
-        Vec<(usize, usize, usize, usize, usize)>,
+        Vec<(usize, usize, usize, usize, usize, usize)>,
         Vec<(usize, usize, Vec<f32>)>,
     )>,
     /// Set by the capture walk; the restore is applied by the next
@@ -7969,6 +7969,33 @@ impl Inkling2Loop {
             .as_mut()
             .ok_or_else(|| grim_tensor::error::Error::Backend("inkling2 capture: not attached".into()))?;
 
+        // Drift probe (GRIM_MTP_DEBUG): per-walk entry state of slot 0, so
+        // warmup1 vs warmup2 (same S0 in principle) can be diffed on the
+        // fields the snapshot does NOT cover.
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            static WALK_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = WALK_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(s) = gs.slots.first() {
+                let ring_d = s
+                    .k_sconv_dev
+                    .as_ref()
+                    .and_then(|b| grim_tensor::BackendStorage::to_cpu_vec_f32(b.as_ref()).ok())
+                    .map(|v| {
+                        let n: f64 = v.iter().take(64).map(|&x| (x as f64) * (x as f64)).sum();
+                        format!("{n:.6e}")
+                    })
+                    .unwrap_or_else(|| "none".into());
+                eprintln!(
+                    "[walk{n}] slot0: k_len={} v_len={} kv_len={:?} pos_cache={} k8v4={} ring_k0={ring_d}",
+                    s.k_sconv_len,
+                    s.v_sconv_len,
+                    s.gpu_kv.as_ref().map(|a| a.len),
+                    s.pos_cache.len(),
+                    s.k8v4_cache.len(),
+                );
+            }
+        }
+
         // Warmup snapshot: sconv ring contents (D2H). The warmups EXECUTE
         // (capture brackets only record), so ring taps are undone after each
         // warmup below. Ring taps poison the first replayed tokens if left
@@ -7981,7 +8008,7 @@ impl Inkling2Loop {
         // (hipErrorStreamCaptureInvalidated) — so the warmup snapshot is kept in
         // the graph state and re-applied before the first replay, outside any
         // bracket.
-        let mut lens_snap: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+        let mut lens_snap: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
         let mut rings_snap: Vec<(usize, usize, Vec<f32>)> = Vec::new();
         if warmup {
             for (i, slot) in gs.slots.iter().enumerate() {
@@ -7991,6 +8018,11 @@ impl Inkling2Loop {
                     slot.v_sconv_len,
                     slot.attn_sconv_len,
                     slot.mlp_sconv_len,
+                    // The KV arena length is part of the walk's live position
+                    // (live_pos derives from it): without restoring it, warmup
+                    // 2 runs at pos+seq and the walk accumulates off-frontier
+                    // KV rows (measured: 21 -> 23 -> 25 across warmups).
+                    slot.gpu_kv.as_ref().map(|a| a.len).unwrap_or(0),
                 ));
                 for (key, buf) in [
                     (0usize, slot.k_sconv_dev.as_ref()),
@@ -8631,15 +8663,18 @@ impl Inkling2Loop {
     fn inkling2_apply_state_snapshot(
         &self,
         gs: &mut Inkling2GraphState,
-        lens_snap: Vec<(usize, usize, usize, usize, usize)>,
+        lens_snap: Vec<(usize, usize, usize, usize, usize, usize)>,
         rings_snap: Vec<(usize, usize, Vec<f32>)>,
     ) {
-        for (i, kl, vl, al, ml) in lens_snap {
+        for (i, kl, vl, al, ml, kv_len) in lens_snap {
             if let Some(slot) = gs.slots.get_mut(i) {
                 slot.k_sconv_len = kl;
                 slot.v_sconv_len = vl;
                 slot.attn_sconv_len = al;
                 slot.mlp_sconv_len = ml;
+                if let Some(a) = slot.gpu_kv.as_mut() {
+                    a.len = kv_len;
+                }
             }
         }
         for (slot_i, key, data) in rings_snap {
