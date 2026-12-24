@@ -33,6 +33,27 @@ use grim_quant::{mxfp4_e2m1_to_f32, nvfp4_e4m3_scale};
 use grim_tensor::provider::RawTensor;
 use grim_tensor::{ArithType, Device, Shape, Tensor};
 
+/// Capture placement as one `GraphPolicy` bit (see `grim_core::graph_policy`):
+/// on by default since the 2026-12-23 owner decision (Phase 4 measured +25%
+/// on Inkling ctx512; O1 aggregate still FAIL). `GRIM_INKLING2_CAPTURE_PLACEMENT=0`
+/// is the explicit opt-out.
+fn capture_placement_enabled() -> bool {
+    grim_core::graph_policy::capture_placement(grim_core::graph_policy::GraphPolicy::resolve(
+        grim_core::graph_policy::ModelGraphCapability {
+            driver: true,
+            verify: false,
+            block: false,
+        },
+        &grim_core::graph_policy::GraphEnv::from_env(),
+    ))
+}
+
+/// Placement is a GPU layout decision: only a ROCm target can be placed, so a
+/// CPU load keeps the eager layout regardless of the policy default.
+fn capture_placement_enabled_on(device: &Device) -> bool {
+    matches!(device, Device::Rocm(_)) && capture_placement_enabled()
+}
+
 // Config
 
 /// Configuration for the `inkling2_loop` text tower. Defaults mirror the
@@ -1135,7 +1156,7 @@ impl Inkling2LoopLayer {
         // ever reads the transpose and inkling2 never calls it. Alias instead,
         // reclaiming ~100 MB per layer so the GPU-resident expert banks fit on
         // the base device.
-        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
+        if capture_placement_enabled_on(&ws.device()) {
             for lin in [&mut wq, &mut wk, &mut wv, &mut o_gate, &mut wo, &mut sink, &mut wr] {
                 lin.alias_transpose_to_weight();
             }
@@ -2347,6 +2368,9 @@ pub struct Inkling2GraphState {
     /// device buffer `[batch, hidden]` on the tap's segment device (D2D copies
     /// recorded inside the walk; D2H'd per replay into `last_mtp_hiddens`).
     pub mtp_taps_dev: Vec<Option<(usize, Box<dyn grim_tensor::BackendStorage>)>>,
+    /// Debug only (GRIM_MTP_DEBUG): a copy of the tap-0 layer's INPUT captured
+    /// at the same point in the walk as the tap-0 copy itself.
+    pub mtp_tap0_in_dev: Option<(usize, Box<dyn grim_tensor::BackendStorage>)>,
     /// Per-replay ShortConv ring snapshots (recorded IN the graph at walk
     /// start: slot*4 + ring_kind -> (device, snap buffer)). The captured
     /// kernels advance the rings for ALL block rows, including rejected draft
@@ -2654,7 +2678,7 @@ impl Inkling2Loop {
         let hidden = cfg.hidden_size;
 
         let mut embed = Embedding::load(&root.scoped("embed"), cfg.vocab_size, hidden)?;
-        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1")
+        if capture_placement_enabled_on(&device)
             && placement_secondary_ord(0) == 0
         {
             quantize_f32_embedding_to_q6_k(&mut embed);
@@ -2666,7 +2690,7 @@ impl Inkling2Loop {
         // Same reasoning as the per-layer dense stack: the vocab projection is
         // the largest single matrix in the model and its transpose is a second
         // full copy (~1.8 GB here).
-        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
+        if capture_placement_enabled_on(&device) {
             unembed.alias_transpose_to_weight();
             quantize_f32_linear_to_q8_0(&mut unembed);
         }
@@ -2756,7 +2780,7 @@ impl Inkling2Loop {
         // resident on GPU0: opt in locally (small models / gates). The 26B
         // checkpoint cannot fit this way and keeps the tiered placement, with
         // capture honestly refusing via capture_preconditions().
-        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
+        if capture_placement_enabled_on(&device) {
             let total = cfg.num_hidden_layers * cfg.n_routed_experts;
             placement_cfg.primary_gpu_slots = total * 4;
             placement_cfg.secondary_gpu = None;
@@ -2787,7 +2811,7 @@ impl Inkling2Loop {
         // non-loop expert on GPU0; if a config cannot fit that, the preflight
         // expert-residency check names the spilled layers instead of failing
         // mid-capture.
-        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1")
+        if capture_placement_enabled_on(&device)
             && grim_backend_rocm::vram_info_detailed(1).2 > 0
             && std::env::var("GRIM_MOE_SECONDARY_GPU").is_err()
             && std::env::var("GRIM_MOE_GPU0_EXPERTS").is_err()
@@ -2807,8 +2831,8 @@ impl Inkling2Loop {
         // Set the tiers EXPLICITLY per layer: the slot-count fields are
         // weighted by loop passes, so a `primary_gpu_slots` budget silently
         // starves the tail layers and they spill to host (not capturable).
-        // Eager placement is untouched unless this env is set before load.
-        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
+        // Eager placement is untouched unless placement is on for this device.
+        if capture_placement_enabled_on(&device) {
             let loop_ord = placement_secondary_ord(0);
             let has_gpu1 = grim_backend_rocm::vram_info_detailed(1).2 > 0;
             for i in 0..cfg.num_hidden_layers {
@@ -2838,7 +2862,7 @@ impl Inkling2Loop {
         // is a prediction over the profile; measured hit share, tok/s and peak
         // VRAM gates run in the GPU matrix.
         if is_rocm
-            && std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() != Ok("1")
+            && !capture_placement_enabled_on(&device)
             && std::env::var("GRIM_MOE_TIER_PLAN").as_deref() == Ok("1")
         {
             match std::env::var("GRIM_MOE_HEAT_PROFILE") {
@@ -3086,7 +3110,7 @@ impl Inkling2Loop {
             // stay on the base device unconditionally; if they do not fit, the
             // upload fails, the layer stays host-resident and the capture
             // preflight names it (host-resident experts are not capturable).
-            if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
+            if capture_placement_enabled_on(&device) {
                 let is_loop_layer =
                     cfg.loop_layer_index_start <= i && i < cfg.loop_layer_index_end;
                 let gpu0_free = grim_backend_rocm::vram_info_detailed(0).0;
@@ -3548,7 +3572,7 @@ impl Inkling2Loop {
             // caching allocator holds those transient blocks (up to its 2.8 GiB
             // cap) and the resident banks then cannot fit — the load OOMs ~28 MB
             // short of the full set.
-            if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1") {
+            if capture_placement_enabled_on(&device) {
                 let base_ord = match device {
                     Device::Rocm(o) => o as usize,
                     _ => 0,
@@ -3564,7 +3588,7 @@ impl Inkling2Loop {
             expert_fmt.push(fmt);
         }
 
-        let capture_placement = std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() == Ok("1")
+        let capture_placement = capture_placement_enabled_on(&device)
             && matches!(device, Device::Rocm(0));
         // T3.2 post-upload check: the metadata byte model planned the tiers.
         // The streamed packed bytes are now known per layer - warn loudly when
@@ -7178,12 +7202,13 @@ impl Inkling2Loop {
             self.cfg.final_logit_softcapping,
         )?;
         rocm0.synchronize();
-        // B4 (plans/MTP-audit-im.md), opt-in `GRIM_INKLING2_DEVLOGITS=1`: hand
-        // the verify window's logits to the caller device-resident so the
+        // B4 (plans/MTP-audit-im.md), kill-switch `GRIM_INKLING2_DEVLOGITS`:
+        // hand the verify window's logits to the caller device-resident so the
         // accept decision can run on the device instead of on a full-window
         // copy. The host dumps and probes below need the copy, so they stay on
-        // the host path. Read per call: tests toggle it. GPU-unverified as of
-        // 2026-12-20 (gate: tests/inkling2_dev_logits_parity.rs).
+        // the host path. Read per call: tests toggle it. PROVISIONAL
+        // 2026-12-23: default-on by owner order; gate evidence pending
+        // (gate: tests/inkling2_dev_logits_parity.rs).
         let keep_on_device = inkling2_logits_stay_on_device();
         let logits = if keep_on_device {
             Vec::new()
@@ -7235,10 +7260,85 @@ impl Inkling2Loop {
     }
 }
 
-/// Pure: should `forward_rocm` return the window logits device-resident
-/// instead of a host copy? Opt-in (`GRIM_INKLING2_DEVLOGITS=1`), default off.
+/// Pure: should the forward paths return the window logits device-resident
+/// instead of a host copy? Kill-switch env (`GRIM_INKLING2_DEVLOGITS`).
+/// PROVISIONAL 2026-12-23: default-on by owner order; gate evidence pending.
+/// Explicit `0` / `false` / `off` disables; everything else (including unset)
+/// keeps logits on the device.
 pub fn inkling2_logits_stay_on_device() -> bool {
-    std::env::var("GRIM_INKLING2_DEVLOGITS").as_deref() == Ok("1")
+    !matches!(
+        std::env::var("GRIM_INKLING2_DEVLOGITS").as_deref(),
+        Ok("0" | "false" | "off")
+    )
+}
+
+/// B5 (2026-12-23): should the Inkling draft markov loop run as a
+/// device-resident chain (per-step GEMVs + on-device argmax, no
+/// upload+sync+readback round trips)? Default ON. `GRIM_INKLING2_DRAFT_HOSTLOOP`
+/// set to `1` / `true` / `on` opts back into the legacy per-step
+/// `linear_on_device` host loop.
+pub fn inkling2_draft_device_chain() -> bool {
+    !matches!(
+        std::env::var("GRIM_INKLING2_DRAFT_HOSTLOOP").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
+/// Pure B5 step-plan helper: the per-step concat layout of the markov draft
+/// chain. The exact `dspark.cpp` order is `[state, w1_prev, hidden_i, f_rnn]`;
+/// the device chain assembles the input buffer with these byte offsets and the
+/// host fallback builds the same Vec. CPU-oracle tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MarkovStepLayout {
+    pub rank: usize,
+    pub hidden: usize,
+    pub rnn_in: usize,
+    /// byte offsets into the `[1, rnn_in]` input buffer
+    pub state_off: usize,
+    pub w1_off: usize,
+    pub hidden_off: usize,
+    pub frnn_off: usize,
+}
+
+pub(crate) fn markov_step_layout(rank: usize, hidden: usize) -> MarkovStepLayout {
+    MarkovStepLayout {
+        rank,
+        hidden,
+        rnn_in: 2 * hidden + 2 * rank,
+        state_off: 0,
+        w1_off: rank,
+        hidden_off: 2 * rank,
+        frnn_off: 2 * rank + hidden,
+    }
+}
+
+/// Pure B5 step-plan helper (CPU oracle): the GRU state update the device chain
+/// must reproduce. `joint` is `[3 * rank]` = `[pre-gate, candidate, markov]`;
+/// `state` is updated in place and `markov` receives the emitted vector.
+pub(crate) fn markov_gru_update(joint: &[f32], state: &mut [f32], markov: &mut [f32]) {
+    let rank = state.len();
+    for r_i in 0..rank {
+        let gate = 1.0 / (1.0 + (-joint[r_i]).exp());
+        let cand = joint[rank + r_i].tanh();
+        state[r_i] = gate * state[r_i] + (1.0 - gate) * cand;
+        markov[r_i] = joint[2 * rank + r_i].tanh();
+    }
+}
+
+/// Pure B5 step-plan helper (CPU oracle): first-index-wins argmax over the
+/// first `n` logits. The device argmax kernels (`gpu_argmax*`) break ties on
+/// the FIRST index; the legacy host loop used `max_by(total_cmp)` which on an
+/// exact tie keeps the LAST. The host fallback now uses this helper so both
+/// arms share tie semantics.
+pub(crate) fn argmax_first_wins(logits: &[f32], n: usize) -> u32 {
+    let n = n.min(logits.len());
+    let mut best = 0usize;
+    for (i, &x) in logits[..n].iter().enumerate() {
+        if x > logits[best] {
+            best = i;
+        }
+    }
+    best as u32
 }
 
 impl Model for Inkling2Loop {
@@ -7481,7 +7581,7 @@ impl Inkling2Loop {
         let Device::Rocm(ord) = self.device else {
             return Err(grim_core::error::Error::Backend("inkling2 graph: not ROCm".into()));
         };
-        if std::env::var("GRIM_INKLING2_CAPTURE_PLACEMENT").as_deref() != Ok("1") {
+        if !capture_placement_enabled() {
             for bank in &self.expert_gpu_banks {
                 if bank.iq4nl_gpu1.is_some() || bank.nvfp4_gpu1.is_some() {
                     return Err(grim_core::error::Error::Backend(
@@ -7648,6 +7748,7 @@ impl Inkling2Loop {
             mtp_taps_dev: (0..self.mtp_tap_layers().len())
                 .map(|_| None)
                 .collect(),
+            mtp_tap0_in_dev: None,
             ring_snap_dev: Vec::new(),
             ring_snap_lens: Vec::new(),
             dbg: if std::env::var_os("GRIM_INKLING2_GRAPH_DBG").is_some() {
@@ -7901,6 +8002,60 @@ impl Inkling2Loop {
             gs.state_snapshot = Some((lens_snap.clone(), rings_snap.clone()));
         }
 
+        // Pre-allocate the MTP tap buffers (and the debug tap-0 input) BEFORE
+        // the capture-scratch carve is armed. The carve is a bump arena reset
+        // by every `capture_scratch_arm`, so a buffer carved during walk N is
+        // re-handed to walk N+1's temporaries: the recorded in-graph tap copy
+        // then reads/writes recycled memory. Measured (2026-12-23/24): replay
+        // tap-0 held data matching NO application row while the debug-bank
+        // copy from the same source replayed bitwise - the bank is allocated
+        // at attach time from the normal allocator, so the tap buffers must
+        // take the same route. Loop-segment taps escaped because the carve is
+        // armed for the base ordinal only.
+        {
+            let targets = self.mtp_tap_layers();
+            let per_app = capture_layer_devices(&self.cfg, ord);
+            for (ti, slot_idx) in targets.iter().enumerate() {
+                let want_ord = per_app.get(*slot_idx).copied().unwrap_or(ord);
+                let need = match gs.mtp_taps_dev.get(ti).and_then(|t| t.as_ref()) {
+                    Some((o, b)) => *o != want_ord || b.shape().elem_count() < seq * hidden,
+                    None => true,
+                };
+                if need {
+                    match grim_backend_rocm::RocmDevice::shared(want_ord).zeros(
+                        &Shape::new(vec![seq, hidden]),
+                        grim_tensor::DType::F32,
+                    ) {
+                        Ok(b) => {
+                            if ti >= gs.mtp_taps_dev.len() {
+                                gs.mtp_taps_dev.resize_with(ti + 1, || None);
+                            }
+                            gs.mtp_taps_dev[ti] = Some((want_ord, b));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some()
+                && targets.first().copied().is_some()
+            {
+                let t0 = targets[0].saturating_sub(1);
+                let want_ord = per_app.get(t0).copied().unwrap_or(ord);
+                let need = match gs.mtp_tap0_in_dev.as_ref() {
+                    Some((o, b)) => *o != want_ord || b.shape().elem_count() < seq * hidden,
+                    None => true,
+                };
+                if need {
+                    if let Ok(b) = grim_backend_rocm::RocmDevice::shared(want_ord).zeros(
+                        &Shape::new(vec![seq, hidden]),
+                        grim_tensor::DType::F32,
+                    ) {
+                        gs.mtp_tap0_in_dev = Some((want_ord, b));
+                    }
+                }
+            }
+        }
+
         if !self.arm_capture_scratch(ord) {
             grim_backend_rocm::capture_scratch_disarm();
             return Err(grim_core::error::Error::Backend(
@@ -8030,6 +8185,13 @@ impl Inkling2Loop {
                 }
             }
             if let Some((_, b)) = taps[ti].as_ref() {
+                if ti == 0 && std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                    eprintln!(
+                        "[tap-cap] ti=0 slot={slot_idx} x_ptr={:?} b_ptr={:?} bytes={bytes}",
+                        x.device_ptr(),
+                        b.device_ptr()
+                    );
+                }
                 let _ = rocm.copy_bytes_into(b.as_ref(), 0, x, 0, bytes);
             }
         };
@@ -8103,7 +8265,36 @@ impl Inkling2Loop {
 
             // Pre-loop layers 0..loop_start
             let _dp = DumpPassScope::enter(0);
+            let mut tap0_ptrs: Option<(u64, u64)> = None;
             for i in 0..loop_start {
+                // Debug: capture the tap-0 layer's INPUT (its predecessor's
+                // output) at the same walk position, to compare warmup vs
+                // replay.
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some()
+                    && mtp_tap_targets.first().copied() == Some(slot_idx + 1)
+                {
+                    let need = match gs.mtp_tap0_in_dev.as_ref() {
+                        Some((ord, b)) => {
+                            *ord != rocm0.ordinal() || b.shape().elem_count() < seq * hidden
+                        }
+                        None => true,
+                    };
+                    if need {
+                        if let Ok(b) = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)
+                        {
+                            gs.mtp_tap0_in_dev = Some((rocm0.ordinal(), b));
+                        }
+                    }
+                    if let Some((_, b)) = gs.mtp_tap0_in_dev.as_ref() {
+                        let _ = rocm0.copy_bytes_into(
+                            b.as_ref(),
+                            0,
+                            x_dev.as_ref(),
+                            0,
+                            seq * hidden * 4,
+                        );
+                    }
+                }
                 let (nx, nb) = self.run_layer_gpu(
                     &rocm0, ord, i, x_dev.as_ref(), block_states.as_ref(), n_blocks,
                     seq, &step_positions, None, &mut gs.slots[slot_idx],
@@ -8111,8 +8302,36 @@ impl Inkling2Loop {
                 slot_idx += 1;
                 x_dev = nx;
                 n_blocks = nb;
-                capture_mtp_tap(slot_idx - 1, x_dev.as_ref(), &rocm0, &mut mtp_taps_dev);
+                capture_mtp_tap(slot_idx, x_dev.as_ref(), &rocm0, &mut mtp_taps_dev);
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some()
+                    && Some(slot_idx) == mtp_tap_targets.first().copied()
+                {
+                    if let Some((_, b)) = mtp_taps_dev.first().and_then(|t| t.as_ref()) {
+                        if let (Some(sp), Some(dp)) = (x_dev.device_ptr(), b.device_ptr()) {
+                            tap0_ptrs = Some((sp, dp));
+                        }
+                    }
+                }
                 tap(&rocm0, ord, x_dev.as_ref());
+            }
+            // Delayed duplicate copy for tap 0 (debug): re-copy the same
+            // source into the same destination at the END of the pre-loop.
+            // If the delayed copy is the correct one after replay, the
+            // captured copy's ordering relative to the pre-loop handoff is
+            // what corrupts tap 0.
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                if let Some((sp, dp)) = tap0_ptrs {
+                    let bytes = seq * hidden * 4;
+                    unsafe {
+                        let _ = grim_backend_rocm::hipMemcpyAsync(
+                            dp as *mut std::ffi::c_void,
+                            sp as *const std::ffi::c_void,
+                            bytes,
+                            grim_backend_rocm::HipMemcpyKind::DeviceToDevice,
+                            rocm0.active_stream(),
+                        );
+                    }
+                }
             }
 
             // Segment crossing 1: pre-loop -> loop passes. The producer writes
@@ -8194,7 +8413,7 @@ impl Inkling2Loop {
                 slot_idx += 1;
                 x_dev = nx;
                 n_blocks = nb;
-                capture_mtp_tap(slot_idx - 1, x_dev.as_ref(), &rocm0, &mut mtp_taps_dev);
+                capture_mtp_tap(slot_idx, x_dev.as_ref(), &rocm0, &mut mtp_taps_dev);
                 tap(&rocm0, ord, x_dev.as_ref());
             }
 
@@ -8277,7 +8496,7 @@ impl Inkling2Loop {
                     slot_idx += 1;
                     cur = nx;
                     cur_nb = nb;
-                    capture_mtp_tap(slot_idx - 1, cur.as_ref(), &rocm0, &mut mtp_taps_dev);
+                    capture_mtp_tap(slot_idx, cur.as_ref(), &rocm0, &mut mtp_taps_dev);
                     tap(&rocm0, ord, cur.as_ref());
                 }
                 x_dev = cur;
@@ -8319,7 +8538,7 @@ impl Inkling2Loop {
                 slot_idx += 1;
                 x_dev = nx;
                 n_blocks = nb;
-                capture_mtp_tap(slot_idx - 1, x_dev.as_ref(), &rocm0, &mut mtp_taps_dev);
+                capture_mtp_tap(slot_idx, x_dev.as_ref(), &rocm0, &mut mtp_taps_dev);
                 tap(&rocm0, ord, x_dev.as_ref());
             }
             Ok(x_dev)
@@ -8770,18 +8989,33 @@ impl Inkling2Loop {
         let mut taps: Vec<Vec<f32>> = Vec::with_capacity(gs.mtp_taps_dev.len());
         for ti in 0..gs.mtp_taps_dev.len() {
             let Some((ord, b)) = gs.mtp_taps_dev[ti].as_ref() else {
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                    eprintln!("[taps-skip] ti={ti} no buffer");
+                }
                 return;
             };
             let host = b
                 .as_any()
                 .downcast_ref::<grim_backend_rocm::RocmStorage>()
                 .and_then(|s| s.copy_to_host().ok());
-            let Some(v) = host else { return };
+            let Some(v) = host else {
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                    eprintln!("[taps-skip] ti={ti} host copy failed");
+                }
+                return;
+            };
             let vals: Vec<f32> = v
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
             if vals.len() < seq * self.cfg.hidden_size {
+                if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                    eprintln!(
+                        "[taps-skip] ti={ti} vals={} need={} (seq={seq})",
+                        vals.len(),
+                        seq * self.cfg.hidden_size
+                    );
+                }
                 return;
             }
             taps.push(vals);
@@ -8791,6 +9025,92 @@ impl Inkling2Loop {
         if let Ok(mut g) = self.last_mtp_hiddens.lock() {
             *g = (pos, seq, taps);
         }
+    }
+
+    /// Debug (GRIM_MTP_DEBUG): digest the live graph tap buffers (per tap, the
+    /// sum of squares of the first row) without touching `last_mtp_hiddens`.
+    /// Used to tell whether a tap is wrong from warmup, capture, or replay.
+    pub fn inkling2_debug_tap_digest(&self, tag: &str) {
+        let gs_guard = self.graph_state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gs) = gs_guard.as_ref() else { return };
+        let h = self.cfg.hidden_size.max(1);
+        let mut out = String::new();
+        for ti in 0..gs.mtp_taps_dev.len() {
+            let ssq = gs.mtp_taps_dev[ti]
+                .as_ref()
+                .and_then(|(_, b)| b.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>())
+                .and_then(|s| s.copy_to_host().ok())
+                .map(|v| {
+                    v.chunks_exact(4)
+                        .take(h)
+                        .map(|c| {
+                            let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
+                            f * f
+                        })
+                        .sum::<f64>()
+                });
+            match ssq {
+                Some(s) => {
+                    out.push_str(&format!("ti{ti}={s:.6e} "));
+                    // Debug: when the tap row does not belong to the expected
+                    // walk, name the app row it equals (or "no app match").
+                    if let Some(ref banks) = gs.dbg {
+                        let napp = self.total_slots();
+                        let mut hits = String::new();
+                        for (ord, bank) in banks.iter().enumerate() {
+                            let Some(bank) = bank.as_ref() else { continue };
+                            let Some(vals) =
+                                grim_tensor::BackendStorage::to_cpu_vec_f32(bank.as_ref()).ok()
+                            else {
+                                continue;
+                            };
+                            for seq_try in 1..=INKLING2_DBG_SEQ_CAP {
+                                let row = seq_try * h;
+                                if row == 0 || vals.len() < row * napp {
+                                    continue;
+                                }
+                                for app in 0..napp {
+                                    let s2: f64 = vals[app * row..app * row + h]
+                                        .iter()
+                                        .map(|&f| (f as f64) * (f as f64))
+                                        .sum();
+                                    if (s2 - s).abs() <= 1e-6 * s.max(1e-12) {
+                                        hits.push_str(&format!(
+                                            "(ti{ti}~gpu{ord}_app{app}_s{seq_try})"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if hits.is_empty() {
+                            hits.push_str(&format!("(ti{ti}=no-app-match)"));
+                        }
+                        out.push_str(&hits);
+                    }
+                }
+                None => out.push_str(&format!("ti{ti}=none ")),
+            }
+        }
+        if let Some((_, b)) = gs.mtp_tap0_in_dev.as_ref() {
+            let ssq = b
+                .as_any()
+                .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                .and_then(|s| s.copy_to_host().ok())
+                .map(|v| {
+                    v.chunks_exact(4)
+                        .take(h)
+                        .map(|c| {
+                            let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
+                            f * f
+                        })
+                        .sum::<f64>()
+                });
+            match ssq {
+                Some(s) => out.push_str(&format!("in4={s:.6e}")),
+                None => out.push_str("in4=none"),
+            }
+        }
+        eprintln!("[tap-buf] {tag}: {out}");
     }
 }
 
@@ -10356,6 +10676,24 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             .map(|g| g.clone())
             .unwrap_or_else(|_| (0, 0, Vec::new()));
         let h = self.cfg.hidden_size;
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() && !taps.is_empty() {
+            // Per-tap row digest (sum of squares) so a graph-vs-eager run can
+            // be diffed per layer and per row at the same base_pos.
+            for (ti, t) in taps.iter().enumerate() {
+                let rows = if h == 0 { 0 } else { t.len() / h };
+                let mut digest = String::new();
+                for r in 0..rows.min(4) {
+                    let s: f64 = t[r * h..(r + 1) * h]
+                        .iter()
+                        .map(|&v| (v as f64) * (v as f64))
+                        .sum();
+                    digest.push_str(&format!("{s:.6e} "));
+                }
+                eprintln!(
+                    "[tap-row] base={base_pos} seq={ctx_seq} ti={ti} rows={rows} ssq={digest}"
+                );
+            }
+        }
         if ctx_seq == 0 || taps.is_empty() || taps.iter().any(|t| t.len() != ctx_seq * h) {
             return Ok(Vec::new());
         }
@@ -10399,6 +10737,13 @@ impl crate::MtpDepthProvider for Inkling2Loop {
         // the value is stale until the re-draft, so the old `1 + accepted`
         // over-counted by one and conditioned on rejected draft rows.
         let committed = committed_context_rows(session.current_pos(), base_pos, ctx_seq);
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            eprintln!(
+                "[draft-taps] base_pos={base_pos} ctx_seq={ctx_seq} session_pos={} committed={committed} taps={}",
+                session.current_pos(),
+                taps.len()
+            );
+        }
         INKLING2_DFLARE_COMMITTED_ROWS.store(committed, std::sync::atomic::Ordering::Relaxed);
         let draft_hs = mtp.forward_draft_at(&refs, base_pos, committed, &block_embeds)?;
 
@@ -10423,12 +10768,17 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             let f_rnn = rms_norm(&ctx_m, Some(&mk.dflare_norm), mtp.cfg.rms_norm_eps, h);
             let rank = mk.rank;
             let rnn_in = 2 * h + 2 * rank;
+            if inkling2_draft_device_chain() && matches!(self.device, Device::Rocm(_)) {
+                return self.predict_markov_device(mtp, mk, &draft_hs, &f_rnn, cur_tok, block_len);
+            }
             let mut state = vec![0.0f32; rank];
             for k in 1..block_len {
                 let hidden_i = &draft_hs[k * h..(k + 1) * h];
                 let tid = (cur_tok as usize).min(mk.vocab - 1);
                 let w1_prev = &mk.markov_w1[tid * rank..(tid + 1) * rank];
                 // Exact dspark.cpp concat order: [state, w1_prev, hidden_i, f_rnn]
+                let layout = markov_step_layout(rank, h);
+                debug_assert_eq!(layout.rnn_in, rnn_in);
                 let mut inp = Vec::with_capacity(rnn_in);
                 inp.extend_from_slice(&state);
                 inp.extend_from_slice(w1_prev);
@@ -10439,12 +10789,7 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                     *g += b;
                 }
                 let mut markov = vec![0.0f32; rank];
-                for r_i in 0..rank {
-                    let gate = 1.0 / (1.0 + (-joint[r_i]).exp());
-                    let cand = joint[rank + r_i].tanh();
-                    state[r_i] = gate * state[r_i] + (1.0 - gate) * cand;
-                    markov[r_i] = joint[2 * rank + r_i].tanh();
-                }
+                markov_gru_update(&joint, &mut state, &mut markov);
                 let delta = linear_on_device(&self.device, &mk.hidden_out, &markov, 1, rank);
                 let mut out_h = vec![0.0f32; h];
                 for d in 0..h {
@@ -10463,30 +10808,427 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                         top[1].1 - top.get(2).map(|x| x.1).unwrap_or(f32::MIN),
                     );
                 }
-                let next_tok = logits_v
-                    .iter()
-                    .take(self.cfg.unpadded_vocab_size.min(logits_v.len()))
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map(|(i, _)| i as u32)
-                    .unwrap_or(0);
+                let next_tok = argmax_first_wins(&logits_v, self.cfg.unpadded_vocab_size);
                 preds.push(next_tok);
                 cur_tok = next_tok;
             }
         } else {
+            if inkling2_draft_device_chain() && matches!(self.device, Device::Rocm(_)) {
+                return self.draft_argmax_device(mtp, &draft_hs, block_len);
+            }
             for k in 1..block_len {
                 let xk = &draft_hs[k * h..(k + 1) * h];
                 let logits_v = linear_on_device(&self.device, &self.unembed, xk, 1, h);
-                let next_tok = logits_v
-                    .iter()
-                    .take(self.cfg.unpadded_vocab_size.min(logits_v.len()))
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map(|(i, _)| i as u32)
-                    .unwrap_or(0);
+                let next_tok = argmax_first_wins(&logits_v, self.cfg.unpadded_vocab_size);
                 preds.push(next_tok);
             }
         }
+        Ok(preds)
+    }
+}
+
+impl Inkling2Loop {
+    /// B5 device draft chain (markov arm): the per-step loop stays
+    /// device-resident — joint GEMV, bias add, GRU update (sigmoid/tanh/axpy
+    /// kernels), delta GEMV, unembed GEMV and the argmax
+    /// (`gpu_argmax_into_dev`) never leave the GPU. Per step there is ONE tiny
+    /// H2D (the next `markov_w1` row) and ONE 4-byte D2H (the drafted id, read
+    /// through pinned staging). Honest deviation from the "single D2H" brief:
+    /// the backend exposes no public u32->f32 cast or u32-index row gather, so
+    /// the chain cannot select the next `markov_w1` row on device from the
+    /// argmax result; the 4-byte id read IS the drafted-ids D2H.
+    fn predict_markov_device(
+        &self,
+        mtp: &Inkling2MtpHead,
+        mk: &Inkling2MarkovHead,
+        draft_hs: &[f32],
+        f_rnn: &[f32],
+        mut cur_tok: u32,
+        block_len: usize,
+    ) -> Result<Vec<u32>> {
+        use grim_tensor::backend::ElementwiseOps as _;
+        use grim_tensor::CoreTensorOps as _;
+        use grim_tensor::MemoryOps as _;
+        let Device::Rocm(ord) = self.device else {
+            return Err(grim_core::error::Error::Backend(
+                "draft chain: device-resident markov loop requires ROCm".into(),
+            ));
+        };
+        let rocm = grim_backend_rocm::RocmDevice::shared(ord as usize);
+        let _guard = grim_backend_rocm::DeviceGuard::set(ord as i32);
+        let h = mtp.cfg.hidden_size;
+        let rank = mk.rank;
+        let layout = markov_step_layout(rank, h);
+        let n_steps = block_len.saturating_sub(1);
+        let mut preds = Vec::with_capacity(n_steps);
+        if n_steps == 0 {
+            return Ok(preds);
+        }
+
+        // Pinned staging cell + event for the 4-byte id readback (context
+        // pinned under the DeviceGuard above; memory/pinned.rs lesson).
+        let mut pinned: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hp = unsafe { grim_backend_rocm::hipHostMalloc(&mut pinned, 4, 0) };
+        if hp != 0 {
+            return Err(grim_core::error::Error::Backend(format!(
+                "draft chain pinned: hipHostMalloc {hp}"
+            )));
+        }
+        let mut ev: *mut std::ffi::c_void = std::ptr::null_mut();
+        let ec = unsafe { grim_backend_rocm::hipEventCreate(&mut ev) };
+        if ec != 0 {
+            let _ = unsafe { grim_backend_rocm::hipHostFree(pinned) };
+            return Err(grim_core::error::Error::Backend(format!(
+                "draft chain ev: hipEventCreate {ec}"
+            )));
+        }
+
+        let wrap = |a: &std::sync::Arc<dyn grim_tensor::BackendStorage>,
+                    rows: usize,
+                    cols: usize|
+         -> Tensor {
+            Tensor::new(
+                std::sync::Arc::clone(a),
+                Shape::new(vec![rows, cols]),
+                grim_tensor::DType::F32,
+                grim_tensor::QuantProvenance::default(),
+                self.device.clone(),
+            )
+        };
+        fn rocm_ref<'a>(
+            a: &'a std::sync::Arc<dyn grim_tensor::BackendStorage>,
+        ) -> std::result::Result<&'a grim_backend_rocm::RocmStorage, grim_core::error::Error> {
+            grim_backend_rocm::as_rocm(a.as_ref())
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))
+        }
+        let dev_ptr = |a: &std::sync::Arc<dyn grim_tensor::BackendStorage>|
+         -> std::result::Result<u64, grim_core::error::Error> {
+            Ok(grim_backend_rocm::as_rocm(a.as_ref())
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?
+                .device_ptr_u64()
+                .ok_or_else(|| {
+                    grim_core::error::Error::Backend("draft chain: storage has no device ptr".into())
+                })?)
+        };
+
+        // Persistent per-call device buffers (uploaded once).
+        let state_dev: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+            rocm.zeros(&Shape::new(vec![1, rank]), grim_tensor::DType::F32)?,
+        );
+        let inp_dev: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+            rocm.zeros(&Shape::new(vec![1, layout.rnn_in]), grim_tensor::DType::F32)?,
+        );
+        let frnn_dev: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+            rocm.from_cpu(f_rnn, &Shape::new(vec![1, h]), grim_tensor::DType::F32)?,
+        );
+        let hid_rows: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+            rocm.from_cpu(
+                draft_hs,
+                &Shape::new(vec![block_len, h]),
+                grim_tensor::DType::F32,
+            )?,
+        );
+        let bias_dev: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+            rocm.from_cpu(
+                &mk.rnn_bias,
+                &Shape::new(vec![mk.rnn_bias.len()]),
+                grim_tensor::DType::F32,
+            )?,
+        );
+        let hbias_dev: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+            rocm.from_cpu(
+                &mk.hidden_bias,
+                &Shape::new(vec![mk.hidden_bias.len()]),
+                grim_tensor::DType::F32,
+            )?,
+        );
+        let ids_dev: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+            rocm.zeros(&Shape::new(vec![n_steps]), grim_tensor::DType::U32)?,
+        );
+        let ids_ptr = dev_ptr(&ids_dev)?;
+        let stream = rocm.active_stream();
+
+        let res: Result<Vec<u32>> = (|| {
+            for k in 1..block_len {
+                let tid = (cur_tok as usize).min(mk.vocab - 1);
+                let w1_prev = &mk.markov_w1[tid * rank..(tid + 1) * rank];
+                let w1_dev: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+                    rocm.from_cpu(
+                        w1_prev,
+                        &Shape::new(vec![1, rank]),
+                        grim_tensor::DType::F32,
+                    )?,
+                );
+                // Assemble inp = [state, w1_prev, hidden_i, f_rnn] (D2D copies
+                // + one tiny H2D), per markov_step_layout's byte offsets.
+                rocm.copy_bytes_into(
+                    inp_dev.as_ref(),
+                    layout.state_off * 4,
+                    state_dev.as_ref(),
+                    0,
+                    rank * 4,
+                )?;
+                rocm.copy_bytes_into(
+                    inp_dev.as_ref(),
+                    layout.w1_off * 4,
+                    w1_dev.as_ref(),
+                    0,
+                    rank * 4,
+                )?;
+                rocm.copy_bytes_into(
+                    inp_dev.as_ref(),
+                    layout.hidden_off * 4,
+                    hid_rows.as_ref(),
+                    k * h * 4,
+                    h * 4,
+                )?;
+                rocm.copy_bytes_into(
+                    inp_dev.as_ref(),
+                    layout.frnn_off * 4,
+                    frnn_dev.as_ref(),
+                    0,
+                    h * 4,
+                )?;
+
+                // joint = rnn_proj(inp) + rnn_bias  (device GEMV, no readback)
+                let joint_t = mk.rnn_proj.forward(&wrap(&inp_dev, 1, layout.rnn_in))?;
+                let joint_st = joint_t.storage().as_ref();
+                rocm.inkling2_add_inplace(joint_st, bias_dev.as_ref(), layout.rnn_in)?;
+                let (j0, _) = rocm.narrow_rows(
+                    joint_st,
+                    0,
+                    1,
+                    rank,
+                    &Shape::new(vec![1, rank]),
+                )?;
+                let (j1, _) = rocm.narrow_rows(
+                    joint_st,
+                    1,
+                    1,
+                    rank,
+                    &Shape::new(vec![1, rank]),
+                )?;
+                let (j2, _) = rocm.narrow_rows(
+                    joint_st,
+                    2,
+                    1,
+                    rank,
+                    &Shape::new(vec![1, rank]),
+                )?;
+
+                // GRU update on device: state = g*state + (1-g)*tanh(j1);
+                // markov = tanh(j2). Mirrors markov_gru_update.
+                let gs: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+                    rocm.zeros(&Shape::new(vec![1, rank]), grim_tensor::DType::F32)?,
+                );
+                rocm.copy_bytes_into(gs.as_ref(), 0, state_dev.as_ref(), 0, rank * 4)?;
+                rocm.sigmoid_mul_into(j0.as_ref(), rocm_ref(&gs)?)?;
+                let cand: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+                    rocm.zeros(&Shape::new(vec![1, rank]), grim_tensor::DType::F32)?,
+                );
+                rocm.tanh_softcap_into(j1.as_ref(), 1.0, rocm_ref(&cand)?)?;
+                let gc: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+                    rocm.zeros(&Shape::new(vec![1, rank]), grim_tensor::DType::F32)?,
+                );
+                rocm.copy_bytes_into(gc.as_ref(), 0, cand.as_ref(), 0, rank * 4)?;
+                rocm.sigmoid_mul_into(j0.as_ref(), rocm_ref(&gc)?)?;
+                let t1: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+                    rocm.zeros(&Shape::new(vec![1, rank]), grim_tensor::DType::F32)?,
+                );
+                rocm.axpy_into(gs.as_ref(), 1.0, cand.as_ref(), rocm_ref(&t1)?)?;
+                let state_new: std::sync::Arc<dyn grim_tensor::BackendStorage> =
+                    std::sync::Arc::from(
+                        rocm.zeros(&Shape::new(vec![1, rank]), grim_tensor::DType::F32)?,
+                    );
+                rocm.axpy_into(t1.as_ref(), -1.0, gc.as_ref(), rocm_ref(&state_new)?)?;
+                rocm.copy_bytes_into(state_dev.as_ref(), 0, state_new.as_ref(), 0, rank * 4)?;
+                let markov: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+                    rocm.zeros(&Shape::new(vec![1, rank]), grim_tensor::DType::F32)?,
+                );
+                rocm.tanh_softcap_into(j2.as_ref(), 1.0, rocm_ref(&markov)?)?;
+
+                // delta = hidden_out(markov); out_h = hidden_i + delta + bias
+                let delta_t = mk.hidden_out.forward(&wrap(&markov, 1, rank))?;
+                let (hid_i, _) = rocm.narrow_rows(
+                    hid_rows.as_ref(),
+                    k,
+                    1,
+                    h,
+                    &Shape::new(vec![1, h]),
+                )?;
+                let out_h: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+                    rocm.zeros(&Shape::new(vec![1, h]), grim_tensor::DType::F32)?,
+                );
+                rocm.axpy_into(hid_i.as_ref(), 1.0, delta_t.storage().as_ref(), rocm_ref(&out_h)?)?;
+                rocm.inkling2_add_inplace(out_h.as_ref(), hbias_dev.as_ref(), h)?;
+
+                // logits = unembed(out_h); argmax over the unpadded vocab
+                // straight into this step's ids slot (no readback).
+                let logits_t = self.unembed.forward(&wrap(&out_h, 1, h))?;
+                let lg_ptr = dev_ptr(&std::sync::Arc::clone(logits_t.storage()))?;
+                rocm.gpu_argmax_into_dev(
+                    lg_ptr,
+                    self.cfg.unpadded_vocab_size,
+                    ids_ptr + (4 * (k - 1)) as u64,
+                )?;
+
+                // One 4-byte D2H per step through pinned staging (the drafted
+                // id feeds the next w1_prev row gather).
+                let r = unsafe {
+                    grim_backend_rocm::hipMemcpyAsync(
+                        pinned,
+                        (ids_ptr + (4 * (k - 1)) as u64) as *const std::ffi::c_void,
+                        4,
+                        grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                        stream,
+                    )
+                };
+                if r != 0 {
+                    return Err(grim_core::error::Error::Backend(format!(
+                        "draft chain id d2h: hipMemcpyAsync {r}"
+                    )));
+                }
+                let _ = unsafe { grim_backend_rocm::hipEventRecord(ev, stream) };
+                let es = unsafe { grim_backend_rocm::hipEventSynchronize(ev) };
+                if es != 0 {
+                    return Err(grim_core::error::Error::Backend(format!(
+                        "draft chain id d2h: hipEventSynchronize {es}"
+                    )));
+                }
+                let next_tok = unsafe { *(pinned as *const u32) };
+                preds.push(next_tok);
+                cur_tok = next_tok;
+            }
+            Ok(preds)
+        })();
+
+        let _ = unsafe { grim_backend_rocm::hipEventDestroy(ev) };
+        let _ = unsafe { grim_backend_rocm::hipHostFree(pinned) };
+        res
+    }
+
+    /// B5 device draft chain (no-markov arm): each draft row goes unembed GEMV
+    /// + `gpu_argmax_into_dev` on device; ONE small D2H of the drafted ids at
+    /// the end.
+    fn draft_argmax_device(
+        &self,
+        mtp: &Inkling2MtpHead,
+        draft_hs: &[f32],
+        block_len: usize,
+    ) -> Result<Vec<u32>> {
+        use grim_tensor::backend::ElementwiseOps as _;
+        use grim_tensor::CoreTensorOps as _;
+        let Device::Rocm(ord) = self.device else {
+            return Err(grim_core::error::Error::Backend(
+                "draft chain: device-resident argmax loop requires ROCm".into(),
+            ));
+        };
+        let rocm = grim_backend_rocm::RocmDevice::shared(ord as usize);
+        let _guard = grim_backend_rocm::DeviceGuard::set(ord as i32);
+        let h = mtp.cfg.hidden_size;
+        let n_steps = block_len.saturating_sub(1);
+        let mut preds = Vec::with_capacity(n_steps);
+        if n_steps == 0 {
+            return Ok(preds);
+        }
+        let wrap = |a: &std::sync::Arc<dyn grim_tensor::BackendStorage>,
+                    rows: usize,
+                    cols: usize|
+         -> Tensor {
+            Tensor::new(
+                std::sync::Arc::clone(a),
+                Shape::new(vec![rows, cols]),
+                grim_tensor::DType::F32,
+                grim_tensor::QuantProvenance::default(),
+                self.device.clone(),
+            )
+        };
+        let hid_rows: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+            rocm.from_cpu(
+                draft_hs,
+                &Shape::new(vec![block_len, h]),
+                grim_tensor::DType::F32,
+            )?,
+        );
+        let ids_dev: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+            rocm.zeros(&Shape::new(vec![n_steps]), grim_tensor::DType::U32)?,
+        );
+        let ids_ptr = grim_backend_rocm::as_rocm(ids_dev.as_ref())
+            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?
+            .device_ptr_u64()
+            .ok_or_else(|| {
+                grim_core::error::Error::Backend("draft chain: ids has no device ptr".into())
+            })?;
+        let stream = rocm.active_stream();
+        for k in 1..block_len {
+            let (row, _) = grim_backend_rocm::RocmDevice::shared(ord as usize).narrow_rows(
+                hid_rows.as_ref(),
+                k,
+                1,
+                h,
+                &Shape::new(vec![1, h]),
+            )?;
+            let logits_t = self.unembed.forward(&wrap(
+                &(std::sync::Arc::from(row) as std::sync::Arc<dyn grim_tensor::BackendStorage>),
+                1,
+                h,
+            ))?;
+            let lg_ptr = grim_backend_rocm::as_rocm(logits_t.storage().as_ref())
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?
+                .device_ptr_u64()
+                .ok_or_else(|| {
+                    grim_core::error::Error::Backend("draft chain: logits has no device ptr".into())
+                })?;
+            rocm.gpu_argmax_into_dev(
+                lg_ptr,
+                self.cfg.unpadded_vocab_size,
+                ids_ptr + (4 * (k - 1)) as u64,
+            )?;
+        }
+        // ONE small D2H of the drafted ids.
+        let mut pinned: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hp = unsafe { grim_backend_rocm::hipHostMalloc(&mut pinned, n_steps * 4, 0) };
+        if hp != 0 {
+            return Err(grim_core::error::Error::Backend(format!(
+                "draft chain pinned: hipHostMalloc {hp}"
+            )));
+        }
+        let mut ev: *mut std::ffi::c_void = std::ptr::null_mut();
+        let ec = unsafe { grim_backend_rocm::hipEventCreate(&mut ev) };
+        if ec != 0 {
+            let _ = unsafe { grim_backend_rocm::hipHostFree(pinned) };
+            return Err(grim_core::error::Error::Backend(format!(
+                "draft chain ev: hipEventCreate {ec}"
+            )));
+        }
+        let r = unsafe {
+            grim_backend_rocm::hipMemcpyAsync(
+                pinned,
+                ids_ptr as *const std::ffi::c_void,
+                n_steps * 4,
+                grim_backend_rocm::HipMemcpyKind::DeviceToHost,
+                stream,
+            )
+        };
+        if r == 0 {
+            let _ = unsafe { grim_backend_rocm::hipEventRecord(ev, stream) };
+            let es = unsafe { grim_backend_rocm::hipEventSynchronize(ev) };
+            if es == 0 {
+                for i in 0..n_steps {
+                    preds.push(unsafe { *((pinned as *const u32).add(i)) });
+                }
+            } else {
+                return Err(grim_core::error::Error::Backend(format!(
+                    "draft chain ids d2h: hipEventSynchronize {es}"
+                )));
+            }
+        } else {
+            return Err(grim_core::error::Error::Backend(format!(
+                "draft chain ids d2h: hipMemcpyAsync {r}"
+            )));
+        }
+        let _ = unsafe { grim_backend_rocm::hipEventDestroy(ev) };
+        let _ = unsafe { grim_backend_rocm::hipHostFree(pinned) };
         Ok(preds)
     }
 }
@@ -10498,6 +11240,99 @@ mod tests {
     use grim_tensor::provider::{TensorMeta, TensorProvider};
     use grim_tensor::{DType as TDType, QuantProvenance};
     use std::collections::HashMap;
+
+    // ---- B5 device draft chain: CPU oracle tests for the pure step-plan helpers ----
+
+    /// Oracle: `markov_gru_update` must reproduce the original inline GRU math
+    /// (the legacy host loop, copied verbatim below) bit-for-bit.
+    #[test]
+    fn markov_gru_update_matches_legacy_inline_math() {
+        let rank = 16;
+        let mut rng: u64 = 0x9e3779b97f4a7c15;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % 20001) as f32 / 1000.0 - 10.0
+        };
+        for _case in 0..64 {
+            let joint: Vec<f32> = (0..3 * rank).map(|_| next()).collect();
+            let state0: Vec<f32> = (0..rank).map(|_| next()).collect();
+
+            // legacy inline loop (the pre-B5 host code)
+            let mut state = state0.clone();
+            let mut markov_legacy = vec![0.0f32; rank];
+            for r_i in 0..rank {
+                let gate = 1.0 / (1.0 + (-joint[r_i]).exp());
+                let cand = joint[rank + r_i].tanh();
+                state[r_i] = gate * state[r_i] + (1.0 - gate) * cand;
+                markov_legacy[r_i] = joint[2 * rank + r_i].tanh();
+            }
+
+            let mut state_h = state0.clone();
+            let mut markov_h = vec![0.0f32; rank];
+            markov_gru_update(&joint, &mut state_h, &mut markov_h);
+            assert_eq!(state, state_h, "state update diverged from legacy math");
+            assert_eq!(markov_legacy, markov_h, "markov vector diverged from legacy math");
+        }
+    }
+
+    /// Oracle: the step-plan layout must reproduce the exact dspark.cpp concat
+    /// order `[state, w1_prev, hidden_i, f_rnn]` the legacy loop built.
+    #[test]
+    fn markov_step_layout_rebuilds_legacy_concat() {
+        let (rank, h) = (8, 12);
+        let layout = markov_step_layout(rank, h);
+        assert_eq!(layout.rnn_in, 2 * h + 2 * rank);
+        assert_eq!(layout.state_off, 0);
+        assert_eq!(layout.w1_off, rank);
+        assert_eq!(layout.hidden_off, 2 * rank);
+        assert_eq!(layout.frnn_off, 2 * rank + h);
+        let state: Vec<f32> = (0..rank).map(|i| i as f32).collect();
+        let w1: Vec<f32> = (0..rank).map(|i| 100.0 + i as f32).collect();
+        let hid: Vec<f32> = (0..h).map(|i| 200.0 + i as f32).collect();
+        let frnn: Vec<f32> = (0..h).map(|i| 300.0 + i as f32).collect();
+        // legacy concat
+        let mut legacy = Vec::with_capacity(layout.rnn_in);
+        legacy.extend_from_slice(&state);
+        legacy.extend_from_slice(&w1);
+        legacy.extend_from_slice(&hid);
+        legacy.extend_from_slice(&frnn);
+        // layout-driven rebuild (what the device chain writes per segment)
+        let mut buf = vec![0.0f32; layout.rnn_in];
+        buf[layout.state_off..layout.state_off + rank].copy_from_slice(&state);
+        buf[layout.w1_off..layout.w1_off + rank].copy_from_slice(&w1);
+        buf[layout.hidden_off..layout.hidden_off + h].copy_from_slice(&hid);
+        buf[layout.frnn_off..layout.frnn_off + h].copy_from_slice(&frnn);
+        assert_eq!(legacy, buf);
+    }
+
+    /// Oracle: first-index-wins argmax (device tie semantics) vs the legacy
+    /// `max_by` (last-index-wins on exact ties).
+    #[test]
+    fn argmax_first_wins_matches_device_tie_semantics() {
+        let v = [1.0f32, 3.0, 2.0, 3.0, 0.0];
+        assert_eq!(argmax_first_wins(&v, 5), 1);
+        assert_eq!(argmax_first_wins(&v, 3), 1);
+        assert_eq!(argmax_first_wins(&v, 0), 0);
+        let legacy: u32 = v
+            .iter()
+            .take(5)
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+        assert_ne!(legacy, argmax_first_wins(&v, 5), "tie must flip to first index");
+        // non-tie values agree with the legacy argmax
+        let w = [0.1f32, -2.0, 7.5, 3.0];
+        let legacy_w = w
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+        assert_eq!(legacy_w, argmax_first_wins(&w, 4));
+    }
 
     const INKLING2_CONFIG: &str = r#"{
         "architectures": ["Inkling2LoopForConditionalGeneration"],

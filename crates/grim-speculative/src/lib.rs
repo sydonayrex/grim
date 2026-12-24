@@ -9,6 +9,7 @@ pub mod draft_backbone;
 pub mod eagle3_drafter;
 pub mod entropy_confidence_head;
 pub mod hooks;
+pub use hooks::verify::{sparse_verify_depth, sparse_verify_enabled};
 pub mod llama_mtp_adapter;
 pub mod qwen35_mtp_adapter;
 pub mod mamba_speculative;
@@ -16,6 +17,9 @@ pub mod markov_head;
 pub mod may_verify;
 mod inkling2_mtp_adapter;
 pub mod mtp_provider_adapter;
+pub mod m2_graph_provider;
+pub use m2_graph_provider::M2GraphProvider;
+pub mod mtp_draft_backbone;
 pub mod native_mtp;
 pub mod draft_policy;
 pub mod replay_state;
@@ -36,9 +40,10 @@ pub use depth_tuner::{
     SpeculativeDepthPidController,
 };
 pub use draft_policy::{draft_policy_enabled, DraftPolicy, DraftSource};
-pub use may_verify::{spec_may_verify_enabled, FallbackConfig, MayVerifyGate, SpecFallback};
+pub use may_verify::{spec_may_verify_enabled, FallbackConfig, MayVerifyGate, SpecFallback, CrossRequestBudget};
 pub use inkling2_mtp_adapter::{inkling2_graph_mtp_active, inkling2_verify_guard_serves_per_row, Inkling2MtpGraphAdapter};
 pub use mtp_provider_adapter::MtpProviderAdapter;
+pub use mtp_draft_backbone::MtpDraftBackbone;
 pub use distill::{compress_distill_report, train_speculative_draft};
 pub use draft_backbone::{DraftBackbone, DraftBlock};
 pub use draft_tree::{

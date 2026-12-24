@@ -118,6 +118,12 @@ impl SpeculativeDepthPidController {
 /// Maximum supported draft depth for `AdaptiveDepthBandit`.
 pub const ADAPT_MAX_DEPTH: usize = 8;
 
+/// Parse the `GRIM_SPEC_MIN_DEPTH` floor. `None` = not set (or unparseable),
+/// so the caller's configured default applies; `Some(n)` = an explicit floor.
+pub fn spec_depth_floor(value: Option<&str>) -> Option<usize> {
+    value.and_then(|v| v.trim().parse::<usize>().ok())
+}
+
 /// Configuration for the online adaptive speculative depth bandit (`ADAPT`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdaptiveDepthConfig {
@@ -240,9 +246,7 @@ impl AdaptiveDepthBandit {
     /// Select the depth `d in [min_depth, d_max]` maximizing expected tokens/sec.
     pub fn choose(&mut self, d_max: usize) -> usize {
         let dmax = d_max.min(ADAPT_MAX_DEPTH);
-        let dmin = std::env::var("GRIM_SPEC_MIN_DEPTH")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        let dmin = spec_depth_floor(std::env::var("GRIM_SPEC_MIN_DEPTH").ok().as_deref())
             .unwrap_or(self.config.min_depth)
             .min(dmax);
         if dmax == 0 {
@@ -377,9 +381,26 @@ impl DepthController {
     }
 
     pub fn choose(&mut self, d_max: usize) -> usize {
+        let floor = spec_depth_floor(std::env::var("GRIM_SPEC_MIN_DEPTH").ok().as_deref())
+            .unwrap_or(0)
+            .min(d_max);
+        self.choose_with_floor(d_max, floor)
+    }
+
+    /// [`choose`] with the floor resolved by the caller, so the policy is
+    /// testable without mutating the process environment.
+    ///
+    /// The floor is the owner's measurement pin (`GRIM_SPEC_MIN_DEPTH`): a cold
+    /// streak may lower depth but never below it, and the bandit's periodic
+    /// probe keeps sampling above it so a recovered accept rate can raise it
+    /// again. Default 0 preserves the plain-decode bypass.
+    pub fn choose_with_floor(&mut self, d_max: usize, floor: usize) -> usize {
+        let floor = floor.min(d_max);
         match self {
             Self::Adaptive(b) => b.choose(d_max),
-            Self::Pid(p) => p.current_depth().min(d_max),
+            // The PID rollback is cost-blind, so a cold streak can drive it to
+            // its own min; the owner's floor binds it too.
+            Self::Pid(p) => p.current_depth().min(d_max).max(floor),
         }
     }
 
@@ -409,6 +430,92 @@ impl DepthController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The env floor parses strictly: unset or garbage means "no explicit
+    /// floor", never a silent 0 that would disable a configured pin.
+    #[test]
+    fn min_depth_floor_parses_strictly() {
+        assert_eq!(spec_depth_floor(None), None);
+        assert_eq!(spec_depth_floor(Some("2")), Some(2));
+        assert_eq!(spec_depth_floor(Some(" 3 ")), Some(3));
+        assert_eq!(spec_depth_floor(Some("0")), Some(0));
+        assert_eq!(spec_depth_floor(Some("nope")), None);
+        assert_eq!(spec_depth_floor(Some("-1")), None);
+    }
+
+    /// The floor binds the PID rollback too, and never exceeds the requested
+    /// depth (mutation: drop the `.max(floor)` -> RED).
+    #[test]
+    fn pid_arm_respects_the_min_depth_floor() {
+        let mut pid = DepthController::pid(SpeculativeDepthPidConfig {
+            min_depth: 1,
+            max_depth: 5,
+            ..Default::default()
+        });
+        // Drive the PID down to its own floor.
+        for _ in 0..30 {
+            pid.record(5, 0, 10.0);
+        }
+        assert_eq!(pid.choose_with_floor(4, 0), 1, "no floor: the PID's own min");
+        assert_eq!(pid.choose_with_floor(4, 2), 2, "the floor lifts the PID arm");
+        assert_eq!(pid.choose_with_floor(2, 3), 2, "never above the requested depth");
+    }
+
+    /// A cold streak lowers depth to the floor and not below it; the same
+    /// streak without a floor drops to the plain-decode bypass (depth 0).
+    #[test]
+    fn cold_streak_stays_at_the_floor() {
+        let cfg = AdaptiveDepthConfig {
+            kappa: 0.18,
+            explore_interval: 0,
+            min_depth: 2,
+            ..AdaptiveDepthConfig::default()
+        };
+        let mut pinned = DepthController::adaptive(cfg.clone());
+        pinned.record(0, 0, 47.0);
+        for _ in 0..4 {
+            pinned.record(3, 0, 118.0);
+        }
+        assert_eq!(
+            pinned.choose(3),
+            2,
+            "four rejects may lower depth to the floor, not below"
+        );
+
+        let mut free = DepthController::adaptive(AdaptiveDepthConfig {
+            min_depth: 0,
+            ..cfg
+        });
+        free.record(0, 0, 47.0);
+        for _ in 0..4 {
+            free.record(3, 0, 118.0);
+        }
+        assert_eq!(free.choose(3), 0, "no floor: the cost-blind arm drops to 0");
+    }
+
+    /// The bandit keeps sampling the arm above the floor, so a recovered
+    /// accept rate can raise the depth again instead of a cold streak locking
+    /// it out (mutation: drop the probe block -> RED).
+    #[test]
+    fn probe_samples_the_arm_above_the_floor() {
+        let cfg = AdaptiveDepthConfig {
+            kappa: 0.0,
+            hysteresis: 0.0,
+            explore_interval: 4,
+            min_depth: 2,
+            probe_backoff_skips: 2,
+            ..AdaptiveDepthConfig::default()
+        };
+        let mut c = DepthController::adaptive(cfg);
+        c.record(0, 0, 10.0);
+        c.record(2, 0, 20.0);
+        c.record(3, 0, 40.0);
+        let picks: Vec<usize> = (0..12).map(|_| c.choose(3)).collect();
+        assert!(
+            picks.contains(&3),
+            "the epsilon probe must sample depth 3 within 12 windows, got {picks:?}"
+        );
+    }
 
     #[test]
     fn test_speculative_depth_pid_scaling() {

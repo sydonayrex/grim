@@ -42,6 +42,33 @@ Inherit the root chain (`../../TLDR.md`); never drop the baseline.
   means the caller must sample from the returned logits (greedy path).
 - **KV contract.** `accepted_count > verify_len` is a hard `Error::Session`; after
   verification the wrapper commits exactly `accepted_count` tentatively appended slots.
+- **Verify transform and device sampler.** `VerifyTransform::from_params` classifies a
+  window from the session's `SamplingParams` (the larger of sampler/session repeat
+  penalty): neutral values (temperature 1, top_k 0, top_p >= 1, min_p <= 0, penalty
+  <= 1) collapse to `Identity`, everything else is `Sampled {..}` carrying exactly the
+  knobs the sampler applies. `device_sampler_supports` is `Identity` only - the device
+  rejection kernel softmaxes raw logits and applies no transform - and
+  `require_device_sampler_support` is the fail-closed gate (`Error::Unimplemented`);
+  a caller must never fall through to the raw-softmax kernel. The host path applies
+  the transform to p and q alike.
+- **One D2H per proposal round.** `ProposalBuffers` (keyed by `(ordinal, vocab)`,
+  retained across rounds) mirrors the device accept kernel's fixed outputs:
+  `accepted_count`, emitted ids and the next input token. `begin_round` resets the
+  sync counter without freeing, `note_sync` counts D2H copies, and `finish_round`
+  accepts exactly one - zero means stale host values, more means the second sync the
+  win was supposed to remove. `PROPOSAL_MAX_EMITTED = MTP_WRAPPER_MAX_DEPTH + 1`
+  (every draft plus correction/bonus); an over-cap emitted stream is an error, never
+  truncated.
+- **Packed accept is the default.** The engine's verify readout uses the packed accept
+  ABI (`[accepted_len, id0, ...]` per row, read back in one D2H).
+  `GRIM_SPEC_ACCEPT_LEGACY=1|true|on` (default off) restores the old two-read path so
+  the packed ABI can be A/B'd on GPU without a rebuild; there is no silent fallback.
+- **Greedy identity gate.** `identity_gate_verdict` classifies the O5(b) Inkling greedy
+  MTP-on vs MTP-off run over the 23 committed prompts (`IDENTITY_PROMPT_COUNT`,
+  `data/mtp-prompts/`): a pass needs all 23 prompts, at most `IDENTITY_MAX_DIFFS` (3)
+  differing, and each difference a near tie (top-2 gap <= `IDENTITY_NEAR_TIE_NATS` =
+  0.02 nats). Verdicts are `Pass`/`Incomplete`/`TooManyDiffs`/`HardDiff`/`UnmeasuredDiff`.
+  The classifier is CPU-tested; the model run is GPU-deferred.
 - **Draft block.** `DraftBlock { tokens, base_logits: [block_len, vocab], confidence,
   point_mass }`. `point_mass = true` means the proposer is deterministic (argmax / delta)
   and exact verification may use the point-mass arm.

@@ -16,8 +16,10 @@ pub struct ThroughputProfile {
 impl Default for ThroughputProfile {
     fn default() -> Self {
         Self {
-            verify_ms_per_token: 0.1,
-            accepted_tokens_per_sec: 50.0,
+            // Calibrated to measured Qwen4-35B-A3B MTP timings on RDNA4:
+            // verify (3 rows) ~70ms → 23.3ms/token; MTP path ~21.5 tok/s.
+            verify_ms_per_token: 23.3,
+            accepted_tokens_per_sec: 21.5,
         }
     }
 }
@@ -168,6 +170,35 @@ impl ConfidenceScheduler {
         self.adaptation_state.accept_rate_ema =
             (1.0 - alpha) * self.adaptation_state.accept_rate_ema + alpha * rate;
         self.adaptation_state.steps_observed += 1;
+    }
+
+    /// Record a measured verify latency (ms) for the throughput profile.
+    /// Uses EMA smoothing (alpha=0.2) to adapt to changing conditions.
+    pub fn observe_verify_ms(&mut self, ms: f64) {
+        if !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        let alpha = 0.2;
+        if self.throughput_profile.verify_ms_per_token <= 0.0 {
+            self.throughput_profile.verify_ms_per_token = ms;
+        } else {
+            self.throughput_profile.verify_ms_per_token =
+                alpha * ms + (1.0 - alpha) * self.throughput_profile.verify_ms_per_token;
+        }
+    }
+
+    /// Record a measured accepted-tokens-per-second for the throughput profile.
+    pub fn observe_accepted_tok_s(&mut self, tok_s: f64) {
+        if !tok_s.is_finite() || tok_s <= 0.0 {
+            return;
+        }
+        let alpha = 0.2;
+        if self.throughput_profile.accepted_tokens_per_sec <= 0.0 {
+            self.throughput_profile.accepted_tokens_per_sec = tok_s;
+        } else {
+            self.throughput_profile.accepted_tokens_per_sec =
+                alpha * tok_s + (1.0 - alpha) * self.throughput_profile.accepted_tokens_per_sec;
+        }
     }
 
     /// WI 4.4.2 - TIDE-style "adapt only when beneficial" trigger.

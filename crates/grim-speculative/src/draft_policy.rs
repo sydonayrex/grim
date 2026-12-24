@@ -88,10 +88,15 @@ impl DraftPolicy {
         }
     }
 
-    /// astrum P5: enable via `GRIM_ASTRUM_DRAFT_POLICY=1` (default OFF, output-neutral).
+    /// PROVISIONAL 2026-12-23: default-on by owner order; gate evidence pending.
+    /// Kill-switch: `GRIM_ASTRUM_DRAFT_POLICY=0|false|off` disables it
+    /// (output-neutral: it only chooses the draft source).
     pub fn from_env() -> Option<Self> {
-        if std::env::var("GRIM_ASTRUM_DRAFT_POLICY").ok().as_deref() != Some("1") {
-            return None;
+        if let Ok(v) = std::env::var("GRIM_ASTRUM_DRAFT_POLICY") {
+            let v = v.trim().to_ascii_lowercase();
+            if v == "0" || v == "false" || v == "off" {
+                return None;
+            }
         }
         let margin = std::env::var("GRIM_ASTRUM_DRAFT_MARGIN")
             .ok()

@@ -10,6 +10,7 @@ use grim_models_transformer::{LlamaMtp, MtpDepthProvider};
 use grim_tensor::Tensor;
 
 use crate::draft_backbone::DraftBlock;
+use crate::m2_graph_provider::M2GraphProvider;
 use crate::native_mtp::NativeMtp;
 
 /// Adapter wrapper that exposes `LlamaMtp` as a `NativeMtp`.
@@ -96,6 +97,8 @@ impl NativeMtp for LlamaMtpAdapter {
         Ok(draft_for_session(true, tokens))
     }
 }
+
+impl M2GraphProvider for LlamaMtpAdapter {}
 
 /// Draft block assembled from rows that have no per-step q.
 ///

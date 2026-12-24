@@ -37,13 +37,12 @@ impl Engine {
         draft: Option<Arc<dyn DraftBackbone>>,
         markov: Option<Arc<dyn MarkovHead>>,
         confidence: Option<Arc<dyn ConfidenceHead>>,
+        settings: &EngineSettings,
     ) {
-        // By default we check if weight streaming is active and what VRAM remains.
-        // During registration we check the environment or fallback parameters.
-        let is_weight_streaming_active = std::env::var("GRIM_WEIGHT_STREAMING").is_ok();
-        let available_vram = std::env::var("GRIM_AVAILABLE_VRAM")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok());
+        // T3.4b: the caller passes the settings bundle resolved once at
+        // startup; registration never re-reads the process environment.
+        let is_weight_streaming_active = settings.weight_streaming;
+        let available_vram = settings.available_vram;
 
         let dev = model.device().clone();
         // WI-INF2: one SCYTHE-2 controller per loaded model, sized by the model's real transformer depth
@@ -139,6 +138,127 @@ impl Engine {
         );
     }
 
+    /// PROVISIONAL 2026-12-23: default-on by owner order; gate evidence pending.
+    /// Detect an in-model native MTP provider (Qwen35 nextn, Qwen38FlashNext,
+    /// Qwen4, Inkling2) and register the model through the speculative
+    /// wrapper instead of the plain one. Kill-switch: `GRIM_MTP=off|0|false`
+    /// keeps the plain registration. Returns true when the speculative
+    /// wrapper was installed.
+    ///
+    /// Note: stop-token arming is a tokenizer concern; callers that have one
+    /// should arm it on the wrapper after registration (the CLI path does).
+    pub fn register_native_mtp_if_capable(
+        &mut self,
+        id: &str,
+        model: Box<dyn CausalLm>,
+    ) -> std::result::Result<(), Box<dyn CausalLm>> {
+        let enabled = match std::env::var("GRIM_MTP") {
+            Ok(v) => {
+                let v = v.trim().to_ascii_lowercase();
+                !(v == "off" || v == "0" || v == "false")
+            }
+            Err(_) => true,
+        };
+        if !enabled {
+            return Err(model);
+        }
+        use grim_models_transformer::MtpDepthProvider;
+        let any = model.as_any();
+        let qwen35_mtp = any
+            .downcast_ref::<grim_models_transformer::Qwen35>()
+            .map(|q| q.has_mtp())
+            .unwrap_or(false)
+            && std::env::var("GRIM_SCORE_MTP_EVAL").as_deref() != Ok("1");
+        let flash_depth = any
+            .downcast_ref::<grim_models_transformer::Qwen38FlashNextMtp>()
+            .map(|m| MtpDepthProvider::mtp_depth(m))
+            .unwrap_or(0);
+        let qwen4_depth = any
+            .downcast_ref::<grim_models_transformer::qwen4_mtp::Qwen4MtpProvider>()
+            .map(|m| MtpDepthProvider::mtp_depth(m))
+            .unwrap_or(0);
+        let inkling_depth = any
+            .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+            .map(|m| MtpDepthProvider::mtp_depth(m))
+            .unwrap_or(0);
+        let which = if qwen35_mtp {
+            Some("qwen35-nextn")
+        } else if flash_depth > 0 {
+            Some("qwen38-flash-next")
+        } else if qwen4_depth > 0 {
+            Some("qwen4-mtp")
+        } else if inkling_depth > 0 {
+            Some("inkling2-mtp")
+        } else {
+            None
+        };
+        let Some(which) = which else {
+            return Err(model);
+        };
+        eprintln!("[grim-engine] native MTP: wrapping '{id}' via {which}");
+        if qwen35_mtp {
+            let arc: Arc<dyn CausalLm> = Arc::from(model);
+            let adapter = Arc::new(grim_speculative::Qwen35MtpAdapter::new(arc.clone()));
+            self.register_native_mtp_arc(
+                id,
+                Box::new(grim_speculative::Qwen35MtpAdapter::new(arc)),
+                adapter,
+            );
+        } else if flash_depth > 0 {
+            // Detection already confirmed the concrete type, so the downcast
+            // cannot fail; hand the model back unchanged if it ever does.
+            let arc_flash = Arc::new(
+                *model
+                    .into_any()
+                    .downcast::<grim_models_transformer::Qwen38FlashNextMtp>()
+                    .map_err(|any| {
+                        *any.downcast::<Box<dyn CausalLm>>()
+                            .expect("detected model type")
+                    })?,
+            );
+            let adapter = Arc::new(grim_speculative::MtpProviderAdapter::new(arc_flash.clone()));
+            self.register_native_mtp_arc(
+                id,
+                Box::new(grim_speculative::MtpProviderAdapter::new(arc_flash)),
+                adapter,
+            );
+        } else if qwen4_depth > 0 {
+            let arc_draft = Arc::new(
+                *model
+                    .into_any()
+                    .downcast::<grim_models_transformer::qwen4_mtp::Qwen4MtpProvider>()
+                    .map_err(|any| {
+                        *any.downcast::<Box<dyn CausalLm>>()
+                            .expect("detected model type")
+                    })?,
+            );
+            let adapter = Arc::new(grim_speculative::MtpProviderAdapter::new(arc_draft.clone()));
+            self.register_native_mtp_arc(
+                id,
+                Box::new(grim_speculative::MtpProviderAdapter::new(arc_draft)),
+                adapter,
+            );
+        } else {
+            let arc_model = Arc::new(
+                *model
+                    .into_any()
+                    .downcast::<grim_models_transformer::Inkling2Loop>()
+                    .map_err(|any| {
+                        *any.downcast::<Box<dyn CausalLm>>()
+                            .expect("detected model type")
+                    })?,
+            );
+            let adapter =
+                Arc::new(grim_speculative::MtpProviderAdapter::new(arc_model.clone()));
+            self.register_native_mtp_arc(
+                id,
+                Box::new(grim_speculative::MtpProviderAdapter::new(arc_model)),
+                adapter,
+            );
+        }
+        Ok(())
+    }
+
     /// Register an EAGLE3 speculative drafter model coupled with a base model.
     pub fn register_eagle3_model(
         &mut self,
@@ -147,7 +267,11 @@ impl Engine {
         eagle3_model: Arc<grim_models_transformer::Eagle3>,
     ) {
         let drafter = Arc::new(grim_speculative::Eagle3Drafter::new(eagle3_model));
-        self.register_speculative(id, base_model, Some(drafter), None, None);
+        // Registration reads the startup-resolved knobs, never the process
+        // environment; clone the bundle to release the `self.config` borrow
+        // before the `&mut self` call.
+        let settings = self.config.settings.clone();
+        self.register_speculative(id, base_model, Some(drafter), None, None, &settings);
     }
 
     /// Load base model and optional draft model / lookahead, registering them into the engine.
@@ -266,11 +390,10 @@ impl grim_speculative::speculative_wrapper::SpeculativeVerifier for RocmSpeculat
                 &Shape::new(vec![k, vocab_size]),
             )?
             .0;
-        let t_probs = dev.softmax(t_rows.as_ref(), &Shape::new(vec![k, vocab_size]))?.0;
-        let mut t_buf = dev.alloc_storage(
-            &Shape::new(vec![k + 1, vocab_size]),
-            DType::F32,
-        )?;
+        let t_probs = dev
+            .softmax(t_rows.as_ref(), &Shape::new(vec![k, vocab_size]))?
+            .0;
+        let mut t_buf = dev.alloc_storage(&Shape::new(vec![k + 1, vocab_size]), DType::F32)?;
         dev.write_rows(t_buf.as_mut(), 0, t_probs.as_ref(), k, vocab_size)?;
         // Row k must be a real target distribution: the kernel samples the
         // bonus token from it when every draft is accepted. Allocating the
@@ -284,7 +407,9 @@ impl grim_speculative::speculative_wrapper::SpeculativeVerifier for RocmSpeculat
                 &Shape::new(vec![1, vocab_size]),
             )?
             .0;
-        let bonus_probs = dev.softmax(bonus_row.as_ref(), &Shape::new(vec![1, vocab_size]))?.0;
+        let bonus_probs = dev
+            .softmax(bonus_row.as_ref(), &Shape::new(vec![1, vocab_size]))?
+            .0;
         dev.write_rows(t_buf.as_mut(), k, bonus_probs.as_ref(), 1, vocab_size)?;
 
         // A point-mass draft carries no draft logits: q = one-hot(d), built on
@@ -312,7 +437,8 @@ impl grim_speculative::speculative_wrapper::SpeculativeVerifier for RocmSpeculat
                     &Shape::new(vec![k, vocab_size]),
                 )?
                 .0;
-            dev.softmax(d_rows.as_ref(), &Shape::new(vec![k, vocab_size]))?.0
+            dev.softmax(d_rows.as_ref(), &Shape::new(vec![k, vocab_size]))?
+                .0
         };
 
         // draft_tokens as raw i32 bytes (kernel dereferences `const int*` —
@@ -333,13 +459,32 @@ impl grim_speculative::speculative_wrapper::SpeculativeVerifier for RocmSpeculat
             &Shape::new(vec![uniform_rands.len()]),
             DType::F32,
         )?;
-        let at = dev.alloc_storage(&Shape::new(vec![k + 1]), DType::F32)?;
-        let al = dev.alloc_storage(&Shape::new(vec![1]), DType::F32)?;
-
         let tp_s = grim_backend_rocm::device::util::as_rocm(t_buf.as_ref())?;
         let dp_s = grim_backend_rocm::device::util::as_rocm(d_probs.as_ref())?;
         let dt_s = grim_backend_rocm::device::util::as_rocm(dt.as_ref())?;
         let ur_s = grim_backend_rocm::device::util::as_rocm(ur.as_ref())?;
+
+        if !accept_legacy_enabled() {
+            // Packed ABI (WS1): [accepted_len, id0, ...] per row, read back in
+            // exactly one D2H. The launcher synchronizes the stream first.
+            let words = grim_backend_rocm::device::device_serve::PackedAccept::row_stride(k);
+            let packed_out = dev.alloc_storage(&Shape::new(vec![words]), DType::U32)?;
+            let packed_s = grim_backend_rocm::device::util::as_rocm(packed_out.as_ref())?;
+            let packed = dev.launch_speculative_rejection_sample_packed(
+                tp_s, dp_s, dt_s, ur_s, packed_s, 1, k, vocab_size,
+            )?;
+            let row = packed.into_iter().next().ok_or_else(|| {
+                grim_core::error::Error::Backend(
+                    "spec verify: packed accept returned no rows".into(),
+                )
+            })?;
+            return Ok(outcome_from_packed_accept(&row, k));
+        }
+
+        // Legacy two-read path (GRIM_SPEC_ACCEPT_LEGACY=1): kept so the packed
+        // ABI can be A/B'd on GPU without a rebuild.
+        let at = dev.alloc_storage(&Shape::new(vec![k + 1]), DType::F32)?;
+        let al = dev.alloc_storage(&Shape::new(vec![1]), DType::F32)?;
         let at_s = grim_backend_rocm::device::util::as_rocm(at.as_ref())?;
         let al_s = grim_backend_rocm::device::util::as_rocm(al.as_ref())?;
 
@@ -374,6 +519,43 @@ impl grim_speculative::speculative_wrapper::SpeculativeVerifier for RocmSpeculat
             emitted_tokens,
         })
     }
+}
+
+/// Engine-side readout of one packed accept row (WS1 packed ABI).
+///
+/// The kernel's `accepted_len` counts the whole emitted stream: accepted
+/// drafts plus the residual/bonus token. The wrapper's contract counts DRAFT
+/// acceptances only, so the trailing token is subtracted here - the same
+/// derivation the two-read path applied to `al`/`at`.
+pub fn outcome_from_packed_accept(
+    packed: &grim_backend_rocm::device::device_serve::PackedAccept,
+    k: usize,
+) -> grim_speculative::speculative_wrapper::VerificationOutcome {
+    // The launcher already rejects an out-of-range accepted_len; the clamp
+    // keeps the engine's own bound if a future caller hands it a raw row.
+    let accepted_len = (packed.accepted_len as usize).min(k + 1);
+    grim_speculative::speculative_wrapper::VerificationOutcome {
+        accepted_count: accepted_len.saturating_sub(1).min(k),
+        emitted_tokens: packed
+            .emitted_ids
+            .iter()
+            .copied()
+            .take(accepted_len)
+            .collect(),
+    }
+}
+
+/// `GRIM_SPEC_ACCEPT_LEGACY=1` keeps the old two-read accept path
+/// (`al.to_cpu_vec_f32()` + `at.to_cpu_vec_f32()`). Default OFF: the packed
+/// kernel returns count and ids in one D2H. No silent fallback - a packed
+/// launcher error propagates.
+fn accept_legacy_enabled() -> bool {
+    accept_legacy_from(std::env::var("GRIM_SPEC_ACCEPT_LEGACY").ok().as_deref())
+}
+
+/// Pure form of the legacy-readback switch, testable without the environment.
+fn accept_legacy_from(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true" | "on"))
 }
 
 // ===== Lane E Task 9: device-resident greedy accept (ROCm) =====
@@ -438,5 +620,62 @@ fn install_greedy_verifier(wrapped: &mut SpeculativeCausalLm, dev: &grim_tensor:
     };
     if rdna4 {
         wrapped.set_greedy_verifier(std::sync::Arc::new(RocmGreedyVerifier));
+    }
+}
+
+#[cfg(test)]
+mod packed_accept_tests {
+    use super::*;
+    use grim_backend_rocm::device::device_serve::PackedAccept;
+
+    fn packed(accepted_len: u32, ids: &[u32]) -> PackedAccept {
+        PackedAccept {
+            accepted_len,
+            emitted_ids: ids.to_vec(),
+        }
+    }
+
+    /// k = 3 drafts: the kernel's accepted_len counts the emitted stream
+    /// (accepted drafts + the residual/bonus token); the wrapper counts drafts.
+    #[test]
+    fn packed_accept_derives_the_draft_count_and_emitted_ids() {
+        let out = outcome_from_packed_accept(&packed(4, &[5, 6, 7, 8]), 3);
+        assert_eq!(out.accepted_count, 3);
+        assert_eq!(out.emitted_tokens, vec![5, 6, 7, 8]);
+        let out = outcome_from_packed_accept(&packed(1, &[9]), 3);
+        assert_eq!(
+            out.accepted_count, 0,
+            "first draft rejected: no draft accepted"
+        );
+        assert_eq!(
+            out.emitted_tokens,
+            vec![9],
+            "the correction token is emitted"
+        );
+        let out = outcome_from_packed_accept(&packed(0, &[]), 3);
+        assert_eq!(out.accepted_count, 0);
+        assert!(out.emitted_tokens.is_empty());
+    }
+
+    /// A row that over-reports is bounded by the window, never trusted: the
+    /// launcher validates the readback, and the engine keeps its own bound.
+    #[test]
+    fn packed_accept_is_bounded_by_the_window() {
+        let out = outcome_from_packed_accept(&packed(9, &[1, 2, 3, 4, 5]), 3);
+        assert_eq!(out.accepted_count, 3);
+        assert_eq!(out.emitted_tokens, vec![1, 2, 3, 4], "at most k + 1 ids");
+    }
+
+    /// The legacy two-read path is opt-in only; anything else uses the packed
+    /// ABI (so an unset env can never silently bring the second D2H back).
+    #[test]
+    fn legacy_readback_is_default_off() {
+        assert!(!accept_legacy_from(None));
+        assert!(!accept_legacy_from(Some("0")));
+        assert!(!accept_legacy_from(Some("false")));
+        assert!(!accept_legacy_from(Some("off")));
+        assert!(accept_legacy_from(Some("1")));
+        assert!(accept_legacy_from(Some("true")));
+        assert!(accept_legacy_from(Some("on")));
     }
 }

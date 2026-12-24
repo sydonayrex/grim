@@ -26,15 +26,18 @@ pub struct WidthConfig {
 
 impl Default for WidthConfig {
     fn default() -> Self {
-        // Calibrated to measured RDNA4 Qwen3.8 27B MTP timings:
-        // verify_base ~46 ms (M=1), ~4.5 ms/extra packed row (shared-weight dot4),
-        // draft ~4.3 ms/step. Prior 0.5/0.1/0.3 ratio (draft/base = 0.60) over-clamped
-        // profitable depth=3..4 windows down to k=1.
+        // Calibrated to measured RDNA4 Qwen4-35B-A3B MTP timings:
+        // plain decode 30.5 ms/step (32.76 tok/s); MTP d2 (3 rows) 80.8 ms/step
+        // (21.40 tok/s, 1.73 tok/step, accept 0.61); MTP head forward ~30.5 ms.
+        // verify_base  = plain decode step cost
+        // verify_slope = (80.8 - 30.5) / 2 = 25.15 ms per extra row
+        // draft_cost   = MTP head forward (one layer, ~30.5 ms)
+        // default_confidence = measured accept rate at d2 (0.61)
         Self {
-            verify_base_ms: 46.0,
-            verify_slope_ms: 4.5,
-            draft_cost_ms: 4.3,
-            default_confidence: 0.75,
+            verify_base_ms: 30.5,
+            verify_slope_ms: 25.0,
+            draft_cost_ms: 30.5,
+            default_confidence: 0.61,
             min_k: 1,
             max_k: 8,
             early_cut: 0.04,
@@ -62,11 +65,16 @@ impl WidthController {
         }
     }
 
-    /// `GRIM_SPEC_WIDTH=1` enables the controller. `GRIM_SPEC_WIDTH_PROFILE`
-    /// optionally supplies `verify_base_ms,verify_slope_ms,draft_cost_ms`.
+    /// PROVISIONAL 2026-12-23: default-on by owner order; gate evidence pending.
+    /// Kill-switch: `GRIM_SPEC_WIDTH=0|false|off` disables the controller.
+    /// `GRIM_SPEC_WIDTH_PROFILE` optionally supplies
+    /// `verify_base_ms,verify_slope_ms,draft_cost_ms`.
     pub fn from_env() -> Option<Self> {
-        if std::env::var("GRIM_SPEC_WIDTH").ok().as_deref() != Some("1") {
-            return None;
+        if let Ok(v) = std::env::var("GRIM_SPEC_WIDTH") {
+            let v = v.trim().to_ascii_lowercase();
+            if v == "0" || v == "false" || v == "off" {
+                return None;
+            }
         }
         let mut config = WidthConfig::default();
         if let Ok(profile) = std::env::var("GRIM_SPEC_WIDTH_PROFILE") {

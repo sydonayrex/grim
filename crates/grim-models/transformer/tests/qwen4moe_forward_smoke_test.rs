@@ -389,25 +389,27 @@ fn qwen4moe_mtp_provider_drafts_a_token() {
     }));
     let _ = base.new_session();
 
-    // The draft path is opt-in.
-    temp_env::with_var_unset("GRIM_FLASH_MTP", || {
-        assert!(
-            Qwen4MtpProvider::maybe_load(
-                &ws,
-                &cfg,
-                TensorParallelConfig::default(),
-                base.clone()
-            )
-            .unwrap()
-            .is_none(),
-            "GRIM_FLASH_MTP must gate the draft path"
-        );
-    });
+    // PROVISIONAL 2026-12-23: default-on by owner order; gate evidence pending.
+    // The draft gate is now a KILL SWITCH: default ON, `GRIM_FLASH_MTP=0` disables.
+    let draft_unset = temp_env::with_var_unset("GRIM_FLASH_MTP", || {
+        Qwen4MtpProvider::maybe_load(&ws, &cfg, TensorParallelConfig::default(), base.clone())
+    })
+    .expect("MTP provider loads")
+    .expect("the gate defaults ON: unset loads the draft path");
+    drop(draft_unset);
+    let disabled = temp_env::with_var("GRIM_FLASH_MTP", Some("0"), || {
+        Qwen4MtpProvider::maybe_load(&ws, &cfg, TensorParallelConfig::default(), base.clone())
+    })
+    .expect("MTP provider loads");
+    assert!(
+        disabled.is_none(),
+        "GRIM_FLASH_MTP=0 must disable the draft path"
+    );
     let draft = temp_env::with_var("GRIM_FLASH_MTP", Some("1"), || {
         Qwen4MtpProvider::maybe_load(&ws, &cfg, TensorParallelConfig::default(), base)
     })
     .expect("MTP provider loads")
-    .expect("the flag enables the draft path");
+    .expect("the flag keeps the draft path enabled");
 
     // `MtpProviderAdapter` requires exactly this trait combination.
     fn assert_spec_path<M>(_m: &M)
@@ -445,4 +447,84 @@ fn qwen4moe_mtp_provider_drafts_a_token() {
         .expect("Qwen4 session state");
     assert_eq!(st.kv_k.len(), cfg.num_layers + 1);
     assert!(!st.kv_k[cfg.num_layers].is_empty(), "draft KV history advanced");
+}
+
+/// B2/T8 GPU gate (`#[ignore]`d for CPU-only runs): the Qwen4 MTP draft on a
+/// ROCm-resident trunk must keep the wide hidden and the fused draft input on
+/// the device - zero counted host copies (`QWEN4_MTP_DRAFT_HOST_COPIES`) - and
+/// the eager `rollback_draft_slot_to_accepted` must shrink the draft slot back
+/// to the mark. Compile-checked without a GPU; RUN in the next GPU pass.
+#[test]
+#[ignore = "requires the Qwen4MoE checkpoint on a live ROCm device"]
+fn qwen4_mtp_draft_on_device_makes_no_host_copy() {
+    use grim_core::session::{Session, SessionT};
+    use grim_models_transformer::native_mtp::MtpDepthProvider;
+    use grim_models_transformer::qwen4_mtp::{
+        Qwen4MtpProvider, QWEN4_MTP_DRAFT_HOST_COPIES,
+    };
+    use grim_nn::TensorParallelConfig;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    if !Path::new(MAIN).exists() {
+        eprintln!("skipping: Qwen4MoE checkpoint not present");
+        return;
+    }
+    let provider = SplitGgufProvider::open(MAIN).expect("open split checkpoint");
+    let lookup = ProviderLookup(&provider);
+    let cfg = Qwen38FlashNextConfig::from_qwen4exp_metadata(&lookup);
+    let ws = WeightSource::root(&provider, Device::Rocm(0));
+    let base = std::sync::Arc::new(Qwen38FlashNext::random(Device::Rocm(0), {
+        let mut c = cfg.clone();
+        c.ngram_vocab_size = None;
+        c.ngram_dim = None;
+        c
+    }));
+    let _ = base.new_session();
+    let draft = Qwen4MtpProvider::load(&ws, &cfg, TensorParallelConfig::default(), base)
+        .expect("MTP provider loads on the device");
+
+    let before = QWEN4_MTP_DRAFT_HOST_COPIES.load(Relaxed);
+    let mut session = Session::new(Device::Rocm(0));
+    let wide_dev = grim_nn::modules::move_to_device(
+        &grim_backend_cpu::cpu_tensor(
+            vec![0.05f32; cfg.hc_count * cfg.hidden_size],
+            Shape::new(vec![1, cfg.hc_count * cfg.hidden_size]),
+        ),
+        &Device::Rocm(0),
+    )
+    .expect("wide hidden on device");
+    session.set_last_wide_hidden_state(wide_dev);
+    let base_logits = grim_nn::modules::move_to_device(
+        &grim_backend_cpu::cpu_tensor(
+            vec![0.0f32; cfg.vocab_size],
+            Shape::new(vec![cfg.vocab_size]),
+        ),
+        &Device::Rocm(0),
+    )
+    .expect("base logits on device");
+    let _tok = draft
+        .predict_mtp_tokens_after_forward(&mut session, &base_logits)
+        .expect("draft step on device");
+    let after = QWEN4_MTP_DRAFT_HOST_COPIES.load(Relaxed);
+    assert_eq!(
+        after, before,
+        "the device draft route must not round-trip the wide hidden or the fused input"
+    );
+
+    // Eager rollback: a rejected window (0 accepted) restores the slot to the
+    // mark; the ghost rows the lazy path used to leave are gone immediately.
+    let base_pos = session.current_pos() as u32;
+    let rolled = draft
+        .rollback_draft_slot_to_accepted(&mut session, base_pos, 0)
+        .expect("rollback");
+    assert!(rolled, "a rejected draft must restore the slot eagerly");
+    let st = session
+        .model_state_mut()
+        .expect("draft state stored")
+        .downcast_mut::<grim_models_transformer::qwen4exp_flash_next::Qwen38GdnSession>()
+        .expect("Qwen4 session state");
+    assert!(
+        st.draft_slot_mark.is_none(),
+        "the mark is consumed by the eager rollback"
+    );
 }

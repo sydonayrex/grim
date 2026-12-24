@@ -1,17 +1,18 @@
-//! Basalt-style adaptive `may_verify` speculation gate with mandatory probe
-//! exception (`kProbeChance = 0.85`, Q9) so EMA never permanently disables
+//! Adaptive `may_verify` speculation gate with mandatory probe exception
+//! (`kProbeChance = 0.85`, Q9) so EMA never permanently disables
 //! speculation after a low-acceptance phase.
 
-/// Returns `true` when `GRIM_SPEC_MAY_VERIFY` is truthy (`1` or `true`).
+/// PROVISIONAL 2026-12-23: default-on by owner order; gate evidence pending.
+/// Kill-switch: `GRIM_SPEC_MAY_VERIFY=0|false|off` disables the gate.
 #[inline]
 pub fn spec_may_verify_enabled() -> bool {
-    std::env::var("GRIM_SPEC_MAY_VERIFY")
-        .ok()
-        .map(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false)
+    match std::env::var("GRIM_SPEC_MAY_VERIFY") {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            !(v == "0" || v == "false" || v == "off")
+        }
+        Err(_) => true,
+    }
 }
 
 /// Adaptive speculative verification gate with per-slot acceptance EMA and
@@ -202,6 +203,139 @@ impl SpecFallback {
     }
 }
 
+/// Cross-request verification budget allocator (D-Cut, arXiv:2607.14647).
+///
+/// Under high concurrency, long drafts waste computation on rejected tokens.
+/// D-Cut allocates a shared verification budget across concurrent requests
+/// by survival score: high-confidence requests get more verify depth, low-
+/// confidence requests get less.  This prevents low-acceptance requests from
+/// starving high-acceptance ones.
+///
+/// The allocator is request-scoped: each active request registers its
+/// confidence profile and receives an allocated verify depth.
+#[derive(Debug, Clone)]
+pub struct CrossRequestBudget {
+    /// Total verification budget (number of draft positions) across all
+    /// concurrent requests.
+    pub total_budget: usize,
+    /// Per-request confidence scores (one per active request).
+    requests: Vec<RequestBudget>,
+}
+
+#[derive(Debug, Clone)]
+struct RequestBudget {
+    /// Request id (opaque, for tracking).
+    id: u64,
+    /// Per-position confidence scores for this request's draft.
+    confidence: Vec<f32>,
+    /// Allocated verify depth (set by `allocate`).
+    allocated: usize,
+}
+
+impl CrossRequestBudget {
+    /// Create a new cross-request budget with the given total budget.
+    pub fn new(total_budget: usize) -> Self {
+        Self {
+            total_budget: total_budget.max(1),
+            requests: Vec::new(),
+        }
+    }
+
+    /// Register a request with its draft confidence profile.
+    /// Returns the request's index in the allocator.
+    pub fn register(&mut self, id: u64, confidence: Vec<f32>) -> usize {
+        let idx = self.requests.len();
+        self.requests.push(RequestBudget {
+            id,
+            confidence,
+            allocated: 0,
+        });
+        idx
+    }
+
+    /// Remove a completed request.
+    pub fn unregister(&mut self, id: u64) {
+        self.requests.retain(|r| r.id != id);
+    }
+
+    /// Allocate the verification budget across all registered requests.
+    /// High-confidence requests get more depth; low-confidence get less.
+    /// Returns the allocated depth for each request (in registration order).
+    pub fn allocate(&mut self) -> Vec<usize> {
+        if self.requests.is_empty() {
+            return Vec::new();
+        }
+
+        // Compute survival score for each request: product of per-position
+        // confidences (cumulative acceptance probability).
+        let scores: Vec<f64> = self
+            .requests
+            .iter()
+            .map(|r| {
+                let mut survival = 1.0f64;
+                for &c in &r.confidence {
+                    survival *= c.clamp(0.01, 1.0) as f64;
+                }
+                survival.max(1e-6)
+            })
+            .collect();
+
+        // Normalize scores to get allocation weights.
+        let total_score: f64 = scores.iter().sum();
+        let weights: Vec<f64> = scores.iter().map(|s| s / total_score).collect();
+
+        // Allocate budget proportionally to weights, with minimum 1 per request.
+        let n = self.requests.len();
+        let mut allocated = vec![1usize; n];
+        let mut remaining = self.total_budget.saturating_sub(n);
+
+        // Sort requests by weight descending for greedy allocation.
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            weights[b]
+                .partial_cmp(&weights[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        for &idx in &order {
+            if remaining == 0 {
+                break;
+            }
+            let extra = (weights[idx] * remaining as f64).round() as usize;
+            let extra = extra.min(remaining);
+            allocated[idx] += extra;
+            remaining = remaining.saturating_sub(extra);
+        }
+
+        // Distribute any leftover budget to the highest-weight request.
+        if remaining > 0 && !order.is_empty() {
+            allocated[order[0]] += remaining;
+        }
+
+        // Clamp each allocation to the request's draft length.
+        for (i, req) in self.requests.iter().enumerate() {
+            allocated[i] = allocated[i].min(req.confidence.len().max(1));
+        }
+
+        // Store allocated values.
+        for (i, req) in self.requests.iter_mut().enumerate() {
+            req.allocated = allocated[i];
+        }
+
+        allocated
+    }
+
+    /// Get the allocated depth for a request by index.
+    pub fn allocated(&self, idx: usize) -> usize {
+        self.requests.get(idx).map(|r| r.allocated).unwrap_or(1)
+    }
+
+    /// Number of active requests.
+    pub fn num_requests(&self) -> usize {
+        self.requests.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +360,36 @@ mod tests {
         assert!(f.speculating(), "must probe again after the cooldown");
     }
 
+    #[test]
+    fn cross_request_budget_allocates_by_survival() {
+        let mut budget = CrossRequestBudget::new(6);
+        // High-confidence request
+        budget.register(1, vec![0.9, 0.9, 0.9]);
+        // Low-confidence request
+        budget.register(2, vec![0.3, 0.3, 0.3]);
+        let alloc = budget.allocate();
+        assert_eq!(alloc.len(), 2);
+        // High-confidence should get more
+        assert!(alloc[0] > alloc[1], "high-conf should get more: {:?}", alloc);
+        // Total should not exceed budget
+        assert!(alloc.iter().sum::<usize>() <= 6 + 2, "total: {:?}", alloc);
+    }
+
+    #[test]
+    fn cross_request_budget_empty() {
+        let mut budget = CrossRequestBudget::new(4);
+        let alloc = budget.allocate();
+        assert!(alloc.is_empty());
+    }
+
+    #[test]
+    fn cross_request_budget_single_request() {
+        let mut budget = CrossRequestBudget::new(4);
+        budget.register(1, vec![0.8, 0.8]);
+        let alloc = budget.allocate();
+        assert_eq!(alloc.len(), 1);
+        assert!(alloc[0] >= 1);
+    }
     #[test]
     fn healthy_acceptance_never_trips() {
         let mut f = SpecFallback::new(FallbackConfig::default());

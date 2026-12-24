@@ -197,6 +197,17 @@ pub fn indexer_block_scores(
     let mut scores = vec![0.0f32; n_tps * n_blocks];
     for t in 0..n_tps {
         for b in 0..n_blocks {
+            // Triangle attention (ACL 2026.findings-acl.801): when enabled,
+            // skip blocks outside the triangle pattern (recent window + sinks).
+            if crate::triangle_attention::triangle_attention_enabled() {
+                let sink_blocks = 1usize;
+                let window_blocks = 8usize;
+                let in_triangle = b < sink_blocks || b >= n_blocks.saturating_sub(window_blocks);
+                if !in_triangle {
+                    scores[t * n_blocks + b] = f32::NEG_INFINITY;
+                    continue;
+                }
+            }
             let krow = &pooled_k[b * idx_dim..(b + 1) * idx_dim];
             let mut acc = 0.0f32;
             for h in 0..n_idx_h {
@@ -337,6 +348,49 @@ pub fn top_k_cells(cell_scores: &[f32], width: usize) -> Vec<usize> {
     idx.retain(|&i| cell_scores[i] != f32::NEG_INFINITY);
     idx.truncate(width);
     idx
+}
+
+/// Device-shaped QSA top-k reference: the algorithm `grim_qsa_topk_select`
+/// (kernels/qsa_select.rs) runs on the GPU, written as host Rust so the CPU
+/// oracle test can compare it with [`top_k_cells`] exactly.
+///
+/// A GPU cannot cheaply sort the whole score vector, so the kernel makes one
+/// pass per budget slot: find the best remaining score, then emit every cell
+/// equal to it in ascending cell order and mark them consumed. Ties therefore
+/// resolve to the lower cell id, the order the host sort pins.
+pub fn top_k_cells_device_reference(cell_scores: &[f32], width: usize) -> Vec<usize> {
+    let n = cell_scores.len();
+    let width = width.min(n);
+    let mut consumed = vec![false; n];
+    let mut out = Vec::with_capacity(width);
+    while out.len() < width {
+        // Pass 1: the best unconsumed score. `>` (not `>=`) keeps the first
+        // index on ties, but only the VALUE matters here; the tie order is
+        // decided by pass 2.
+        let mut best = f32::NEG_INFINITY;
+        for (i, &s) in cell_scores.iter().enumerate() {
+            if !consumed[i] && s > best {
+                best = s;
+            }
+        }
+        // -inf cells were never candidates (no complete block, unobserved
+        // block, or the future): nothing selectable remains.
+        if best == f32::NEG_INFINITY {
+            break;
+        }
+        // Pass 2: emit the whole tie group in ascending cell order, so lane
+        // order never decides which equal score is selected.
+        for (i, &s) in cell_scores.iter().enumerate() {
+            if !consumed[i] && s == best {
+                consumed[i] = true;
+                out.push(i);
+                if out.len() == width {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Canonical HF `select_compression_indices` block-level QSA selection.
@@ -724,6 +778,31 @@ mod tests {
             2,
             "cannot select more than exist"
         );
+    }
+
+    /// T2.1: the device-shaped selection equals the host selection exactly,
+    /// including tie order (lower cell first) and -inf exclusion.
+    #[test]
+    fn device_top_k_matches_host_selection_exactly() {
+        // Tie-heavy script: the period-5 score ramp repeats, so almost every
+        // rank has several equal candidates and only the tie-break decides.
+        let mut scores: Vec<f32> = (0..64usize).map(|i| ((i * 7) % 5) as f32 * 0.25).collect();
+        // -inf holes model unobserved blocks and future cells.
+        for i in (3..64).step_by(11) {
+            scores[i] = f32::NEG_INFINITY;
+        }
+        for width in [0usize, 1, 5, 16, 40, 64, 100] {
+            let host = top_k_cells(&scores, width);
+            let device = top_k_cells_device_reference(&scores, width);
+            assert_eq!(device, host, "width={width}");
+        }
+        // All-equal scores: the whole tie group must come back in ascending order.
+        let flat = vec![2.5f32; 10];
+        assert_eq!(
+            top_k_cells_device_reference(&flat, 4),
+            top_k_cells(&flat, 4)
+        );
+        assert_eq!(top_k_cells_device_reference(&flat, 4), vec![0, 1, 2, 3]);
     }
 
     #[test]

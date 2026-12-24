@@ -14,8 +14,8 @@ use grim_models_transformer::decode_graph::inkling2_multi_row_verify_refused;
 use grim_models_transformer::inkling2_loop::Inkling2Loop;
 use grim_models_transformer::Inkling2LoopConfig;
 use grim_nn::WeightSource;
-use grim_speculative::native_mtp::NativeMtp;
 use grim_speculative::Inkling2MtpGraphAdapter;
+use grim_speculative::M2GraphProvider;
 use grim_tensor::{Device, Shape, Tensor};
 
 fn load_model(device: Device) -> std::result::Result<Inkling2Loop, Box<dyn std::error::Error>> {

@@ -19570,6 +19570,9 @@ impl crate::inkling2_loop::Inkling2Loop {
             // overwritten identically by the first replay.
             self.inkling2_forward_capture_step_n(&mut g, tokens, true)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                self.inkling2_debug_tap_digest("warmup1");
+            }
             // Snapshot warmup 1's dbg banks NOW: warmup 2 and the replay
             // overwrite the same buffers. Warmup 1 runs eagerly at the same
             // position as the first replay, so it is the apples-to-apples
@@ -19581,6 +19584,9 @@ impl crate::inkling2_loop::Inkling2Loop {
             }
             self.inkling2_forward_capture_step_n(&mut g, tokens, true)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                self.inkling2_debug_tap_digest("warmup2");
+            }
             // M0 phase markers (GRIM_VRAM_PHASES=1): free VRAM at each graph
             // phase, so a peak can be attributed without sampling.
             let vram_phase = |tag: &str| {
@@ -19615,6 +19621,9 @@ impl crate::inkling2_loop::Inkling2Loop {
                 )));
             }
             g.buffers.current_pos = pos;
+            if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+                self.inkling2_debug_tap_digest("capture");
+            }
             vram_phase("captured");
             *graph_slot = Some(Box::new(g));
         }
@@ -19669,6 +19678,9 @@ impl crate::inkling2_loop::Inkling2Loop {
             .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
         }
         g.replay().map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            self.inkling2_debug_tap_digest("replay");
+        }
 
         // GRIM_INKLING2_GRAPH_DBG: diff warmup 1 (eager) vs replay (graph),
         // application by application, and name the FIRST divergent slot.
@@ -19776,18 +19788,52 @@ impl crate::inkling2_loop::Inkling2Loop {
         }
 
         // Logits readout: head_output is [batch, unpadded_vocab] (softcapped);
-        // serve only the real rows.
-        let logits_v = g
-            .buffers
-            .head_output
-            .to_cpu_vec_f32()
-            .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+        // serve only the real rows. B4 extension (2026-12-23): with
+        // `inkling2_logits_stay_on_device()` (GRIM_INKLING2_DEVLOGITS kill
+        // switch, default on) the real rows stay on the GPU — one D2D copy
+        // into a fresh [seq, vocab] storage, no host round trip — so the
+        // wrapper's device-verify route can consume them directly. The host
+        // copy remains the fallback (dumps/debug tooling reads it).
         let vocab = self.cfg.unpadded_vocab_size;
-        let logits_v = logits_v.into_iter().take(seq * vocab).collect::<Vec<f32>>();
-        let logits = grim_backend_cpu::cpu_tensor(
-            logits_v,
-            grim_tensor::Shape::new(vec![seq, vocab]),
-        );
+        let logits: grim_tensor::Tensor = if crate::inkling2_loop::inkling2_logits_stay_on_device() {
+            let Device::Rocm(dev_ord) = self.device else {
+                return Err(grim_core::error::Error::Backend(
+                    "inkling2 m=n: device logits requested on a non-ROCm device".into(),
+                ));
+            };
+            let rocm = grim_backend_rocm::RocmDevice::shared(dev_ord as usize);
+            let out = grim_backend_rocm::RocmStorage::alloc_gpu(
+                &grim_tensor::Shape::new(vec![seq, vocab]),
+                grim_tensor::DType::F32,
+                &rocm.allocator_handle(),
+                dev_ord,
+            )
+            .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 m=n logits dev: {e}")))?;
+            use grim_tensor::backend::MemoryOps as _;
+            rocm.copy_bytes_into(
+                &out,
+                0,
+                g.buffers.head_output.as_ref(),
+                0,
+                seq * vocab * std::mem::size_of::<f32>(),
+            )
+            .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 m=n logits d2d: {e}")))?;
+            grim_tensor::Tensor::new(
+                std::sync::Arc::new(out) as std::sync::Arc<dyn grim_tensor::BackendStorage>,
+                grim_tensor::Shape::new(vec![seq, vocab]),
+                grim_tensor::DType::F32,
+                grim_tensor::QuantProvenance::GrimNative,
+                Device::Rocm(dev_ord),
+            )
+        } else {
+            let logits_v = g
+                .buffers
+                .head_output
+                .to_cpu_vec_f32()
+                .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+            let logits_v = logits_v.into_iter().take(seq * vocab).collect::<Vec<f32>>();
+            grim_backend_cpu::cpu_tensor(logits_v, grim_tensor::Shape::new(vec![seq, vocab]))
+        };
 
         self.inkling2_publish_mn_taps(pos as usize, seq);
         Ok(logits)

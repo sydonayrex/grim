@@ -21,6 +21,7 @@ use grim_core::session::SessionT;
 use grim_tensor::{Device, Shape, Tensor};
 
 use crate::draft_backbone::DraftBlock;
+use crate::m2_graph_provider::M2GraphProvider;
 use crate::native_mtp::NativeMtp;
 use crate::speculative_wrapper::SpeculativeCausalLm;
 
@@ -285,6 +286,26 @@ impl NativeMtp for FakeMtp {
     fn mtp_depth(&self) -> usize {
         self.depth
     }
+    fn predict_multi(
+        &self,
+        _s: &mut dyn SessionT,
+        _ids: &Tensor,
+        _pos: &Tensor,
+    ) -> CoreResult<DraftBlock> {
+        self.take_draft()
+    }
+    fn predict_multi_after_forward(
+        &self,
+        _s: &mut dyn SessionT,
+        _ids: &Tensor,
+        _pos: &Tensor,
+        _base: &Tensor,
+    ) -> CoreResult<DraftBlock> {
+        self.take_draft()
+    }
+}
+
+impl M2GraphProvider for FakeMtp {
     fn reset_for_new_session(
         &self,
         _graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
@@ -313,23 +334,6 @@ impl NativeMtp for FakeMtp {
     ) -> CoreResult<Option<Tensor>> {
         self.note("forward_tree");
         Ok(None)
-    }
-    fn predict_multi(
-        &self,
-        _s: &mut dyn SessionT,
-        _ids: &Tensor,
-        _pos: &Tensor,
-    ) -> CoreResult<DraftBlock> {
-        self.take_draft()
-    }
-    fn predict_multi_after_forward(
-        &self,
-        _s: &mut dyn SessionT,
-        _ids: &Tensor,
-        _pos: &Tensor,
-        _base: &Tensor,
-    ) -> CoreResult<DraftBlock> {
-        self.take_draft()
     }
 }
 
@@ -370,7 +374,7 @@ fn wrapper_scripted_depth(
     depth: usize,
 ) -> SpeculativeCausalLm {
     let cfg = FakeConfig;
-    SpeculativeCausalLm::with_native_mtp(
+    let mut w = SpeculativeCausalLm::with_native_mtp(
         Box::new(FakeTarget {
             cfg: FakeConfig,
             dev: Device::Cpu,
@@ -386,7 +390,9 @@ fn wrapper_scripted_depth(
             events: None,
             enqueue_chain: false,
         }),
-    )
+    );
+    w.disable_adaptive_controls();
+    w
 }
 
 /// Wrapper whose target returns `logits` in call order and whose MTP drafts
@@ -397,7 +403,7 @@ fn wrapper_scripted(
     recurrent: bool,
 ) -> SpeculativeCausalLm {
     let cfg = FakeConfig;
-    SpeculativeCausalLm::with_native_mtp(
+    let mut w = SpeculativeCausalLm::with_native_mtp(
         Box::new(FakeTarget {
             cfg: FakeConfig,
             dev: Device::Cpu,
@@ -406,7 +412,9 @@ fn wrapper_scripted(
             vocab: 8,
         }),
         Arc::new(FakeMtp { depth: 2, cfg, dev: Device::Cpu, draft: Mutex::new(Some(draft)), events: None, enqueue_chain: false }),
-    )
+    );
+    w.disable_adaptive_controls();
+    w
 }
 
 /// One CPU tensor row.
@@ -1005,6 +1013,8 @@ fn fresh_session_resets_before_tree_consumes_stale_draft() {
             enqueue_chain: false,
         }),
     );
+    let mut w = w;
+    w.disable_adaptive_controls();
     let mut sess = FakeSession::new();
     // Prefill parks a pending draft.
     w.decode_one(
@@ -1149,7 +1159,8 @@ fn chained_eager_fallback_forwards_one_row() {
         events: None,
         enqueue_chain: true,
     });
-    let w = SpeculativeCausalLm::with_native_mtp(Box::new(target), mtp);
+    let mut w = SpeculativeCausalLm::with_native_mtp(Box::new(target), mtp);
+    w.disable_adaptive_controls();
 
     // Enable draft chaining for this test; GRIM_MTP_DRAFT_CHAIN is read per call.
     unsafe { std::env::set_var("GRIM_MTP_DRAFT_CHAIN", "1") };

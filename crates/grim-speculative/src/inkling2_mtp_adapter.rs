@@ -11,6 +11,7 @@ use grim_models_transformer::{Inkling2Loop, MtpDepthProvider};
 use grim_tensor::{DType, Device, QuantProvenance, Shape, Tensor};
 
 use crate::draft_backbone::DraftBlock;
+use crate::m2_graph_provider::M2GraphProvider;
 use crate::native_mtp::NativeMtp;
 
 /// True while an `Inkling2MtpGraphAdapter` was constructed this process: the
@@ -24,13 +25,21 @@ pub fn inkling2_graph_mtp_active() -> bool {
 
 pub struct Inkling2MtpGraphAdapter {
     inner: Arc<Inkling2Loop>,
+    /// D4: set while the LAST `forward_m2_graph` call served the window
+    /// eagerly itself (the T3 per-row guard), so the wrapper treats the
+    /// window as an eager fallback and normalises the commit position
+    /// absolutely instead of advancing again (position overshoot).
+    last_serve_eager: std::sync::atomic::AtomicBool,
 }
 
 impl Inkling2MtpGraphAdapter {
     pub fn new(inner: Arc<Inkling2Loop>) -> Self {
         static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
-        Self { inner }
+        Self {
+            inner,
+            last_serve_eager: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     pub fn inner(&self) -> &Arc<Inkling2Loop> {
@@ -109,13 +118,20 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
             return Ok(empty_draft());
         }
         let n = tokens.len();
-        Ok(DraftBlock { point_mass: false,
+        // Deterministic (argmax) proposal, so the block is a point mass: its
+        // `empty_logits` is a placeholder, and a tree re-rank over placeholder
+        // rows would rewrite the proposal (the default-on spec-tree path did
+        // exactly that, emitting `[0]`).
+        Ok(DraftBlock { point_mass: true,
             tokens,
             base_logits: empty_logits(),
             confidence: vec![1.0; n],
         })
     }
 
+}
+
+impl M2GraphProvider for Inkling2MtpGraphAdapter {
     fn rollback_m2_graph_to_accepted(
         &self,
         graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
@@ -133,6 +149,11 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
 
     fn supports_m2_graph(&self) -> bool {
         true
+    }
+
+    fn m2_graph_served_eager(&self) -> bool {
+        self.last_serve_eager
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn forward_m2_graph(
@@ -154,7 +175,13 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
             .inner
             .inkling2_run_mn_graph_step(session, graph_slot, tokens, pos)
         {
-            Ok(t) => Ok(Some(t)),
+            Ok(t) => {
+                // A real graph serve: the session was NOT advanced by this
+                // call, so the D4 eager report must be clear.
+                self.last_serve_eager
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                Ok(Some(t))
+            }
             // Capture unavailable (VRAM, guards): fall back to eager verify.
             // Log once — a per-step retry storm would hide the root cause.
             Err(e) => {
@@ -170,12 +197,19 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
                 // the multi-row eager forward. Each row is a plain 1-row decode
                 // forward on the state left by the previous rows, i.e. exactly
                 // the chain the decode path is defined by.
+                //
+                // D4: this serve advances the session by 1+verify_len (one
+                // forward per row, inkling2_loop.rs:7142/7237), so it MUST be
+                // reported as an eager fallback - a graph-serve commit would
+                // advance on top and overshoot the position.
                 if inkling2_verify_guard_serves_per_row(
                     tokens.len(),
                     grim_models_transformer::decode_graph::inkling2_multi_row_verify_refused_for(
                         std::env::var("GRIM_INKLING2_PAD_REPLAY").ok().as_deref(),
                     ),
                 ) {
+                    self.last_serve_eager
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     let mut rows: Vec<f32> = Vec::new();
                     let mut vocab = 0usize;
                     for r in 0..tokens.len() {
@@ -198,6 +232,8 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
                         Shape::new(vec![n, vocab]),
                     )));
                 }
+                self.last_serve_eager
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 Ok(None)
             }
         }

@@ -58,6 +58,11 @@ impl MambaSpeculativeEngine {
     pub fn clear(&mut self) {
         self.state_history.clear();
     }
+
+    /// How many steps are currently recorded.
+    pub fn history_len(&self) -> usize {
+        self.state_history.len()
+    }
 }
 
 #[cfg(test)]

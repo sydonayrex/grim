@@ -2591,10 +2591,10 @@ pub async fn cmd_run(
     // One-file speculative loading: fall back to an embedded MTP sidecar
     // when --draft-model was not given.
     let draft_model = draft_model.or_else(|| embedded_mtp_draft_path(&model_path_str));
-    // Default `off` (owner decision 2026-12-03): MTP is opt-in via
-    // `GRIM_MTP=auto|on` until the p2 divergence is explained or soaked out.
+    // Default `auto` (owner order 2026-12-23): MTP on by default, PROVISIONAL;
+    // kill-switch GRIM_MTP=off|0|false disables.
     let mtp_mode = std::env::var("GRIM_MTP")
-        .unwrap_or_else(|_| "off".to_string())
+        .unwrap_or_else(|_| "auto".to_string())
         .to_ascii_lowercase();
     let model: Box<dyn CausalLm> = if let Some(ref d_path) = draft_model {
         let dev = model.device().clone();
@@ -2739,16 +2739,20 @@ pub async fn cmd_run(
                         unsafe { Box::from_raw(raw) }
                     })?,
             );
-            // Graph-served verify is OPT-IN (GRIM_DECODE_GRAPH_M2=1): the M=n
-            // graph currently diverges from eager on the anchor row of a
-            // verify window (~21% rel L2, argmax flips at eager margins up to
-            // 1.18; seq=1 bit-exact) and measured no speed win (89.7 vs 89.1
-            // ms/step). See tests/inkling2_mn_graph_parity.rs. It becomes the
-            // default again once that gate is green.
-            let use_graph_verify = matches!(
-                std::env::var("GRIM_DECODE_GRAPH_M2").as_deref(),
-                Ok("1") | Ok("true") | Ok("on")
+            // Graph-served verify: the policy owns the switch values.
+            // PROVISIONAL 2026-12-23: default-on by owner order; gate evidence
+            // pending (graph_m2 verify has a residual tap-value defect after
+            // the second accept; kill-switch GRIM_DECODE_GRAPH_M2=0|false|off).
+            let graph_env = grim_core::graph_policy::GraphEnv::from_env();
+            let verify_policy = grim_core::graph_policy::GraphPolicy::resolve(
+                grim_core::graph_policy::ModelGraphCapability {
+                    driver: false,
+                    verify: true,
+                    block: false,
+                },
+                &graph_env,
             );
+            let use_graph_verify = verify_policy.verify;
             let (c_lm, adapter): (Box<dyn CausalLm>, Arc<dyn grim_speculative::NativeMtp>) =
                 if use_graph_verify {
                     let a: Arc<grim_speculative::Inkling2MtpGraphAdapter> =
@@ -4753,17 +4757,50 @@ pub async fn cmd_run_interactive(
             }
             Err(_) => match grim_engine::model_loader::load_from_path(d_path) {
                 Ok(_draft_raw) => {
-                    eprintln!(
-                        "[grim] Draft loaded from {d_path} (DSpark: tiny backbone + markov + confidence)"
-                    );
-                    let dims = model
-                        .arch_hyperparams()
-                        .map(|h| (h.vocab_size, h.hidden_size))
-                        .unwrap_or((128256, 2048));
-                    let drafter = Arc::new(grim_speculative::TinyDraftBackbone::new(
-                        dims.0, dims.1, 4, 42,
-                    ));
-                    grim_engine::Engine::build_dspark_model(model, drafter) as Box<dyn CausalLm>
+                    let is_qwen4_mtp = model
+                        .as_any()
+                        .downcast_ref::<grim_models_transformer::qwen4_mtp::Qwen4MtpProvider>()
+                        .is_some();
+                    if is_qwen4_mtp {
+                        eprintln!(
+                            "[grim] Draft loaded from {d_path} (DSpark: MTP backbone + markov + confidence)"
+                        );
+                        let qwen4 = *model
+                            .into_any()
+                            .downcast::<grim_models_transformer::qwen4_mtp::Qwen4MtpProvider>()
+                            .map_err(|_| {
+                                grim_core::error::Error::Config(
+                                    "Qwen4MtpProvider downcast failed".into(),
+                                )
+                            })?;
+                        let arc_qwen4 = std::sync::Arc::new(qwen4);
+                        let adapter = std::sync::Arc::new(
+                            grim_speculative::MtpProviderAdapter::new(arc_qwen4.clone()),
+                        );
+                        let native_mtp: std::sync::Arc<dyn grim_speculative::NativeMtp> =
+                            adapter.clone();
+                        let drafter = std::sync::Arc::new(
+                            grim_speculative::MtpDraftBackbone::new(native_mtp),
+                        );
+                        let target = Box::new(grim_speculative::MtpProviderAdapter::new(
+                            arc_qwen4,
+                        )) as Box<dyn grim_core::model::CausalLm>;
+                        grim_engine::Engine::build_dspark_model(target, drafter)
+                            as Box<dyn grim_core::model::CausalLm>
+                    } else {
+                        eprintln!(
+                            "[grim] Draft loaded from {d_path} (DSpark: tiny backbone + markov + confidence)"
+                        );
+                        let dims = model
+                            .arch_hyperparams()
+                            .map(|h| (h.vocab_size, h.hidden_size))
+                            .unwrap_or((128256, 2048));
+                        let drafter = Arc::new(grim_speculative::TinyDraftBackbone::new(
+                            dims.0, dims.1, 4, 42,
+                        ));
+                        grim_engine::Engine::build_dspark_model(model, drafter)
+                            as Box<dyn grim_core::model::CausalLm>
+                    }
                 }
                 Err(e) => {
                     eprintln!(

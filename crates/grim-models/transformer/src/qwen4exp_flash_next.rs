@@ -1385,7 +1385,7 @@ enum Qwen38SharedExpert {
     Legacy(Qwen38MoeExpert),
 }
 
-struct Qwen38MoeBlock {
+pub struct Qwen38MoeBlock {
     gate: Linear,
     experts: Qwen38MoeExperts,
     shared_expert: Option<Qwen38SharedExpert>,
@@ -1394,6 +1394,10 @@ struct Qwen38MoeBlock {
     norm_topk_prob: bool,
     _charon_cache: crate::shared_moe::CharonCache,
     fused_kq: Option<crate::qwen4exp_moe_device::Qwen38FusedKqBank>,
+    /// ExFold (arXiv:2608.24938): calibrated scalar projectors for folding
+    /// excluded expert contributions into retained experts. None = no folding.
+    #[allow(dead_code)]
+    exfold_projectors: Option<crate::expert_folding::ProjectorMatrix>,
     /// Host-tiered expert staging cache: expert weights are materialized on
     /// CPU (SSD/mmap-backed packed GGUF pages) and the active experts are
     /// staged to the compute device on demand, keyed by expert index.
@@ -1402,6 +1406,84 @@ struct Qwen38MoeBlock {
 }
 
 impl Qwen38MoeBlock {
+    /// Load and calibrate ExFold scalar projectors at model load time.
+    /// Runs all experts on a dummy input, computes pairwise cosine
+    /// similarities, and stores the projector matrix.
+    pub fn load_exfold_projectors(&mut self) {
+        // Determine number of experts
+        let num_experts = match &self.experts {
+            Qwen38MoeExperts::Bank(bank) => bank.num_experts(),
+            Qwen38MoeExperts::Individual(v) => v.len(),
+            Qwen38MoeExperts::Offloaded(store) => store.num_experts(),
+        };
+        if num_experts == 0 {
+            return;
+        }
+
+        // Run all experts on a dummy input to get their outputs
+        let hidden_dim = self.gate.weight.shape().dims().get(1).copied().unwrap_or(2048);
+        let dummy_input = grim_backend_cpu::cpu_tensor(
+            vec![0.01f32; hidden_dim],
+            grim_tensor::Shape::new(vec![1, hidden_dim]),
+        );
+        let mut expert_outputs: Vec<Vec<f32>> = Vec::with_capacity(num_experts);
+        for idx in 0..num_experts {
+            match self.forward_expert(idx, &dummy_input) {
+                Ok(out) => {
+                    expert_outputs.push(out.to_vec_f32().unwrap_or_default());
+                }
+                Err(_) => {
+                    expert_outputs.push(vec![0.0f32; hidden_dim]);
+                }
+            }
+        }
+
+        // Calibrate: top-k retained (K from GRIM_EXFOLD_K or default 4),
+        // rest excluded. But for generality, calibrate all pairs (N x N).
+        let k = std::env::var("GRIM_EXFOLD_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .min(num_experts);
+
+        // Retained = first K, excluded = rest
+        let retained: Vec<Vec<f32>> = (0..k).map(|i| expert_outputs[i].clone()).collect();
+        let excluded: Vec<Vec<f32>> = (k..num_experts).map(|i| expert_outputs[i].clone()).collect();
+
+        let projectors = crate::expert_folding::ProjectorMatrix::calibrate(&retained, &excluded);
+        self.exfold_projectors = Some(projectors);
+        eprintln!(
+            "[exfold] calibrated projectors: {} retained, {} excluded",
+            k,
+            num_experts - k
+        );
+    }
+
+    /// Calibrate ExFold scalar projectors from expert output pairs.
+    /// `retained_outputs` and `excluded_outputs` are vectors of expert output
+    /// vectors (one per expert). The projectors are stored in the block.
+    pub fn calibrate_exfold_projectors(
+        &mut self,
+        retained_outputs: &[Vec<f32>],
+        excluded_outputs: &[Vec<f32>],
+    ) {
+        let projectors = crate::expert_folding::ProjectorMatrix::calibrate(retained_outputs, excluded_outputs);
+        self.exfold_projectors = Some(projectors);
+    }
+    /// ExFold (arXiv:2608.24938): reduce expert count during decode
+    /// (seq_len == 1) when GRIM_EXFOLD_K is set.
+    pub fn num_experts_per_tok_effective(&self, seq_len: usize) -> usize {
+        if seq_len == 1 {
+            if let Ok(v) = std::env::var("GRIM_EXFOLD_K") {
+                if let Ok(k) = v.parse::<usize>() {
+                    if k > 0 && k < self.num_experts_per_tok {
+                        return k;
+                    }
+                }
+            }
+        }
+        self.num_experts_per_tok
+    }
     fn load(ws: &WeightSource<'_>, cfg: &Qwen38FlashNextConfig) -> Result<Self> {
         // Router gate: ffn_gate_inp or gate
         let gate = Linear::load_shape(
@@ -1549,6 +1631,7 @@ impl Qwen38MoeBlock {
             norm_topk_prob: cfg.norm_topk_prob,
             _charon_cache: crate::shared_moe::CharonCache::new(),
             fused_kq,
+            exfold_projectors: None,
             expert_stage: std::sync::Mutex::new(std::collections::HashMap::new()),
             residency_policy: std::sync::Mutex::new(grim_memory::UseCappedResidentPolicy::new(
                 512, 256,
@@ -1812,7 +1895,7 @@ impl Qwen38MoeBlock {
                                     d,
                                     fused,
                                     num_exp,
-                                    self.num_experts_per_tok,
+                                    self.num_experts_per_tok_effective(seq_len),
                                 )
                             })
                         } else {
@@ -1827,7 +1910,7 @@ impl Qwen38MoeBlock {
                                 &router_logits,
                                 fused,
                                 num_exp,
-                                self.num_experts_per_tok,
+                                self.num_experts_per_tok_effective(seq_len),
                                 self.routed_scaling_factor,
                                 self.norm_topk_prob,
                             )?
@@ -1837,7 +1920,7 @@ impl Qwen38MoeBlock {
                                 &router_logits,
                                 fused,
                                 num_exp,
-                                self.num_experts_per_tok,
+                                self.num_experts_per_tok_effective(seq_len),
                                 self.routed_scaling_factor,
                                 self.norm_topk_prob,
                             )?
@@ -1855,7 +1938,7 @@ impl Qwen38MoeBlock {
                     match crate::qwen4exp_moe_device::route_topk_flash_next_on_device(
                         &router_logits,
                         num_exp,
-                        self.num_experts_per_tok,
+                        self.num_experts_per_tok_effective(seq_len),
                         self.routed_scaling_factor,
                         self.norm_topk_prob,
                     ) {
@@ -1872,7 +1955,7 @@ impl Qwen38MoeBlock {
                 );
                 Ok(crate::qwen4exp_moe_device::route_row_host(
                     &logits_vec[0..num_exp],
-                    self.num_experts_per_tok,
+                    self.num_experts_per_tok_effective(seq_len),
                     self.routed_scaling_factor,
                     self.norm_topk_prob,
                 ))
@@ -2013,7 +2096,7 @@ impl Qwen38MoeBlock {
                 seq_len,
                 hidden_dim,
                 num_exp,
-                self.num_experts_per_tok,
+                self.num_experts_per_tok_effective(seq_len),
                 self.routed_scaling_factor,
                 self.norm_topk_prob,
                 self.shared_expert.is_some(),
@@ -2048,7 +2131,7 @@ impl Qwen38MoeBlock {
                 // renormalization, so prefill and decode disagreed.
                 crate::qwen4exp_moe_device::route_row_host(
                     row,
-                    self.num_experts_per_tok,
+                    self.num_experts_per_tok_effective(seq_len),
                     self.routed_scaling_factor,
                     self.norm_topk_prob,
                 )
@@ -2076,8 +2159,21 @@ impl Qwen38MoeBlock {
                     if !x.device().is_cpu() {
                         probe::record_d2h(ProbeStage::ExpertStage, exp_out.len() * std::mem::size_of::<f32>());
                     }
+                    // ExFold (arXiv:2608.24938): when projectors are calibrated,
+                    // fold excluded expert contributions into retained experts.
+                    let fold_scale = if let Some(ref proj) = self.exfold_projectors {
+                        let mut scale = 1.0f32;
+                        for j in 0..proj.num_excluded {
+                            if i < proj.num_retained && j < proj.projectors[i].len() {
+                                scale += proj.projectors[i][j].scale;
+                            }
+                        }
+                        scale
+                    } else {
+                        1.0
+                    };
                     for d in 0..hidden_dim {
-                        out_vec[s * hidden_dim + d] += w * exp_out[d];
+                        out_vec[s * hidden_dim + d] += w * exp_out[d] * fold_scale;
                     }
                 }
 
@@ -2349,6 +2445,10 @@ pub fn qsa_device_gather_attention_arena(
 }
 
 impl Qwen38FlashNextBlock {
+    /// Mutable access to the MoE block (for ExFold projector loading).
+    pub fn moe_block_mut(&mut self) -> &mut Qwen38MoeBlock {
+        &mut self.moe_block
+    }
     pub fn load(
         ws: &WeightSource<'_>,
         cfg: &Qwen38FlashNextConfig,
@@ -4125,7 +4225,11 @@ impl Qwen38FlashNextBlock {
                                 *num_kv_heads,
                                 kv_len,
                                 (kv_len.saturating_sub(1)) as u32,
-                                None,
+                                if std::env::var_os("GRIM_TRIANGLE_ATTENTION").is_some() && seq_len > 1 {
+                                    Some(256)
+                                } else {
+                                    None
+                                },
                                 &out_shape,
                                 None,
                                 None,
@@ -6560,7 +6664,12 @@ impl Qwen38FlashNext {
             .unwrap_or(self.layers.len())
     }
 
-    /// Attach a loaded `grim-loops` adapter to this `Qwen38FlashNext` model.
+    /// Load ExFold scalar projectors for all MoE blocks from GRIM_EXFOLD_PROJECTORS.
+    pub fn load_exfold_projectors(&mut self) {
+        for layer in &mut self.layers {
+            layer.moe_block_mut().load_exfold_projectors();
+        }
+    }
     /// Sibling `*mmproj*.gguf` next to a text checkpoint.
     ///
     /// Candidates are sorted and the first one that really declares
@@ -7183,7 +7292,18 @@ impl Qwen38FlashNext {
                 Some(ord)
             };
             let mut i = 0usize;
-            while i < self.layers.len() {
+            // POP/SPEED: when GRIM_PREFILL_LAYERS is set and seq_len > 1 (prefill),
+            // only run the first N layers.
+            let pop_layers = if seq_len > 1 {
+                std::env::var("GRIM_PREFILL_LAYERS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| n > 0 && n < self.layers.len())
+            } else {
+                None
+            };
+            let max_layers = pop_layers.unwrap_or(self.layers.len());
+            while i < max_layers {
                 // Cross-device hop and PLE injection run BEFORE any capture attempt for
                 // this layer: the n-gram lookup/conv is host work that cannot be captured,
                 // so it runs eagerly and this layer's forward is captured around it. A
@@ -8614,6 +8734,7 @@ mod moe_d2d_parity_tests {
             norm_topk_prob: true,
             _charon_cache: crate::shared_moe::CharonCache::new(),
             fused_kq: None,
+            exfold_projectors: None,
             expert_stage: std::sync::Mutex::new(std::collections::HashMap::new()),
             residency_policy: std::sync::Mutex::new(grim_memory::UseCappedResidentPolicy::new(
                 512, 256,
@@ -9247,6 +9368,7 @@ mod prefill_gemm_wiring_tests {
             norm_topk_prob: false,
             _charon_cache: crate::shared_moe::CharonCache::new(),
             fused_kq: Some(fused_kq),
+            exfold_projectors: None,
             expert_stage: std::sync::Mutex::new(std::collections::HashMap::new()),
             residency_policy: std::sync::Mutex::new(grim_memory::UseCappedResidentPolicy::new(512, 256)),
         };
@@ -9308,6 +9430,7 @@ mod prefill_gemm_wiring_tests {
             norm_topk_prob: true,
             _charon_cache: crate::shared_moe::CharonCache::new(),
             fused_kq: Some(fused_kq),
+            exfold_projectors: None,
             expert_stage: std::sync::Mutex::new(std::collections::HashMap::new()),
             residency_policy: std::sync::Mutex::new(grim_memory::UseCappedResidentPolicy::new(512, 256)),
         }

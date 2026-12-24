@@ -10,15 +10,22 @@ impl Engine {
             1024 * 1024 * 1024,
             false,
         );
-        self.register_speculative(id, model, None, None, None);
+        // Registration reads the startup-resolved knobs, never the process
+        // environment; clone the bundle to release the `self.config` borrow
+        // before the `&mut self` call.
+        let settings = self.config.settings.clone();
+        // PROVISIONAL 2026-12-23: default-on by owner order; gate evidence
+        // pending. An in-model native MTP provider is detected and routed to
+        // the speculative wrapper; kill-switch GRIM_MTP=off|0|false keeps the
+        // plain registration.
+        if let Err(model) = self.register_native_mtp_if_capable(id, model) {
+            self.register_speculative(id, model, None, None, None, &settings);
+        }
         // Track the load order and evict the oldest idle models beyond the cap
         // so a long-lived server process cannot pin every model ever loaded.
         self.model_load_order.retain(|name| name != id);
         self.model_load_order.push(id.to_string());
-        let cap = std::env::var("GRIM_MAX_LOADED_MODELS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(4);
+        let cap = self.config.settings.max_loaded_models;
         let evicted = self.evict_idle_models(cap);
         for name in evicted {
             eprintln!("[grim-engine] evicted idle model '{name}' (loaded-model cap {cap})");
@@ -69,7 +76,8 @@ impl Engine {
 
     /// Unload least-recently-loaded models that no active request uses until at
     /// most `keep` models stay loaded. Returns the evicted names.
-    pub fn evict_idle_models(&mut self, keep: usize) -> Vec<String> {        let busy: std::collections::HashSet<String> =
+    pub fn evict_idle_models(&mut self, keep: usize) -> Vec<String> {
+        let busy: std::collections::HashSet<String> =
             self.request_model_ids.values().cloned().collect();
         let mut evicted = Vec::new();
         let mut kept = Vec::new();
@@ -131,7 +139,15 @@ impl Engine {
         markov: Arc<dyn MarkovHead>,
         confidence: Arc<dyn ConfidenceHead>,
     ) {
-        self.register_speculative(id, model, Some(draft), Some(markov), Some(confidence));
+        let settings = self.config.settings.clone();
+        self.register_speculative(
+            id,
+            model,
+            Some(draft),
+            Some(markov),
+            Some(confidence),
+            &settings,
+        );
     }
 
     /// Dynamically reconfigure the MoE VRAM budget at a safe point between inference steps.

@@ -6,7 +6,130 @@
 //! deliberately not implemented (CAST reports they lose to a chain).
 
 use std::cmp::Ordering;
+use std::cell::RefCell;
 use std::collections::BinaryHeap;
+
+use grim_tensor::Tensor;
+
+// ── Row-wise logits access (device-resident verify seam) ────────────────────
+//
+// Tree build and verification read the logits ROW BY ROW. The old code
+// flat-copied the whole draft and target logits tensors to the host
+// (`to_vec_f32`) before verifying; on a device-resident verify pass that is a
+// whole-tensor D2H per step. `LogitRows` is the seam: an implementation reads
+// exactly the rows the tree touches. The host cache below reads once and
+// serves rows from memory (the CPU reference path); a backend that can serve
+// a single row device-side (a gathered D2H of one row, or a device argmax)
+// implements `row` with no whole-tensor copy and the verify becomes
+// device-resident with no caller change.
+
+/// Row-wise access to a `[rows, vocab]` block of logits.
+pub trait LogitRows {
+    fn n_rows(&self) -> usize;
+    fn vocab(&self) -> usize;
+    /// Row `i` as raw logits (host materialisation of ONE row).
+    fn row(&self, i: usize) -> Option<Vec<f32>>;
+}
+
+/// Host rows: a flat row-major buffer already on the host (the CPU/test path;
+/// not a decision-path host read because nothing is device-resident).
+pub struct HostRows<'a> {
+    flat: &'a [f32],
+    vocab: usize,
+}
+
+impl<'a> HostRows<'a> {
+    pub fn new(flat: &'a [f32], vocab: usize) -> Self {
+        Self { flat, vocab }
+    }
+}
+
+impl LogitRows for HostRows<'_> {
+    fn n_rows(&self) -> usize {
+        if self.vocab == 0 {
+            0
+        } else {
+            self.flat.len() / self.vocab
+        }
+    }
+    fn vocab(&self) -> usize {
+        self.vocab
+    }
+    fn row(&self, i: usize) -> Option<Vec<f32>> {
+        let start = i * self.vocab;
+        self.flat.get(start..start + self.vocab).map(|r| r.to_vec())
+    }
+}
+
+/// Tensor rows: rows are read lazily and cached, so only the rows the tree
+/// build/verify touches are materialised. One D2H for the first touch (the
+/// current tensor API has no per-row device read); a backend row-gather
+/// replaces the cache without touching callers.
+pub struct TensorRows<'a> {
+    t: &'a Tensor,
+    vocab: usize,
+    cache: RefCell<Vec<Option<Vec<f32>>>>,
+}
+
+impl<'a> TensorRows<'a> {
+    pub fn new(t: &'a Tensor) -> Self {
+        let vocab = *t.shape().dims().last().unwrap_or(&0) as usize;
+        let rows = if vocab == 0 {
+            0
+        } else {
+            t.shape().elem_count() / vocab
+        };
+        Self {
+            t,
+            vocab,
+            cache: RefCell::new(vec![None; rows]),
+        }
+    }
+}
+
+impl LogitRows for TensorRows<'_> {
+    fn n_rows(&self) -> usize {
+        self.cache.borrow().len()
+    }
+    fn vocab(&self) -> usize {
+        self.vocab
+    }
+    fn row(&self, i: usize) -> Option<Vec<f32>> {
+        let mut cache = self.cache.borrow_mut();
+        if let Some(r) = cache.get(i) {
+            if let Some(r) = r {
+                return Some(r.clone());
+            }
+        }
+        let rows = self.t.to_vec_f32().ok()?;
+        let start = i * self.vocab;
+        let r = rows.get(start..start + self.vocab)?.to_vec();
+        if let Some(slot) = cache.get_mut(i) {
+            *slot = Some(r.clone());
+        }
+        Some(r)
+    }
+}
+
+/// The rank transform a tree is ranked under. `Greedy` ranks by raw-logit
+/// mass (the historical behaviour). `Sampled` ranks by path mass under the
+/// sampler's transform - the per-row log-softmax at the window temperature -
+/// so a sampled window proposes the highest-probability path, not the
+/// highest-logit one (log-softmax subtracts the per-row log-partition, which
+/// reorders paths across depths).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TreeRankTransform {
+    Greedy,
+    Sampled { temperature: f32 },
+}
+
+fn log_sum_exp(xs: &[f64]) -> f64 {
+    let max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if max.is_infinite() {
+        return max;
+    }
+    max + xs.iter().map(|&x| (x - max).exp()).sum::<f64>().ln()
+}
 
 /// A drafted candidate node. `parent` indexes into the owning tree's `nodes`.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,10 +204,24 @@ impl DraftTree {
         vocab: usize,
         config: TreeBuildConfig,
     ) -> Self {
-        if vocab == 0 || logits.len() < vocab {
+        Self::from_block_rows(&HostRows::new(logits, vocab), config, TreeRankTransform::Greedy)
+    }
+
+    /// Grow a tree from a row source under a rank transform. Greedy keeps the
+    /// raw-logit ranking (bit-identical to `from_block_logits`); a sampled
+    /// window ranks by path mass under the sampling transform: per-row
+    /// log-softmax at the window temperature, so the selected path maximises
+    /// the sampled probability product, not the raw-logit sum.
+    pub fn from_block_rows(
+        rows: &dyn LogitRows,
+        config: TreeBuildConfig,
+        transform: TreeRankTransform,
+    ) -> Self {
+        let vocab = rows.vocab();
+        if vocab == 0 || rows.n_rows() == 0 {
             return Self::default();
         }
-        let positions = logits.len() / vocab;
+        let positions = rows.n_rows();
         let rank_cap = config.rank_cap.max(1);
         let max_depth = config.max_depth.min(positions);
         let mut heap: BinaryHeap<HeapItem> = BinaryHeap::new();
@@ -123,18 +260,28 @@ impl DraftTree {
                 continue;
             }
             // Proposer row `child_depth` predicts a token at that depth.
-            let row_start = child_depth as usize * vocab;
-            let row = &logits[row_start..row_start + vocab];
-            // Collect the rank_cap largest logits; tie-break by token id.
-            let mut top: Vec<(f64, u32)> = row
-                .iter()
+            let Some(row) = rows.row(child_depth as usize) else {
+                continue;
+            };
+            // Collect the rank_cap largest scores; tie-break by token id.
+            let scores: Vec<f64> = match transform {
+                // Score is a product of marginals; unnormalised logits still
+                // give the same ranking, which is all the builder needs.
+                TreeRankTransform::Greedy => row.iter().map(|&l| l as f64).collect(),
+                TreeRankTransform::Sampled { temperature } => {
+                    let t = temperature.max(1e-6) as f64;
+                    let scaled: Vec<f64> = row.iter().map(|&l| l as f64 / t).collect();
+                    let lse = log_sum_exp(&scaled);
+                    scaled.iter().map(|&x| x - lse).collect()
+                }
+            };
+            let mut top: Vec<(f64, u32)> = scores
+                .into_iter()
                 .enumerate()
-                .map(|(v, &l)| (l as f64, v as u32))
+                .map(|(v, l)| (l, v as u32))
                 .collect();
             top.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             for (logit, token) in top.into_iter().take(rank_cap) {
-                // Score is a product of marginals; unnormalised logits still
-                // give the same ranking, which is all the builder needs.
                 heap.push(HeapItem {
                     score: item.score + logit,
                     parent,
@@ -239,6 +386,22 @@ pub fn verify_tree_greedy(
     base_row: &[f32],
     vocab: usize,
 ) -> TreeVerification {
+    verify_tree_greedy_rows(
+        tree,
+        &HostRows::new(target_logits, vocab),
+        base_row,
+    )
+}
+
+/// Greedy oracle over a row source: the device-resident call path. Only the
+/// rows the verification touches are materialised (one row per node, plus the
+/// base row); the whole-tensor host copy of the slice API stays test-only.
+pub fn verify_tree_greedy_rows(
+    tree: &DraftTree,
+    target_rows: &dyn LogitRows,
+    base_row: &[f32],
+) -> TreeVerification {
+    let vocab = target_rows.vocab();
     if vocab == 0 || base_row.is_empty() {
         return TreeVerification {
             best_node: None,
@@ -252,9 +415,9 @@ pub fn verify_tree_greedy(
             None => true,
             Some(p) => accepted.get(p).copied().unwrap_or(false),
         };
-        let start = i * vocab;
-        let row_ok = target_logits.get(start..start + vocab)
-            .map(|row| argmax_row(row) == node.token)
+        let row_ok = target_rows
+            .row(i)
+            .map(|row| argmax_row(&row) == node.token)
             .unwrap_or(false);
         accepted[i] = ancestor_ok && row_ok;
         if accepted[i]
@@ -266,11 +429,8 @@ pub fn verify_tree_greedy(
     match best {
         Some(i) => {
             let mut emitted = tree.path_to(i);
-            let start = i * vocab;
-            let row = target_logits
-                .get(start..start + vocab)
-                .unwrap_or(base_row);
-            emitted.push(argmax_row(row));
+            let row = target_rows.row(i).unwrap_or_else(|| base_row.to_vec());
+            emitted.push(argmax_row(&row));
             TreeVerification {
                 best_node: Some(i),
                 emitted_tokens: emitted,
@@ -334,7 +494,26 @@ pub fn verify_tree_stochastic(
     vocab: usize,
     uniforms: &[f32],
 ) -> TreeVerification {
-    verify_tree_stochastic_with_mode(tree, target_logits, base_row, draft_logits, vocab, uniforms, false)
+    verify_tree_stochastic_with_mode(
+        tree,
+        &HostRows::new(target_logits, vocab),
+        base_row,
+        &HostRows::new(draft_logits, vocab),
+        uniforms,
+        false,
+    )
+}
+
+/// Stochastic oracle over row sources: the device-resident call path (see
+/// `verify_tree_greedy_rows`). `base_row` is target row 0's materialisation.
+pub fn verify_tree_stochastic_rows(
+    tree: &DraftTree,
+    target_rows: &dyn LogitRows,
+    base_row: &[f32],
+    draft_rows: &dyn LogitRows,
+    uniforms: &[f32],
+) -> TreeVerification {
+    verify_tree_stochastic_with_mode(tree, target_rows, base_row, draft_rows, uniforms, false)
 }
 
 /// Lossless stochastic tree verification for argmax / point-mass draft proposals (`q = delta_d`).
@@ -345,18 +524,25 @@ pub fn verify_tree_stochastic_point_mass(
     vocab: usize,
     uniforms: &[f32],
 ) -> TreeVerification {
-    verify_tree_stochastic_with_mode(tree, target_logits, base_row, &[], vocab, uniforms, true)
+    verify_tree_stochastic_with_mode(
+        tree,
+        &HostRows::new(target_logits, vocab),
+        base_row,
+        &HostRows::new(&[], vocab),
+        uniforms,
+        true,
+    )
 }
 
 fn verify_tree_stochastic_with_mode(
     tree: &DraftTree,
-    target_logits: &[f32],
+    target_rows: &dyn LogitRows,
     base_row: &[f32],
-    draft_logits: &[f32],
-    vocab: usize,
+    draft_rows: &dyn LogitRows,
     uniforms: &[f32],
     point_mass: bool,
 ) -> TreeVerification {
+    let vocab = target_rows.vocab();
     if vocab == 0 || tree.nodes.is_empty() {
         return TreeVerification {
             best_node: None,
@@ -374,18 +560,18 @@ fn verify_tree_stochastic_with_mode(
         if !ancestor_ok || rejected_at.is_some() {
             continue;
         }
-        let Some(target_row) = target_logits.get(i * vocab..i * vocab + vocab) else {
+        let Some(target_row) = target_rows.row(i) else {
             rejected_at = Some(i);
             break;
         };
-        let p = softmax_vec(target_row);
+        let p = softmax_vec(&target_row);
         let p_tok = p.get(node.token as usize).copied().unwrap_or(0.0);
         let accept_prob = if point_mass {
             p_tok.clamp(0.0, 1.0)
         } else {
-            let q_row = draft_logits
-                .get(node.depth * vocab..node.depth * vocab + vocab)
-                .map(softmax_vec)
+            let q_row = draft_rows
+                .row(node.depth)
+                .map(|r| softmax_vec(&r))
                 .unwrap_or_default();
             let q = q_row.get(node.token as usize).copied().unwrap_or(0.0);
             if q > 0.0 {
@@ -408,16 +594,14 @@ fn verify_tree_stochastic_with_mode(
 
     if let Some(i) = rejected_at {
         let node = &tree.nodes[i];
-        let target_row = target_logits
-            .get(i * vocab..i * vocab + vocab)
-            .unwrap_or(base_row);
-        let p = softmax_vec(target_row);
+        let target_row = target_rows.row(i).unwrap_or_else(|| base_row.to_vec());
+        let p = softmax_vec(&target_row);
         let q = if point_mass {
             Vec::new()
         } else {
-            draft_logits
-                .get(node.depth * vocab..node.depth * vocab + vocab)
-                .map(softmax_vec)
+            draft_rows
+                .row(node.depth)
+                .map(|r| softmax_vec(&r))
                 .unwrap_or_default()
         };
         let residual_total: f32 = if point_mass {
@@ -466,9 +650,9 @@ fn verify_tree_stochastic_with_mode(
         None => Vec::new(),
     };
     let bonus_row = best
-        .and_then(|b| target_logits.get(b * vocab..b * vocab + vocab))
-        .unwrap_or(base_row);
-    let p = softmax_vec(bonus_row);
+        .and_then(|b| target_rows.row(b))
+        .unwrap_or_else(|| base_row.to_vec());
+    let p = softmax_vec(&bonus_row);
     let threshold = uniforms
         .get(tree.nodes.len())
         .copied()

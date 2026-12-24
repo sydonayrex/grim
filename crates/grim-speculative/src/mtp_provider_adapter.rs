@@ -9,6 +9,7 @@ use grim_models_transformer::MtpDepthProvider;
 use grim_tensor::{DType, Device, QuantProvenance, Shape, Tensor};
 
 use crate::draft_backbone::DraftBlock;
+use crate::m2_graph_provider::M2GraphProvider;
 use crate::native_mtp::NativeMtp;
 
 /// Model-agnostic adapter exposing any `CausalLm + MtpDepthProvider`
@@ -102,14 +103,39 @@ impl<M: CausalLm + MtpDepthProvider + 'static> NativeMtp for MtpProviderAdapter<
             });
         }
         let n = tokens.len();
+        // Real per-token confidence when the provider exposes it (top-1
+        // softmax probability of the draft row); fall back to the entropy
+        // confidence head over the base logits when lengths mismatch.
+        let conf = self.inner.last_draft_confidence();
+        let confidence = if conf.len() == n {
+            conf
+        } else {
+            let head = crate::entropy_confidence_head::EntropyConfidenceHead;
+            use crate::confidence_head::ConfidenceHead;
+            let db = DraftBlock {
+                point_mass: true,
+                tokens: tokens.clone(),
+                base_logits: base_logits.clone(),
+                confidence: Vec::new(),
+            };
+            let scores = head.score(&db);
+            if scores.len() == n {
+                scores
+            } else {
+                vec![1.0; n]
+            }
+        };
         Ok(DraftBlock {
             point_mass: true,
             tokens,
             base_logits: empty_logits(),
-            confidence: vec![1.0; n],
+            confidence,
         })
     }
 }
+
+impl<M: CausalLm + MtpDepthProvider + 'static> M2GraphProvider for MtpProviderAdapter<M> {}
+
 
 fn empty_logits() -> Tensor {
     let storage = Arc::new(grim_backend_cpu::CpuStorage::new(

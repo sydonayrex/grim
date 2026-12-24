@@ -138,8 +138,41 @@ pub fn point_mass_verify(
     (k, emitted)
 }
 
-/// Point-mass verify over a `[rows, vocab]` logits tensor using default
-/// `T=1.0, top_p=1.0, top_k=0, repeat_penalty=1.0` sampling parameters.
+/// Whether sparse verification is enabled (`GRIM_SPARSE_VERIFY=1|true|on`).
+/// When enabled, the verify step sparsifies attention (sliding window),
+/// FFN (skip low-confidence positions), and MoE (top-k only) to reduce
+/// the dominant verification cost.  See Sparse Verification (ACL 2026) and
+/// MSA2 (arXiv:2612.07395).
+#[inline]
+pub fn sparse_verify_enabled() -> bool {
+    match std::env::var("GRIM_SPARSE_VERIFY") {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "on"
+        }
+        Err(_) => false,
+    }
+}
+
+/// Prune low-confidence drafts before verification to reduce verify cost.
+/// Returns the number of drafts to verify (may be less than `draft.len()`).
+/// When sparse verify is disabled, returns `draft.len()` (no pruning).
+pub fn sparse_verify_depth(draft: &DraftBlock, confidence_floor: f32) -> usize {
+    if !sparse_verify_enabled() {
+        return draft.tokens.len();
+    }
+    // Keep drafts while cumulative confidence stays above the floor.
+    let mut depth = 0;
+    let mut survival = 1.0f32;
+    for (i, &c) in draft.confidence.iter().enumerate() {
+        survival *= c.clamp(0.01, 1.0);
+        if survival < confidence_floor {
+            break;
+        }
+        depth = i + 1;
+    }
+    depth.max(1).min(draft.tokens.len())
+}
 pub fn point_mass_path(
     target_logits: &Tensor,
     target_row_offset: usize,
@@ -279,6 +312,46 @@ fn sample_cdf(p: &[f32], u: f32) -> u32 {
         }
     }
     last_positive as u32
+}
+
+#[cfg(test)]
+mod sparse_verify_tests {
+    use super::*;
+    use crate::draft_backbone::DraftBlock;
+    use grim_tensor::Shape;
+
+    #[test]
+    fn sparse_verify_disabled_returns_full_depth() {
+        unsafe { std::env::remove_var("GRIM_SPARSE_VERIFY"); }
+        let block = DraftBlock {
+            tokens: vec![1, 2, 3],
+            base_logits: grim_backend_cpu::cpu_tensor(
+                vec![0.0f32; 3 * 4],
+                Shape::new(vec![3, 4]),
+            ),
+            confidence: vec![0.5, 0.5, 0.5],
+            point_mass: true,
+        };
+        assert_eq!(sparse_verify_depth(&block, 0.05), 3);
+    }
+
+    #[test]
+    fn sparse_verify_enabled_prunes_low_confidence() {
+        unsafe { std::env::set_var("GRIM_SPARSE_VERIFY", "1"); }
+        let block = DraftBlock {
+            tokens: vec![1, 2, 3, 4],
+            base_logits: grim_backend_cpu::cpu_tensor(
+                vec![0.0f32; 4 * 4],
+                Shape::new(vec![4, 4]),
+            ),
+            confidence: vec![0.9, 0.9, 0.1, 0.1],
+            point_mass: true,
+        };
+        let depth = sparse_verify_depth(&block, 0.05);
+        assert!(depth < 4, "should prune low-confidence tail, got {depth}");
+        assert!(depth >= 1, "should keep at least 1");
+        unsafe { std::env::remove_var("GRIM_SPARSE_VERIFY"); }
+    }
 }
 
 

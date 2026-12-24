@@ -7,6 +7,7 @@ pub mod source;
 pub mod stats;
 pub mod tree;
 pub mod verify;
+pub use verify::{sparse_verify_depth, sparse_verify_enabled};
 
 /// Verify windows run in speculative state and a partial accept advances the
 /// anchor by exactly its accepted rows with the device commit kernels

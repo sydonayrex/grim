@@ -10,6 +10,7 @@ use grim_models_transformer::Qwen35;
 use grim_tensor::{DType, Device, QuantProvenance, Shape, Tensor};
 
 use crate::draft_backbone::DraftBlock;
+use crate::m2_graph_provider::M2GraphProvider;
 use crate::native_mtp::NativeMtp;
 
 /// M1+ adapter wrapping a Qwen3.5/3.8 model that has a loaded nextn block.
@@ -307,6 +308,10 @@ impl NativeMtp for Qwen35MtpAdapter {
         })
     }
 
+
+}
+
+impl M2GraphProvider for Qwen35MtpAdapter {
     fn supports_m2_graph(&self) -> bool {
         true
     }

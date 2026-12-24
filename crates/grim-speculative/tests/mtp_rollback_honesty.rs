@@ -15,7 +15,7 @@ use grim_core::model::AdapterHandle;
 use grim_core::session::{Inner, SessionT};
 use grim_core::{CausalLm, KvCache, Model, ModelConfig};
 use grim_models_transformer::LlamaConfig;
-use grim_speculative::{NativeMtp, SpeculativeCausalLm};
+use grim_speculative::{M2GraphProvider, NativeMtp, SpeculativeCausalLm};
 use grim_tensor::{ArithType, Device, Shape, Tensor};
 
 const VOCAB: usize = 8;
@@ -237,6 +237,9 @@ impl NativeMtp for ArmMock {
             point_mass: true,
         })
     }
+}
+
+impl M2GraphProvider for ArmMock {
     fn supports_m2_graph(&self) -> bool {
         true
     }

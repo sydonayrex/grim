@@ -1,7 +1,11 @@
 //! `SpeculativeCausalLm` - the default-on wrapper that turns a plain `CausalLm` into a speculatively-accelerated one.
 //! §5.3.
 
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
+
+// The row-source trait powers the device-resident tree verify path.
+use crate::draft_tree::LogitRows as _;
 
 // Per-process env latches: re-reading these via std::env::var happened on every
 // decode step on the per-token path. Env is not mutated at runtime; read once.
@@ -24,13 +28,9 @@ fn decode_graph_m2_enabled() -> bool {
     // Known caveat: the M=n graph's anchor row is not bit-equal to eager M=1
     // (~21% rel L2, see crates/grim-models/transformer/tests/inkling2_mn_graph_parity.rs);
     // the owner's bar is output quality, not bitwise. GRIM_DECODE_GRAPH_M2=0 restores
-    // the old opt-in behaviour.
-    *V.get_or_init(|| {
-        !matches!(
-            std::env::var("GRIM_DECODE_GRAPH_M2").as_deref(),
-            Ok("0") | Ok("false") | Ok("off")
-        )
-    })
+    // the old opt-in behaviour. One GraphPolicy owns the switches now
+    // (`grim_core::graph_policy`); the latch stays because tests mutate env.
+    *V.get_or_init(|| grim_core::graph_policy::GraphEnv::from_env().m2)
 }
 
 /// Whether the captured M=2 graph may serve the VERIFY window.
@@ -44,10 +44,7 @@ fn decode_graph_m2_enabled() -> bool {
 /// 23.5 tok/s (+9.8% vs off) at d4. Set `GRIM_MTP_VERIFY_GRAPH=0|false|off`
 /// to force eager per-row verify.
 fn mtp_verify_graph_enabled() -> bool {
-    !matches!(
-        std::env::var("GRIM_MTP_VERIFY_GRAPH").as_deref(),
-        Ok("0") | Ok("false") | Ok("off")
-    )
+    grim_core::graph_policy::GraphEnv::from_env().mtp_verify
 }
 
 /// Pure: the history a verify row's accept must use — everything emitted so
@@ -120,10 +117,11 @@ fn greedy_accept_penalized(
 /// Pure: what a FULL accept does to the session position. Extracted from
 /// `commit_full_accept` so the rule is testable without a graph or a model.
 ///
-/// D4 (plans/MTP-audit-im.md, open): an adapter that serves the window with
-/// per-row eager forwards already advanced the session, but reports it as a
-/// graph serve (`eager_fallback == false`) and so gets `Advance` on top. The
-/// test below PINS that current behaviour; it is documentation, not approval.
+/// D4 (plans/MTP-audit-im.md, closed): an adapter that serves the window with
+/// per-row eager forwards already advanced the session; the adapter reports
+/// that serve through `NativeMtp::m2_graph_served_eager` (the Inkling2 T3
+/// guard) and the caller folds it into `eager_fallback`, so the commit takes
+/// the absolute `Set(pos + 1 + accepted)` branch instead of advancing twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FullAcceptPos {
     /// Not a graph-served window: the forward already advanced the session.
@@ -147,6 +145,56 @@ fn full_accept_pos(
         FullAcceptPos::Set(pos_pre_verify + 1 + accepted_count)
     } else {
         FullAcceptPos::Advance(1 + accepted_count)
+    }
+}
+
+/// The nextn's bonus token for one emitted window: the RAW (unpenalised)
+/// argmax of the last emitted row - the token the nextn drafter conditioned
+/// its next draft on. `None` when the logits are unusable.
+fn nextn_bonus_token(emitted_logits: &Tensor, emitted: usize, vocab: usize) -> Option<u32> {
+    if vocab == 0 || emitted == 0 {
+        return None;
+    }
+    let rows = emitted_logits.shape().dims().first().copied()? as usize;
+    if rows == 0 {
+        return None;
+    }
+    let flat = emitted_logits.to_vec_f32().ok()?;
+    let start = (rows - 1) * vocab;
+    let row = flat.get(start..start + vocab)?;
+    let mut best = 0usize;
+    let mut bv = f32::NEG_INFINITY;
+    for (j, &x) in row.iter().enumerate() {
+        if x > bv {
+            bv = x;
+            best = j;
+        }
+    }
+    Some(best as u32)
+}
+
+/// rp=1.1 nextn realign (docs/mtp_release_gate_2026-12-10.md, criterion-2
+/// residual): when the emitted token is not the token the nextn conditioned
+/// on (the raw argmax), the drafter KV is stale - realign it through
+/// `NativeMtp::realign_after_emission` (implemented by Qwen4/Qwen38, Lane B;
+/// default no-op). Fires EXACTLY when the tokens differ; a drafter whose
+/// bonus matches the emission must not be reset.
+fn realign_nextn_after_emission(
+    mtp: &dyn NativeMtp,
+    emitted_logits: &Tensor,
+    emitted: &[u32],
+    vocab: usize,
+) {
+    let Some(&last) = emitted.last() else {
+        return;
+    };
+    let Some(bonus) = nextn_bonus_token(emitted_logits, emitted.len(), vocab) else {
+        return;
+    };
+    if bonus != last {
+        if let Err(e) = mtp.realign_after_emission(last) {
+            eprintln!("[nextn-realign] emitted {last} != bonus {bonus}: {e}");
+        }
     }
 }
 
@@ -208,11 +256,56 @@ fn replay_state_enabled() -> bool {
 }
 
 fn spec_tree_enabled() -> bool {
+    // PROVISIONAL 2026-12-23: default-on by owner order; gate evidence pending.
     // Read per call, not OnceLock-cached, so tests can toggle it deterministically.
-    matches!(
+    // Kill-switch: "0" / "false" / "off" restores the linear path.
+    !matches!(
         std::env::var("GRIM_SPEC_TREE").as_deref(),
-        Ok("1") | Ok("true") | Ok("on")
+        Ok("0") | Ok("false") | Ok("off")
     )
+}
+
+// ── Sampled KLD (T6b.9b) ─────────────────────────────────────────────────────
+//
+// O5(b)'s sampled gate: the speculative arm's per-token distribution against the
+// plain arm's, full-vocab, mean per token, bound 0.02. Direction is part of the
+// contract: `KLD(p_target || p_spec)`. This is the end-to-end sampling
+// distribution, not the M-row projection KLD of the parity table
+// (`docs/benchmarks/mtp-row-tolerances.md`).
+
+/// `KLD(p || q) = sum_v p[v] * ln(p[v] / q[v])` for one full-vocab token
+/// distribution. A zero target bin contributes 0 (the limit of `p ln(p/q)`); a
+/// positive target bin over a zero candidate bin is `+inf`, not a small error.
+pub fn token_kld(p: &[f32], q: &[f32]) -> f64 {
+    let mut acc = 0.0f64;
+    for (&pv, &qv) in p.iter().zip(q.iter()) {
+        let (pv, qv) = (pv as f64, qv as f64);
+        if pv <= 0.0 {
+            continue;
+        }
+        if qv <= 0.0 {
+            return f64::INFINITY;
+        }
+        acc += pv * (pv / qv).ln();
+    }
+    acc
+}
+
+/// Mean [`token_kld`] over a stream: one term per token, target vs speculative.
+/// Empty streams have no mean and return 0 (the gate then has no evidence -
+/// callers must check the token count).
+pub fn mean_token_kld(p_target: &[Vec<f32>], p_spec: &[Vec<f32>]) -> f64 {
+    let n = p_target.len().min(p_spec.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let sum: f64 = p_target
+        .iter()
+        .zip(p_spec)
+        .take(n)
+        .map(|(p, q)| token_kld(p, q))
+        .sum();
+    sum / n as f64
 }
 
 /// Draw `n` verify uniforms from the session request RNG, ADVANCING it.
@@ -391,6 +484,165 @@ struct CommitTiming {
     draft_ms: f64,
 }
 
+/// What the acceptance path does after a verify window has been judged
+/// (T6b.7): the three recoveries are exclusive and ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowRecovery {
+    /// The M=2 graph rolled itself back to base+accepted: no commit, no replay.
+    GraphFast,
+    /// WS2b's commit window restored row state: no replay forwards.
+    CommitFast,
+    /// Replay `1 + accepted` trunk forwards from the restored snapshot.
+    Replay,
+}
+
+/// Consume the recovery options in priority order (T6b.7b).
+///
+/// The commit is lazy: after a graph rollback the session is already at
+/// base+accepted, so running the window commit on top would commit the same
+/// rows twice. A commit error propagates - it is never folded into `Replay`.
+fn window_recovery_with<F>(fast_recovered: bool, commit: F) -> Result<WindowRecovery>
+where
+    F: FnOnce() -> Result<bool>,
+{
+    // T6b.7b: the graph result is consulted FIRST; the commit runs only when
+    // the graph did not recover the window.
+    if fast_recovered {
+        return Ok(WindowRecovery::GraphFast);
+    }
+    if commit()? {
+        Ok(WindowRecovery::CommitFast)
+    } else {
+        Ok(WindowRecovery::Replay)
+    }
+}
+
+/// Fixed per-round buffers for one proposal window (T6b.3/T6b.4).
+///
+/// The device accept kernel writes `accepted_count`, the emitted ids and the
+/// next input token into fixed device buffers; the host reads them back with
+/// EXACTLY ONE D2H per round. `proposal_syncs` counts the D2H copies issued in
+/// the current round, so a second copy (or a missing one) is a hard error
+/// instead of a silent extra sync. Keyed by `(ordinal, vocab)` and retained
+/// across rounds: a round with the same key reuses the allocation instead of
+/// churning the allocator per token.
+///
+/// The device buffers themselves are GPU-deferred (Phase 4); this type pins the
+/// shape, key and sync-accounting contract on CPU.
+pub struct ProposalBuffers {
+    /// Device ordinal the buffers live on (0 on the CPU lane).
+    ordinal: usize,
+    /// Vocabulary width this allocation is sized for.
+    vocab: usize,
+    /// Device-buffer mirror: drafts accepted this round.
+    accepted_count: u32,
+    /// Device-buffer mirror: the emitted ids, at most one round's worth.
+    emitted_ids: Vec<u32>,
+    /// Device-buffer mirror: the token the next round proposes from.
+    next_input: u32,
+    /// D2H copies issued this round. Exactly one is the contract.
+    proposal_syncs: AtomicU32,
+    /// Monotonic round counter, so a stale read is attributable in a log.
+    round: u64,
+}
+
+/// Most emitted ids one proposal round can carry: every draft plus the
+/// correction/bonus token.
+pub const PROPOSAL_MAX_EMITTED: usize = MTP_WRAPPER_MAX_DEPTH + 1;
+
+impl ProposalBuffers {
+    /// Allocate the fixed buffers for one `(ordinal, vocab)` key.
+    pub fn new(ordinal: usize, vocab: usize) -> Self {
+        Self {
+            ordinal,
+            vocab,
+            accepted_count: 0,
+            emitted_ids: Vec::with_capacity(PROPOSAL_MAX_EMITTED),
+            next_input: 0,
+            proposal_syncs: AtomicU32::new(0),
+            round: 0,
+        }
+    }
+
+    /// The key the buffers are sized for.
+    pub fn key(&self) -> (usize, usize) {
+        (self.ordinal, self.vocab)
+    }
+
+    /// True when these buffers already match `(ordinal, vocab)` and can be
+    /// reused; false means the caller must replace them.
+    pub fn retain_for(&mut self, ordinal: usize, vocab: usize) -> bool {
+        self.key() == (ordinal, vocab)
+    }
+
+    /// Start a round: zero the D2H counter and rewind the fixed buffers
+    /// WITHOUT freeing them (capacity is retained across rounds).
+    pub fn begin_round(&mut self) {
+        self.proposal_syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.emitted_ids.clear();
+        self.round += 1;
+    }
+
+    /// The round these buffers currently describe.
+    pub fn round(&self) -> u64 {
+        self.round
+    }
+
+    /// Publish the device read-back into the fixed buffers. `emitted` longer
+    /// than the fixed capacity is an error: never truncate an emitted stream.
+    pub fn write(&mut self, accepted_count: u32, emitted: &[u32], next_input: u32) -> Result<()> {
+        if emitted.len() > PROPOSAL_MAX_EMITTED {
+            return Err(Error::Session(format!(
+                "proposal round {}: {} emitted ids exceed the fixed buffer {}",
+                self.round,
+                emitted.len(),
+                PROPOSAL_MAX_EMITTED
+            )));
+        }
+        self.accepted_count = accepted_count;
+        self.emitted_ids.clear();
+        self.emitted_ids.extend_from_slice(emitted);
+        self.next_input = next_input;
+        Ok(())
+    }
+
+    pub fn accepted_count(&self) -> u32 {
+        self.accepted_count
+    }
+
+    pub fn emitted_ids(&self) -> &[u32] {
+        &self.emitted_ids
+    }
+
+    pub fn next_input(&self) -> u32 {
+        self.next_input
+    }
+
+    /// Count one D2H copy of the round's buffer set.
+    pub fn note_sync(&self) {
+        self.proposal_syncs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn syncs_this_round(&self) -> u32 {
+        self.proposal_syncs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Close a round: exactly one D2H is the contract. Zero means the buffers
+    /// were never read back (the host would use stale values); more than one
+    /// means a second copy the win was supposed to remove.
+    pub fn finish_round(&self) -> Result<()> {
+        match self.syncs_this_round() {
+            1 => Ok(()),
+            n => Err(Error::Session(format!(
+                "proposal round {} did {n} D2H copies, expected exactly 1",
+                self.round
+            ))),
+        }
+    }
+}
+
+
 /// One 1-pass verify window's shared state for the commit/redraft helpers
 /// (A7). Each helper destructures it back into the original local names, so
 /// the moved bodies stay behavior-preserving.
@@ -554,6 +806,12 @@ pub struct SpeculativeCausalLm {
     /// rows handed to the sampler) are outputs and are not counted. The D2D
     /// contract is zero on the primary route.
     host_decision_reads: std::sync::atomic::AtomicU64,
+    /// GDN/mamba state-history bookkeeper (`mamba_speculative.rs`). When set,
+    /// the wrapper records the model's recurrent SSM/conv state before each
+    /// draft/verify step (`NativeMtp::gdn_state_snapshot` seam) and rolls it
+    /// back to the accepted path on reject/partial-accept, mirroring the KV
+    /// rollback. Inkling2 is the first GDN target; its loop side is Lane C's.
+    gdn_state: Option<Arc<Mutex<crate::mamba_speculative::MambaSpeculativeEngine>>>,
 }
 
 /// Result of one lossless verification pass.
@@ -698,6 +956,7 @@ impl SpeculativeCausalLm {
             spec_stats: Mutex::new(Default::default()),
             greedy_verifier: None,
             host_decision_reads: std::sync::atomic::AtomicU64::new(0),
+            gdn_state: None,
         }
     }
 
@@ -756,6 +1015,7 @@ impl SpeculativeCausalLm {
             spec_stats: Mutex::new(Default::default()),
             greedy_verifier: None,
             host_decision_reads: std::sync::atomic::AtomicU64::new(0),
+            gdn_state: None,
         }
     }
 
@@ -791,6 +1051,7 @@ impl SpeculativeCausalLm {
             spec_stats: Mutex::new(Default::default()),
             greedy_verifier: None,
             host_decision_reads: std::sync::atomic::AtomicU64::new(0),
+            gdn_state: None,
         }
     }
 
@@ -868,6 +1129,17 @@ impl SpeculativeCausalLm {
         self.greedy_verifier = Some(verifier);
     }
 
+    /// Test seam: strip the adaptive controls (width / may-verify / draft
+    /// policy) that now default on, so scripted-window tests exercise the
+    /// full proposed verify width deterministically. Production never calls
+    /// this; the kill-switches are the env gates.
+    #[cfg(test)]
+    pub(crate) fn disable_adaptive_controls(&mut self) {
+        self.width_controller = None;
+        self.may_verify = None;
+        self.astrum_draft_policy = None;
+    }
+
     /// Fold one completed speculative step into the reported counters.
     fn note_step(&self, drafted: usize, accepted: usize, emitted: usize) {
         let mut s = self.spec_stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -875,31 +1147,42 @@ impl SpeculativeCausalLm {
     }
 
     /// Re-rank a drafted block into the highest-mass path of a CAST-style
-    /// prefix-closed tree. Greedy-only: the selected tokens are proposals from
-    /// the same per-position marginals, and verification still accepts only
-    /// target argmax matches. Returns false when no usable tree was built.
-    fn apply_tree_ranking(block: &mut DraftBlock, max_depth: usize, enabled: bool) -> bool {
+    /// prefix-closed tree. No longer greedy-only: the rank transform follows
+    /// the window's sampling - `Greedy` ranks by raw-logit mass, a sampled
+    /// window ranks by path mass under the sampling transform (per-row
+    /// log-softmax at the temperature), so the proposal is the
+    /// highest-probability path under the distribution the sampler draws
+    /// from. Verification stays lossless either way. Returns false when no
+    /// usable tree was built.
+    fn apply_tree_ranking(
+        block: &mut DraftBlock,
+        max_depth: usize,
+        enabled: bool,
+        transform: crate::draft_tree::TreeRankTransform,
+    ) -> bool {
         if !enabled || block.tokens.is_empty() || max_depth == 0 {
+            return false;
+        }
+        // A point-mass block carries placeholder logits (a deterministic
+        // drafter's proposal, not a distribution): ranking would rewrite the
+        // proposal from garbage marginals. Only real rows rank.
+        if block.point_mass {
             return false;
         }
         let dims = block.base_logits.shape().dims().to_vec();
         if dims.len() != 2 || dims[1] == 0 || dims[0] == 0 {
             return false;
         }
-        let vocab = dims[1];
         let depth = max_depth.min(dims[0]).min(block.tokens.len());
-        let flat = match block.base_logits.to_vec_f32() {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        let tree = crate::draft_tree::DraftTree::from_block_logits(
-            &flat[..depth * vocab],
-            vocab,
+        let rows = crate::draft_tree::TensorRows::new(&block.base_logits);
+        let tree = crate::draft_tree::DraftTree::from_block_rows(
+            &rows,
             crate::draft_tree::TreeBuildConfig {
                 rank_cap: 4,
                 max_nodes: (depth * 8).max(8),
                 max_depth: depth,
             },
+            transform,
         );
         let Some((best, _)) = tree
             .nodes
@@ -920,6 +1203,18 @@ impl SpeculativeCausalLm {
         block.tokens = path;
         block.confidence = vec![1.0; block.tokens.len()];
         true
+    }
+
+    /// The rank transform a verify window is under: greedy ranks by raw
+    /// logits, a sampled window by path mass at the session temperature.
+    fn tree_rank_transform(session: &dyn SessionT) -> crate::draft_tree::TreeRankTransform {
+        if session.sampling_greedy() {
+            crate::draft_tree::TreeRankTransform::Greedy
+        } else {
+            crate::draft_tree::TreeRankTransform::Sampled {
+                temperature: session.sampling_params().temperature,
+            }
+        }
     }
 
     /// Request-scoped fallback controller, lazily installed in the session.
@@ -1085,7 +1380,19 @@ impl SpeculativeCausalLm {
         base_tok: u32,
     ) -> Result<VerificationOutcome> {
         let params = session.sampling_params();
-        let gpu_ready = hooks::verify::gpu_verify_ready(
+        // T6a rows, acceptance side: state the contract this window is held to.
+        // M=2 is bitwise; M=3/4 is eps + argmax (never bitwise); M>=5 is
+        // rel-L2 + KLD + top-1. Debug-only: the gate that measures it runs in
+        // Phase 4, the accept path must never pretend it measured anything.
+        // T6b.1/T6b.2: the device rejection kernel applies no sampler transform
+        // (it softmaxes raw logits). Classify the window's transform once and
+        // let the device route serve only the identity; every other transform
+        // stays on the exact host path below, which applies the transform to p
+        // and q alike. `require_device_sampler_support` is the fail-closed gate
+        // for callers that have no host path.
+        let device_transform_ok = hooks::verify::verify_transform_is_identity(&params, rp);
+        let gpu_ready = device_transform_ok
+            && hooks::verify::gpu_verify_ready(
             &params,
             rp,
             greedy,
@@ -1116,8 +1423,9 @@ impl SpeculativeCausalLm {
         // Point-mass draft (no draft logits) on a sampled window: the exact
         // host point-mass rule. Reached when the device verifier is not ready
         // or failed; the generic ratio loop below would read q == 0 and
-        // accept every draft. `base_tok` only matters under a repeat penalty,
-        // and an active penalty never routes here (identity transform gate).
+        // accept every draft. `base_tok` matters under a repeat penalty, and
+        // the non-identity transform is exactly what keeps this window off the
+        // device route (T6b.2), so this path carries the CLI default.
         if !greedy && draft_logits_is_point_mass(draft_logits, vocab_size) {
             self.note_host_decision_read(target_logits.device());
             return hooks::verify::point_mass_path_with_params(
@@ -1129,7 +1437,10 @@ impl SpeculativeCausalLm {
                 uniforms,
                 &params,
                 session.generated_history(),
-                None,
+                // T6b.5: the sampler's row history is generated + [base] +
+                // accepted drafts. Dropping the base made the residual draw use
+                // an unpenalised row under the CLI default (rp = 1.1).
+                Some(base_tok),
             );
         }
         // The rp > 1 branch below is host math on a D2H/CPU copy, so it serves
@@ -1562,6 +1873,67 @@ impl SpeculativeCausalLm {
         }
     }
 
+    /// Attach the GDN/mamba state-history bookkeeper (`mamba_speculative.rs`).
+    /// When set, the wrapper records the model's recurrent state before each
+    /// draft/verify step and rolls it back alongside the KV rollback on
+    /// reject/partial-accept. The state CONTENT flows through the
+    /// `NativeMtp::gdn_state_snapshot`/`gdn_state_restore` seam (default
+    /// no-ops): without a model-side implementation only the step bookkeeping
+    /// runs, which is the seam Lane C wires Inkling2 into.
+    pub fn attach_gdn_state_engine(
+        &mut self,
+        engine: Arc<Mutex<crate::mamba_speculative::MambaSpeculativeEngine>>,
+    ) {
+        self.gdn_state = Some(engine);
+    }
+
+    fn gdn_engine(
+        &self,
+    ) -> Option<std::sync::MutexGuard<'_, crate::mamba_speculative::MambaSpeculativeEngine>> {
+        self.gdn_state
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Record the pre-step GDN state for `step` (called before the draft/verify
+    /// window runs). The snapshot comes from the model seam; without it an
+    /// empty-slice record still pins the step so `gdn_rollback` has a target.
+    fn gdn_record_step(&self, session: &mut dyn SessionT, step: usize, mtp: &dyn NativeMtp) {
+        let Some(mut engine) = self.gdn_engine() else {
+            return;
+        };
+        let (ssm, conv) = match mtp.gdn_state_snapshot(session) {
+            Ok(Some(s)) => (s.ssm_state, s.conv_state),
+            _ => (Vec::new(), Vec::new()),
+        };
+        engine.record_state(step, &ssm, &conv);
+    }
+
+    /// Roll the GDN state history back to `target_step` and restore the model
+    /// state from the recorded snapshot. Paired with the KV rollback on
+    /// reject/partial-accept; an error is surfaced, never swallowed into a
+    /// "continue on dirty state".
+    fn gdn_rollback(
+        &self,
+        session: &mut dyn SessionT,
+        target_step: usize,
+        mtp: &dyn NativeMtp,
+    ) -> Result<()> {
+        let Some(mut engine) = self.gdn_engine() else {
+            return Ok(());
+        };
+        let snap = engine.rollback_to(target_step)?;
+        mtp.gdn_state_restore(session, &snap)
+    }
+
+    /// Clear the GDN state history (session reset / stream truncate: the
+    /// recorded steps no longer correspond to any live state).
+    fn gdn_clear(&self) {
+        if let Some(mut engine) = self.gdn_engine() {
+            engine.clear();
+        }
+    }
+
     /// Run one speculative decode step. Returns the verified logits
     /// tensor (same shape as the target's `forward` return).
     pub fn decode_one(
@@ -1620,6 +1992,9 @@ impl SpeculativeCausalLm {
                         let mut g = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
                         mtp.reset_for_new_session(&mut g)?;
                     }
+                    // GDN state history: a fresh session invalidates every
+                    // recorded step (stream truncate).
+                    self.gdn_clear();
                 }
                 if self.drafting_disabled.load(std::sync::atomic::Ordering::Relaxed) {
                     self.plain_step_after_draft_disable(session, input_ids, positions, adapters)?
@@ -1667,6 +2042,14 @@ impl SpeculativeCausalLm {
                     .unwrap_or_else(|e| e.into_inner())
                     .choose_verify_len(&scored, live_gpu_utilization, batch_pressure);
                 let verify_len = verify_len.min(scored.tokens.len());
+                // Sparse verification (ACL 2026, MSA2): prune low-confidence
+                // drafts before verification to reduce the dominant cost.
+                let verify_len = if crate::hooks::verify::sparse_verify_enabled() {
+                    crate::hooks::verify::sparse_verify_depth(&scored, 0.05)
+                        .min(verify_len)
+                } else {
+                    verify_len
+                };
 
                 if verify_len == 0 {
                     return self.target.forward(session, input_ids, positions, adapters);
@@ -1688,9 +2071,23 @@ impl SpeculativeCausalLm {
                 let extended_positions = self.extend_positions(positions, verify_len)?;
                 let prev_full_logits = session.full_output_logits();
                 session.set_full_output_logits(true);
+                // Sparse verification: when enabled, reduce the target's indexer
+                // top_k during verify to cut the dominant attention cost.
+                let sparse_was_set = std::env::var_os("GRIM_SPARSE_VERIFY").is_some();
+                if crate::hooks::verify::sparse_verify_enabled() && !sparse_was_set {
+                    unsafe { std::env::set_var("GRIM_SPARSE_VERIFY", "1"); }
+                }
+                // Also set the session-level flag for forward paths that can
+                // access the session.
+                let prev_sparse = session.sparse_verify();
+                session.set_sparse_verify(crate::hooks::verify::sparse_verify_enabled());
                 let target_forward = self
                     .target
                     .forward(session, &extended_input, &extended_positions, adapters);
+                session.set_sparse_verify(prev_sparse);
+                if crate::hooks::verify::sparse_verify_enabled() && !sparse_was_set {
+                    unsafe { std::env::remove_var("GRIM_SPARSE_VERIFY"); }
+                }
                 session.set_full_output_logits(prev_full_logits);
                 let target_logits = target_forward?;
                 let vocab_size = scored.base_logits.shape().dims()[1];
@@ -1718,6 +2115,15 @@ impl SpeculativeCausalLm {
                 )?;
                 let accepted_count = verification.accepted_count;
 
+                // Feed acceptance feedback to the Markov head for online learning.
+                let accepted_tokens: Vec<u32> = scored.tokens[..accepted_count].to_vec();
+                let rejected_token = if accepted_count < verify_len {
+                    Some(scored.tokens[accepted_count])
+                } else {
+                    None
+                };
+                markov.observe(&prefix, &accepted_tokens, rejected_token);
+
                 // CRIT-5: Properly commit/rollback KV cache based on accepted count.
                 // tentative_append(verify_len) must have added >= accepted_count slots.
                 if accepted_count > verify_len {
@@ -1734,6 +2140,13 @@ impl SpeculativeCausalLm {
                 {
                     let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
                     sched.record_acceptance(accepted_count, verify_len);
+                 sched.observe_verify_ms(step_t0.elapsed().as_secs_f64() * 1e3);
+                    let tok_s = if step_t0.elapsed().as_secs_f64() > 0.0 {
+                        (accepted_count + 1) as f64 / step_t0.elapsed().as_secs_f64()
+                    } else {
+                        0.0
+                    };
+                    sched.observe_accepted_tok_s(tok_s);
 
                     if sched.should_adapt_draft() {
                         let mut accepted_mask = vec![false; verify_len];
@@ -1852,24 +2265,23 @@ impl SpeculativeCausalLm {
         else {
             return Ok(None);
         };
-        let dims = block.base_logits.shape().dims().to_vec();
-        let vocab = dims.get(1).copied().unwrap_or(0);
-        let flat = block.base_logits.to_vec_f32().unwrap_or_default();
-        if vocab == 0 || block.tokens.is_empty() || flat.len() < block.tokens.len() * vocab {
+        let draft_rows = crate::draft_tree::TensorRows::new(&block.base_logits);
+        let vocab = draft_rows.vocab();
+        if vocab == 0 || block.tokens.is_empty() || draft_rows.n_rows() < block.tokens.len() {
             *self
                 .pending_mtp_draft
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(block);
             return Ok(None);
         }
-        let tree = crate::draft_tree::DraftTree::from_block_logits(
-            &flat[..block.tokens.len() * vocab],
-            vocab,
+        let tree = crate::draft_tree::DraftTree::from_block_rows(
+            &draft_rows,
             crate::draft_tree::TreeBuildConfig {
                 rank_cap: 4,
                 max_nodes: (block.tokens.len() * 8).max(8),
                 max_depth: block.tokens.len(),
             },
+            crate::draft_tree::TreeRankTransform::Greedy,
         );
         if tree.nodes.is_empty() || !tree.is_prefix_closed() {
             *self
@@ -1883,6 +2295,9 @@ impl SpeculativeCausalLm {
         let parents = tree.parents_u32();
         let base_pos = session.current_pos() as u32;
         let kv_len_before = session.kv_mut().map(|kv| kv.len());
+        // GDN state history: the packed-tree forward mutates the recurrent
+        // state per node - record it so compaction can rewind alongside KV.
+        self.gdn_record_step(session, base_pos as usize, mtp.as_ref());
         let Some(target_logits) =
             mtp.forward_tree(session, &tokens, &depths, &parents, base_pos, adapters)?
         else {
@@ -1892,56 +2307,56 @@ impl SpeculativeCausalLm {
                 .unwrap_or_else(|e| e.into_inner()) = Some(block);
             return Ok(None);
         };
-        let tdims = target_logits.shape().dims().to_vec();
-        let t_vocab = tdims.last().copied().unwrap_or(vocab);
-        let t_flat = target_logits.to_vec_f32()?;
-        if t_flat.len() < tree.nodes.len() * t_vocab {
+        // Device-resident verify: rows are read one at a time through the
+        // LogitRows seam (no whole-tensor host copy on the decision path).
+        let target_rows = crate::draft_tree::TensorRows::new(&target_logits);
+        let t_vocab = target_rows.vocab();
+        if target_rows.n_rows() < tree.nodes.len() || t_vocab == 0 {
             return Err(Error::Session(format!(
-                "tree forward returned {} floats for {} nodes x {t_vocab}",
-                t_flat.len(),
+                "tree forward returned {} rows (need {}) x {t_vocab}",
+                target_rows.n_rows(),
                 tree.nodes.len()
             )));
         }
-        let base_row = &t_flat[..t_vocab];
+        let base_row = target_rows.row(0).ok_or_else(|| {
+            Error::Session("tree forward returned no base row".into())
+        })?;
         let greedy = session.sampling_greedy();
         let uniforms: Vec<f32> = hooks::tree::tree_uniforms(session, tree.nodes.len() + 1);
         let verification = if greedy {
-            crate::draft_tree::verify_tree_greedy(
-                &tree,
-                &t_flat[..tree.nodes.len() * t_vocab],
-                base_row,
-                t_vocab,
-            )
+            crate::draft_tree::verify_tree_greedy_rows(&tree, &target_rows, &base_row)
         } else {
-            crate::draft_tree::verify_tree_stochastic(
+            crate::draft_tree::verify_tree_stochastic_rows(
                 &tree,
-                &t_flat[..tree.nodes.len() * t_vocab],
-                base_row,
-                &flat[..block.tokens.len() * vocab],
-                vocab,
+                &target_rows,
+                &base_row,
+                &draft_rows,
                 &uniforms,
             )
         };
-        // The commit below keeps the first `emitted-1` BFS rows, which is only
-        // the accepted path when that path is a BFS prefix. Otherwise the rows
-        // would be compacted onto the wrong KV slots: refuse and roll back.
-        // This costs throughput (a non-prefix path is common), so compacting the
-        // accepted path is the real fix; refusing is the safe one.
-        if !tree.path_is_bfs_prefix(verification.best_node) {
-            if let (Some(kv), Some(len)) = (session.kv_mut(), kv_len_before) {
-                kv.rollback_to(len).map_err(|e| {
-                    Error::KvCache(format!(
-                        "decode_tree: KV rollback to {len} after a non-prefix tree path failed: {e}"
+        // Tree KV compaction. The BFS-prefix case is the historical one: the
+        // commit keeps the first `emitted-1` BFS rows, which IS the accepted
+        // path. A non-prefix accepted path used to be refused outright (the
+        // rows would compact onto the wrong KV slots) - now the cache is
+        // compacted onto the accepted path instead: roll back to the path's
+        // fork depth (dropping the divergent tree rows), then append/commit
+        // only the accepted-path rows.
+        if tree.path_is_bfs_prefix(verification.best_node) {
+            hooks::tree::commit_tree(session, &tree, &verification)?;
+        } else {
+            Self::compact_tree_kv(session, &tree, verification.best_node, kv_len_before)?;
+            // The accepted path's recurrent state: restore the pre-tree
+            // snapshot through the model seam (the ring snapshot replays it
+            // at the fork, Lane C).
+            self.gdn_rollback(session, base_pos as usize, mtp.as_ref())
+                .map_err(|e| {
+                    Error::Session(format!(
+                        "decode_tree: GDN state rollback to {base_pos} after tree compaction failed: {e}"
                     ))
                 })?;
-            }
-            return Err(Error::Unimplemented(
-                "tree KV compaction not implemented; unset GRIM_SPEC_TREE".into(),
-            ));
         }
         session.set_emitted_token_ids(verification.emitted_tokens.clone());
         session.set_last_accepted_tokens(verification.emitted_tokens.len().max(1));
-        hooks::tree::commit_tree(session, &tree, &verification)?;
         session.advance_pos(verification.emitted_tokens.len().max(1));
         self.note_step(
             tree.nodes.len(),
@@ -1961,16 +2376,65 @@ impl SpeculativeCausalLm {
         }
         path.reverse();
         for i in path {
-            let start = i * t_vocab;
-            rows.extend_from_slice(&t_flat[start..start + t_vocab]);
+            rows.extend_from_slice(&target_rows.row(i).ok_or_else(|| {
+                Error::Session(format!("tree forward missing row {i}"))
+            })?);
         }
         if rows.is_empty() {
-            rows.extend_from_slice(base_row);
+            rows.extend_from_slice(&base_row);
         }
         Ok(Some(grim_backend_cpu::cpu_tensor(
             rows,
             grim_tensor::Shape::new(vec![1, t_vocab]),
         )))
+    }
+
+    /// Tree KV compaction for a non-BFS-prefix accepted path (replaces the
+    /// old outright refusal). Slot-level contract: roll the cache back to
+    /// `pre_tree + fork` where `fork` is the accepted path's common prefix
+    /// with the BFS order (dropping every divergent tree row a packed-tree
+    /// forward appended), then append and commit only the remaining
+    /// accepted-path rows, so the committed frontier is exactly the accepted
+    /// path. The row CONTENT for those slots is `NativeMtp::forward_tree`'s
+    /// contract (see native_mtp.rs): accepted-path rows must be valid at
+    /// their path depths, so a model whose device layout needs a physical row
+    /// move implements it model-side (same seam as the GDN state restore).
+    fn compact_tree_kv(
+        session: &mut dyn SessionT,
+        tree: &crate::draft_tree::DraftTree,
+        best_node: Option<usize>,
+        pre_tree_len: Option<usize>,
+    ) -> Result<()> {
+        let Some(kv) = session.kv_mut() else {
+            return Ok(());
+        };
+        let path = match best_node {
+            Some(n) => tree.accepted_path_indices(n),
+            None => Vec::new(),
+        };
+        let keep = path.len();
+        // Fork depth: how many leading path nodes ARE the BFS prefix.
+        let mut fork = 0usize;
+        for (idx, &n) in path.iter().enumerate() {
+            if n == idx {
+                fork += 1;
+            } else {
+                break;
+            }
+        }
+        let target = pre_tree_len.unwrap_or(0) + fork;
+        if kv.len() > target {
+            kv.rollback_to(target).map_err(|e| {
+                Error::KvCache(format!(
+                    "decode_tree: KV rollback to the accepted path's fork depth {target} failed: {e}"
+                ))
+            })?;
+        }
+        if keep > fork {
+            kv.tentative_append(keep - fork)?;
+        }
+        kv.commit(keep)?;
+        Ok(())
     }
 
     /// Plain single-token decode used after the EMA disables drafting.
@@ -2305,9 +2769,11 @@ impl SpeculativeCausalLm {
         } else {
             None
         };
-        if session.sampling_greedy() && spec_tree_enabled() {
+        if spec_tree_enabled() {
+            // Tree ranking under the window's sampling transform (greedy
+            // ranks by raw-logit mass; sampled by transformed path mass).
             if let Some(block) = pending_draft.as_mut() {
-                Self::apply_tree_ranking(block, depth, true);
+                Self::apply_tree_ranking(block, depth, true, Self::tree_rank_transform(session));
             }
         }
         // E/cost policy: when configured, a greedy suffix draft may replace a
@@ -2465,6 +2931,7 @@ impl SpeculativeCausalLm {
             {
                 let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
                 sched.record_acceptance(accepted_count, verify_len);
+                sched.observe_verify_ms(t_accept0.elapsed().as_secs_f64() * 1e3);
             }
             let emitted = accepted_count + 1;
             self.note_step(verify_len, accepted_count, emitted);
@@ -2611,9 +3078,18 @@ impl SpeculativeCausalLm {
                 let exact_verify = !Self::m1_verify_enabled()
                     && self.replay_ring.is_none()
                     && !mtp_verify_graph_enabled();
+                // One table decides the verify arm: the model must support the
+                // M-row graph and both the M2 and MTP-verify switches must allow it.
+                let graph_policy = grim_core::graph_policy::GraphPolicy::resolve(
+                    grim_core::graph_policy::ModelGraphCapability {
+                        driver: false,
+                        verify: mtp.supports_m2_graph(),
+                        block: false,
+                    },
+                    &grim_core::graph_policy::GraphEnv::from_env(),
+                );
                 let use_m2_graph = verify_len >= 1
-                    && decode_graph_m2_enabled()
-                    && mtp.supports_m2_graph()
+                    && graph_policy.verify
                     && !replay_flush
                     && !Self::m1_verify_enabled()
                     && !exact_verify;
@@ -2710,6 +3186,10 @@ impl SpeculativeCausalLm {
                 // it absolutely instead of adding a second advance on top.
                 let pos_pre_verify = session.current_pos() as u32;
                 let mut eager_fallback = false;
+                // GDN state history: record BEFORE the window runs so a
+                // reject/partial-accept can restore the pre-window recurrent
+                // state alongside the KV rollback (mamba_speculative.rs).
+                self.gdn_record_step(session, pos_pre_verify as usize, mtp.as_ref());
                 let t_verify0 = std::time::Instant::now();
                 let t_setup_ms = t_verify0.duration_since(step_t0).as_secs_f64() * 1000.0;
                 let batched_res = if verify_len >= 1 {
@@ -2948,6 +3428,16 @@ impl SpeculativeCausalLm {
                     match mtp.forward_m2_graph(&mut g_guard, session, &batch_toks, base_pos) {
                         Ok(Some(t)) => {
                             log_verify_path_once(MtpVerifyPath::GraphM2);
+                            // D4 (closed): a per-row eager serve (the Inkling2
+                            // T3 guard) returns Ok(Some(..)) like a graph serve
+                            // but already advanced the session by 1+verify_len.
+                            // Consume the adapter's report and treat the window
+                            // as an eager fallback so the full-accept commit
+                            // Sets the absolute position instead of advancing
+                            // again (position overshoot).
+                            if mtp.m2_graph_served_eager() {
+                                eager_fallback = true;
+                            }
                             Ok(t)
                         }
                         Ok(None) => {
@@ -3269,6 +3759,7 @@ impl SpeculativeCausalLm {
                 {
                     let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
                     sched.record_acceptance(accepted_count, verify_len);
+                 sched.observe_verify_ms(step_t0.elapsed().as_secs_f64() * 1e3);
                     // Disabling drafting is allowed again: the disabled path
                     // serves plain decode through a batch=1 replay of the M=2
                     // graph (`plain_step_after_draft_disable`), so it no longer
@@ -3508,8 +3999,15 @@ impl SpeculativeCausalLm {
             .astum_last_draft_ms
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = t_draft.elapsed().as_secs_f64() * 1000.0;
-        if session.sampling_greedy() && spec_tree_enabled() {
-            Self::apply_tree_ranking(&mut draft_block, depth, true);
+        if spec_tree_enabled() {
+            // Tree ranking under the window's sampling transform (greedy ranks
+            // by raw-logit mass; sampled by transformed path mass).
+            Self::apply_tree_ranking(
+                &mut draft_block,
+                depth,
+                true,
+                Self::tree_rank_transform(session),
+            );
         }
         let verify_len = draft_block.tokens.len().min(depth);
         if verify_len > 0 && mtp_1pass {
@@ -3696,6 +4194,7 @@ impl SpeculativeCausalLm {
         {
             let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
             sched.record_acceptance(accepted_count, verify_len);
+            sched.observe_verify_ms(t_commit0.elapsed().as_secs_f64() * 1e3);
         }
         self.record_native_outcome(
             session,
@@ -4122,6 +4621,23 @@ impl SpeculativeCausalLm {
         if let Some(kv) = session.kv_mut() {
             kv.commit(accepted_count)?;
         }
+        // GDN state history: the full accept advanced the recurrent state
+        // cleanly, so the recorded pre-window steps are all stale.
+        self.gdn_clear();
+        // rp=1.1 nextn realign (docs/mtp_release_gate_2026-12-10.md): when the
+        // emitted token is not the token the nextn conditioned on (the raw
+        // argmax), the drafter KV is stale - reset/realign it (hook implemented
+        // by Qwen4/Qwen38 providers, Lane B; default no-op).
+        if session.repeat_penalty() > 1.0 {
+            let vocab = emitted_logits
+                .shape()
+                .dims()
+                .last()
+                .copied()
+                .unwrap_or(0) as usize;
+            let emitted_ids = session.emitted_token_ids().to_vec();
+            realign_nextn_after_emission(mtp, emitted_logits, &emitted_ids, vocab);
+        }
         let t_d0 = std::time::Instant::now();
         let mut chained = false;
         if draft_chain_enabled() && verify_len == 1 && session.sampling_greedy() && !Self::m1_verify_enabled() {
@@ -4498,13 +5014,22 @@ impl SpeculativeCausalLm {
                 // Partial-accept fast path (models whose window saves per-row state
                 // for rows 0..seq_len-1, e.g. Qwen4exp). The snapshot is already restored
                 // above, so on a miss the session is exactly what the replay expects.
-                let base_committed = had_snap
-                    && accepted_count < draft_block.tokens.len()
-                    && self.commit_window_rows(session, accepted_count).map_err(|e| {
-                        Error::Session(format!(
-                            "window-row commit at base_pos={pos_pre_verify} accepted={accepted_count} failed: {e}"
-                        ))
-                    })?;
+                // T6b.7b: the commit is consumed lazily - after a graph rollback the
+                // session is already at base+accepted and must not be committed twice.
+                let recovery = window_recovery_with(fast_recovered, || {
+                    if had_snap && accepted_count < draft_block.tokens.len() {
+                        self.commit_window_rows(session, accepted_count)
+                    } else {
+                        Ok(false)
+                    }
+                })
+                .map_err(|e| {
+                    Error::Session(format!(
+                        "window recovery at base_pos={pos_pre_verify} accepted={accepted_count} failed: {e}"
+                    ))
+                })?;
+                let fast_recovered = recovery == WindowRecovery::GraphFast;
+                let base_committed = recovery == WindowRecovery::CommitFast;
                 let (last_rec_logits, last_rec_input, last_rec_pos) = if fast_recovered {
                     session.set_pos(pos_pre_verify as usize + 1 + accepted_count);
                     if reject_dump {
@@ -4566,6 +5091,17 @@ impl SpeculativeCausalLm {
                 };
                 // Immediately re-draft from recovered state so the next step stays
                 // in 1-pass batched verification instead of dropping to pending_draft=false.
+                // GDN state history: mirror the position settle - the model seam
+                // restores the recorded pre-window recurrent state (Inkling2's
+                // ring snapshot replays it at zero cost model-side, Lane C).
+                self.gdn_rollback(session, pos_pre_verify as usize + accepted_count, mtp)
+                    .map_err(|e| {
+                        Error::Session(format!(
+                            "partial accept: GDN state rollback to {} \
+                             (base_pos={pos_pre_verify}, accepted={accepted_count}) failed: {e}",
+                            pos_pre_verify as usize + accepted_count
+                        ))
+                    })?;
                 rb_ms = t_r0.elapsed().as_secs_f64() * 1000.0;
                 draft_ms =
                     self.redraft_after_window(session, mtp, &last_rec_input, &last_rec_pos, &last_rec_logits);
@@ -4584,6 +5120,16 @@ impl SpeculativeCausalLm {
             // Roll back session logical position so rejected draft tokens do not
             // advance `current_pos` past `base_pos + 1 + accepted_count`.
             session.set_pos(base_last_pos.saturating_add(1 + accepted_count));
+            // GDN state history: mirror the KV commit - restore the recurrent
+            // state recorded pre-window, truncated to the accepted prefix.
+            self.gdn_rollback(session, base_last_pos + accepted_count, mtp)
+                .map_err(|e| {
+                    Error::Session(format!(
+                        "partial accept: GDN state rollback to {} \
+                         (base_pos={base_last_pos}, accepted={accepted_count}) failed: {e}",
+                        base_last_pos + accepted_count
+                    ))
+                })?;
             // Immediately re-draft from the accepted suffix so non-recurrent
             // MTP models (e.g. Inkling2Loop DFlare) stay in 1-pass batched
             // verify instead of dropping to a wasted M=1 base step.
@@ -4609,6 +5155,22 @@ impl SpeculativeCausalLm {
                 );
             }
             draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
+        }
+        // Position mirror: an M=2 graph serve owns its own host cursor and the
+        // partial-accept recovery restores the session to base + 1 + accepted,
+        // so the cursor must follow here exactly as `commit_full_accept` does.
+        // Without this the release check sees cursor != session on the first
+        // partial accept (graph verify is default-on).
+        if use_m2_graph && !eager_fallback {
+            if let Some(g) = self
+                .graph_m2
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+                .and_then(|b| b.downcast_mut::<grim_backend_rocm::FullDecodeGraph>())
+            {
+                g.buffers.current_pos = session.current_pos() as u32;
+            }
         }
         Ok(CommitTiming { rb_ms, draft_ms })
     }
@@ -4747,6 +5309,7 @@ impl CausalLm for SpeculativeCausalLm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mamba_speculative::MambaStepState;
     use crate::DraftBlock;
     use grim_core::session::Inner;
     use grim_tensor::Shape;
@@ -4968,8 +5531,9 @@ mod tests {
         assert_eq!(outcome.accepted_count, 1);
     }
 
-    /// T4: the full-accept position rule, pinned (D4 is open, see
-    /// `full_accept_pos`). Mutation: swap the two graph arms -> RED.
+    /// T4: the full-accept position rule (D4 closed, see `full_accept_pos`).
+    /// Mutations: swap the two graph arms -> RED; `Set(pos+1+a)` ->
+    /// `Set(pos+a)` -> RED (both absolute-normalisation asserts below fail).
     #[test]
     fn full_accept_pos_advances_only_for_a_graph_serve() {
         use FullAcceptPos::*;
@@ -4978,11 +5542,10 @@ mod tests {
         assert_eq!(full_accept_pos(false, true, 10, 2), None);
         // Graph serve: the graph does not advance the session.
         assert_eq!(full_accept_pos(true, false, 10, 2), Advance(3));
-        // Graph serve that fell back to eager: normalise absolutely.
+        // Graph serve that fell back to eager (declined, or the Inkling2 T3
+        // guard's per-row serve, D4): normalise absolutely.
         assert_eq!(full_accept_pos(true, true, 10, 2), Set(13));
-        // D4 (open): a per-row eager serve reported as a graph serve gets a
-        // SECOND relative advance - pinned as the current behaviour.
-        assert_eq!(full_accept_pos(true, false, 10, 0), Advance(1));
+        assert_eq!(full_accept_pos(true, true, 10, 0), Set(11));
     }
 
     /// B6: the CPU lane makes no decision-path host read (nothing is
@@ -5564,6 +6127,143 @@ mod tests {
         assert_eq!(raw, vec![3, 5]);
     }
 
+    /// T6b.7: after the graph rolled the session back, the window commit must
+    /// not run on top of it (that would commit the same rows twice).
+    #[test]
+    fn graph_recovery_does_not_run_the_window_commit() {
+        let called = std::cell::Cell::new(false);
+        let recovery = window_recovery_with(true, || {
+            called.set(true);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(recovery, WindowRecovery::GraphFast);
+        assert!(
+            !called.get(),
+            "the commit must not run after the graph recovered the window"
+        );
+    }
+
+    /// T6b.7: the commit result is consumed - true selects the fast path,
+    /// false selects the replay. A caller that ignores it always replays.
+    #[test]
+    fn commit_result_selects_fast_path_or_replay() {
+        assert_eq!(
+            window_recovery_with(false, || Ok(true)).unwrap(),
+            WindowRecovery::CommitFast
+        );
+        assert_eq!(
+            window_recovery_with(false, || Ok(false)).unwrap(),
+            WindowRecovery::Replay
+        );
+        assert_eq!(
+            window_recovery_with(false, || Ok(false)).unwrap(),
+            WindowRecovery::Replay
+        );
+    }
+
+    /// T6b.7: a commit error is a finding, not a reason to replay silently.
+    #[test]
+    fn commit_error_is_not_swallowed_into_replay() {
+        let out = window_recovery_with(false, || Err(Error::Session("boom".into())));
+        assert!(matches!(out, Err(Error::Session(ref m)) if m == "boom"));
+    }
+
+    /// T6b.9b: known-answer KLD. p = [0.5, 0.3, 0.2], q = [0.25, 0.5, 0.25]:
+    /// KLD(p||q) = 0.5 ln2 + 0.3 ln0.6 + 0.2 ln0.8 = 0.14869719.
+    /// KLD(q||p) = 0.13791188 - the test pins the direction, not just the value.
+    #[test]
+    fn token_kld_known_answer_pins_the_direction() {
+        let p = [0.5f32, 0.3, 0.2];
+        let q = [0.25f32, 0.5, 0.25];
+        let got = token_kld(&p, &q);
+        assert!(
+            (got - 0.14869719).abs() < 1e-6,
+            "KLD(target || spec) = {got}, want 0.14869719"
+        );
+        let reverse = token_kld(&q, &p);
+        assert!(
+            (reverse - 0.13791188).abs() < 1e-6,
+            "reverse direction = {reverse}, want 0.13791188"
+        );
+        assert_ne!(got, reverse, "the asymmetric pair must distinguish direction");
+    }
+
+    /// T6b.9b: zero-mass rules and the per-token mean.
+    #[test]
+    fn token_kld_zero_mass_rules_and_mean() {
+        // Identical distributions: exactly 0.
+        assert_eq!(token_kld(&[0.5, 0.5], &[0.5, 0.5]), 0.0);
+        // Target mass where the candidate has none: infinite, not a small error.
+        assert!(token_kld(&[0.5, 0.5], &[1.0, 0.0]).is_infinite());
+        // Candidate mass where the target has none: the zero target bin
+        // contributes 0 (ln 2 comes only from the bin with target mass 1).
+        assert!((token_kld(&[1.0, 0.0], &[0.5, 0.5]) - std::f64::consts::LN_2).abs() < 1e-6);
+        // Mean over two tokens: (0 + 0.14869719) / 2.
+        let p = vec![vec![0.5f32, 0.5], vec![0.5, 0.3, 0.2]];
+        let q = vec![vec![0.5f32, 0.5], vec![0.25, 0.5, 0.25]];
+        let m = mean_token_kld(&p, &q);
+        assert!((m - 0.07434860).abs() < 1e-6, "mean = {m}");
+        assert_eq!(mean_token_kld(&[], &[]), 0.0);
+    }
+
+    /// T6b.3/T6b.4: exactly one D2H per proposal round.
+    #[test]
+    fn proposal_round_allows_exactly_one_d2h() {
+        let mut b = ProposalBuffers::new(0, 8);
+        b.begin_round();
+        assert!(b.finish_round().is_err(), "no read-back is not a round");
+        b.note_sync();
+        assert!(b.finish_round().is_ok());
+        b.note_sync();
+        assert!(
+            b.finish_round().is_err(),
+            "a second D2H is the cost this removes"
+        );
+    }
+
+    /// T6b.4: buffers are keyed by (ordinal, vocab) and retained across
+    /// rounds - same key reuses the fixed allocation, a different key must
+    /// replace it.
+    #[test]
+    fn proposal_buffers_are_keyed_and_retained() {
+        let mut b = ProposalBuffers::new(1, 8192);
+        assert_eq!(b.key(), (1, 8192));
+        b.begin_round();
+        b.write(2, &[7, 9, 11], 11).unwrap();
+        b.note_sync();
+        b.finish_round().unwrap();
+        let cap = b.emitted_ids().len();
+        let alloc = {
+            let mut probe = ProposalBuffers::new(1, 8192);
+            probe.begin_round();
+            probe.write(0, &[], 0).unwrap();
+            probe.emitted_ids.capacity()
+        };
+        assert!(b.retain_for(1, 8192));
+        b.begin_round();
+        assert_eq!(b.syncs_this_round(), 0, "the D2H counter resets each round");
+        assert_eq!(b.emitted_ids().len(), 0);
+        assert_eq!(b.emitted_ids.capacity(), alloc, "the fixed buffer is retained");
+        assert_eq!(b.round(), 2);
+        assert!(!b.retain_for(2, 8192), "another device is another allocation");
+        assert!(!b.retain_for(1, 4096), "another vocab is another allocation");
+        assert_eq!(cap, 3);
+    }
+
+    /// T6b.3: the emitted stream is never truncated to the fixed buffer.
+    #[test]
+    fn proposal_write_overflow_is_an_error() {
+        let mut b = ProposalBuffers::new(0, 8);
+        b.begin_round();
+        let too_many = vec![0u32; PROPOSAL_MAX_EMITTED + 1];
+        assert!(b.write(0, &too_many, 0).is_err());
+        b.write(1, &[5, 6], 6).unwrap();
+        assert_eq!(b.accepted_count(), 1);
+        assert_eq!(b.emitted_ids(), &[5, 6]);
+        assert_eq!(b.next_input(), 6);
+    }
+
     fn tiny_wrapper() -> SpeculativeCausalLm {
         let cfg = grim_models_transformer::LlamaConfig {
             vocab_size: 8,
@@ -5704,6 +6404,38 @@ mod tests {
         assert_eq!(rejected.emitted_tokens[0], 0);
     }
 
+    /// T6b.5/T6b.6: the first rejected draft emits the target row's residual
+    /// draw. The row history must be the sampler's - emitted + [base] + accepted
+    /// drafts - so the base token's repeat penalty shapes p before the residual.
+    #[test]
+    fn first_reject_correction_is_the_target_residual_with_the_sampler_history() {
+        let vocab = 3usize;
+        let target = stacked_rows(&[
+            grim_backend_cpu::cpu_tensor(vec![1.0, 1.0, 1.0], Shape::new(vec![1, vocab])),
+            grim_backend_cpu::cpu_tensor(vec![1.0, 1.0, 1.0], Shape::new(vec![1, vocab])),
+        ]);
+        // Point-mass draft placeholder: no draft rows.
+        let draft = grim_backend_cpu::cpu_tensor(vec![0.0], Shape::new(vec![1, 1]));
+        let mut session = Inner::new(grim_tensor::Device::Cpu);
+        session.set_repeat_penalty(2.0);
+        let wrapper = tiny_wrapper();
+        let out = wrapper
+            .verify_accepted_count(
+                &target, &draft, 0, vocab, &[0], 1, &[0.9, 0.4], false, 2.0, &session, 1,
+            )
+            .unwrap();
+        assert_eq!(out.accepted_count, 0);
+        // p = softmax([1, 0.5, 1]) with base token 1 in history: residual after
+        // rejecting draft 0 is normalize([0, 0.2327, 0.3837]); u = 0.4 lands on
+        // token 2. Without the base token p is uniform and the same u lands on
+        // token 1 - a resample of the untransformed row, not the residual.
+        assert_eq!(
+            out.emitted_tokens,
+            vec![2],
+            "residual draw from the target row, with the base token in the sampler history"
+        );
+    }
+
     #[test]
     fn verify_uniforms_advance_the_session_rng() {
         // A seeded request reproduces, but each draw must advance the RNG:
@@ -5735,7 +6467,7 @@ mod tests {
             base_logits: grim_backend_cpu::cpu_tensor(logits.to_vec(), Shape::new(vec![2, 3])),
             confidence: vec![],
         };
-        assert!(SpeculativeCausalLm::apply_tree_ranking(&mut block, 2, true));
+        assert!(SpeculativeCausalLm::apply_tree_ranking(&mut block, 2, true, crate::draft_tree::TreeRankTransform::Greedy));
         assert_eq!(block.tokens, vec![0, 1]);
         assert_eq!(block.confidence.len(), 2);
 
@@ -5744,7 +6476,7 @@ mod tests {
             base_logits: grim_backend_cpu::cpu_tensor(logits.to_vec(), Shape::new(vec![2, 3])),
             confidence: vec![],
         };
-        assert!(!SpeculativeCausalLm::apply_tree_ranking(&mut untouched, 2, false));
+        assert!(!SpeculativeCausalLm::apply_tree_ranking(&mut untouched, 2, false, crate::draft_tree::TreeRankTransform::Greedy));
         assert_eq!(untouched.tokens, vec![2, 2]);
     }
 
@@ -5885,6 +6617,8 @@ mod tests {
             })
         }
     }
+
+    impl crate::m2_graph_provider::M2GraphProvider for PosModel {}
 
     /// Greedy decode `n` tokens, consuming `last_accepted_tokens` logits rows
     /// per forward (the wrapper's emission contract).
@@ -6084,4 +6818,652 @@ mod tests {
             "plain step must publish ONE emitted row, not the stale verify count"
         );
     }
+
+    // ── Window mock for the commit-path rules (D4, rp=1.1 realign, GDN history)
+    // ────────────────────────────────────────────────────────────────────────
+
+    #[derive(Default)]
+    struct WindowMockState {
+        served_eager: std::sync::atomic::AtomicBool,
+        realign_calls: Mutex<Vec<u32>>,
+        gdn_snapshots: std::sync::atomic::AtomicUsize,
+        gdn_restores: Mutex<Vec<usize>>,
+    }
+
+    /// Target + nextn in one, with knobs for each commit-path rule. Position
+    /// contract matches `Qwen35::forward` (advance by rows processed). The
+    /// M=2 graph serve either runs the graph (no advance) or, with
+    /// `eager_per_row`, mimics the Inkling2 T3 guard: it advances the session
+    /// by `1 + verify_len` and reports the eager serve.
+    struct WindowMock {
+        cfg: grim_models_transformer::LlamaConfig,
+        device: Device,
+        state: Arc<WindowMockState>,
+        draft_tokens: Vec<u32>,
+        row_tokens: Vec<u32>,
+        m2_rows: Vec<u32>,
+        eager_per_row: bool,
+        depth: usize,
+        gdn_snapshot_value: Option<MambaStepState>,
+    }
+
+    impl Clone for WindowMock {
+        fn clone(&self) -> Self {
+            Self {
+                cfg: self.cfg.clone(),
+                device: self.device.clone(),
+                state: self.state.clone(),
+                draft_tokens: self.draft_tokens.clone(),
+                row_tokens: self.row_tokens.clone(),
+                m2_rows: self.m2_rows.clone(),
+                eager_per_row: self.eager_per_row,
+                depth: self.depth,
+                gdn_snapshot_value: self.gdn_snapshot_value.clone(),
+            }
+        }
+    }
+
+    impl WindowMock {
+        fn new(vocab: usize) -> Self {
+            Self {
+                cfg: grim_models_transformer::LlamaConfig {
+                    vocab_size: vocab,
+                    hidden_size: 16,
+                    num_heads: 2,
+                    num_kv_heads: 2,
+                    head_dim: 8,
+                    intermediate_size: 32,
+                    num_layers: 1,
+                    rope_theta: 10000.0,
+                    max_seq_len: 256,
+                    rms_norm_eps: 1e-5,
+                    partial_rotary_factor: 1.0,
+                    yarn: None,
+                    ..Default::default()
+                },
+                device: Device::Cpu,
+                state: Arc::new(WindowMockState::default()),
+                draft_tokens: Vec::new(),
+                row_tokens: Vec::new(),
+                m2_rows: Vec::new(),
+                eager_per_row: false,
+                depth: 1,
+                gdn_snapshot_value: None,
+            }
+        }
+
+        fn wrapper(self) -> SpeculativeCausalLm {
+            let mtp: Arc<dyn NativeMtp> = Arc::new(self.clone());
+            let mut w = SpeculativeCausalLm::with_native_mtp(Box::new(self), mtp);
+            w.disable_adaptive_controls();
+            w
+        }
+    }
+
+    impl Model for WindowMock {
+        fn config(&self) -> &dyn ModelConfig {
+            &self.cfg
+        }
+        fn device(&self) -> &Device {
+            &self.device
+        }
+        fn param_arith(&self) -> ArithType {
+            ArithType::F32
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl CausalLm for WindowMock {
+        fn new_session(&self) -> Box<dyn SessionT> {
+            // The parent wrapper's partial-accept replay relies on the
+            // post-base snapshot; `Inner` only snapshots when a model state +
+            // hooks are installed. A position-only hook is the mock's
+            // recurrent state.
+            struct PosHooks;
+            impl grim_core::session::RecurrentHooks for PosHooks {
+                fn snapshot_recurrent(
+                    &self,
+                    _state: &(dyn std::any::Any + Send),
+                    current_pos: usize,
+                ) -> Result<Option<Box<dyn std::any::Any + Send>>> {
+                    Ok(Some(Box::new(current_pos)))
+                }
+                fn restore_recurrent(
+                    &self,
+                    _state: &mut (dyn std::any::Any + Send),
+                    snap: &dyn std::any::Any,
+                ) -> Result<usize> {
+                    let pos = *snap.downcast_ref::<usize>().expect("pos snapshot");
+                    Ok(pos)
+                }
+            }
+            let mut s = Inner::new(self.device.clone());
+            s.set_model_state(Box::new(()));
+            s.set_recurrent_hooks(std::sync::Arc::new(PosHooks));
+            Box::new(s)
+        }
+        fn has_recurrent_state(&self) -> bool {
+            true
+        }
+        fn forward(
+            &self,
+            session: &mut dyn SessionT,
+            input_ids: &Tensor,
+            _positions: &Tensor,
+            _adapters: &[AdapterHandle],
+        ) -> Result<Tensor> {
+            let toks = input_ids.to_vec_f32()?;
+            let v = self.cfg.vocab_size;
+            let mut rows = vec![0.0f32; toks.len() * v];
+            for (j, &t) in toks.iter().enumerate() {
+                let tok = if self.row_tokens.is_empty() {
+                    t as u32
+                } else {
+                    self.row_tokens[j.min(self.row_tokens.len() - 1)]
+                };
+                rows[j * v + tok as usize] = 1.0;
+            }
+            session.set_last_hidden_state(grim_backend_cpu::cpu_tensor(
+                vec![0.5f32; toks.len() * self.cfg.hidden_size],
+                Shape::new(vec![1, toks.len(), self.cfg.hidden_size]),
+            ));
+            // Same position contract as Qwen35::forward.
+            session.advance_pos(toks.len());
+            Ok(grim_backend_cpu::cpu_tensor(rows, Shape::new(vec![toks.len(), v])))
+        }
+    }
+
+    impl NativeMtp for WindowMock {
+        fn as_causal_lm(&self) -> &dyn CausalLm {
+            self
+        }
+        fn mtp_depth(&self) -> usize {
+            self.depth
+        }
+        fn predict_multi(
+            &self,
+            _session: &mut dyn SessionT,
+            _input_ids: &Tensor,
+            _positions: &Tensor,
+        ) -> Result<DraftBlock> {
+            Err(Error::Unimplemented("mock mtp: predict_multi".into()))
+        }
+        fn predict_multi_after_forward(
+            &self,
+            _session: &mut dyn SessionT,
+            _input_ids: &Tensor,
+            _positions: &Tensor,
+            _base_logits: &Tensor,
+        ) -> Result<DraftBlock> {
+            let v = self.cfg.vocab_size;
+            let n = self.draft_tokens.len().max(1);
+            Ok(DraftBlock {
+                tokens: self.draft_tokens.clone(),
+                base_logits: grim_backend_cpu::cpu_tensor(
+                    vec![0.0f32; n * v],
+                    Shape::new(vec![n, v]),
+                ),
+                confidence: vec![1.0; n],
+                point_mass: true,
+            })
+        }
+    }
+
+    impl crate::m2_graph_provider::M2GraphProvider for WindowMock {
+    fn supports_m2_graph(&self) -> bool {
+            true
+        }
+        fn prewarm_m2_graph(
+            &self,
+            graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        ) -> Result<()> {
+            *graph_slot = Some(Box::new(0u8));
+            Ok(())
+        }
+        fn forward_m2_graph(
+            &self,
+            _graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+            session: &mut dyn SessionT,
+            _tokens: &[u32],
+            _pos: u32,
+        ) -> Result<Option<Tensor>> {
+            use std::sync::atomic::Ordering;
+            if self.m2_rows.is_empty() {
+                self.state.served_eager.store(false, Ordering::Relaxed);
+                return Ok(None);
+            }
+            if self.eager_per_row {
+                // The Inkling2 T3 guard's per-row serve: every row is a plain
+                // 1-row decode forward, so the session advances by the window.
+                session.advance_pos(_tokens.len());
+                self.state.served_eager.store(true, Ordering::Relaxed);
+            } else {
+                self.state.served_eager.store(false, Ordering::Relaxed);
+            }
+            let v = self.cfg.vocab_size;
+            // One row per window token; m2_rows[j] is row j's argmax.
+            let mut rows = Vec::with_capacity(_tokens.len() * v);
+            for j in 0.._tokens.len() {
+                let t = self.m2_rows.get(j).copied().unwrap_or(0);
+                let mut row = vec![0.0f32; v];
+                row[t as usize] = 1.0;
+                rows.extend_from_slice(&row);
+            }
+            Ok(Some(grim_backend_cpu::cpu_tensor(
+                rows,
+                Shape::new(vec![_tokens.len(), v]),
+            )))
+        }
+        fn m2_graph_served_eager(&self) -> bool {
+            self.state
+                .served_eager
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn realign_after_emission(&self, emitted: u32) -> Result<()> {
+            self.state
+                .realign_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(emitted);
+            Ok(())
+        }
+        fn gdn_state_snapshot(
+            &self,
+            _session: &mut dyn SessionT,
+        ) -> Result<Option<MambaStepState>> {
+            self.state
+                .gdn_snapshots
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.gdn_snapshot_value.clone())
+        }
+        fn gdn_state_restore(
+            &self,
+            _session: &mut dyn SessionT,
+            state: &MambaStepState,
+        ) -> Result<()> {
+            self.state
+                .gdn_restores
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(state.step);
+            Ok(())
+        }
+    }
+
+    /// Seed one draft (a base step), then run one verify window.
+    fn seeded_window(
+        mock: WindowMock,
+    ) -> (SpeculativeCausalLm, Box<dyn SessionT>) {
+        let wrapper = mock.wrapper();
+        let mut session = wrapper.new_session();
+        session.set_sampling_greedy(true);
+        wrapper
+            .forward(&mut *session, &flat_t(&[1.0]), &flat_t(&[0.0]), &[])
+            .expect("seed step");
+        (wrapper, session)
+    }
+
+    /// D4 e2e (red/green): an M=2 adapter that served the window per-row
+    /// itself advances the session by 1+verify_len. The wrapper must consume
+    /// `m2_graph_served_eager` and normalise the full-accept position
+    /// absolutely, or the commit advances on top and overshoots. Mutation:
+    /// drop the `m2_graph_served_eager` consumption in the window path ->
+    /// RED (position 5 instead of 3).
+    #[test]
+    fn per_row_m2_serve_full_accept_lands_on_base_plus_accepted() {
+        let mut mock = WindowMock::new(8);
+        // The seeded draft is token 3. Window rows are next-token predictions:
+        // row 0 (after the base) must argmax to the draft 3 -> full accept.
+        mock.draft_tokens = vec![3];
+        mock.m2_rows = vec![3, 3];
+        mock.eager_per_row = true;
+        let (wrapper, mut session) = seeded_window(mock);
+        wrapper.prewarm_m2_graph().expect("attach graph slot");
+        wrapper
+            .forward(&mut *session, &flat_t(&[1.0]), &flat_t(&[1.0]), &[])
+            .expect("window step");
+        // base_pos 1 + 1 base row + 1 accepted draft = 3. A second relative
+        // advance lands on 5 - the D4 overshoot.
+        assert_eq!(session.current_pos(), 3);
+    }
+
+    /// Control: a REAL graph serve (no advance) still takes the relative
+    /// `Advance` arm and lands on the same absolute position.
+    #[test]
+    fn real_graph_serve_full_accept_advances_relatively() {
+        let mut mock = WindowMock::new(8);
+        mock.draft_tokens = vec![3];
+        mock.m2_rows = vec![3, 3];
+        mock.eager_per_row = false;
+        let (wrapper, mut session) = seeded_window(mock);
+        wrapper.prewarm_m2_graph().expect("attach graph slot");
+        wrapper
+            .forward(&mut *session, &flat_t(&[1.0]), &flat_t(&[1.0]), &[])
+            .expect("window step");
+        assert_eq!(session.current_pos(), 3);
+    }
+
+    /// rp=1.1 nextn realign: the hook fires EXACTLY when the emitted token
+    /// differs from the nextn's bonus (the raw argmax of the last emitted
+    /// row). Mutation: drop the `bonus != last` check -> the equal-token
+    /// control below goes RED.
+    #[test]
+    fn nextn_realign_fires_only_when_emission_differs_from_bonus() {
+        let mtp = WindowMock::new(8);
+        // Raw argmax 3; the emitted (penalised) token is 7.
+        let row = {
+            let mut r = vec![0.0f32; 8];
+            r[3] = 10.0;
+            r[7] = 9.5;
+            r
+        };
+        let logits = grim_backend_cpu::cpu_tensor(row, Shape::new(vec![1, 8]));
+        realign_nextn_after_emission(&mtp, &logits, &[7], 8);
+        assert_eq!(
+            mtp.state.realign_calls.lock().unwrap().as_slice(),
+            &[7],
+            "differing emission must realign to the EMITTED token"
+        );
+        // Same bonus: no reset (the drafter KV is consistent).
+        realign_nextn_after_emission(&mtp, &logits, &[3], 8);
+        assert_eq!(
+            mtp.state.realign_calls.lock().unwrap().as_slice(),
+            &[7],
+            "matching emission must not realign"
+        );
+    }
+
+    /// The commit path calls the realign hook under rp>1 with the emitted
+    /// token ids from the session (not a re-derived argmax).
+    #[test]
+    fn commit_full_accept_realigns_the_nextn_under_penalty() {
+        let mtp = WindowMock::new(8);
+        let mut session = Inner::new(Device::Cpu);
+        session.set_sampling_greedy(true);
+        session.set_repeat_penalty(2.0);
+        session.set_emitted_token_ids(vec![7]);
+        let row = {
+            let mut r = vec![0.0f32; 8];
+            r[3] = 10.0;
+            r[7] = 9.5;
+            r
+        };
+        let emitted_logits = grim_backend_cpu::cpu_tensor(row, Shape::new(vec![1, 8]));
+        let scalar = |x: f32| grim_backend_cpu::cpu_tensor(vec![x], Shape::new(vec![1]));
+        let block = DraftBlock {
+            point_mass: true,
+            tokens: vec![7],
+            base_logits: grim_backend_cpu::cpu_tensor(vec![0.0f32; 8], Shape::new(vec![1, 8])),
+            confidence: vec![1.0],
+        };
+        let ctx = WindowCtx {
+            session: &mut session,
+            mtp: &mtp,
+            adapters: &[],
+            draft_block: &block,
+            input_ids: &scalar(1.0),
+            positions: &scalar(1.0),
+            batched_input: &scalar(7.0),
+            batched_positions: &scalar(2.0),
+            emitted_logits: &emitted_logits,
+            verify_len: 1,
+            accepted_count: 1,
+            emitted: 2,
+            use_m2_graph: false,
+            eager_fallback: false,
+            pos_pre_verify: 1,
+            commit_plane: false,
+            kv_len_before: None,
+            pre_batch_snapshot: None,
+            recurrent: false,
+        };
+        let wrapper = tiny_wrapper();
+        wrapper.commit_full_accept(ctx).expect("commit");
+        assert_eq!(
+            mtp.state.realign_calls.lock().unwrap().as_slice(),
+            &[7],
+            "emitted 7 vs bonus 3: the drafter KV is stale and must realign"
+        );
+        // No penalty: no realign (the drafter conditioned on what was emitted).
+        let mtp2 = WindowMock::new(8);
+        let mut session2 = Inner::new(Device::Cpu);
+        session2.set_sampling_greedy(true);
+        session2.set_emitted_token_ids(vec![7]);
+        let ctx = WindowCtx {
+            session: &mut session2,
+            mtp: &mtp2,
+            adapters: &[],
+            draft_block: &block,
+            input_ids: &scalar(1.0),
+            positions: &scalar(1.0),
+            batched_input: &scalar(7.0),
+            batched_positions: &scalar(2.0),
+            emitted_logits: &emitted_logits,
+            verify_len: 1,
+            accepted_count: 1,
+            emitted: 2,
+            use_m2_graph: false,
+            eager_fallback: false,
+            pos_pre_verify: 1,
+            commit_plane: false,
+            kv_len_before: None,
+            pre_batch_snapshot: None,
+            recurrent: false,
+        };
+        wrapper.commit_full_accept(ctx).expect("commit rp=1");
+        assert!(
+            mtp2.state.realign_calls.lock().unwrap().is_empty(),
+            "rp=1 leaves the drafter alone"
+        );
+    }
+
+    /// Tree KV compaction: a non-prefix accepted path rolls the cache back to
+    /// the path's fork depth and commits ONLY the accepted-path rows.
+    /// Mutation: drop the fork rollback -> RED (the divergent tree rows stay
+    /// committed); commit the BFS prefix instead -> RED (wrong length).
+    #[test]
+    fn non_prefix_tree_path_compacts_kv_to_the_accepted_path() {
+        use grim_core::kv_cache::MockKvCache;
+        // BFS rows 0,1 = depth-0 candidates; row 2 = child of 0. Accepted
+        // path to node 2 is [0, 2]: fork depth 1, keep 2.
+        let tree = crate::draft_tree::DraftTree {
+            nodes: vec![
+                crate::draft_tree::DraftTreeNode { token: 10, parent: None, depth: 0, log_mass: 0.0 },
+                crate::draft_tree::DraftTreeNode { token: 11, parent: None, depth: 0, log_mass: 0.0 },
+                crate::draft_tree::DraftTreeNode { token: 12, parent: Some(0), depth: 1, log_mass: 0.0 },
+            ],
+        };
+        let mut session = Inner::with_kv(Device::Cpu, Box::new(MockKvCache::new(1, 1)));
+        // Pre-tree frontier: 2 committed rows; the packed-tree forward
+        // appended the 3 node rows (len 5).
+        for _ in 0..5 {
+            session.kv_mut().unwrap().append_slot().unwrap();
+        }
+        SpeculativeCausalLm::compact_tree_kv(&mut session, &tree, Some(2), Some(2)).unwrap();
+        assert_eq!(
+            session.kv_mut().unwrap().len(),
+            2 + 2,
+            "committed frontier = pre-tree + accepted-path rows (fork kept, divergent rows dropped)"
+        );
+        // The BFS-prefix case still lands on the same total.
+        let mut session2 = Inner::with_kv(Device::Cpu, Box::new(MockKvCache::new(1, 1)));
+        for _ in 0..5 {
+            session2.kv_mut().unwrap().append_slot().unwrap();
+        }
+        SpeculativeCausalLm::compact_tree_kv(&mut session2, &tree, Some(0), Some(2)).unwrap();
+        assert_eq!(session2.kv_mut().unwrap().len(), 2 + 1);
+    }
+
+    /// GRIM_SPEC_TREE is default-on with "0"/"false"/"off" as kill-switch.
+    #[test]
+    fn spec_tree_gate_defaults_on_with_kill_switch() {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("GRIM_SPEC_TREE").ok();
+        unsafe {
+            std::env::remove_var("GRIM_SPEC_TREE");
+            assert!(spec_tree_enabled(), "default is on (owner order 2026-12-23)");
+            for off in ["0", "false", "off"] {
+                std::env::set_var("GRIM_SPEC_TREE", off);
+                assert!(!spec_tree_enabled(), "kill-switch {off} must disable");
+            }
+            std::env::set_var("GRIM_SPEC_TREE", "1");
+            assert!(spec_tree_enabled());
+            match prev {
+                Some(v) => std::env::set_var("GRIM_SPEC_TREE", v),
+                None => std::env::remove_var("GRIM_SPEC_TREE"),
+            }
+        }
+    }
+
+    /// Sampled windows rank by path mass under the sampling transform, not
+    /// raw-logit mass. Row0 strongly favours token 0 (10.0); row1 is uniform
+    /// at 4.0. Raw mass picks the depth-2 path [0, 0] (14 > 10); the
+    /// temperature-1 transform picks the depth-1 path [0] (its transformed
+    /// mass ~0 beats -ln 3). Mutation: rank the sampled window by raw logits
+    /// -> RED.
+    #[test]
+    fn sampled_tree_ranking_uses_the_sampling_transform() {
+        use crate::draft_tree::TreeRankTransform;
+        let logits = vec![10.0f32, 0.0, 0.0, 4.0, 4.0, 4.0];
+        let mk = |tokens: Vec<u32>| DraftBlock {
+            point_mass: false,
+            tokens,
+            base_logits: grim_backend_cpu::cpu_tensor(logits.clone(), Shape::new(vec![2, 3])),
+            confidence: vec![],
+        };
+        // Greedy keeps the raw-logit winner.
+        let mut greedy = mk(vec![2, 2]);
+        assert!(SpeculativeCausalLm::apply_tree_ranking(
+            &mut greedy, 2, true, TreeRankTransform::Greedy
+        ));
+        assert_eq!(greedy.tokens, vec![0, 0]);
+        // Sampled ranks by transformed mass: the depth-1 path wins.
+        let mut sampled = mk(vec![2, 2]);
+        assert!(SpeculativeCausalLm::apply_tree_ranking(
+            &mut sampled,
+            2,
+            true,
+            TreeRankTransform::Sampled { temperature: 1.0 }
+        ));
+        assert_eq!(sampled.tokens, vec![0]);
+        // Brute force: the choice must be the transformed-mass argmax.
+        let lse = |row: &[f64]| {
+            let m = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            m + row.iter().map(|&x| (x - m).exp()).sum::<f64>().ln()
+        };
+        let r0: Vec<f64> = logits[..3].iter().map(|&x| x as f64).collect();
+        let r1: Vec<f64> = logits[3..].iter().map(|&x| x as f64).collect();
+        let mass01 = logits[0] as f64 - lse(&r0); // path [0]
+        let mass001 = mass01 + (logits[3] as f64 - lse(&r1)); // path [0, 0]
+        assert!(mass01 > mass001, "the depth-1 path must win the transform");
+    }
+
+    /// GDN state history: record before each step, roll back to the accepted
+    /// path on reject/partial-accept (restoring through the model seam),
+    /// clear on truncate. Without an engine every helper is a no-op.
+    #[test]
+    fn gdn_state_history_records_rolls_back_and_clears() {
+        use crate::mamba_speculative::MambaSpeculativeEngine;
+        let mut mock = WindowMock::new(8);
+        mock.gdn_snapshot_value = Some(MambaStepState {
+            step: 0,
+            ssm_state: vec![0.5; 4],
+            conv_state: vec![0.25; 2],
+        });
+        let mtp: Arc<dyn NativeMtp> = Arc::new(mock.clone());
+        let mut wrapper = SpeculativeCausalLm::plain(Box::new(WindowMock::new(8)));
+        let engine = Arc::new(Mutex::new(MambaSpeculativeEngine::new(4, 2, 2)));
+        wrapper.attach_gdn_state_engine(engine.clone());
+        let mut session = Inner::new(Device::Cpu);
+        // Record before two draft steps.
+        wrapper.gdn_record_step(&mut session, 5, mtp.as_ref());
+        wrapper.gdn_record_step(&mut session, 7, mtp.as_ref());
+        assert_eq!(engine.lock().unwrap().history_len(), 2);
+        assert_eq!(
+            mock.state.gdn_snapshots.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "every record pulls the state through the model seam"
+        );
+        // Reject at step 6: rollback to 5 restores through the model seam.
+        wrapper.gdn_rollback(&mut session, 5, mtp.as_ref()).unwrap();
+        assert_eq!(
+            mock.state.gdn_restores.lock().unwrap().as_slice(),
+            &[5],
+            "rollback must restore the recorded pre-step state"
+        );
+        assert_eq!(engine.lock().unwrap().history_len(), 1);
+        // Stream truncate clears everything.
+        wrapper.gdn_clear();
+        assert_eq!(engine.lock().unwrap().history_len(), 0);
+        // No engine: no-op, no panic.
+        let bare = SpeculativeCausalLm::plain(Box::new(WindowMock::new(8)));
+        let mut session2 = Inner::new(Device::Cpu);
+        bare.gdn_record_step(&mut session2, 0, mtp.as_ref());
+        bare.gdn_rollback(&mut session2, 0, mtp.as_ref()).unwrap();
+        bare.gdn_clear();
+    }
+
+    /// The serial (GRIM_MTP_1PASS=0) path's stop truncation: a stop token
+    /// mid-window truncates the accepted count and the emitted stream, and
+    /// the next step replays cleanly from the stop. Runs in a subprocess so
+    /// the GRIM_MTP_1PASS latch is isolated from the parallel test process.
+    /// Mutation: drop `stop_truncated` from the serial accept path -> RED
+    /// (emitted ids keep the post-stop draft and the position overshoots).
+    #[test]
+    fn serial_path_stop_token_truncates_and_replays() {
+        if std::env::var("GRIM_SERIAL_STOP_CHILD").is_ok() {
+            return serial_path_stop_token_truncates_and_replays_body();
+        }
+        let exe = std::env::current_exe().expect("test exe");
+        let out = std::process::Command::new(exe)
+            .arg("serial_path_stop_token_truncates_and_replays")
+            .env("GRIM_SERIAL_STOP_CHILD", "1")
+            .env("GRIM_MTP_1PASS", "0")
+            .output()
+            .expect("spawn child");
+        assert!(
+            out.status.success(),
+            "child failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn serial_path_stop_token_truncates_and_replays_body() {
+        let mut mock = WindowMock::new(8);
+        mock.depth = 2;
+        // Drafts [4, 6]. Window rows are next-token predictions: row 0 must
+        // argmax to draft 4 (the STOP token), row 1 to draft 6 - both would
+        // accept, but the stop at index 0 truncates the accept to 1.
+        mock.draft_tokens = vec![4, 6];
+        mock.row_tokens = vec![4, 6, 4];
+        let wrapper = mock.wrapper();
+        wrapper.set_stop_tokens(vec![4]);
+        let mut session = wrapper.new_session();
+        session.set_sampling_greedy(true);
+        // Step 1: base at pos 0, then the serial verify of [4, 6]; the stop
+        // token truncates the accepted count to 1 (index 0) and the emitted
+        // stream to [4].
+        wrapper
+            .forward(&mut *session, &flat_t(&[1.0]), &flat_t(&[0.0]), &[])
+            .expect("step 1");
+        // The greedy serial path publishes no ids (the caller samples from the
+        // returned rows); the truncation is observable in the COMMIT: accepted
+        // 1 instead of 2 pins the position at base + stop + bonus = 2 (an
+        // untruncated full accept would land on 4).
+        assert_eq!(
+            session.current_pos(),
+            2,
+            "the stop token ends the window: only [stop + bonus] is committed"
+        );
+        // Replay: the next step continues cleanly from the stop.
+        wrapper
+            .forward(&mut *session, &flat_t(&[4.0]), &flat_t(&[2.0]), &[])
+            .expect("replay step");
+        assert_eq!(session.current_pos(), 4);
+    }
+
+
 }

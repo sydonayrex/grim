@@ -148,7 +148,8 @@ fn check_window(
 }
 
 #[test]
-#[ignore]
+// GPU-verified 2026-12-23 (passed: rel 0.000e0, no argmax flips on capture +
+// padded replay). The env guard keeps CPU runs a no-op.
 fn inkling2_mn_graph_matches_eager_verify() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if std::env::var("GRIM_GPU_TEST").as_deref() != Ok("1")
         || std::env::var("GRIM_INKLING2_GRAPH").as_deref() != Ok("1")
