@@ -394,7 +394,7 @@ fn dflash2_gemm_prototype_bench_on_rocm() {
 fn dflash2_unembed_bench_on_rocm() {
     use grim_backend_rocm::kernels::dflash2::{
         launch_dflash2_gemm_proto_on_stream, launch_dflash2_q8_f16mix_nk_row8_on_stream,
-        launch_dflash2_q8_gemm_on_stream, launch_dflash2_w4_pair_nk_row8_on_stream,
+        launch_dflash2_q8_gemm_on_stream, launch_dflash2_w4_ghostcrow_nk_row8_on_stream,
         launch_dflash2_whitecrow_nk_row8_on_stream,
     };
     use grim_backend_rocm::RocmDevice;
@@ -488,21 +488,21 @@ fn dflash2_unembed_bench_on_rocm() {
         (wc_bytes / 1e9) / (us * 1e-6),
         (flops / 1e9) / (us * 1e-6)
     );
-    // HRX Flash-Next exact BF16 affine dot (u4 codes -> exact bf16 once across 8 rows)
+    // GhostRaven format: HRX Flash-Next exact BF16 affine dot (u4 codes -> exact bf16 once across 8 rows)
     let a_bf16_bytes = vec![0x3C23u16.to_le_bytes(); m * k].into_iter().flatten().collect::<Vec<u8>>();
     let d_a_bf16 = MemoryOps::from_cpu_bytes(&dev, &a_bf16_bytes, &Shape::new(vec![m, k * 2]), DType::U8).unwrap();
     let ap_bf16 = d_a_bf16.device_ptr().unwrap();
     let bf16_bytes = (m * k * 2 + (k / 2) * n + m * n * 4) as f64;
-    launch_dflash2_gemm_proto_on_stream(&dev, "grim_dflash2_w4_bf16dot_nk_row8_f32", 8, ap_bf16, bp4, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+    launch_dflash2_gemm_proto_on_stream(&dev, "grim_dflash2_w4_ghostraven_nk_row8_f32", 8, ap_bf16, bp4, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
     let t0 = Instant::now();
     for _ in 0..iters {
-        launch_dflash2_gemm_proto_on_stream(&dev, "grim_dflash2_w4_bf16dot_nk_row8_f32", 8, ap_bf16, bp4, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+        launch_dflash2_gemm_proto_on_stream(&dev, "grim_dflash2_w4_ghostraven_nk_row8_f32", 8, ap_bf16, bp4, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
     }
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
     let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
     eprintln!(
-        "[dflash2-unembed-bench] m={m} k={k} v={n} | grim_dflash2_w4_bf16dot_nk_row8_f32: {us:.1} us | {:.1} GB/s | {:.1} GFLOP/s",
+        "[dflash2-unembed-bench] m={m} k={k} v={n} | grim_dflash2_w4_ghostraven_nk_row8_f32: {us:.1} us | {:.1} GB/s | {:.1} GFLOP/s",
         (bf16_bytes / 1e9) / (us * 1e-6),
         (flops / 1e9) / (us * 1e-6)
     );
@@ -527,20 +527,20 @@ fn dflash2_unembed_bench_on_rocm() {
         (flops / 1e9) / (us * 1e-6)
     );
 
-    // HRX Flash-Next fused paired-projection (gate+up sharing activation load; report per-projection equiv.)
+    // GhostCrow format: HRX Flash-Next fused paired-projection (gate+up sharing activation load; report per-projection equiv.)
     let d_o2 = CoreTensorOps::from_cpu(&dev, &out_zeros, &Shape::new(vec![m, n]), DType::F32).unwrap();
     let op2 = d_o2.device_ptr().unwrap();
     let pair_bytes = (m * k * 4 + 2 * (k / 2) * n + 2 * m * n * 4) as f64;
-    launch_dflash2_w4_pair_nk_row8_on_stream(&dev, ap, bp4, bp4, 1.0, op, op2, m as i32, k as i32, n as i32, stream).unwrap();
+    launch_dflash2_w4_ghostcrow_nk_row8_on_stream(&dev, ap, bp4, bp4, 1.0, op, op2, m as i32, k as i32, n as i32, stream).unwrap();
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
     let t0 = Instant::now();
     for _ in 0..iters {
-        launch_dflash2_w4_pair_nk_row8_on_stream(&dev, ap, bp4, bp4, 1.0, op, op2, m as i32, k as i32, n as i32, stream).unwrap();
+        launch_dflash2_w4_ghostcrow_nk_row8_on_stream(&dev, ap, bp4, bp4, 1.0, op, op2, m as i32, k as i32, n as i32, stream).unwrap();
     }
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
     let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
     eprintln!(
-        "[dflash2-unembed-bench] m={m} k={k} v={n} | grim_dflash2_w4_pair_nk_row8_f32 (2xproj): {us:.1} us ({:.1} us/proj) | {:.1} GB/s | {:.1} GFLOP/s",
+        "[dflash2-unembed-bench] m={m} k={k} v={n} | grim_dflash2_w4_ghostcrow_nk_row8_f32 (2xproj): {us:.1} us ({:.1} us/proj) | {:.1} GB/s | {:.1} GFLOP/s",
         us * 0.5,
         (pair_bytes / 1e9) / (us * 1e-6),
         (2.0 * flops / 1e9) / (us * 1e-6)

@@ -849,13 +849,13 @@ extern "C" __global__ void grim_dflash2_w4_whitecrow_nk_row8_f32(
     }
 }
 
-// Prototype 15: HRX Flash-Next exact BF16 affine dot (u4 codes -> exact bf16 once across 8 rows)
+// Prototype 15 (GhostRaven): HRX Flash-Next exact BF16 affine dot (u4 codes -> exact bf16 once across 8 rows)
 // Mirrors `flash_next_affine_dot16` from hrx-loom-library-main/model/Qwen/Qwen3.8-Flash-Next/program/kernel/quantized.loom
 __device__ __forceinline__ float dflash2_bf16_to_f32(uint16_t b) {
     return __int_as_float(((uint32_t)b) << 16);
 }
 
-extern "C" __global__ void grim_dflash2_w4_bf16dot_nk_row8_f32(
+extern "C" __global__ void grim_dflash2_w4_ghostraven_nk_row8_f32(
     const uint16_t* __restrict__ a_bf16,
     const uint32_t* __restrict__ qw,
     float scale,
@@ -971,9 +971,9 @@ extern "C" __global__ void grim_dflash2_q8_f16mix_nk_row8_f32(
     }
 }
 
-// Prototype 17: HRX Flash-Next fused paired-projection (gate+up sharing activation load)
+// Prototype 17 (GhostCrow): HRX Flash-Next fused paired-projection (gate+up sharing activation load)
 // Mirrors `flash_next_qk_pair_partial` from hrx-loom-library-main/.../quantized.loom
-extern "C" __global__ void grim_dflash2_w4_pair_nk_row8_f32(
+extern "C" __global__ void grim_dflash2_w4_ghostcrow_nk_row8_f32(
     const float* __restrict__ a,
     const uint32_t* __restrict__ qw_gate,
     const uint32_t* __restrict__ qw_up,
@@ -1136,9 +1136,9 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_w4_vec4_nk_row8_fp8",
     "grim_dflash2_w4_iceraven_nk_row8_fp8",
     "grim_dflash2_w4_whitecrow_nk_row8_f32",
-    "grim_dflash2_w4_bf16dot_nk_row8_f32",
+    "grim_dflash2_w4_ghostraven_nk_row8_f32",
     "grim_dflash2_q8_f16mix_nk_row8_f32",
-    "grim_dflash2_w4_pair_nk_row8_f32",
+    "grim_dflash2_w4_ghostcrow_nk_row8_f32",
     "grim_dflash2_window_attn_f32",
     "grim_dflash2_rmsnorm_f32",
     "grim_dflash2_add_inplace_f32",
@@ -1615,9 +1615,9 @@ pub fn launch_dflash2_q8_f16mix_nk_row8_on_stream(
     }
 }
 
-/// Launch `grim_dflash2_w4_pair_nk_row8_f32` (HRX fused paired-projection gate+up).
+/// Launch `grim_dflash2_w4_ghostcrow_nk_row8_f32` (GhostCrow: fused paired-projection gate+up).
 #[allow(clippy::too_many_arguments)]
-pub fn launch_dflash2_w4_pair_nk_row8_on_stream(
+pub fn launch_dflash2_w4_ghostcrow_nk_row8_on_stream(
     device: &RocmDevice,
     a_ptr: u64,
     qw_gate_ptr: u64,
@@ -1654,7 +1654,7 @@ pub fn launch_dflash2_w4_pair_nk_row8_on_stream(
         arg(&mut nn),
     ];
     match device.launch_compute_kernel_on_stream(
-        "grim_dflash2_w4_pair_nk_row8_f32",
+        "grim_dflash2_w4_ghostcrow_nk_row8_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
@@ -1664,7 +1664,7 @@ pub fn launch_dflash2_w4_pair_nk_row8_on_stream(
         Ok(_) => Ok(()),
         Err(e) if format!("{e}").contains("not pre-resolved") => device
             .launch_compute_kernel(
-                "grim_dflash2_w4_pair_nk_row8_f32",
+                "grim_dflash2_w4_ghostcrow_nk_row8_f32",
                 HipDim3::new(grid, 1, 1),
                 HipDim3::new(block, 1, 1),
                 &mut params,
