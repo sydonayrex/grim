@@ -117,6 +117,89 @@ extern "C" __global__ void grim_dflash2_slot_rope_f32(
     keys_out[base + d] = x0 * cs - x1 * sn;
     keys_out[base + d + half_dim] = x0 * sn + x1 * cs;
 }
+
+extern "C" __global__ void grim_dflash2_swiglu_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    int n)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const float g = gate[idx];
+    out[idx] = (g / (1.0f + expf(-g))) * up[idx];
+}
+
+extern "C" __global__ void grim_dflash2_q8_gemm_f32(
+    const float* __restrict__ a,
+    const int8_t* __restrict__ b_q8,
+    float scale,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = m * n;
+    if (idx >= total) return;
+    const int row = idx / n;
+    const int col = idx % n;
+    const float* a_row = a + (size_t)row * k;
+    float acc = 0.0f;
+    for (int i = 0; i < k; ++i) {
+        acc += a_row[i] * ((float)b_q8[(size_t)i * n + col] * scale);
+    }
+    out[idx] = acc;
+}
+
+extern "C" __global__ void grim_dflash2_window_attn_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    int seq_q,
+    int seq_kv,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = seq_q * num_heads;
+    if (idx >= total) return;
+    const int t = idx / num_heads;
+    const int hd = idx % num_heads;
+    const int gqa = num_heads / num_kv_heads;
+    const int kvh = hd / gqa;
+    const int q_dim = num_heads * head_dim;
+    const int kv_dim = num_kv_heads * head_dim;
+    const float scale = rsqrtf((float)head_dim);
+    const float* q_row = q + (size_t)t * q_dim + hd * head_dim;
+    float* o_row = out + (size_t)t * q_dim + hd * head_dim;
+
+    float max_s = -1e30f;
+    for (int s = 0; s < seq_kv; ++s) {
+        const float* k_row = k + (size_t)s * kv_dim + kvh * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_row[d] * k_row[d];
+        float sc = dot * scale;
+        if (sc > max_s) max_s = sc;
+    }
+    float sum_e = 0.0f;
+    for (int d = 0; d < head_dim; ++d) o_row[d] = 0.0f;
+    for (int s = 0; s < seq_kv; ++s) {
+        const float* k_row = k + (size_t)s * kv_dim + kvh * head_dim;
+        const float* v_row = v + (size_t)s * kv_dim + kvh * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_row[d] * k_row[d];
+        float wt = expf(dot * scale - max_s);
+        sum_e += wt;
+        for (int d = 0; d < head_dim; ++d) o_row[d] += wt * v_row[d];
+    }
+    if (sum_e > 0.0f) {
+        const float inv = 1.0f / sum_e;
+        for (int d = 0; d < head_dim; ++d) o_row[d] *= inv;
+    }
+}
 "#;
 
 /// Kernel symbol names compiled from [`DFLASH2_HIP_SRC`].
@@ -124,6 +207,9 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_conv_f32",
     "grim_dflash2_select_f32",
     "grim_dflash2_slot_rope_f32",
+    "grim_dflash2_swiglu_f32",
+    "grim_dflash2_q8_gemm_f32",
+    "grim_dflash2_window_attn_f32",
 ];
 
 use grim_hip_sys::hipStream_t as HipStream;
@@ -299,6 +385,156 @@ pub fn launch_dflash2_slot_rope_on_stream(
         Err(e) if format!("{e}").contains("not pre-resolved") => device
             .launch_compute_kernel(
                 "grim_dflash2_slot_rope_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_dflash2_swiglu_f32` (`silu(gate) * up`) on an explicit stream.
+pub fn launch_dflash2_swiglu_on_stream(
+    device: &RocmDevice,
+    gate_ptr: u64,
+    up_ptr: u64,
+    out_ptr: u64,
+    n: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let total = n.max(1) as u32;
+    let block = 256u32;
+    let grid = (total + block - 1) / block;
+    let mut gp = gate_ptr;
+    let mut up = up_ptr;
+    let mut op = out_ptr;
+    let mut nn = n;
+    let mut params = [arg(&mut gp), arg(&mut up), arg(&mut op), arg(&mut nn)];
+    match device.launch_compute_kernel_on_stream(
+        "grim_dflash2_swiglu_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash2_swiglu_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_dflash2_q8_gemm_f32` (`A[m, k] * (B_q8[k, n] * scale) -> OUT[m, n]`) on an explicit stream.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_q8_gemm_on_stream(
+    device: &RocmDevice,
+    a_ptr: u64,
+    b_q8_ptr: u64,
+    scale: f32,
+    out_ptr: u64,
+    m: i32,
+    k: i32,
+    n: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let total = (m * n).max(1) as u32;
+    let block = 256u32;
+    let grid = (total + block - 1) / block;
+    let mut ap = a_ptr;
+    let mut bp = b_q8_ptr;
+    let mut sc = scale;
+    let mut op = out_ptr;
+    let mut mm = m;
+    let mut kk = k;
+    let mut nn = n;
+    let mut params = [
+        arg(&mut ap),
+        arg(&mut bp),
+        arg(&mut sc),
+        arg(&mut op),
+        arg(&mut mm),
+        arg(&mut kk),
+        arg(&mut nn),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_dflash2_q8_gemm_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash2_q8_gemm_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_dflash2_window_attn_f32` (non-causal GQA attention) on an explicit stream.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_window_attn_on_stream(
+    device: &RocmDevice,
+    q_ptr: u64,
+    k_ptr: u64,
+    v_ptr: u64,
+    out_ptr: u64,
+    seq_q: i32,
+    seq_kv: i32,
+    num_heads: i32,
+    num_kv_heads: i32,
+    head_dim: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let total = (seq_q * num_heads).max(1) as u32;
+    let block = 64u32;
+    let grid = (total + block - 1) / block;
+    let mut qp = q_ptr;
+    let mut kp = k_ptr;
+    let mut vp = v_ptr;
+    let mut op = out_ptr;
+    let mut sq = seq_q;
+    let mut skv = seq_kv;
+    let mut nh = num_heads;
+    let mut nkvh = num_kv_heads;
+    let mut hd = head_dim;
+    let mut params = [
+        arg(&mut qp),
+        arg(&mut kp),
+        arg(&mut vp),
+        arg(&mut op),
+        arg(&mut sq),
+        arg(&mut skv),
+        arg(&mut nh),
+        arg(&mut nkvh),
+        arg(&mut hd),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_dflash2_window_attn_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash2_window_attn_f32",
                 HipDim3::new(grid, 1, 1),
                 HipDim3::new(block, 1, 1),
                 &mut params,

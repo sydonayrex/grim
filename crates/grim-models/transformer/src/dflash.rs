@@ -958,22 +958,6 @@ impl DFlash2Model {
             .scratch_h
             .as_any()
             .downcast_ref::<grim_backend_rocm::RocmStorage>();
-        let q_out = gpu
-            .scratch_q
-            .as_any()
-            .downcast_ref::<grim_backend_rocm::RocmStorage>();
-        let k_out = gpu
-            .scratch_k
-            .as_any()
-            .downcast_ref::<grim_backend_rocm::RocmStorage>();
-        let v_out = gpu
-            .scratch_v
-            .as_any()
-            .downcast_ref::<grim_backend_rocm::RocmStorage>();
-        let o_out = gpu
-            .scratch_o_out
-            .as_any()
-            .downcast_ref::<grim_backend_rocm::RocmStorage>();
         let h_ptr = gpu.scratch_h.device_ptr().unwrap_or(0);
         let c_ptr = gpu.scratch_coef.device_ptr().unwrap_or(0);
         let h2_ptr = gpu.scratch_h2.device_ptr().unwrap_or(0);
@@ -1001,33 +985,78 @@ impl DFlash2Model {
                     stream,
                 );
             }
-            if let Some(q_rocm) = q_out {
-                if gpu.scratch_h2.shape().dims().last() == lw.q_proj.shape().dims().first() {
-                    let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.q_proj.as_ref(), q_rocm);
+            let q_ptr = gpu.scratch_q.device_ptr().unwrap_or(0);
+            let v_ptr = gpu.scratch_v.device_ptr().unwrap_or(0);
+            let attn_ptr = gpu.scratch_attn_out.device_ptr().unwrap_or(0);
+            let o_ptr = gpu.scratch_o_out.device_ptr().unwrap_or(0);
+            let q_dim = (self.cfg.num_heads * self.cfg.head_dim) as i32;
+            let kv_dim = (self.cfg.num_kv_heads * self.cfg.head_dim) as i32;
+            let h_i = h_dim as i32;
+            let b_i = block as i32;
+            let sc_q = *gpu.q8_scales.get(&format!("l{l}.q_proj")).unwrap_or(&1.0);
+            let sc_k = *gpu.q8_scales.get(&format!("l{l}.k_proj")).unwrap_or(&1.0);
+            let sc_v = *gpu.q8_scales.get(&format!("l{l}.v_proj")).unwrap_or(&1.0);
+            let sc_o = *gpu.q8_scales.get(&format!("l{l}.o_proj")).unwrap_or(&1.0);
+            if h2_ptr != 0 && q_ptr != 0 {
+                if let Some(qp) = lw.q_proj.device_ptr() {
+                    let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
+                        device, h2_ptr, qp, sc_q, q_ptr, b_i, h_i, q_dim, stream.cast(),
+                    );
                 }
             }
-            if let Some(k_rocm) = k_out {
-                if gpu.scratch_h2.shape().dims().last() == lw.k_proj.shape().dims().first() {
-                    let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.k_proj.as_ref(), k_rocm);
+            if h2_ptr != 0 && k_ptr != 0 {
+                if let Some(kp) = lw.k_proj.device_ptr() {
+                    let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
+                        device, h2_ptr, kp, sc_k, k_ptr, b_i, h_i, kv_dim, stream.cast(),
+                    );
                 }
             }
-            if let Some(v_rocm) = v_out {
-                if gpu.scratch_h2.shape().dims().last() == lw.v_proj.shape().dims().first() {
-                    let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.v_proj.as_ref(), v_rocm);
+            if h2_ptr != 0 && v_ptr != 0 {
+                if let Some(vp) = lw.v_proj.device_ptr() {
+                    let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
+                        device, h2_ptr, vp, sc_v, v_ptr, b_i, h_i, kv_dim, stream.cast(),
+                    );
                 }
             }
             if k_ptr != 0 && slot_pos_ptr != 0 {
                 let _ = self.gpu_slot_rope_on_stream(device, k_ptr, slot_pos_ptr, k_ptr, block, stream);
             }
-            if let Some(o_rocm) = o_out {
-                if gpu.scratch_attn_out.shape().dims().last() == lw.o_proj.shape().dims().first() {
-                    let _ = device.matmul_into(
-                        gpu.scratch_attn_out.as_ref(),
-                        lw.o_proj.as_ref(),
-                        o_rocm,
+            if q_ptr != 0 && k_ptr != 0 && v_ptr != 0 && attn_ptr != 0 {
+                let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_window_attn_on_stream(
+                    device,
+                    q_ptr,
+                    k_ptr,
+                    v_ptr,
+                    attn_ptr,
+                    b_i,
+                    b_i,
+                    self.cfg.num_heads as i32,
+                    self.cfg.num_kv_heads as i32,
+                    self.cfg.head_dim as i32,
+                    stream.cast(),
+                );
+            }
+            if attn_ptr != 0 && o_ptr != 0 {
+                if let Some(op) = lw.o_proj.device_ptr() {
+                    let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
+                        device, attn_ptr, op, sc_o, o_ptr, b_i, q_dim, h_i, stream.cast(),
                     );
                 }
             }
+        }
+        // Final RMSNorm over `scratch_o_out` using `gpu.norm`.
+        if let Some(o_rocm) = gpu
+            .scratch_o_out
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        {
+            let _ = device.rms_norm_into(
+                gpu.scratch_o_out.as_ref(),
+                gpu.norm.as_ref(),
+                self.cfg.rms_norm_eps,
+                o_rocm,
+                &h_shape,
+            );
         }
         // Return the device output buffer directly; only fall back to
         // `forward_block_with_kv_cpu` if the device read fails.
