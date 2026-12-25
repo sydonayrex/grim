@@ -833,6 +833,8 @@ pub struct SpeculativeCausalLm {
     /// Optional m=2 DecodeGraph for 1-pass batched NativeMtp.
     #[allow(dead_code)]
     graph_m2: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    /// Dedicated DecodeGraph verify slots for `Strategy::DFlash2`, bucketed by `m = 1 + k`.
+    graph_dflash2: Mutex<std::collections::HashMap<usize, Option<Box<dyn std::any::Any + Send>>>>,
     /// WI-2 M=1-verify: the CLI's seeded M=1 DecodeGraph, threaded here so the
     /// base row can be served by forward_replay (bit-exact) instead of the M=2 graph.
     graph_m1: std::sync::Arc<Mutex<Option<grim_backend_rocm::FullDecodeGraph>>>,
@@ -1026,6 +1028,7 @@ impl SpeculativeCausalLm {
             chained_active: std::sync::atomic::AtomicBool::new(false),
             drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
+            graph_dflash2: Mutex::new(std::collections::HashMap::new()),
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
@@ -1087,6 +1090,7 @@ impl SpeculativeCausalLm {
             chained_active: std::sync::atomic::AtomicBool::new(false),
             drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
+            graph_dflash2: Mutex::new(std::collections::HashMap::new()),
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
@@ -1125,6 +1129,7 @@ impl SpeculativeCausalLm {
             chained_active: std::sync::atomic::AtomicBool::new(false),
             drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
+            graph_dflash2: Mutex::new(std::collections::HashMap::new()),
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
@@ -1167,6 +1172,7 @@ impl SpeculativeCausalLm {
             chained_active: std::sync::atomic::AtomicBool::new(false),
             drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
+            graph_dflash2: Mutex::new(std::collections::HashMap::new()),
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
@@ -2021,6 +2027,15 @@ impl SpeculativeCausalLm {
             .is_some()
     }
 
+    /// True when any `Strategy::DFlash2` bucketed verify `DecodeGraph` slot holds an active graph.
+    pub fn has_active_dflash2_graph(&self) -> bool {
+        self.graph_dflash2
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|v| v.is_some())
+    }
+
     /// Query runtime speculative decoding telemetry snapshot.
     pub fn telemetry(&self) -> SpeculativeTelemetry {
         let (state, config) = {
@@ -2305,6 +2320,7 @@ impl SpeculativeCausalLm {
                             grim_tensor::Device::Cpu,
                         ))
                     };
+                    let v_ids_raw = v_ids.clone();
                     let verify_ids = mk_row(v_ids)?;
                     let verify_pos = mk_row(v_pos)?;
                     // Request all `m` output logit rows so multi-row verify can check
@@ -2316,7 +2332,24 @@ impl SpeculativeCausalLm {
                         (Some(h), Some(st)) => h.snapshot_recurrent(st, base_pos as usize).ok().flatten(),
                         _ => None,
                     };
-                    let v_out = self.target.forward(session, &verify_ids, &verify_pos, adapters)?;
+                    let v_out = {
+                        let graph_served = if let Some(mtp) = &self.mtp_target {
+                            if mtp.supports_m2_graph() {
+                                let mut slots = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
+                                let slot = slots.entry(m).or_insert(None);
+                                let v_ids_u32: Vec<u32> = v_ids_raw.iter().map(|&x| x as u32).collect();
+                                mtp.forward_m2_graph(slot, session, &v_ids_u32, base_pos as u32).ok().flatten()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        match graph_served {
+                            Some(t) => t,
+                            None => self.target.forward(session, &verify_ids, &verify_pos, adapters)?,
+                        }
+                    };
                     session.set_full_output_logits(false);
 
                     // Greedy prefix verification across all `m` rows.

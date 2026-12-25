@@ -4502,7 +4502,7 @@ pub async fn cmd_run(
         let spec_graph_active = model
             .as_any()
             .downcast_ref::<grim_speculative::SpeculativeCausalLm>()
-            .map(|s| s.has_active_m2_graph())
+            .map(|s| s.has_active_m2_graph() || s.has_active_dflash2_graph())
             .unwrap_or(false);
         if decode_graph.lock().unwrap().is_some() || spec_graph_active {
             eprintln!("[grim] decode-graph: active (replay path served decode steps)");
