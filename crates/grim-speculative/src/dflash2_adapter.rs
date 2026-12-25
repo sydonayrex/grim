@@ -343,7 +343,7 @@ impl BlockDrafter for DFlash2ModelDrafter {
 
     fn commit(&self, _session: &mut dyn SessionT, accepted: usize) -> Result<()> {
         let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
-        m.paged_kv.commit(accepted);
+        m.commit_gpu(accepted);
         Ok(())
     }
 

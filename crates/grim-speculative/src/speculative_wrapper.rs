@@ -2398,14 +2398,18 @@ impl SpeculativeCausalLm {
                         }
                     }
                 }
+                let step_ms = step_t0.elapsed().as_secs_f64() * 1e3;
                 if is_decode && proposed > 0 {
                     session.set_last_accepted_tokens(1 + accepted);
                     self.note_step(proposed, accepted, 1 + accepted);
+                    let mut sched = self.scheduler.lock().unwrap_or_else(|e| e.into_inner());
+                    sched.record_acceptance(accepted, proposed);
+                    sched.observe_verify_ms(step_ms);
                 }
                 self.depth_tuner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .record(proposed, accepted, step_t0.elapsed().as_secs_f64() * 1e3);
+                    .record(proposed, accepted, step_ms);
                 Ok(out)
             }
             Strategy::Plain => {

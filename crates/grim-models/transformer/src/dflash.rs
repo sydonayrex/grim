@@ -573,6 +573,9 @@ pub struct DFlash2GpuState {
     pub scratch_gate: Box<dyn grim_tensor::BackendStorage>,
     pub scratch_up: Box<dyn grim_tensor::BackendStorage>,
     pub scratch_ffn_mid: Box<dyn grim_tensor::BackendStorage>,
+    /// Preallocated concatenated `[live_window | block]` K/V scratch for windowed attention.
+    pub scratch_kv_k: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_kv_v: Box<dyn grim_tensor::BackendStorage>,
 }
 
 unsafe impl Send for DFlash2GpuState {}
@@ -705,6 +708,8 @@ impl DFlash2GpuState {
             scratch_gate: zeros2d(blk, cfg.intermediate_size)?,
             scratch_up: zeros2d(blk, cfg.intermediate_size)?,
             scratch_ffn_mid: zeros2d(blk, cfg.intermediate_size)?,
+            scratch_kv_k: zeros((win + blk) * kv_dim)?,
+            scratch_kv_v: zeros((win + blk) * kv_dim)?,
         })
     }
 }
@@ -1020,8 +1025,38 @@ impl DFlash2Model {
                 );
                 let _ = self.gpu_slot_rope_on_stream(device, k_ptr, slot_pos_ptr, k_ptr, block, stream);
             }
-            // 7. Non-causal windowed GQA attention.
-            let _ = launch_dflash2_window_attn_on_stream(device, q_ptr, k_ptr, v_ptr, attn_ptr, b_i, b_i, nh_i, nkvh_i, hd_i, sc);
+            // 7. Non-causal windowed GQA attention over `[live_kv | block_kv]`.
+            let ctx_len = self.paged_kv.live_tokens.min(self.cfg.window_size);
+            let kv_k_ptr = gpu.scratch_kv_k.device_ptr().unwrap_or(0);
+            let kv_v_ptr = gpu.scratch_kv_v.device_ptr().unwrap_or(0);
+            let kv_row_bytes = (kv_dim as usize) * 4;
+            if ctx_len > 0 && kv_k_ptr != 0 && kv_v_ptr != 0 {
+                let lk_ptr = gpu.live_k[l].device_ptr().unwrap_or(0);
+                let lv_ptr = gpu.live_v[l].device_ptr().unwrap_or(0);
+                let ctx_bytes = ctx_len * kv_row_bytes;
+                let blk_bytes = block * kv_row_bytes;
+                let _ = grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(
+                    kv_k_ptr, lk_ptr, ctx_bytes, sc,
+                );
+                let _ = grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(
+                    kv_v_ptr, lv_ptr, ctx_bytes, sc,
+                );
+                let _ = grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(
+                    kv_k_ptr + ctx_bytes as u64, k_ptr, blk_bytes, sc,
+                );
+                let _ = grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(
+                    kv_v_ptr + ctx_bytes as u64, v_ptr, blk_bytes, sc,
+                );
+                let _ = launch_dflash2_window_attn_on_stream(
+                    device, q_ptr, kv_k_ptr, kv_v_ptr, attn_ptr,
+                    b_i, (ctx_len + block) as i32, nh_i, nkvh_i, hd_i, sc,
+                );
+            } else {
+                let _ = launch_dflash2_window_attn_on_stream(
+                    device, q_ptr, k_ptr, v_ptr, attn_ptr,
+                    b_i, b_i, nh_i, nkvh_i, hd_i, sc,
+                );
+            }
             // 8. O projection + conv side=1 + residual add (`x += attn_fin`).
             if let Some(op) = lw.o_proj.device_ptr() {
                 let _ = launch_dflash2_q8_gemm_on_stream(device, attn_ptr, op, sc_o, o_ptr, b_i, q_dim, h_i, sc);
@@ -1089,6 +1124,7 @@ impl DFlash2Model {
         }
         let chunk_rows = num_rows.min(self.cfg.block_size.max(1));
         let dev = gpu.device.as_ref();
+        let sc = gpu.stream.cast();
         let tap_dev = grim_tensor::CoreTensorOps::from_cpu(
             dev,
             &taps_rows[..chunk_rows * in_dim],
@@ -1096,33 +1132,79 @@ impl DFlash2Model {
             grim_tensor::DType::F32,
         )
         .map_err(grim_core::Error::Tensor)?;
-        let c_shape = grim_tensor::Shape::new(vec![chunk_rows, h_dim]);
-        if let Some(h_rocm) = gpu.scratch_h.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
-            if tap_dev.shape().dims().last() == gpu.fc.shape().dims().first() {
-                let _ = dev.matmul_into(tap_dev.as_ref(), gpu.fc.as_ref(), h_rocm);
-            }
-            let _ = dev.rms_norm_into(
-                gpu.scratch_h.as_ref(),
-                gpu.hidden_norm.as_ref(),
-                self.cfg.rms_norm_eps,
-                h_rocm,
-                &c_shape,
+        let h_ptr = gpu.scratch_h.device_ptr().unwrap_or(0);
+        let tap_ptr = tap_dev.device_ptr().unwrap_or(0);
+        let c_i = chunk_rows as i32;
+        let h_i = h_dim as i32;
+        let in_i = in_dim as i32;
+        let kv_dim = (self.cfg.num_kv_heads * self.cfg.head_dim) as i32;
+        let nkvh_i = self.cfg.num_kv_heads as i32;
+        let hd_i = self.cfg.head_dim as i32;
+        if let Some(fc_ptr) = gpu.fc.device_ptr() {
+            let sc_fc = *gpu.q8_scales.get("fc").unwrap_or(&1.0);
+            let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
+                dev, tap_ptr, fc_ptr, sc_fc, h_ptr, c_i, in_i, h_i, sc,
+            );
+        }
+        if let Some(hn_ptr) = gpu.hidden_norm.device_ptr() {
+            let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_rmsnorm_on_stream(
+                dev, h_ptr, hn_ptr, h_ptr, c_i, h_i, self.cfg.rms_norm_eps, sc,
             );
         }
         for (l, lw) in gpu.layers.iter().enumerate() {
-            if let Some(sk) = gpu.staged_k[l].as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
-                if gpu.scratch_h.shape().dims().last() == lw.k_proj.shape().dims().first() {
-                    let _ = dev.matmul_into(gpu.scratch_h.as_ref(), lw.k_proj.as_ref(), sk);
-                }
+            let sk_ptr = gpu.staged_k[l].device_ptr().unwrap_or(0);
+            let sv_ptr = gpu.staged_v[l].device_ptr().unwrap_or(0);
+            if let Some(kp) = lw.k_proj.device_ptr() {
+                let sc_k = *gpu.q8_scales.get(&format!("l{l}.k_proj")).unwrap_or(&1.0);
+                let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
+                    dev, h_ptr, kp, sc_k, sk_ptr, c_i, h_i, kv_dim, sc,
+                );
             }
-            if let Some(sv) = gpu.staged_v[l].as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
-                if gpu.scratch_h.shape().dims().last() == lw.v_proj.shape().dims().first() {
-                    let _ = dev.matmul_into(gpu.scratch_h.as_ref(), lw.v_proj.as_ref(), sv);
-                }
+            if let Some(kn) = lw.k_norm.device_ptr() {
+                let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_rmsnorm_on_stream(
+                    dev, sk_ptr, kn, sk_ptr, c_i * nkvh_i, hd_i, self.cfg.rms_norm_eps, sc,
+                );
+            }
+            if let Some(vp) = lw.v_proj.device_ptr() {
+                let sc_v = *gpu.q8_scales.get(&format!("l{l}.v_proj")).unwrap_or(&1.0);
+                let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
+                    dev, h_ptr, vp, sc_v, sv_ptr, c_i, h_i, kv_dim, sc,
+                );
             }
         }
         self.paged_kv.stage(chunk_rows);
         Ok(())
+    }
+
+    /// Publish `accepted` staged rows from `gpu.staged_k/v` into `gpu.live_k/v` via D2D copy
+    /// on `gpu.stream`, then advance `self.paged_kv`.
+    pub fn commit_gpu(&mut self, accepted: usize) {
+        let pub_n = accepted.min(self.paged_kv.staged_tokens);
+        if pub_n > 0 {
+            if let Some(gpu) = &self.gpu {
+                let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
+                let row_bytes = kv_dim * 4;
+                let win = self.cfg.window_size.max(1);
+                let sc = gpu.stream.cast();
+                let base_slot = self.paged_kv.live_tokens % win;
+                let first_chunk = pub_n.min(win - base_slot);
+                for l in 0..gpu.layers.len() {
+                    let lk_ptr = gpu.live_k[l].device_ptr().unwrap_or(0);
+                    let lv_ptr = gpu.live_v[l].device_ptr().unwrap_or(0);
+                    let sk_ptr = gpu.staged_k[l].device_ptr().unwrap_or(0);
+                    let sv_ptr = gpu.staged_v[l].device_ptr().unwrap_or(0);
+                    let dst_off = (base_slot * row_bytes) as u64;
+                    let bytes1 = first_chunk * row_bytes;
+                    let _ = grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(
+                        lk_ptr + dst_off, sk_ptr, bytes1, sc,
+                    );
+                    let _ = grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(
+                        lv_ptr + dst_off, sv_ptr, bytes1, sc,
+                    );
+                }
+            }
+        }
+        self.paged_kv.commit(accepted);
     }
 
     /// Load and cache all weights into `self.weights` (single pass, no repeated file opens).

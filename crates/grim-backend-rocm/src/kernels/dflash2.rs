@@ -643,6 +643,32 @@ pub fn launch_dflash2_add_inplace_on_stream(
     }
 }
 
+/// In-place device-to-device copy on an explicit stream (zero `hipMalloc`).
+pub fn copy_d2d_bytes_on_stream(
+    dst_ptr: u64,
+    src_ptr: u64,
+    bytes: usize,
+    stream: HipStream,
+) -> Result<()> {
+    if dst_ptr == 0 || src_ptr == 0 || bytes == 0 {
+        return Ok(());
+    }
+    let err = unsafe {
+        grim_hip_sys::hipMemcpyDtoDAsync(
+            dst_ptr as *mut c_void,
+            src_ptr as *mut c_void,
+            bytes,
+            stream,
+        )
+    };
+    if err != 0 {
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "dflash2 copy_d2d_bytes_on_stream failed: {err:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// In-place host-to-device copy into a preallocated device buffer pointer (zero `hipMalloc`).
 pub fn upload_bytes_to_ptr(dst_ptr: u64, src: &[u8]) -> Result<()> {
     if dst_ptr == 0 || src.is_empty() {
