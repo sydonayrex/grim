@@ -1800,6 +1800,11 @@ impl DFlash2Model {
             4 => (1_000_000.0, 30.0),
             _ => (10000.0, 0.0),
         };
+        let default_mask_id = if vocab_size == 201_024 { 199_999 } else { 0 };
+        let mask_token_id = std::env::var("GRIM_DFLASH2_MASK_TOKEN_ID")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(default_mask_id);
         let cfg = DFlash2Config {
             vocab_size,
             hidden_size,
@@ -1819,7 +1824,7 @@ impl DFlash2Model {
             selector_topk: 16,
             window_size: 2048,
             softcap,
-            mask_token_id: 0,
+            mask_token_id,
             scoring_layer: None,
         };
         cfg.validate()?;

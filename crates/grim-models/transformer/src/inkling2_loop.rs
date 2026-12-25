@@ -8978,10 +8978,11 @@ impl Inkling2Loop {
             .to_vec_f32()
             .map_err(grim_core::Error::Tensor)?;
         let vocab = logits.len() / rows;
+        let valid_vocab = self.cfg.unpadded_vocab_size.min(vocab);
         let softcap = 30.0f32;
         let mut results = Vec::with_capacity(rows);
         for r in 0..rows {
-            let row_logits = &logits[r * vocab..(r + 1) * vocab];
+            let row_logits = &logits[r * vocab..r * vocab + valid_vocab];
             let mut pairs: Vec<(u32, f32)> = row_logits
                 .iter()
                 .enumerate()

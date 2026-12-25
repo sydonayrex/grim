@@ -2269,14 +2269,17 @@ impl SpeculativeCausalLm {
                 }
 
                 // 1. Draft: try zero-cost suffix fast path first during decode.
+                // Suffix matches cost 0 ms on GPU; allow up to `max_depth.min(4)` tokens
+                // instead of clamping to `draft_depth_k` (which may be 1 after a neural miss).
                 let mut draft_tokens: Vec<u32> = Vec::new();
                 let mut used_suffix = false;
-                if is_decode && draft_depth_k > 0 {
+                if is_decode && max_depth > 0 {
+                    let suffix_k = max_depth.min(4);
                     let (match_len, sblock) = self
                         .astrum_suffix_drafter
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .draft_with_match(2, draft_depth_k);
+                        .draft_with_match(2, suffix_k);
                     if match_len >= 2 && !sblock.tokens.is_empty() {
                         draft_tokens = sblock.tokens;
                         used_suffix = true;
@@ -2470,8 +2473,9 @@ impl SpeculativeCausalLm {
                             }
                         }
                     }
-                    if !used_suffix && proposed > 0 {
-                        // Anchor row is always committed; commit `1 + accepted` rows.
+                    if is_decode && proposed > 0 {
+                        // Anchor row is always committed; commit `1 + accepted` rows
+                        // even when `used_suffix` fired so DFlash2's paged KV stays synced.
                         adapter.commit(session, 1 + accepted)?;
                     } else if !is_decode {
                         // Prefill: commit staged prompt rows so first reject doesn't wipe them.
