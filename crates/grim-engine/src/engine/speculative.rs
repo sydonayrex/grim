@@ -269,9 +269,42 @@ impl Engine {
         let dev = base_model.device().clone();
         let modality = base_model.config().modality();
         let hyper = base_model.arch_hyperparams();
-        let wrapped = Box::new(grim_speculative::SpeculativeCausalLm::with_dflash2(
-            base_model, adapter,
-        ));
+        let (target_box, mtp_opt): (
+            Box<dyn CausalLm>,
+            Option<Arc<dyn grim_speculative::NativeMtp>>,
+        ) = if base_model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+            .is_some()
+        {
+            let raw = Box::into_raw(base_model) as *mut grim_models_transformer::Inkling2Loop;
+            let arc_ink = Arc::new(*unsafe { Box::from_raw(raw) });
+            let mtp: Arc<dyn grim_speculative::NativeMtp> = Arc::new(
+                grim_speculative::MtpProviderAdapter::new(arc_ink.clone()),
+            );
+            (Box::new(grim_speculative::MtpProviderAdapter::new(arc_ink)), Some(mtp))
+        } else if base_model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::qwen4_mtp::Qwen4MtpProvider>()
+            .is_some()
+        {
+            let raw = Box::into_raw(base_model)
+                as *mut grim_models_transformer::qwen4_mtp::Qwen4MtpProvider;
+            let arc_q4 = Arc::new(*unsafe { Box::from_raw(raw) });
+            let mtp: Arc<dyn grim_speculative::NativeMtp> = Arc::new(
+                grim_speculative::MtpProviderAdapter::new(arc_q4.clone()),
+            );
+            (Box::new(grim_speculative::MtpProviderAdapter::new(arc_q4)), Some(mtp))
+        } else {
+            (base_model, None)
+        };
+        let mut wrapped = grim_speculative::SpeculativeCausalLm::with_dflash2(
+            target_box, adapter,
+        );
+        if let Some(mtp) = mtp_opt {
+            wrapped.set_mtp_target(mtp);
+        }
+        let wrapped = Box::new(wrapped);
         self.models.insert(
             id.to_string(),
             LoadedModel {

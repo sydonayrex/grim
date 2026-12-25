@@ -207,9 +207,11 @@ fn wrap_speculative(model: Box<dyn CausalLm>) -> Box<dyn CausalLm> {
                         self.0.forward(session, input_ids, positions, adapters)
                     }
                 }
-                let target_box: Box<dyn CausalLm> = Box::new(BenchArcCausalLm(arc_model));
+                let target_box: Box<dyn CausalLm> = Box::new(BenchArcCausalLm(arc_model.clone()));
                 let mut wrapped =
                     grim_speculative::SpeculativeCausalLm::with_dflash2(target_box, adapter);
+                // Attach Inkling2Loop / Qwen4MtpProvider M2GraphProvider when available
+                // (see run.rs for the Box::into_raw downcast pattern).
                 wrapped.set_gpu_verifier(std::sync::Arc::new(grim_engine::RocmSpeculativeVerifier));
                 eprintln!("[bench] wrapped Inkling2Loop with DFlash2 drafter from {df_path}");
                 return Box::new(wrapped);
