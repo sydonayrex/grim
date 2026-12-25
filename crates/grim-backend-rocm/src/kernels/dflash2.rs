@@ -130,6 +130,155 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_slot_rope_f32",
 ];
 
+use grim_hip_sys::hipStream_t as HipStream;
+use grim_tensor::error::Result;
+use std::ffi::c_void;
+
+use crate::{HipDim3, RocmDevice};
+
+#[inline]
+fn arg<T>(v: &mut T) -> *mut c_void {
+    (v as *mut T).cast::<c_void>()
+}
+
+/// Launch `grim_dflash2_conv_f32` on an explicit stream (never the default/null stream).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_conv_on_stream(
+    device: &RocmDevice,
+    hidden_ptr: u64,
+    coef_ptr: u64,
+    base_ptr: u64,
+    out_ptr: u64,
+    seq_len: i32,
+    hidden_size: i32,
+    kernel_size: i32,
+    group_size: i32,
+    side: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let total = (seq_len * hidden_size).max(1) as u32;
+    let block = 256u32;
+    let grid = (total + block - 1) / block;
+    let mut hp = hidden_ptr;
+    let mut cp = coef_ptr;
+    let mut bp = base_ptr;
+    let mut op = out_ptr;
+    let mut sl = seq_len;
+    let mut hs = hidden_size;
+    let mut ks = kernel_size;
+    let mut gs = group_size;
+    let mut sd = side;
+    device.launch_compute_kernel_on_stream(
+        "grim_dflash2_conv_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut [
+            arg(&mut hp),
+            arg(&mut cp),
+            arg(&mut bp),
+            arg(&mut op),
+            arg(&mut sl),
+            arg(&mut hs),
+            arg(&mut ks),
+            arg(&mut gs),
+            arg(&mut sd),
+        ],
+        stream.cast::<c_void>(),
+        0,
+    )
+    .map(|_| ())
+}
+
+/// Launch `grim_dflash2_select_f32` on an explicit stream (single-lane greedy walk).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_select_on_stream(
+    device: &RocmDevice,
+    cand_ptr: u64,
+    unary_ptr: u64,
+    hp_ptr: u64,
+    prev_cb_ptr: u64,
+    next_cb_ptr: u64,
+    out_tokens_ptr: u64,
+    anchor: u32,
+    steps: i32,
+    topk: i32,
+    rank: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let mut cp = cand_ptr;
+    let mut up = unary_ptr;
+    let mut hpp = hp_ptr;
+    let mut pp = prev_cb_ptr;
+    let mut np = next_cb_ptr;
+    let mut op = out_tokens_ptr;
+    let mut anc = anchor;
+    let mut st = steps;
+    let mut tk = topk;
+    let mut rk = rank;
+    device.launch_compute_kernel_on_stream(
+        "grim_dflash2_select_f32",
+        HipDim3::new(1, 1, 1),
+        HipDim3::new(1, 1, 1),
+        &mut [
+            arg(&mut cp),
+            arg(&mut up),
+            arg(&mut hpp),
+            arg(&mut pp),
+            arg(&mut np),
+            arg(&mut op),
+            arg(&mut anc),
+            arg(&mut st),
+            arg(&mut tk),
+            arg(&mut rk),
+        ],
+        stream.cast::<c_void>(),
+        0,
+    )
+    .map(|_| ())
+}
+
+/// Launch `grim_dflash2_slot_rope_f32` on an explicit stream (HiDraft pre-RoPE rotation).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_slot_rope_on_stream(
+    device: &RocmDevice,
+    keys_in_ptr: u64,
+    slot_pos_ptr: u64,
+    keys_out_ptr: u64,
+    num_tokens: i32,
+    num_kv_heads: i32,
+    head_dim: i32,
+    rope_theta: f32,
+    stream: HipStream,
+) -> Result<()> {
+    let total = (num_tokens * num_kv_heads * (head_dim / 2)).max(1) as u32;
+    let block = 256u32;
+    let grid = (total + block - 1) / block;
+    let mut ki = keys_in_ptr;
+    let mut sp = slot_pos_ptr;
+    let mut ko = keys_out_ptr;
+    let mut nt = num_tokens;
+    let mut nh = num_kv_heads;
+    let mut hd = head_dim;
+    let mut rt = rope_theta;
+    device.launch_compute_kernel_on_stream(
+        "grim_dflash2_slot_rope_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut [
+            arg(&mut ki),
+            arg(&mut sp),
+            arg(&mut ko),
+            arg(&mut nt),
+            arg(&mut nh),
+            arg(&mut hd),
+            arg(&mut rt),
+        ],
+        stream.cast::<c_void>(),
+        0,
+    )
+    .map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
