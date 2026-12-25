@@ -8,7 +8,7 @@ use grim_backend_rocm::kernels::dflash2::{DFLASH2_HIP_SRC, DFLASH2_KERNELS};
 
 #[test]
 fn dflash2_hip_source_has_all_kernels_and_explicit_params() {
-    assert_eq!(DFLASH2_KERNELS.len(), 18);
+    assert_eq!(DFLASH2_KERNELS.len(), 19);
     for sym in DFLASH2_KERNELS {
         assert!(
             DFLASH2_HIP_SRC.contains(&format!("extern \"C\" __global__ void {sym}(")),
@@ -436,6 +436,7 @@ fn dflash2_unembed_bench_on_rocm() {
         ("grim_dflash2_q8_sdot4_nk_row4_f32", 4, ap8, bp8, sdot4_bytes),
         ("grim_dflash2_w4_gemm_nk_row8_f32", 8, ap, bp4, w4_bytes),
         ("grim_dflash2_w4_vec4_nk_row8_f32", 8, ap, bp4, w4_bytes),
+        ("grim_dflash2_w4_iceraven_nk_row8_f32", 8, ap, bp4, w4_bytes),
     ] {
         launch_dflash2_gemm_proto_on_stream(&dev, name, rpw, aptr, bp, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
         unsafe { grim_hip_sys::hipStreamSynchronize(stream) };

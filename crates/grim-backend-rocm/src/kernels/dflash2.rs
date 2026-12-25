@@ -586,6 +586,57 @@ extern "C" __global__ void grim_dflash2_q8_vec4_nk_row4_f32(
     }
 }
 
+// Prototype 11: IceRaven persistent grid-stride vectorized W4 [n, k/2] 8-row GEMM
+extern "C" __global__ void grim_dflash2_w4_iceraven_nk_row8_f32(
+    const float* __restrict__ a,
+    const uint8_t* __restrict__ b_w4,
+    float scale,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int warps_per_blk = blockDim.x >> 5;
+    const int warp_id = blockIdx.x * warps_per_blk + warp_in_blk;
+    const int total_warps = gridDim.x * warps_per_blk;
+    const int k_u32 = k >> 3;
+    const int row0 = 0; // full DFlash2 block m <= 8
+    const int m_lim = m < 8 ? m : 8;
+
+    for (int col = warp_id; col < n; col += total_warps) {
+        const uint32_t* b_row = (const uint32_t*)(b_w4 + (size_t)col * (k >> 1));
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int u = lane; u < k_u32; u += 32) {
+            const uint32_t pack = b_row[u];
+            const int i0 = u << 3;
+            float w[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                w[j] = (float)((int)((pack >> (j * 4)) & 0x0F) - 8);
+            }
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (row0 + r < m_lim) {
+                    const float* ar = a + (size_t)(row0 + r) * k + i0;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[r] += ar[j] * w[j];
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            acc[r] += __shfl_down(acc[r], 16, 32);
+            acc[r] += __shfl_down(acc[r], 8, 32);
+            acc[r] += __shfl_down(acc[r], 4, 32);
+            acc[r] += __shfl_down(acc[r], 2, 32);
+            acc[r] += __shfl_down(acc[r], 1, 32);
+            if (lane == 0 && row0 + r < m_lim) out[(size_t)(row0 + r) * n + col] = acc[r] * scale;
+        }
+    }
+}
+
 extern "C" __global__ void grim_dflash2_window_attn_f32(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -681,6 +732,7 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_q8_sdot4_nk_row4_f32",
     "grim_dflash2_w4_vec4_nk_row8_f32",
     "grim_dflash2_q8_vec4_nk_row4_f32",
+    "grim_dflash2_w4_iceraven_nk_row8_f32",
     "grim_dflash2_window_attn_f32",
     "grim_dflash2_rmsnorm_f32",
     "grim_dflash2_add_inplace_f32",
