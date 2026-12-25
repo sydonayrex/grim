@@ -123,6 +123,86 @@ impl DFlash2Adapter {
     }
 }
 
+/// [`BlockDrafter`] wrapper around a loaded [`grim_models_transformer::dflash::DFlash2Model`].
+pub struct DFlash2ModelDrafter {
+    model: std::sync::Mutex<grim_models_transformer::dflash::DFlash2Model>,
+    tap_layers: Vec<usize>,
+    block_len: usize,
+}
+
+impl DFlash2ModelDrafter {
+    pub fn new(model: grim_models_transformer::dflash::DFlash2Model) -> Self {
+        let tap_layers = model.cfg.target_layer_ids.clone();
+        let block_len = model.cfg.block_size;
+        Self {
+            model: std::sync::Mutex::new(model),
+            tap_layers,
+            block_len,
+        }
+    }
+}
+
+impl BlockDrafter for DFlash2ModelDrafter {
+    fn tap_layers(&self) -> &[usize] {
+        &self.tap_layers
+    }
+
+    fn block_len(&self) -> usize {
+        self.block_len
+    }
+
+    fn ingest_context(
+        &self,
+        _session: &mut dyn SessionT,
+        _taps: &DeviceTaps,
+        rows: Range<usize>,
+    ) -> Result<()> {
+        let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        m.paged_kv.stage(rows.len());
+        Ok(())
+    }
+
+    fn draft(
+        &self,
+        _session: &mut dyn SessionT,
+        _anchor: u32,
+        _depth: usize,
+    ) -> Result<DraftBlock> {
+        // Point-mass empty block until the live target lm_head + embedding borrow
+        // is attached to this drafter; caller falls back cleanly to exact target forward.
+        let storage = Arc::new(grim_backend_cpu::CpuStorage::new(
+            vec![0.0f32],
+            grim_tensor::Shape::new(vec![1, 1]),
+            grim_tensor::DType::F32,
+        )) as Arc<dyn grim_tensor::BackendStorage>;
+        let base_logits = grim_tensor::Tensor::new(
+            storage,
+            grim_tensor::Shape::new(vec![1, 1]),
+            grim_tensor::DType::F32,
+            grim_tensor::QuantProvenance::GrimNative,
+            grim_tensor::Device::Cpu,
+        );
+        Ok(DraftBlock {
+            tokens: Vec::new(),
+            base_logits,
+            confidence: Vec::new(),
+            point_mass: true,
+        })
+    }
+
+    fn commit(&self, _session: &mut dyn SessionT, accepted: usize) -> Result<()> {
+        let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        m.paged_kv.commit(accepted);
+        Ok(())
+    }
+
+    fn rollback(&self, _session: &mut dyn SessionT) -> Result<()> {
+        let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        m.paged_kv.rollback();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

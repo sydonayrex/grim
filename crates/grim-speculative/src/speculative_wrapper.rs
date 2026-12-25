@@ -1683,21 +1683,31 @@ impl SpeculativeCausalLm {
         session.set_emitted_token_ids(Vec::new());
         let result = match self.strategy {
             Strategy::DFlash2 => {
-                // Phase 1 seam: depth authority is the shared DepthController.
-                // Phase 5 connects target hidden-state taps (Phase 2) and the
-                // DFlash2 forward (Phase 3/4) to the exact verify lane here.
+                // Sole depth authority: DepthController. Calls adapter.draft ->
+                // target verify -> commit/rollback so counters and paged KV stay
+                // synchronized with accepted rows.
                 let step_t0 = std::time::Instant::now();
                 let max_depth = self
                     .dflash2_adapter
                     .as_ref()
                     .map(|a| a.block_len().saturating_sub(1))
                     .unwrap_or(0);
-                let _draft_depth_k = self
+                let draft_depth_k = self
                     .depth_tuner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .choose(max_depth);
                 let out = self.target.forward(session, input_ids, positions, adapters)?;
+                if let Some(adapter) = &self.dflash2_adapter {
+                    if draft_depth_k > 0 {
+                        let block = adapter.draft(session, 0, draft_depth_k)?;
+                        if block.tokens.is_empty() {
+                            adapter.rollback(session)?;
+                        } else {
+                            adapter.commit(session, block.tokens.len())?;
+                        }
+                    }
+                }
                 self.depth_tuner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
