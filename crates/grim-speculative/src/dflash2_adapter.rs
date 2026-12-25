@@ -134,6 +134,28 @@ pub trait TargetHeadBorrow: Send + Sync {
     fn lm_head_topk(&self, hidden_row: &[f32], topk: usize) -> Result<Vec<(u32, f32)>>;
 }
 
+/// [`TargetHeadBorrow`] adapter lending an [`Inkling2Loop`](grim_models_transformer::inkling2_loop::Inkling2Loop)'s
+/// shared embeddings and `unembed` head to a DFlash2 drafter with zero weight copy.
+pub struct Inkling2TargetHead {
+    model: Arc<grim_models_transformer::inkling2_loop::Inkling2Loop>,
+}
+
+impl Inkling2TargetHead {
+    pub fn new(model: Arc<grim_models_transformer::inkling2_loop::Inkling2Loop>) -> Self {
+        Self { model }
+    }
+}
+
+impl TargetHeadBorrow for Inkling2TargetHead {
+    fn embed_tokens(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.model.dflash2_embed_tokens(tokens)
+    }
+
+    fn lm_head_topk(&self, hidden_row: &[f32], topk: usize) -> Result<Vec<(u32, f32)>> {
+        self.model.dflash2_unembed_topk(hidden_row, topk)
+    }
+}
+
 /// [`BlockDrafter`] wrapper around a loaded [`grim_models_transformer::dflash::DFlash2Model`].
 pub struct DFlash2ModelDrafter {
     model: std::sync::Mutex<grim_models_transformer::dflash::DFlash2Model>,
