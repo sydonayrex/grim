@@ -409,6 +409,61 @@ extern "C" __global__ void grim_dflash2_q8_gemm_nk_row8_f32(
     }
 }
 
+// Per-row symmetric Q8 [n, k] row-major 8-row GEMM (one f32 scale per output row `col`)
+extern "C" __global__ void grim_dflash2_q8_per_row_gemm_nk_row8_f32(
+    const float* __restrict__ a,
+    const int8_t* __restrict__ b_q8,
+    const float* __restrict__ row_scales,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int col = warp % n;
+    const int row0 = (warp / n) * 8;
+    if (row0 >= m) return;
+    const int8_t* b_row = b_q8 + (size_t)col * k;
+    const float row_scale = row_scales[col];
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const int k4 = k >> 2;
+    const int32_t* b4 = (const int32_t*)b_row;
+    for (int i4 = lane; i4 < k4; i4 += 32) {
+        const int32_t pack = b4[i4];
+        const float w0 = (float)(int8_t)(pack & 0xFF);
+        const float w1 = (float)(int8_t)((pack >> 8) & 0xFF);
+        const float w2 = (float)(int8_t)((pack >> 16) & 0xFF);
+        const float w3 = (float)(int8_t)((pack >> 24) & 0xFF);
+        const int i = i4 << 2;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (row0 + r < m) {
+                const float* ar = a + (size_t)(row0 + r) * k + i;
+                acc[r] += ar[0] * w0 + ar[1] * w1 + ar[2] * w2 + ar[3] * w3;
+            }
+        }
+    }
+    for (int i = (k4 << 2) + lane; i < k; i += 32) {
+        const float w = (float)b_row[i];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (row0 + r < m) {
+                acc[r] += a[(size_t)(row0 + r) * k + i] * w;
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc[r] += __shfl_down(acc[r], 16, 32);
+        acc[r] += __shfl_down(acc[r], 8, 32);
+        acc[r] += __shfl_down(acc[r], 4, 32);
+        acc[r] += __shfl_down(acc[r], 2, 32);
+        acc[r] += __shfl_down(acc[r], 1, 32);
+        if (lane == 0 && row0 + r < m) out[(size_t)(row0 + r) * n + col] = acc[r] * row_scale;
+    }
+}
+
 // Prototype 7: Coalesced [n, k/2] row-major 8-row packed W4 GEMM
 extern "C" __global__ void grim_dflash2_w4_gemm_nk_row8_f32(
     const float* __restrict__ a,
@@ -1289,6 +1344,7 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_w4_gemm_row8_f32",
     "grim_dflash2_q8_gemm_nk_row4_f32",
     "grim_dflash2_q8_gemm_nk_row8_f32",
+    "grim_dflash2_q8_per_row_gemm_nk_row8_f32",
     "grim_dflash2_w4_gemm_nk_row8_f32",
     "grim_dflash2_q8_sdot4_nk_row4_f32",
     "grim_dflash2_w4_vec4_nk_row8_f32",
@@ -1518,6 +1574,62 @@ pub fn launch_dflash2_swiglu_on_stream(
         Err(e) if format!("{e}").contains("not pre-resolved") => device
             .launch_compute_kernel(
                 "grim_dflash2_swiglu_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_dflash2_q8_per_row_gemm_nk_row8_f32` (coalesced `[n, k]` 8-row W32 wavefront
+/// Q8 GEMM with per-output-row f32 dequantization scales) on an explicit stream.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_q8_per_row_gemm_on_stream(
+    device: &RocmDevice,
+    a_ptr: u64,
+    b_q8_ptr: u64,
+    row_scales_ptr: u64,
+    out_ptr: u64,
+    m: i32,
+    k: i32,
+    n: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let row_blocks = (m.max(1) as u32 + 7) / 8;
+    let total_warps = row_blocks * n.max(1) as u32;
+    let block = 256u32; // 8 W32 wavefronts per workgroup
+    let warps_per_blk = block / 32;
+    let grid = (total_warps + warps_per_blk - 1) / warps_per_blk;
+    let mut ap = a_ptr;
+    let mut bp = b_q8_ptr;
+    let mut sp = row_scales_ptr;
+    let mut op = out_ptr;
+    let mut mm = m;
+    let mut kk = k;
+    let mut nn = n;
+    let mut params = [
+        arg(&mut ap),
+        arg(&mut bp),
+        arg(&mut sp),
+        arg(&mut op),
+        arg(&mut mm),
+        arg(&mut kk),
+        arg(&mut nn),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_dflash2_q8_per_row_gemm_nk_row8_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash2_q8_per_row_gemm_nk_row8_f32",
                 HipDim3::new(grid, 1, 1),
                 HipDim3::new(block, 1, 1),
                 &mut params,
