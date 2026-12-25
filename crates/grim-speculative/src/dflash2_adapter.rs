@@ -113,6 +113,10 @@ impl DFlash2Adapter {
         Ok(())
     }
 
+    pub fn reset(&self) {
+        self.drafter.reset();
+    }
+
     pub fn counters(&self) -> DFlash2Counters {
         DFlash2Counters {
             proposal_syncs: self.proposal_syncs.load(Ordering::Relaxed),
@@ -351,6 +355,11 @@ impl BlockDrafter for DFlash2ModelDrafter {
         let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
         m.paged_kv.rollback();
         Ok(())
+    }
+
+    fn reset(&self) {
+        let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        m.paged_kv.reset();
     }
 }
 

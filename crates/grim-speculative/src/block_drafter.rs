@@ -107,4 +107,7 @@ pub trait BlockDrafter: Send + Sync {
 
     /// Discard all staged drafter KV rows from the current round.
     fn rollback(&self, session: &mut dyn SessionT) -> Result<()>;
+
+    /// Clear all live and staged drafter KV (called on fresh prompt / new session).
+    fn reset(&self) {}
 }
