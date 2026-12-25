@@ -257,6 +257,8 @@ impl Engine {
             );
         }
         Ok(())
+    }
+
     /// Register a DFlash2 block-diffusion drafter coupled with a base model.
     pub fn register_dflash2_model(
         &mut self,
@@ -320,9 +322,54 @@ impl Engine {
                     dflash2.cfg.vocab_size,
                     dflash2.verified_tensor_count
                 );
-                let drafter = Arc::new(grim_speculative::DFlash2ModelDrafter::new((*dflash2).clone()));
+                let arc_model: Arc<dyn CausalLm> = Arc::from(base_model);
+                let drafter = if arc_model
+                    .as_any()
+                    .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+                    .is_some()
+                {
+                    let head = Arc::new(grim_speculative::Inkling2TargetHead::new(
+                        arc_model.clone(),
+                    ));
+                    Arc::new(grim_speculative::DFlash2ModelDrafter::with_target_head(
+                        (*dflash2).clone(),
+                        head,
+                    ))
+                } else {
+                    Arc::new(grim_speculative::DFlash2ModelDrafter::new((*dflash2).clone()))
+                };
                 let adapter = Arc::new(grim_speculative::DFlash2Adapter::eager(drafter));
-                self.register_dflash2_model(id, base_model, adapter);
+                struct ArcCausalLm(Arc<dyn CausalLm>);
+                impl grim_core::model::Model for ArcCausalLm {
+                    fn config(&self) -> &dyn grim_core::model::ModelConfig {
+                        self.0.config()
+                    }
+                    fn device(&self) -> &grim_tensor::Device {
+                        self.0.device()
+                    }
+                    fn param_arith(&self) -> grim_tensor::ArithType {
+                        self.0.param_arith()
+                    }
+                    fn as_any(&self) -> &dyn std::any::Any {
+                        self.0.as_any()
+                    }
+                }
+                impl CausalLm for ArcCausalLm {
+                    fn new_session(&self) -> Box<dyn grim_core::session::SessionT> {
+                        self.0.new_session()
+                    }
+                    fn forward(
+                        &self,
+                        session: &mut dyn grim_core::session::SessionT,
+                        input_ids: &grim_tensor::Tensor,
+                        positions: &grim_tensor::Tensor,
+                        adapters: &[grim_core::model::AdapterHandle],
+                    ) -> Result<grim_tensor::Tensor> {
+                        self.0.forward(session, input_ids, positions, adapters)
+                    }
+                }
+                let target_box: Box<dyn CausalLm> = Box::new(ArcCausalLm(arc_model));
+                self.register_dflash2_model(id, target_box, adapter);
                 return Ok(());
             }
             if let Ok(eagle3) = crate::model_loader::load_eagle3_from_path(d_path, dev.clone()) {

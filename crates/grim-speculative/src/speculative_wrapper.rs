@@ -1162,6 +1162,7 @@ impl SpeculativeCausalLm {
             replay_ring: replay_state_enabled()
                 .then(|| Mutex::new(crate::replay_state::ReplayRing::new(16))),
             gpu_verifier: None,
+            gdn_state: None,
             pending_mtp_draft: Mutex::new(None),
             chained_active: std::sync::atomic::AtomicBool::new(false),
             drafting_disabled: std::sync::atomic::AtomicBool::new(false),
@@ -2195,9 +2196,12 @@ impl SpeculativeCausalLm {
         session.set_emitted_token_ids(Vec::new());
         let result = match self.strategy {
             Strategy::DFlash2 => {
-                // Sole depth authority: DepthController. Calls adapter.draft ->
-                // target verify -> commit/rollback so counters and paged KV stay
-                // synchronized with accepted rows.
+                // Sole depth authority: DepthController.
+                // Hybrid fast path: probe model-free SuffixDrafter first (zero GPU cost).
+                // On a confident match (>= 2-token suffix), skip DFlash2 draft forward.
+                // Otherwise fall back to DFlash2Adapter::draft.
+                // Then verify `[anchor, d_1, ..., d_k]` in one multi-row forward pass
+                // so acceptance is bounded by `draft_tokens.len() + 1` instead of 1.
                 let step_t0 = std::time::Instant::now();
                 let max_depth = self
                     .dflash2_adapter
@@ -2209,21 +2213,169 @@ impl SpeculativeCausalLm {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .choose(max_depth);
-                let out = self.target.forward(session, input_ids, positions, adapters)?;
+
+                let anchor_ids: Vec<u32> = input_ids
+                    .to_vec_f32()
+                    .ok()
+                    .map(|v| v.into_iter().map(|x| x as u32).collect())
+                    .unwrap_or_default();
+                let anchor = anchor_ids.last().copied().unwrap_or(0);
+                let is_decode = anchor_ids.len() == 1;
+
+                // Keep suffix ring synchronized with incoming tokens.
+                if !anchor_ids.is_empty() {
+                    self.astrum_suffix_drafter
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .append(&anchor_ids);
+                }
+
+                // 1. Draft: try zero-cost suffix fast path first during decode.
+                let mut draft_tokens: Vec<u32> = Vec::new();
+                let mut used_suffix = false;
+                if is_decode && draft_depth_k > 0 {
+                    let (match_len, sblock) = self
+                        .astrum_suffix_drafter
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .draft_with_match(2, draft_depth_k);
+                    if match_len >= 2 && !sblock.tokens.is_empty() {
+                        draft_tokens = sblock.tokens;
+                        used_suffix = true;
+                    }
+                }
+                if !used_suffix && is_decode && draft_depth_k > 0 {
+                    if let Some(adapter) = &self.dflash2_adapter {
+                        let block = adapter.draft(session, anchor, draft_depth_k)?;
+                        draft_tokens = block.tokens;
+                    }
+                }
+
+                // 2. Multi-row verify when we have draft tokens during decode.
+                let mut accepted = 0usize;
+                let proposed = draft_tokens.len();
+                let out = if is_decode && !draft_tokens.is_empty() {
+                    let base_pos = positions
+                        .to_vec_f32()
+                        .ok()
+                        .and_then(|v| v.last().copied())
+                        .unwrap_or(0.0);
+                    let m = 1 + draft_tokens.len();
+                    let mut v_ids = Vec::with_capacity(m);
+                    v_ids.push(anchor as f32);
+                    for &dt in &draft_tokens {
+                        v_ids.push(dt as f32);
+                    }
+                    let v_pos: Vec<f32> = (0..m).map(|i| base_pos + i as f32).collect();
+                    let mk_row = |data: Vec<f32>| -> Result<Tensor> {
+                        let s = Arc::new(grim_backend_cpu::CpuStorage::new(
+                            data,
+                            grim_tensor::Shape::new(vec![1, m]),
+                            grim_tensor::DType::F32,
+                        )) as Arc<dyn grim_tensor::BackendStorage>;
+                        Ok(Tensor::new(
+                            s,
+                            grim_tensor::Shape::new(vec![1, m]),
+                            grim_tensor::DType::F32,
+                            grim_tensor::QuantProvenance::GrimNative,
+                            grim_tensor::Device::Cpu,
+                        ))
+                    };
+                    let verify_ids = mk_row(v_ids)?;
+                    let verify_pos = mk_row(v_pos)?;
+                    let v_out = self.target.forward(session, &verify_ids, &verify_pos, adapters)?;
+
+                    // Greedy prefix verification across all `m` rows.
+                    let mut emitted = Vec::with_capacity(m);
+                    if let Ok(logits) = v_out.to_vec_f32() {
+                        let dims = v_out.shape().dims();
+                        if let Some(&vocab) = dims.last() {
+                            if vocab > 0 && logits.len() >= m * vocab {
+                                let argmax_row = |r: usize| -> u32 {
+                                    let row = &logits[r * vocab..(r + 1) * vocab];
+                                    row.iter()
+                                        .enumerate()
+                                        .max_by(|a, b| a.1.total_cmp(b.1))
+                                        .map(|(i, _)| i as u32)
+                                        .unwrap_or(0)
+                                };
+                                for (i, &dt) in draft_tokens.iter().enumerate() {
+                                    let target_tok = argmax_row(i);
+                                    if target_tok == dt {
+                                        emitted.push(dt);
+                                        accepted += 1;
+                                    } else {
+                                        emitted.push(target_tok);
+                                        break;
+                                    }
+                                }
+                                if accepted == draft_tokens.len() {
+                                    emitted.push(argmax_row(draft_tokens.len()));
+                                }
+                            }
+                        }
+                    }
+                    if !emitted.is_empty() {
+                        self.astrum_suffix_drafter
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .append(&emitted);
+                        session.set_emitted_token_ids(emitted);
+                    }
+                    // Roll back rejected draft rows so target KV/cursor match the
+                    // verified prefix `[anchor, d_1, ..., d_accepted]`.
+                    if accepted < draft_tokens.len() {
+                        let target_pos = base_pos as usize + 1 + accepted;
+                        let _ = session.rollback_kv_to(target_pos);
+                        session.set_pos(target_pos);
+                    }
+                    v_out
+                } else {
+                    self.target.forward(session, input_ids, positions, adapters)?
+                };
+
                 if let Some(adapter) = &self.dflash2_adapter {
-                    if draft_depth_k > 0 {
-                        let block = adapter.draft(session, 0, draft_depth_k)?;
-                        if block.tokens.is_empty() {
-                            adapter.rollback(session)?;
+                    if let Some(ink) = self
+                        .target
+                        .as_any()
+                        .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+                    {
+                        if let Some((t_base, ctx_seq, packed)) = ink.inkling2_dflash2_taps_packed() {
+                            if ctx_seq > 0 && !packed.is_empty() {
+                                let cols = packed.len() / ctx_seq;
+                                let s = Arc::new(grim_backend_cpu::CpuStorage::new(
+                                    packed,
+                                    grim_tensor::Shape::new(vec![ctx_seq, cols]),
+                                    grim_tensor::DType::F32,
+                                )) as Arc<dyn grim_tensor::BackendStorage>;
+                                let tap_t = Tensor::new(
+                                    s,
+                                    grim_tensor::Shape::new(vec![ctx_seq, cols]),
+                                    grim_tensor::DType::F32,
+                                    grim_tensor::QuantProvenance::GrimNative,
+                                    grim_tensor::Device::Cpu,
+                                );
+                                let taps = crate::block_drafter::DeviceTaps::new(tap_t, ctx_seq);
+                                let _ = adapter.ingest_context(
+                                    session,
+                                    &taps,
+                                    t_base..t_base + ctx_seq,
+                                );
+                            }
+                        }
+                    }
+                    if !used_suffix && proposed > 0 {
+                        if accepted > 0 {
+                            adapter.commit(session, accepted)?;
                         } else {
-                            adapter.commit(session, block.tokens.len())?;
+                            adapter.rollback(session)?;
                         }
                     }
                 }
                 self.depth_tuner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .record(0, 0, step_t0.elapsed().as_secs_f64() * 1e3);
+                    .record(proposed, accepted, step_t0.elapsed().as_secs_f64() * 1e3);
                 Ok(out)
             }
             Strategy::Plain => {

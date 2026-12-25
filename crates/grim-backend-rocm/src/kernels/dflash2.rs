@@ -164,25 +164,36 @@ pub fn launch_dflash2_conv_on_stream(
     let mut ks = kernel_size;
     let mut gs = group_size;
     let mut sd = side;
-    device.launch_compute_kernel_on_stream(
+    let mut params = [
+        arg(&mut hp),
+        arg(&mut cp),
+        arg(&mut bp),
+        arg(&mut op),
+        arg(&mut sl),
+        arg(&mut hs),
+        arg(&mut ks),
+        arg(&mut gs),
+        arg(&mut sd),
+    ];
+    match device.launch_compute_kernel_on_stream(
         "grim_dflash2_conv_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
-        &mut [
-            arg(&mut hp),
-            arg(&mut cp),
-            arg(&mut bp),
-            arg(&mut op),
-            arg(&mut sl),
-            arg(&mut hs),
-            arg(&mut ks),
-            arg(&mut gs),
-            arg(&mut sd),
-        ],
+        &mut params,
         stream.cast::<c_void>(),
         0,
-    )
-    .map(|_| ())
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash2_conv_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Launch `grim_dflash2_select_f32` on an explicit stream (single-lane greedy walk).
@@ -211,26 +222,37 @@ pub fn launch_dflash2_select_on_stream(
     let mut st = steps;
     let mut tk = topk;
     let mut rk = rank;
-    device.launch_compute_kernel_on_stream(
+    let mut params = [
+        arg(&mut cp),
+        arg(&mut up),
+        arg(&mut hpp),
+        arg(&mut pp),
+        arg(&mut np),
+        arg(&mut op),
+        arg(&mut anc),
+        arg(&mut st),
+        arg(&mut tk),
+        arg(&mut rk),
+    ];
+    match device.launch_compute_kernel_on_stream(
         "grim_dflash2_select_f32",
         HipDim3::new(1, 1, 1),
         HipDim3::new(1, 1, 1),
-        &mut [
-            arg(&mut cp),
-            arg(&mut up),
-            arg(&mut hpp),
-            arg(&mut pp),
-            arg(&mut np),
-            arg(&mut op),
-            arg(&mut anc),
-            arg(&mut st),
-            arg(&mut tk),
-            arg(&mut rk),
-        ],
+        &mut params,
         stream.cast::<c_void>(),
         0,
-    )
-    .map(|_| ())
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash2_select_f32",
+                HipDim3::new(1, 1, 1),
+                HipDim3::new(1, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Launch `grim_dflash2_slot_rope_f32` on an explicit stream (HiDraft pre-RoPE rotation).
@@ -256,23 +278,34 @@ pub fn launch_dflash2_slot_rope_on_stream(
     let mut nh = num_kv_heads;
     let mut hd = head_dim;
     let mut rt = rope_theta;
-    device.launch_compute_kernel_on_stream(
+    let mut params = [
+        arg(&mut ki),
+        arg(&mut sp),
+        arg(&mut ko),
+        arg(&mut nt),
+        arg(&mut nh),
+        arg(&mut hd),
+        arg(&mut rt),
+    ];
+    match device.launch_compute_kernel_on_stream(
         "grim_dflash2_slot_rope_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
-        &mut [
-            arg(&mut ki),
-            arg(&mut sp),
-            arg(&mut ko),
-            arg(&mut nt),
-            arg(&mut nh),
-            arg(&mut hd),
-            arg(&mut rt),
-        ],
+        &mut params,
         stream.cast::<c_void>(),
         0,
-    )
-    .map(|_| ())
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash2_slot_rope_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

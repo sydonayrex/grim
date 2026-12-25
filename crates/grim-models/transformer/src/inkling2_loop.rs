@@ -8871,11 +8871,17 @@ impl Inkling2Loop {
         Some((base_pos, ctx_seq, packed))
     }
 
-    /// Borrowed target embedding lookup for a DFlash2 drafter (`[tokens.len() * hidden]`).
+    /// Borrowed target embedding lookup + `embed_norm` for a DFlash2 drafter (`[tokens.len() * hidden]`).
     pub fn dflash2_embed_tokens(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let emb = self.embed.forward(tokens, tokens.len(), self.cfg.hidden_size)?;
-        emb.to_vec_f32()
-            .map_err(grim_core::Error::Tensor)
+        let h = self.cfg.hidden_size;
+        let emb = self.embed.forward(tokens, tokens.len(), h)?;
+        let raw = emb.to_vec_f32().map_err(grim_core::Error::Tensor)?;
+        let mut out = Vec::with_capacity(raw.len());
+        for t in 0..tokens.len() {
+            let row = &raw[t * h..(t + 1) * h];
+            out.extend_from_slice(&rms_norm(row, Some(&self.embed_norm), self.cfg.rms_norm_eps, h));
+        }
+        Ok(out)
     }
 
     /// Borrowed target `unembed` projection returning top-`k` `(token_id, logit)` pairs.

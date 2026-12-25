@@ -2593,28 +2593,62 @@ pub async fn cmd_run(
         .to_ascii_lowercase();
     let model: Box<dyn CausalLm> = if let Some(ref d_path) = draft_model {
         let dev = model.device().clone();
-        match grim_engine::model_loader::load_eagle3_from_path(d_path, dev) {
-            Ok(eagle3) => {
-                eprintln!("[grim] Speculative decoding: Eagle3 draft loaded from {d_path}");
-                let _drafter = Arc::new(grim_speculative::Eagle3Drafter::new(eagle3));
-                // ponytail: plain for now; swap to with_dspark when markov/confidence CLI path added
-                Box::new(grim_speculative::SpeculativeCausalLm::plain(model)) as Box<dyn CausalLm>
+        if let Ok(dflash2) = grim_engine::model_loader::load_dflash2_from_path(d_path) {
+            eprintln!("[grim] Speculative decoding: DFlash2 drafter loaded from {d_path}");
+            let arc_model: Arc<dyn CausalLm> = Arc::from(model);
+            let head = Arc::new(grim_speculative::Inkling2TargetHead::new(arc_model.clone()));
+            let drafter = Arc::new(grim_speculative::DFlash2ModelDrafter::with_target_head(
+                (*dflash2).clone(),
+                head,
+            ));
+            let adapter = Arc::new(grim_speculative::DFlash2Adapter::eager(drafter));
+            struct RunArcCausalLm(Arc<dyn CausalLm>);
+            impl grim_core::model::Model for RunArcCausalLm {
+                fn config(&self) -> &dyn grim_core::model::ModelConfig { self.0.config() }
+                fn device(&self) -> &grim_tensor::Device { self.0.device() }
+                fn param_arith(&self) -> grim_tensor::ArithType { self.0.param_arith() }
+                fn as_any(&self) -> &dyn std::any::Any { self.0.as_any() }
             }
-            Err(_) => match grim_engine::model_loader::load_from_path(d_path) {
-                Ok(_draft_raw) => {
-                    eprintln!(
-                        "[grim] Draft loaded from {d_path} (plain autoregressive; full DSpark via HTTP engine path)"
-                    );
-                    Box::new(grim_speculative::SpeculativeCausalLm::plain(model))
-                        as Box<dyn CausalLm>
+            impl CausalLm for RunArcCausalLm {
+                fn new_session(&self) -> Box<dyn grim_core::session::SessionT> { self.0.new_session() }
+                fn forward(
+                    &self,
+                    session: &mut dyn grim_core::session::SessionT,
+                    input_ids: &grim_tensor::Tensor,
+                    positions: &grim_tensor::Tensor,
+                    adapters: &[grim_core::model::AdapterHandle],
+                ) -> grim_core::error::Result<grim_tensor::Tensor> {
+                    self.0.forward(session, input_ids, positions, adapters)
                 }
-                Err(e) => {
-                    eprintln!(
-                        "[grim] WARNING: draft model '{d_path}' load failed: {e}; using base model"
-                    );
-                    model
+            }
+            let target_box: Box<dyn CausalLm> = Box::new(RunArcCausalLm(arc_model));
+            let mut wrapped = grim_speculative::SpeculativeCausalLm::with_dflash2(target_box, adapter);
+            wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
+            Box::new(wrapped) as Box<dyn CausalLm>
+        } else {
+            match grim_engine::model_loader::load_eagle3_from_path(d_path, dev) {
+                Ok(eagle3) => {
+                    eprintln!("[grim] Speculative decoding: Eagle3 draft loaded from {d_path}");
+                    let _drafter = Arc::new(grim_speculative::Eagle3Drafter::new(eagle3));
+                    // ponytail: plain for now; swap to with_dspark when markov/confidence CLI path added
+                    Box::new(grim_speculative::SpeculativeCausalLm::plain(model)) as Box<dyn CausalLm>
                 }
-            },
+                Err(_) => match grim_engine::model_loader::load_from_path(d_path) {
+                    Ok(_draft_raw) => {
+                        eprintln!(
+                            "[grim] Draft loaded from {d_path} (plain autoregressive; full DSpark via HTTP engine path)"
+                        );
+                        Box::new(grim_speculative::SpeculativeCausalLm::plain(model))
+                            as Box<dyn CausalLm>
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[grim] WARNING: draft model '{d_path}' load failed: {e}; using base model"
+                        );
+                        model
+                    }
+                },
+            }
         }
     } else {
         // M3/M4: in-model native MTP (Qwen35 nextn), not routed through --draft-model.

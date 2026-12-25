@@ -158,6 +158,65 @@ fn wrap_speculative(model: Box<dyn CausalLm>) -> Box<dyn CausalLm> {
             .unwrap_or(2)
             >= 1;
 
+    if let Ok(df_path) = std::env::var("GRIM_DFLASH2_PATH") {
+        if !df_path.is_empty()
+            && model
+                .as_any()
+                .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+                .is_some()
+        {
+            if let Ok(dflash2) = grim_engine::model_loader::load_dflash2_from_path(&df_path) {
+                let arc_model: std::sync::Arc<dyn CausalLm> = std::sync::Arc::from(model);
+                let head = std::sync::Arc::new(grim_speculative::Inkling2TargetHead::new(
+                    arc_model.clone(),
+                ));
+                let drafter = std::sync::Arc::new(
+                    grim_speculative::DFlash2ModelDrafter::with_target_head(
+                        (*dflash2).clone(),
+                        head,
+                    ),
+                );
+                let adapter =
+                    std::sync::Arc::new(grim_speculative::DFlash2Adapter::eager(drafter));
+                struct BenchArcCausalLm(std::sync::Arc<dyn CausalLm>);
+                impl grim_core::model::Model for BenchArcCausalLm {
+                    fn config(&self) -> &dyn grim_core::model::ModelConfig {
+                        self.0.config()
+                    }
+                    fn device(&self) -> &grim_tensor::Device {
+                        self.0.device()
+                    }
+                    fn param_arith(&self) -> grim_tensor::ArithType {
+                        self.0.param_arith()
+                    }
+                    fn as_any(&self) -> &dyn std::any::Any {
+                        self.0.as_any()
+                    }
+                }
+                impl CausalLm for BenchArcCausalLm {
+                    fn new_session(&self) -> Box<dyn grim_core::session::SessionT> {
+                        self.0.new_session()
+                    }
+                    fn forward(
+                        &self,
+                        session: &mut dyn grim_core::session::SessionT,
+                        input_ids: &grim_tensor::Tensor,
+                        positions: &grim_tensor::Tensor,
+                        adapters: &[grim_core::model::AdapterHandle],
+                    ) -> grim_core::error::Result<grim_tensor::Tensor> {
+                        self.0.forward(session, input_ids, positions, adapters)
+                    }
+                }
+                let target_box: Box<dyn CausalLm> = Box::new(BenchArcCausalLm(arc_model));
+                let mut wrapped =
+                    grim_speculative::SpeculativeCausalLm::with_dflash2(target_box, adapter);
+                wrapped.set_gpu_verifier(std::sync::Arc::new(grim_engine::RocmSpeculativeVerifier));
+                eprintln!("[bench] wrapped Inkling2Loop with DFlash2 drafter from {df_path}");
+                return Box::new(wrapped);
+            }
+        }
+    }
+
     if wants_mtp && qwen_has_mtp {
         let arc_model: std::sync::Arc<dyn CausalLm> = std::sync::Arc::from(model);
         let adapter =

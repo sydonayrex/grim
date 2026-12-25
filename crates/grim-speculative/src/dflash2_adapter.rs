@@ -137,22 +137,32 @@ pub trait TargetHeadBorrow: Send + Sync {
 /// [`TargetHeadBorrow`] adapter lending an [`Inkling2Loop`](grim_models_transformer::inkling2_loop::Inkling2Loop)'s
 /// shared embeddings and `unembed` head to a DFlash2 drafter with zero weight copy.
 pub struct Inkling2TargetHead {
-    model: Arc<grim_models_transformer::inkling2_loop::Inkling2Loop>,
+    model: Arc<dyn grim_core::model::CausalLm>,
 }
 
 impl Inkling2TargetHead {
-    pub fn new(model: Arc<grim_models_transformer::inkling2_loop::Inkling2Loop>) -> Self {
+    pub fn new(model: Arc<dyn grim_core::model::CausalLm>) -> Self {
         Self { model }
     }
 }
 
 impl TargetHeadBorrow for Inkling2TargetHead {
     fn embed_tokens(&self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.model.dflash2_embed_tokens(tokens)
+        let m = self
+            .model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::inkling2_loop::Inkling2Loop>()
+            .ok_or_else(|| grim_core::Error::Config("Inkling2TargetHead: target is not Inkling2Loop".into()))?;
+        m.dflash2_embed_tokens(tokens)
     }
 
     fn lm_head_topk(&self, hidden_row: &[f32], topk: usize) -> Result<Vec<(u32, f32)>> {
-        self.model.dflash2_unembed_topk(hidden_row, topk)
+        let m = self
+            .model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::inkling2_loop::Inkling2Loop>()
+            .ok_or_else(|| grim_core::Error::Config("Inkling2TargetHead: target is not Inkling2Loop".into()))?;
+        m.dflash2_unembed_topk(hidden_row, topk)
     }
 }
 
@@ -203,10 +213,19 @@ impl BlockDrafter for DFlash2ModelDrafter {
     fn ingest_context(
         &self,
         _session: &mut dyn SessionT,
-        _taps: &DeviceTaps,
+        taps: &DeviceTaps,
         rows: Range<usize>,
     ) -> Result<()> {
         let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        let in_dim = m.cfg.n_taps * m.cfg.hidden_size;
+        let expected = rows.len() * in_dim;
+        if expected > 0 {
+            if let Ok(data) = taps.hidden_taps.to_vec_f32() {
+                if data.len() >= expected {
+                    return m.ingest_context_cpu(&data[..expected], rows.len());
+                }
+            }
+        }
         m.paged_kv.stage(rows.len());
         Ok(())
     }
@@ -260,17 +279,30 @@ impl BlockDrafter for DFlash2ModelDrafter {
         block_ids.resize(1 + steps, mask_id);
         let embeds = head.embed_tokens(&block_ids)?;
 
-        let mut tokens = Vec::with_capacity(steps);
-        let mut confidence = Vec::with_capacity(steps);
+        let hidden = {
+            let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            m.forward_block_with_kv_cpu(&embeds, 1 + steps)?
+        };
+
+        let mut per_step_cands = Vec::with_capacity(steps);
         for s in 0..steps {
-            let row = &embeds[(s + 1) * hidden_size..(s + 2) * hidden_size];
+            let row = &hidden[(s + 1) * hidden_size..(s + 2) * hidden_size];
             let cands = head.lm_head_topk(row, topk)?;
-            if let Some(&(best_tok, best_logit)) = cands.first() {
-                tokens.push(best_tok);
-                confidence.push(best_logit.clamp(0.0, 1.0));
-            } else {
+            if cands.is_empty() {
                 break;
             }
+            per_step_cands.push(cands);
+        }
+        let selected = {
+            let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            let start = hidden_size.min(hidden.len());
+            m.select_block_cpu(&hidden[start..], &per_step_cands)?
+        };
+        let mut tokens = Vec::with_capacity(selected.len());
+        let mut confidence = Vec::with_capacity(selected.len());
+        for (tok, logit) in selected {
+            tokens.push(tok);
+            confidence.push(logit.clamp(0.0, 1.0));
         }
         Ok(DraftBlock {
             tokens,

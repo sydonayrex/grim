@@ -321,21 +321,46 @@ impl DFlash2Config {
 pub struct PagedDrafterKv {
     pub page_size: usize,
     pub window_size: usize,
+    pub num_layers: usize,
+    pub kv_dim: usize,
     pub live_tokens: usize,
     pub staged_tokens: usize,
     /// Active page IDs (each representing `page_size` logical tokens).
     pub page_table: Vec<u32>,
+    /// Per-layer live K rows (`[live_tokens_kept * kv_dim]`), stored **pre-RoPE**.
+    pub live_k: Vec<Vec<f32>>,
+    /// Per-layer live V rows (`[live_tokens_kept * kv_dim]`).
+    pub live_v: Vec<Vec<f32>>,
+    /// Per-layer staged K rows (`[staged_tokens * kv_dim]`), stored **pre-RoPE**.
+    pub staged_k: Vec<Vec<f32>>,
+    /// Per-layer staged V rows (`[staged_tokens * kv_dim]`).
+    pub staged_v: Vec<Vec<f32>>,
 }
 
 impl PagedDrafterKv {
     pub fn new(page_size: usize, window_size: usize) -> Self {
+        Self::new_with_storage(page_size, window_size, 0, 0)
+    }
+
+    pub fn new_with_storage(
+        page_size: usize,
+        window_size: usize,
+        num_layers: usize,
+        kv_dim: usize,
+    ) -> Self {
         assert!(page_size > 0);
         Self {
             page_size,
             window_size,
+            num_layers,
+            kv_dim,
             live_tokens: 0,
             staged_tokens: 0,
             page_table: Vec::new(),
+            live_k: vec![Vec::new(); num_layers],
+            live_v: vec![Vec::new(); num_layers],
+            staged_k: vec![Vec::new(); num_layers],
+            staged_v: vec![Vec::new(); num_layers],
         }
     }
 
@@ -344,9 +369,54 @@ impl PagedDrafterKv {
         self.staged_tokens += n;
     }
 
+    /// Append one pre-RoPE K/V row for `layer` into the staged buffer.
+    pub fn stage_kv_row(&mut self, layer: usize, k_row: &[f32], v_row: &[f32]) {
+        if layer < self.num_layers && k_row.len() == self.kv_dim && v_row.len() == self.kv_dim {
+            self.staged_k[layer].extend_from_slice(k_row);
+            self.staged_v[layer].extend_from_slice(v_row);
+        }
+    }
+
+    /// Return concatenated `[live_window | staged]` pre-RoPE K and V for `layer`,
+    /// along with the starting absolute token position of the first row.
+    pub fn context_kv(&self, layer: usize) -> (Vec<f32>, Vec<f32>, usize) {
+        if layer >= self.num_layers || self.kv_dim == 0 {
+            return (Vec::new(), Vec::new(), self.live_tokens);
+        }
+        let live_stored = self.live_k[layer].len() / self.kv_dim;
+        let start_pos = self.live_tokens.saturating_sub(live_stored);
+        let mut k = Vec::with_capacity(self.live_k[layer].len() + self.staged_k[layer].len());
+        let mut v = Vec::with_capacity(self.live_v[layer].len() + self.staged_v[layer].len());
+        k.extend_from_slice(&self.live_k[layer]);
+        k.extend_from_slice(&self.staged_k[layer]);
+        v.extend_from_slice(&self.live_v[layer]);
+        v.extend_from_slice(&self.staged_v[layer]);
+        (k, v, start_pos)
+    }
+
     /// Publish `accepted` staged tokens into live KV and discard the rest.
     pub fn commit(&mut self, accepted: usize) {
         let pub_n = accepted.min(self.staged_tokens);
+        if self.kv_dim > 0 {
+            let pub_elems = pub_n * self.kv_dim;
+            let max_live_elems = self.window_size * self.kv_dim;
+            for l in 0..self.num_layers {
+                let take = pub_elems.min(self.staged_k[l].len());
+                self.live_k[l].extend_from_slice(&self.staged_k[l][..take]);
+                let take_v = pub_elems.min(self.staged_v[l].len());
+                self.live_v[l].extend_from_slice(&self.staged_v[l][..take_v]);
+                if self.live_k[l].len() > max_live_elems {
+                    let drop = self.live_k[l].len() - max_live_elems;
+                    self.live_k[l].drain(..drop);
+                }
+                if self.live_v[l].len() > max_live_elems {
+                    let drop = self.live_v[l].len() - max_live_elems;
+                    self.live_v[l].drain(..drop);
+                }
+                self.staged_k[l].clear();
+                self.staged_v[l].clear();
+            }
+        }
         self.live_tokens += pub_n;
         self.staged_tokens = 0;
         self.rebuild_sliding_page_table();
@@ -354,6 +424,10 @@ impl PagedDrafterKv {
 
     /// Discard all staged tokens from the current speculative round.
     pub fn rollback(&mut self) {
+        for l in 0..self.num_layers {
+            self.staged_k[l].clear();
+            self.staged_v[l].clear();
+        }
         self.staged_tokens = 0;
     }
 
@@ -375,6 +449,190 @@ impl PagedDrafterKv {
     }
 }
 
+/// Resident weight tensors for a single DFlash2 layer.
+#[derive(Debug, Clone)]
+pub struct DFlash2LayerWeights {
+    pub attn_norm: Vec<f32>,
+    pub attn_conv_proj: Vec<f32>,
+    pub attn_conv_base: Vec<f32>,
+    pub q_proj: Vec<f32>,
+    pub k_proj: Vec<f32>,
+    pub v_proj: Vec<f32>,
+    pub o_proj: Vec<f32>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub ffn_conv_proj: Vec<f32>,
+    pub ffn_conv_base: Vec<f32>,
+    pub gate_proj: Vec<f32>,
+    pub up_proj: Vec<f32>,
+    pub down_proj: Vec<f32>,
+}
+
+/// Resident weights for a complete DFlash2 drafter (loaded once, never re-read per step).
+#[derive(Debug, Clone)]
+pub struct DFlash2Weights {
+    pub fc: Vec<f32>,
+    pub hidden_norm: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub selector_hidden: Vec<f32>,
+    pub selector_prev: Vec<f32>,
+    pub selector_next: Vec<f32>,
+    pub layers: Vec<DFlash2LayerWeights>,
+}
+
+/// Apply standard half-split RoPE in-place to `[num_heads, head_dim]` at token position `pos`.
+pub fn apply_rope_in_place(
+    vec: &mut [f32],
+    pos: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rope_theta: f32,
+) {
+    let half = head_dim / 2;
+    for h in 0..num_heads {
+        let base = h * head_dim;
+        for d in 0..half {
+            let freq = 1.0f32 / rope_theta.powf((2 * d) as f32 / head_dim as f32);
+            let angle = pos as f32 * freq;
+            let (sin, cos) = angle.sin_cos();
+            let x0 = vec[base + d];
+            let x1 = vec[base + half + d];
+            vec[base + d] = x0 * cos - x1 * sin;
+            vec[base + half + d] = x0 * sin + x1 * cos;
+        }
+    }
+}
+
+/// Resident GPU weight buffers for a single DFlash2 layer.
+pub struct DFlash2GpuLayerWeights {
+    pub attn_norm: Box<dyn grim_tensor::BackendStorage>,
+    pub attn_conv_proj: Box<dyn grim_tensor::BackendStorage>,
+    pub attn_conv_base: Box<dyn grim_tensor::BackendStorage>,
+    pub q_proj: Box<dyn grim_tensor::BackendStorage>,
+    pub k_proj: Box<dyn grim_tensor::BackendStorage>,
+    pub v_proj: Box<dyn grim_tensor::BackendStorage>,
+    pub o_proj: Box<dyn grim_tensor::BackendStorage>,
+    pub q_norm: Box<dyn grim_tensor::BackendStorage>,
+    pub k_norm: Box<dyn grim_tensor::BackendStorage>,
+    pub ffn_norm: Box<dyn grim_tensor::BackendStorage>,
+    pub ffn_conv_proj: Box<dyn grim_tensor::BackendStorage>,
+    pub ffn_conv_base: Box<dyn grim_tensor::BackendStorage>,
+    pub gate_proj: Box<dyn grim_tensor::BackendStorage>,
+    pub up_proj: Box<dyn grim_tensor::BackendStorage>,
+    pub down_proj: Box<dyn grim_tensor::BackendStorage>,
+}
+
+/// Resident GPU state for DFlash2: weights uploaded once, preallocated per-layer
+/// live/staged KV pools, and reusable scratch buffers (zero hot-path allocations).
+pub struct DFlash2GpuState {
+    pub fc: Box<dyn grim_tensor::BackendStorage>,
+    pub hidden_norm: Box<dyn grim_tensor::BackendStorage>,
+    pub norm: Box<dyn grim_tensor::BackendStorage>,
+    pub selector_hidden: Box<dyn grim_tensor::BackendStorage>,
+    pub selector_prev: Box<dyn grim_tensor::BackendStorage>,
+    pub selector_next: Box<dyn grim_tensor::BackendStorage>,
+    pub layers: Vec<DFlash2GpuLayerWeights>,
+    /// Preallocated per-layer live KV pools (`[window_size * kv_dim]` f32 each).
+    pub live_k: Vec<Box<dyn grim_tensor::BackendStorage>>,
+    pub live_v: Vec<Box<dyn grim_tensor::BackendStorage>>,
+    /// Preallocated per-layer staged KV pools (`[block_size * kv_dim]` f32 each).
+    pub staged_k: Vec<Box<dyn grim_tensor::BackendStorage>>,
+    pub staged_v: Vec<Box<dyn grim_tensor::BackendStorage>>,
+    /// Reusable block-sized scratch buffers.
+    pub scratch_h: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_h2: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_coef: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_q: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_k: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_v: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_attn_out: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_o_out: Box<dyn grim_tensor::BackendStorage>,
+}
+
+impl std::fmt::Debug for DFlash2GpuState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DFlash2GpuState")
+            .field("num_layers", &self.layers.len())
+            .finish()
+    }
+}
+
+impl DFlash2GpuState {
+    /// Upload CPU-resident `DFlash2Weights` once to `device` and preallocate KV pools + scratch.
+    pub fn from_weights(
+        device: &grim_backend_rocm::RocmDevice,
+        cfg: &DFlash2Config,
+        w: &DFlash2Weights,
+    ) -> Result<Self> {
+        use grim_tensor::{CoreTensorOps, DType, Shape};
+        let up = |data: &[f32]| -> Result<Box<dyn grim_tensor::BackendStorage>> {
+            CoreTensorOps::from_cpu(device, data, &Shape::new(vec![data.len()]), DType::F32)
+                .map_err(grim_core::Error::Tensor)
+        };
+        let zeros = |len: usize| -> Result<Box<dyn grim_tensor::BackendStorage>> {
+            let z = vec![0.0f32; len.max(1)];
+            up(&z)
+        };
+        let mut layers = Vec::with_capacity(w.layers.len());
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let q_dim = cfg.num_heads * cfg.head_dim;
+        let h_dim = cfg.hidden_size;
+        let coef_dim = cfg.conv_coef_dim();
+        let blk = cfg.block_size.max(1);
+        let win = cfg.window_size.max(1);
+
+        let mut live_k = Vec::with_capacity(w.layers.len());
+        let mut live_v = Vec::with_capacity(w.layers.len());
+        let mut staged_k = Vec::with_capacity(w.layers.len());
+        let mut staged_v = Vec::with_capacity(w.layers.len());
+        for lw in &w.layers {
+            layers.push(DFlash2GpuLayerWeights {
+                attn_norm: up(&lw.attn_norm)?,
+                attn_conv_proj: up(&lw.attn_conv_proj)?,
+                attn_conv_base: up(&lw.attn_conv_base)?,
+                q_proj: up(&lw.q_proj)?,
+                k_proj: up(&lw.k_proj)?,
+                v_proj: up(&lw.v_proj)?,
+                o_proj: up(&lw.o_proj)?,
+                q_norm: up(&lw.q_norm)?,
+                k_norm: up(&lw.k_norm)?,
+                ffn_norm: up(&lw.ffn_norm)?,
+                ffn_conv_proj: up(&lw.ffn_conv_proj)?,
+                ffn_conv_base: up(&lw.ffn_conv_base)?,
+                gate_proj: up(&lw.gate_proj)?,
+                up_proj: up(&lw.up_proj)?,
+                down_proj: up(&lw.down_proj)?,
+            });
+            live_k.push(zeros(win * kv_dim)?);
+            live_v.push(zeros(win * kv_dim)?);
+            staged_k.push(zeros(blk * kv_dim)?);
+            staged_v.push(zeros(blk * kv_dim)?);
+        }
+        Ok(Self {
+            fc: up(&w.fc)?,
+            hidden_norm: up(&w.hidden_norm)?,
+            norm: up(&w.norm)?,
+            selector_hidden: up(&w.selector_hidden)?,
+            selector_prev: up(&w.selector_prev)?,
+            selector_next: up(&w.selector_next)?,
+            layers,
+            live_k,
+            live_v,
+            staged_k,
+            staged_v,
+            scratch_h: zeros(blk * h_dim)?,
+            scratch_h2: zeros(blk * h_dim)?,
+            scratch_coef: zeros(blk * coef_dim)?,
+            scratch_q: zeros(blk * q_dim)?,
+            scratch_k: zeros(blk * kv_dim)?,
+            scratch_v: zeros(blk * kv_dim)?,
+            scratch_attn_out: zeros(blk * q_dim)?,
+            scratch_o_out: zeros(blk * h_dim)?,
+        })
+    }
+}
+
 /// Loaded DFlash2 drafter descriptor & CPU/paged-KV state holder.
 ///
 /// Validates the exact 81-tensor safetensors schema (or GGUF `dflash.*` metadata)
@@ -388,6 +646,8 @@ pub struct DFlash2Model {
     pub weights_path: String,
     pub verified_tensor_count: usize,
     pub paged_kv: PagedDrafterKv,
+    pub weights: Option<std::sync::Arc<DFlash2Weights>>,
+    pub gpu: Option<std::sync::Arc<DFlash2GpuState>>,
 }
 
 impl DFlash2Model {
@@ -441,12 +701,516 @@ impl DFlash2Model {
             }
         }
 
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         Ok(Self {
-            paged_kv: PagedDrafterKv::new(64, cfg.window_size),
+            paged_kv: PagedDrafterKv::new_with_storage(64, cfg.window_size, cfg.num_layers, kv_dim),
             cfg,
             weights_path: path.to_string(),
             verified_tensor_count: tensor_keys.len(),
+            weights: None,
+            gpu: None,
         })
+    }
+
+    /// Ensure `self.gpu` is initialized by uploading weights once to `device` and
+    /// preallocating per-layer live/staged KV pools + scratch buffers.
+    pub fn ensure_gpu_state(
+        &mut self,
+        device: &grim_backend_rocm::RocmDevice,
+    ) -> Result<std::sync::Arc<DFlash2GpuState>> {
+        if let Some(g) = &self.gpu {
+            return Ok(g.clone());
+        }
+        let w = self.ensure_weights_loaded()?;
+        let g = std::sync::Arc::new(DFlash2GpuState::from_weights(device, &self.cfg, &w)?);
+        self.gpu = Some(g.clone());
+        Ok(g)
+    }
+
+    /// Launch the grouped dynamic causal convolution (`grim_dflash2_conv_f32`) on an explicit stream
+    /// using the preallocated `DFlash2GpuState` scratch buffers (zero hot-path allocations).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_conv_on_stream(
+        &self,
+        device: &grim_backend_rocm::RocmDevice,
+        layer_idx: usize,
+        is_ffn: bool,
+        seq_len: usize,
+        side: i32,
+        input_ptr: u64,
+        coef_ptr: u64,
+        out_ptr: u64,
+        stream: *mut std::ffi::c_void,
+    ) -> Result<()> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| grim_core::Error::Config("DFlash2Model gpu state not initialized".into()))?;
+        let lw = gpu
+            .layers
+            .get(layer_idx)
+            .ok_or_else(|| grim_core::Error::Config(format!("invalid DFlash2 layer {layer_idx}")))?;
+        let base_ptr = if is_ffn {
+            lw.ffn_conv_base.device_ptr()
+        } else {
+            lw.attn_conv_base.device_ptr()
+        }
+        .ok_or_else(|| grim_core::Error::Config("DFlash2 conv base missing device_ptr".into()))?;
+        grim_backend_rocm::kernels::dflash2::launch_dflash2_conv_on_stream(
+            device,
+            input_ptr,
+            coef_ptr,
+            base_ptr,
+            out_ptr,
+            seq_len as i32,
+            self.cfg.hidden_size as i32,
+            self.cfg.conv_kernel_size as i32,
+            self.cfg.conv_group_size as i32,
+            side,
+            stream.cast(),
+        )
+        .map_err(grim_core::Error::Tensor)
+    }
+
+    /// Launch per-slot RoPE rotation (`grim_dflash2_slot_rope_f32`) on an explicit stream
+    /// for pre-RoPE paged keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_slot_rope_on_stream(
+        &self,
+        device: &grim_backend_rocm::RocmDevice,
+        keys_in_ptr: u64,
+        slot_pos_ptr: u64,
+        keys_out_ptr: u64,
+        num_tokens: usize,
+        stream: *mut std::ffi::c_void,
+    ) -> Result<()> {
+        grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream(
+            device,
+            keys_in_ptr,
+            slot_pos_ptr,
+            keys_out_ptr,
+            num_tokens as i32,
+            self.cfg.num_kv_heads as i32,
+            self.cfg.head_dim as i32,
+            self.cfg.rope_theta,
+            stream.cast(),
+        )
+        .map_err(grim_core::Error::Tensor)
+    }
+
+    /// Launch the low-rank bilinear greedy selector (`grim_dflash2_select_f32`) on an explicit
+    /// stream using resident `selector_prev` / `selector_next` codebooks from `DFlash2GpuState`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_select_on_stream(
+        &self,
+        device: &grim_backend_rocm::RocmDevice,
+        cand_ptr: u64,
+        unary_ptr: u64,
+        hp_ptr: u64,
+        out_tokens_ptr: u64,
+        anchor: u32,
+        steps: usize,
+        topk: usize,
+        stream: *mut std::ffi::c_void,
+    ) -> Result<()> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| grim_core::Error::Config("DFlash2Model gpu state not initialized".into()))?;
+        let prev_ptr = gpu
+            .selector_prev
+            .device_ptr()
+            .ok_or_else(|| grim_core::Error::Config("DFlash2 selector_prev missing device_ptr".into()))?;
+        let next_ptr = gpu
+            .selector_next
+            .device_ptr()
+            .ok_or_else(|| grim_core::Error::Config("DFlash2 selector_next missing device_ptr".into()))?;
+        grim_backend_rocm::kernels::dflash2::launch_dflash2_select_on_stream(
+            device,
+            cand_ptr,
+            unary_ptr,
+            hp_ptr,
+            prev_ptr,
+            next_ptr,
+            out_tokens_ptr,
+            anchor,
+            steps as i32,
+            topk as i32,
+            self.cfg.selector_rank as i32,
+            stream.cast(),
+        )
+        .map_err(grim_core::Error::Tensor)
+    }
+
+    /// Load and cache all weights into `self.weights` (single pass, no repeated file opens).
+    pub fn ensure_weights_loaded(&mut self) -> Result<std::sync::Arc<DFlash2Weights>> {
+        if let Some(w) = &self.weights {
+            return Ok(w.clone());
+        }
+        let rd = |k: &str| -> Result<Vec<f32>> { Ok(self.read_tensor_f32(k)?.1) };
+        let fc = rd("fc.weight")?;
+        let hidden_norm = rd("hidden_norm.weight")?;
+        let norm = rd("norm.weight")?;
+        let selector_hidden = rd("candidate_selector.hidden_projection.weight")?;
+        let selector_prev = rd("candidate_selector.predecessor_codebook")?;
+        let selector_next = rd("candidate_selector.successor_codebook")?;
+        let mut layers = Vec::with_capacity(self.cfg.num_layers);
+        for i in 0..self.cfg.num_layers {
+            layers.push(DFlash2LayerWeights {
+                attn_norm: rd(&format!("layers.{i}.input_layernorm.weight"))?,
+                attn_conv_proj: rd(&format!("layers.{i}.attention_conv.kernel_projection.weight"))?,
+                attn_conv_base: rd(&format!("layers.{i}.attention_conv.base_kernel"))?,
+                q_proj: rd(&format!("layers.{i}.self_attn.q_proj.weight"))?,
+                k_proj: rd(&format!("layers.{i}.self_attn.k_proj.weight"))?,
+                v_proj: rd(&format!("layers.{i}.self_attn.v_proj.weight"))?,
+                o_proj: rd(&format!("layers.{i}.self_attn.o_proj.weight"))?,
+                q_norm: rd(&format!("layers.{i}.self_attn.q_norm.weight"))?,
+                k_norm: rd(&format!("layers.{i}.self_attn.k_norm.weight"))?,
+                ffn_norm: rd(&format!("layers.{i}.post_attention_layernorm.weight"))?,
+                ffn_conv_proj: rd(&format!("layers.{i}.mlp_conv.kernel_projection.weight"))?,
+                ffn_conv_base: rd(&format!("layers.{i}.mlp_conv.base_kernel"))?,
+                gate_proj: rd(&format!("layers.{i}.mlp.gate_proj.weight"))?,
+                up_proj: rd(&format!("layers.{i}.mlp.up_proj.weight"))?,
+                down_proj: rd(&format!("layers.{i}.mlp.down_proj.weight"))?,
+            });
+        }
+        let w = std::sync::Arc::new(DFlash2Weights {
+            fc,
+            hidden_norm,
+            norm,
+            selector_hidden,
+            selector_prev,
+            selector_next,
+            layers,
+        });
+        self.weights = Some(w.clone());
+        Ok(w)
+    }
+
+    /// Context pass over `num_rows` concatenated target-tap rows (`[num_rows, n_taps * hidden_size]`):
+    /// `c = hidden_norm(fc(taps))`, then per-layer `k = k_norm(k_proj(c))` (pre-RoPE) and `v = v_proj(c)`,
+    /// staged into `self.paged_kv`.
+    pub fn ingest_context_cpu(&mut self, taps_rows: &[f32], num_rows: usize) -> Result<()> {
+        let h_dim = self.cfg.hidden_size;
+        let in_dim = self.cfg.n_taps * h_dim;
+        if taps_rows.len() != num_rows * in_dim {
+            return Err(grim_core::Error::Config(format!(
+                "DFlash2 ingest_context_cpu: expected {}, got {}",
+                num_rows * in_dim,
+                taps_rows.len()
+            )));
+        }
+        if num_rows == 0 {
+            return Ok(());
+        }
+        let w = self.ensure_weights_loaded()?;
+        let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
+        let mut c_row = vec![0.0f32; h_dim];
+        let mut k_row = vec![0.0f32; kv_dim];
+        let mut v_row = vec![0.0f32; kv_dim];
+        for r in 0..num_rows {
+            let tap = &taps_rows[r * in_dim..(r + 1) * in_dim];
+            linear_row(tap, &w.fc, h_dim, in_dim, &mut c_row);
+            let c_norm = Self::rms_norm(&c_row, &w.hidden_norm, self.cfg.rms_norm_eps);
+            for (l, lw) in w.layers.iter().enumerate() {
+                linear_row(&c_norm, &lw.k_proj, kv_dim, h_dim, &mut k_row);
+                linear_row(&c_norm, &lw.v_proj, kv_dim, h_dim, &mut v_row);
+                for hd in 0..self.cfg.num_kv_heads {
+                    let s = hd * self.cfg.head_dim;
+                    let nk = Self::rms_norm(&k_row[s..s + self.cfg.head_dim], &lw.k_norm, self.cfg.rms_norm_eps);
+                    k_row[s..s + self.cfg.head_dim].copy_from_slice(&nk);
+                }
+                self.paged_kv.stage_kv_row(l, &k_row, &v_row);
+            }
+        }
+        self.paged_kv.stage(num_rows);
+        Ok(())
+    }
+
+    /// Execute all DFlash2 layers over `x_block` (`[block, hidden_size]`) using resident weights,
+    /// RoPE, and staged+live context KV, followed by final `norm.weight`.
+    pub fn forward_block_with_kv_cpu(&mut self, x_block: &[f32], block: usize) -> Result<Vec<f32>> {
+        let w = self.ensure_weights_loaded()?;
+        let h_dim = self.cfg.hidden_size;
+        if x_block.len() != block * h_dim {
+            return Err(grim_core::Error::Config(format!(
+                "DFlash2 forward_block_with_kv_cpu: expected {}, got {}",
+                block * h_dim,
+                x_block.len()
+            )));
+        }
+        let mut x = x_block.to_vec();
+        let block_start_pos = self.paged_kv.live_tokens + self.paged_kv.staged_tokens;
+        for (l, lw) in w.layers.iter().enumerate() {
+            let (ctx_k, ctx_v, ctx_start_pos) = self.paged_kv.context_kv(l);
+            x = self.forward_layer_with_kv_cpu(
+                &x,
+                block,
+                block_start_pos,
+                &ctx_k,
+                &ctx_v,
+                ctx_start_pos,
+                lw,
+            );
+        }
+        for t in 0..block {
+            let normed = Self::rms_norm(&x[t * h_dim..(t + 1) * h_dim], &w.norm, self.cfg.rms_norm_eps);
+            x[t * h_dim..(t + 1) * h_dim].copy_from_slice(&normed);
+        }
+        Ok(x)
+    }
+
+    /// Low-rank bilinear candidate selector (`selector_{hidden,prev,next}`).
+    /// Given `[steps, hidden_size]` final hidden states and per-step top-K `(token_id, logit)`
+    /// candidates, performs a greedy walk maximizing `logit + prev[p] · (next[c] + h_proj)`.
+    pub fn select_block_cpu(
+        &mut self,
+        hidden: &[f32],
+        candidates: &[Vec<(u32, f32)>],
+    ) -> Result<Vec<(u32, f32)>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let w = self.ensure_weights_loaded()?;
+        let h_dim = self.cfg.hidden_size;
+        let rank = self.cfg.selector_rank;
+        let vocab = self.cfg.vocab_size;
+        if rank == 0 || w.selector_hidden.len() < rank * h_dim {
+            return Ok(candidates
+                .iter()
+                .filter_map(|c| c.first().copied())
+                .collect());
+        }
+        let mut h_proj = vec![0.0f32; rank];
+        let mut out = Vec::with_capacity(candidates.len());
+        let mut prev_tok: Option<u32> = None;
+        for (s, cands) in candidates.iter().enumerate() {
+            if cands.is_empty() {
+                break;
+            }
+            if (s + 1) * h_dim <= hidden.len() {
+                linear_row(
+                    &hidden[s * h_dim..(s + 1) * h_dim],
+                    &w.selector_hidden,
+                    rank,
+                    h_dim,
+                    &mut h_proj,
+                );
+            }
+            let prev_row = prev_tok
+                .filter(|&t| (t as usize) < vocab && (t as usize + 1) * rank <= w.selector_prev.len())
+                .map(|t| &w.selector_prev[(t as usize) * rank..(t as usize + 1) * rank]);
+            let mut best = cands[0];
+            let mut best_score = f32::NEG_INFINITY;
+            for &(tok, logit) in cands {
+                let mut edge = 0.0f32;
+                if let Some(pr) = prev_row {
+                    let ti = tok as usize;
+                    if ti < vocab && (ti + 1) * rank <= w.selector_next.len() {
+                        let nr = &w.selector_next[ti * rank..(ti + 1) * rank];
+                        for r in 0..rank {
+                            edge += pr[r] * (nr[r] + h_proj[r]);
+                        }
+                    }
+                }
+                let score = logit + edge;
+                if score > best_score {
+                    best_score = score;
+                    best = (tok, logit);
+                }
+            }
+            prev_tok = Some(best.0);
+            out.push(best);
+        }
+        Ok(out)
+    }
+
+    /// One DFlash2 layer with RoPE and non-causal attention over `[context_kv | block_kv]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer_with_kv_cpu(
+        &self,
+        x: &[f32],
+        block: usize,
+        block_start_pos: usize,
+        ctx_k_prerope: &[f32],
+        ctx_v: &[f32],
+        ctx_start_pos: usize,
+        lw: &DFlash2LayerWeights,
+    ) -> Vec<f32> {
+        let h_dim = self.cfg.hidden_size;
+        let q_dim = self.cfg.num_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
+        let ff_dim = self.cfg.intermediate_size;
+        let coef_dim = self.cfg.conv_coef_dim();
+        let eps = self.cfg.rms_norm_eps;
+        let mut out_x = x.to_vec();
+
+        // Attention sub-block
+        let mut h = vec![0.0f32; block * h_dim];
+        let mut coef = vec![0.0f32; block * coef_dim];
+        for t in 0..block {
+            let normed = Self::rms_norm(&out_x[t * h_dim..(t + 1) * h_dim], &lw.attn_norm, eps);
+            h[t * h_dim..(t + 1) * h_dim].copy_from_slice(&normed);
+            linear_row(&normed, &lw.attn_conv_proj, coef_dim, h_dim, &mut coef[t * coef_dim..(t + 1) * coef_dim]);
+        }
+        let h2 = crate::dflash2_conv::dflash2_conv_ref(
+            &h,
+            &coef,
+            &lw.attn_conv_base,
+            block,
+            h_dim,
+            self.cfg.conv_kernel_size,
+            self.cfg.conv_group_size,
+            0,
+        );
+
+        let mut q = vec![0.0f32; block * q_dim];
+        let mut bk = vec![0.0f32; block * kv_dim];
+        let mut bv = vec![0.0f32; block * kv_dim];
+        for t in 0..block {
+            let row = &h2[t * h_dim..(t + 1) * h_dim];
+            linear_row(row, &lw.q_proj, q_dim, h_dim, &mut q[t * q_dim..(t + 1) * q_dim]);
+            linear_row(row, &lw.k_proj, kv_dim, h_dim, &mut bk[t * kv_dim..(t + 1) * kv_dim]);
+            linear_row(row, &lw.v_proj, kv_dim, h_dim, &mut bv[t * kv_dim..(t + 1) * kv_dim]);
+            for hd in 0..self.cfg.num_heads {
+                let s = t * q_dim + hd * self.cfg.head_dim;
+                let nq = Self::rms_norm(&q[s..s + self.cfg.head_dim], &lw.q_norm, eps);
+                q[s..s + self.cfg.head_dim].copy_from_slice(&nq);
+            }
+            for hd in 0..self.cfg.num_kv_heads {
+                let s = t * kv_dim + hd * self.cfg.head_dim;
+                let nk = Self::rms_norm(&bk[s..s + self.cfg.head_dim], &lw.k_norm, eps);
+                bk[s..s + self.cfg.head_dim].copy_from_slice(&nk);
+            }
+            apply_rope_in_place(
+                &mut q[t * q_dim..(t + 1) * q_dim],
+                block_start_pos + t,
+                self.cfg.num_heads,
+                self.cfg.head_dim,
+                self.cfg.rope_theta,
+            );
+            apply_rope_in_place(
+                &mut bk[t * kv_dim..(t + 1) * kv_dim],
+                block_start_pos + t,
+                self.cfg.num_kv_heads,
+                self.cfg.head_dim,
+                self.cfg.rope_theta,
+            );
+        }
+
+        let ctx_len = if kv_dim > 0 { ctx_k_prerope.len() / kv_dim } else { 0 };
+        let mut all_k = vec![0.0f32; (ctx_len + block) * kv_dim];
+        let mut all_v = vec![0.0f32; (ctx_len + block) * kv_dim];
+        if ctx_len > 0 {
+            all_k[..ctx_len * kv_dim].copy_from_slice(ctx_k_prerope);
+            all_v[..ctx_len * kv_dim].copy_from_slice(ctx_v);
+            for s in 0..ctx_len {
+                apply_rope_in_place(
+                    &mut all_k[s * kv_dim..(s + 1) * kv_dim],
+                    ctx_start_pos + s,
+                    self.cfg.num_kv_heads,
+                    self.cfg.head_dim,
+                    self.cfg.rope_theta,
+                );
+            }
+        }
+        all_k[ctx_len * kv_dim..].copy_from_slice(&bk);
+        all_v[ctx_len * kv_dim..].copy_from_slice(&bv);
+        let total_kv = ctx_len + block;
+
+        let mut attn_out = vec![0.0f32; block * q_dim];
+        let gqa = self.cfg.num_heads / self.cfg.num_kv_heads;
+        let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+        for t in 0..block {
+            for hd in 0..self.cfg.num_heads {
+                let kvh = hd / gqa;
+                let q_slice = &q[t * q_dim + hd * self.cfg.head_dim..t * q_dim + (hd + 1) * self.cfg.head_dim];
+                let mut scores = vec![0.0f32; total_kv];
+                let mut max_s = f32::NEG_INFINITY;
+                for s in 0..total_kv {
+                    let k_slice = &all_k[s * kv_dim + kvh * self.cfg.head_dim..s * kv_dim + (kvh + 1) * self.cfg.head_dim];
+                    let dot: f32 = q_slice.iter().zip(k_slice.iter()).map(|(a, b)| a * b).sum();
+                    scores[s] = dot * scale;
+                    if scores[s] > max_s {
+                        max_s = scores[s];
+                    }
+                }
+                let mut sum_e = 0.0f32;
+                for sc in &mut scores {
+                    *sc = (*sc - max_s).exp();
+                    sum_e += *sc;
+                }
+                let out_slice = &mut attn_out[t * q_dim + hd * self.cfg.head_dim..t * q_dim + (hd + 1) * self.cfg.head_dim];
+                for s in 0..total_kv {
+                    let wt = scores[s] / sum_e;
+                    let v_slice = &all_v[s * kv_dim + kvh * self.cfg.head_dim..s * kv_dim + (kvh + 1) * self.cfg.head_dim];
+                    for d in 0..self.cfg.head_dim {
+                        out_slice[d] += wt * v_slice[d];
+                    }
+                }
+            }
+        }
+
+        let mut o_out = vec![0.0f32; block * h_dim];
+        for t in 0..block {
+            linear_row(&attn_out[t * q_dim..(t + 1) * q_dim], &lw.o_proj, h_dim, q_dim, &mut o_out[t * h_dim..(t + 1) * h_dim]);
+        }
+        let attn_fin = crate::dflash2_conv::dflash2_conv_ref(
+            &o_out,
+            &coef,
+            &lw.attn_conv_base,
+            block,
+            h_dim,
+            self.cfg.conv_kernel_size,
+            self.cfg.conv_group_size,
+            1,
+        );
+        for i in 0..out_x.len() {
+            out_x[i] += attn_fin[i];
+        }
+
+        // FFN sub-block
+        for t in 0..block {
+            let normed = Self::rms_norm(&out_x[t * h_dim..(t + 1) * h_dim], &lw.ffn_norm, eps);
+            h[t * h_dim..(t + 1) * h_dim].copy_from_slice(&normed);
+            linear_row(&normed, &lw.ffn_conv_proj, coef_dim, h_dim, &mut coef[t * coef_dim..(t + 1) * coef_dim]);
+        }
+        let ffn_h2 = crate::dflash2_conv::dflash2_conv_ref(
+            &h,
+            &coef,
+            &lw.ffn_conv_base,
+            block,
+            h_dim,
+            self.cfg.conv_kernel_size,
+            self.cfg.conv_group_size,
+            0,
+        );
+        let mut ffn_out = vec![0.0f32; block * h_dim];
+        let mut gate = vec![0.0f32; ff_dim];
+        let mut up = vec![0.0f32; ff_dim];
+        for t in 0..block {
+            let row = &ffn_h2[t * h_dim..(t + 1) * h_dim];
+            linear_row(row, &lw.gate_proj, ff_dim, h_dim, &mut gate);
+            linear_row(row, &lw.up_proj, ff_dim, h_dim, &mut up);
+            for i in 0..ff_dim {
+                gate[i] = (gate[i] / (1.0 + (-gate[i]).exp())) * up[i];
+            }
+            linear_row(&gate, &lw.down_proj, h_dim, ff_dim, &mut ffn_out[t * h_dim..(t + 1) * h_dim]);
+        }
+        let ffn_fin = crate::dflash2_conv::dflash2_conv_ref(
+            &ffn_out,
+            &coef,
+            &lw.ffn_conv_base,
+            block,
+            h_dim,
+            self.cfg.conv_kernel_size,
+            self.cfg.conv_group_size,
+            1,
+        );
+        for i in 0..out_x.len() {
+            out_x[i] += ffn_fin[i];
+        }
+        out_x
     }
 
     fn infer_config_from_header(
