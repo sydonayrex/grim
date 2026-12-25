@@ -4820,7 +4820,40 @@ pub async fn cmd_run_interactive(
     let draft_model = draft_model.or_else(|| embedded_mtp_draft_path(&model_path_str));
     let model: Box<dyn CausalLm> = if let Some(ref d_path) = draft_model {
         let dev = model.device().clone();
-        match grim_engine::model_loader::load_eagle3_from_path(d_path, dev) {
+        if let Ok(dflash2) = grim_engine::model_loader::load_dflash2_from_path(d_path) {
+            eprintln!("[grim] Speculative decoding: DFlash2 drafter loaded from {d_path}");
+            let arc_model: Arc<dyn CausalLm> = Arc::from(model);
+            let head = Arc::new(grim_speculative::Inkling2TargetHead::new(arc_model.clone()));
+            let drafter = Arc::new(grim_speculative::DFlash2ModelDrafter::with_target_head(
+                (*dflash2).clone(),
+                head,
+            ));
+            let adapter = Arc::new(grim_speculative::DFlash2Adapter::eager(drafter));
+            struct RunArcCausalLm2(Arc<dyn CausalLm>);
+            impl grim_core::model::Model for RunArcCausalLm2 {
+                fn config(&self) -> &dyn grim_core::model::ModelConfig { self.0.config() }
+                fn device(&self) -> &grim_tensor::Device { self.0.device() }
+                fn param_arith(&self) -> grim_tensor::ArithType { self.0.param_arith() }
+                fn as_any(&self) -> &dyn std::any::Any { self.0.as_any() }
+            }
+            impl CausalLm for RunArcCausalLm2 {
+                fn new_session(&self) -> Box<dyn grim_core::session::SessionT> { self.0.new_session() }
+                fn forward(
+                    &self,
+                    session: &mut dyn grim_core::session::SessionT,
+                    input_ids: &grim_tensor::Tensor,
+                    positions: &grim_tensor::Tensor,
+                    adapters: &[grim_core::model::AdapterHandle],
+                ) -> grim_core::error::Result<grim_tensor::Tensor> {
+                    self.0.forward(session, input_ids, positions, adapters)
+                }
+            }
+            let target_box: Box<dyn CausalLm> = Box::new(RunArcCausalLm2(arc_model));
+            let mut wrapped = grim_speculative::SpeculativeCausalLm::with_dflash2(target_box, adapter);
+            wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
+            Box::new(wrapped) as Box<dyn CausalLm>
+        } else {
+            match grim_engine::model_loader::load_eagle3_from_path(d_path, dev) {
             Ok(eagle3) => {
                 eprintln!("[grim] Speculative decoding: Eagle3 draft loaded from {d_path}");
                 let drafter = Arc::new(grim_speculative::Eagle3Drafter::new(eagle3));
@@ -4880,6 +4913,7 @@ pub async fn cmd_run_interactive(
                     model
                 }
             },
+        }
         }
     } else {
         model

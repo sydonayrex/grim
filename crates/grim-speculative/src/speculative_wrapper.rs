@@ -2222,6 +2222,14 @@ impl SpeculativeCausalLm {
                 let anchor = anchor_ids.last().copied().unwrap_or(0);
                 let is_decode = anchor_ids.len() == 1;
 
+                // Reset suffix ring on a fresh prompt (prefill at pos 0) so
+                // previous requests never leak stale suffix matches.
+                if !is_decode && session.current_pos() == 0 {
+                    self.astrum_suffix_drafter
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reset();
+                }
                 // Keep suffix ring synchronized with incoming tokens.
                 if !anchor_ids.is_empty() {
                     self.astrum_suffix_drafter

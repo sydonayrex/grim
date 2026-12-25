@@ -431,6 +431,19 @@ impl PagedDrafterKv {
         self.staged_tokens = 0;
     }
 
+    /// Clear all live and staged KV state (called on fresh prompt / new session).
+    pub fn reset(&mut self) {
+        for l in 0..self.num_layers {
+            self.live_k[l].clear();
+            self.live_v[l].clear();
+            self.staged_k[l].clear();
+            self.staged_v[l].clear();
+        }
+        self.live_tokens = 0;
+        self.staged_tokens = 0;
+        self.page_table.clear();
+    }
+
     /// Identity-map the page table over the newest `window_size` live tokens.
     fn rebuild_sliding_page_table(&mut self) {
         let start_tok = self.live_tokens.saturating_sub(self.window_size);
@@ -576,14 +589,23 @@ impl DFlash2GpuState {
             CoreTensorOps::from_cpu(device, data, &Shape::new(vec![data.len()]), DType::F32)
                 .map_err(grim_core::Error::Tensor)
         };
+        let up2d = |data: &[f32], rows: usize, cols: usize| -> Result<Box<dyn grim_tensor::BackendStorage>> {
+            CoreTensorOps::from_cpu(device, data, &Shape::new(vec![rows, cols]), DType::F32)
+                .map_err(grim_core::Error::Tensor)
+        };
         let zeros = |len: usize| -> Result<Box<dyn grim_tensor::BackendStorage>> {
             let z = vec![0.0f32; len.max(1)];
             up(&z)
+        };
+        let zeros2d = |rows: usize, cols: usize| -> Result<Box<dyn grim_tensor::BackendStorage>> {
+            let z = vec![0.0f32; (rows * cols).max(1)];
+            up2d(&z, rows.max(1), cols.max(1))
         };
         let mut layers = Vec::with_capacity(w.layers.len());
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         let q_dim = cfg.num_heads * cfg.head_dim;
         let h_dim = cfg.hidden_size;
+        let ff_dim = cfg.intermediate_size;
         let coef_dim = cfg.conv_coef_dim();
         let blk = cfg.block_size.max(1);
         let win = cfg.window_size.max(1);
@@ -595,20 +617,20 @@ impl DFlash2GpuState {
         for lw in &w.layers {
             layers.push(DFlash2GpuLayerWeights {
                 attn_norm: up(&lw.attn_norm)?,
-                attn_conv_proj: up(&lw.attn_conv_proj)?,
+                attn_conv_proj: up2d(&lw.attn_conv_proj, coef_dim, h_dim)?,
                 attn_conv_base: up(&lw.attn_conv_base)?,
-                q_proj: up(&lw.q_proj)?,
-                k_proj: up(&lw.k_proj)?,
-                v_proj: up(&lw.v_proj)?,
-                o_proj: up(&lw.o_proj)?,
+                q_proj: up2d(&lw.q_proj, q_dim, h_dim)?,
+                k_proj: up2d(&lw.k_proj, kv_dim, h_dim)?,
+                v_proj: up2d(&lw.v_proj, kv_dim, h_dim)?,
+                o_proj: up2d(&lw.o_proj, h_dim, q_dim)?,
                 q_norm: up(&lw.q_norm)?,
                 k_norm: up(&lw.k_norm)?,
                 ffn_norm: up(&lw.ffn_norm)?,
-                ffn_conv_proj: up(&lw.ffn_conv_proj)?,
+                ffn_conv_proj: up2d(&lw.ffn_conv_proj, coef_dim, h_dim)?,
                 ffn_conv_base: up(&lw.ffn_conv_base)?,
-                gate_proj: up(&lw.gate_proj)?,
-                up_proj: up(&lw.up_proj)?,
-                down_proj: up(&lw.down_proj)?,
+                gate_proj: up2d(&lw.gate_proj, ff_dim, h_dim)?,
+                up_proj: up2d(&lw.up_proj, ff_dim, h_dim)?,
+                down_proj: up2d(&lw.down_proj, h_dim, ff_dim)?,
             });
             live_k.push(zeros(win * kv_dim)?);
             live_v.push(zeros(win * kv_dim)?);
@@ -621,25 +643,25 @@ impl DFlash2GpuState {
         Ok(Self {
             device: grim_backend_rocm::RocmDevice::shared(0),
             stream,
-            fc: up(&w.fc)?,
+            fc: up2d(&w.fc, h_dim, cfg.n_taps * h_dim)?,
             hidden_norm: up(&w.hidden_norm)?,
             norm: up(&w.norm)?,
-            selector_hidden: up(&w.selector_hidden)?,
-            selector_prev: up(&w.selector_prev)?,
-            selector_next: up(&w.selector_next)?,
+            selector_hidden: up2d(&w.selector_hidden, cfg.selector_rank, h_dim)?,
+            selector_prev: up2d(&w.selector_prev, cfg.vocab_size, cfg.selector_rank)?,
+            selector_next: up2d(&w.selector_next, cfg.vocab_size, cfg.selector_rank)?,
             layers,
             live_k,
             live_v,
             staged_k,
             staged_v,
-            scratch_h: zeros(blk * h_dim)?,
-            scratch_h2: zeros(blk * h_dim)?,
-            scratch_coef: zeros(blk * coef_dim)?,
-            scratch_q: zeros(blk * q_dim)?,
-            scratch_k: zeros(blk * kv_dim)?,
-            scratch_v: zeros(blk * kv_dim)?,
-            scratch_attn_out: zeros(blk * q_dim)?,
-            scratch_o_out: zeros(blk * h_dim)?,
+            scratch_h: zeros2d(blk, h_dim)?,
+            scratch_h2: zeros2d(blk, h_dim)?,
+            scratch_coef: zeros2d(blk, coef_dim)?,
+            scratch_q: zeros2d(blk, q_dim)?,
+            scratch_k: zeros2d(blk, kv_dim)?,
+            scratch_v: zeros2d(blk, kv_dim)?,
+            scratch_attn_out: zeros2d(blk, q_dim)?,
+            scratch_o_out: zeros2d(blk, h_dim)?,
         })
     }
 }
