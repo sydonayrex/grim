@@ -236,6 +236,296 @@ extern "C" __global__ void grim_ghost_crow_wc128_pair_nk_row8_f32(
         }
     }
 }
+
+// Per-format block decoder: GGML Q4_0 (18 B / 32 elems) fused gate+up
+extern "C" __global__ void grim_ghost_crow_q4_0_pair_nk_row8_f32(
+    const float* __restrict__ a,
+    const uint8_t* __restrict__ blk_gate,
+    const uint8_t* __restrict__ blk_up,
+    float* __restrict__ out_gate,
+    float* __restrict__ out_up,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int nb = k >> 5;
+    const uint8_t* rg = blk_gate + (size_t)col * nb * 18;
+    const uint8_t* ru = blk_up + (size_t)col * nb * 18;
+
+    float acc_g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = lane; b < nb; b += 32) {
+        const uint8_t* bg = rg + b * 18;
+        const uint8_t* bu = ru + b * 18;
+        const float dg = (float)(*reinterpret_cast<const _Float16*>(bg));
+        const float du = (float)(*reinterpret_cast<const _Float16*>(bu));
+        const uint8_t* qsg = bg + 2;
+        const uint8_t* qsu = bu + 2;
+        const int i0 = b << 5;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const float* ar = a + (size_t)r * k + i0;
+                float sg = 0.0f, su = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float a0 = ar[j];
+                    const float a1 = ar[j + 16];
+                    const uint8_t gbyte = qsg[j];
+                    const uint8_t ubyte = qsu[j];
+                    sg = fmaf((float)((int)(gbyte & 0x0F) - 8), a0, sg);
+                    sg = fmaf((float)((int)(gbyte >> 4) - 8), a1, sg);
+                    su = fmaf((float)((int)(ubyte & 0x0F) - 8), a0, su);
+                    su = fmaf((float)((int)(ubyte >> 4) - 8), a1, su);
+                }
+                acc_g[r] = fmaf(dg, sg, acc_g[r]);
+                acc_u[r] = fmaf(du, su, acc_u[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc_g[r] += __shfl_down(acc_g[r], 16, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 8, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 4, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 2, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 1, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 16, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 8, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 4, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 2, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 1, 32);
+        if (lane == 0 && r < m_lim) {
+            out_gate[(size_t)r * n + col] = acc_g[r];
+            out_up[(size_t)r * n + col]   = acc_u[r];
+        }
+    }
+}
+
+// Per-format block decoder: GGML Q4_1 (20 B / 32 elems) fused gate+up
+extern "C" __global__ void grim_ghost_crow_q4_1_pair_nk_row8_f32(
+    const float* __restrict__ a,
+    const uint8_t* __restrict__ blk_gate,
+    const uint8_t* __restrict__ blk_up,
+    float* __restrict__ out_gate,
+    float* __restrict__ out_up,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int nb = k >> 5;
+    const uint8_t* rg = blk_gate + (size_t)col * nb * 20;
+    const uint8_t* ru = blk_up + (size_t)col * nb * 20;
+
+    float acc_g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = lane; b < nb; b += 32) {
+        const uint8_t* bg = rg + b * 20;
+        const uint8_t* bu = ru + b * 20;
+        const float dg = (float)(*reinterpret_cast<const _Float16*>(bg));
+        const float mg = (float)(*reinterpret_cast<const _Float16*>(bg + 2));
+        const float du = (float)(*reinterpret_cast<const _Float16*>(bu));
+        const float mu = (float)(*reinterpret_cast<const _Float16*>(bu + 2));
+        const uint8_t* qsg = bg + 4;
+        const uint8_t* qsu = bu + 4;
+        const int i0 = b << 5;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const float* ar = a + (size_t)r * k + i0;
+                float sqg = 0.0f, squ = 0.0f, sa = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float a0 = ar[j];
+                    const float a1 = ar[j + 16];
+                    const uint8_t gbyte = qsg[j];
+                    const uint8_t ubyte = qsu[j];
+                    sqg = fmaf((float)(gbyte & 0x0F), a0, sqg);
+                    sqg = fmaf((float)(gbyte >> 4), a1, sqg);
+                    squ = fmaf((float)(ubyte & 0x0F), a0, squ);
+                    squ = fmaf((float)(ubyte >> 4), a1, squ);
+                    sa += a0 + a1;
+                }
+                acc_g[r] = fmaf(dg, sqg, fmaf(mg, sa, acc_g[r]));
+                acc_u[r] = fmaf(du, squ, fmaf(mu, sa, acc_u[r]));
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc_g[r] += __shfl_down(acc_g[r], 16, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 8, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 4, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 2, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 1, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 16, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 8, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 4, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 2, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 1, 32);
+        if (lane == 0 && r < m_lim) {
+            out_gate[(size_t)r * n + col] = acc_g[r];
+            out_up[(size_t)r * n + col]   = acc_u[r];
+        }
+    }
+}
+
+// Per-format block decoder: GGML Q5_0 (22 B / 32 elems) fused gate+up
+extern "C" __global__ void grim_ghost_crow_q5_0_pair_nk_row8_f32(
+    const float* __restrict__ a,
+    const uint8_t* __restrict__ blk_gate,
+    const uint8_t* __restrict__ blk_up,
+    float* __restrict__ out_gate,
+    float* __restrict__ out_up,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int nb = k >> 5;
+    const uint8_t* rg = blk_gate + (size_t)col * nb * 22;
+    const uint8_t* ru = blk_up + (size_t)col * nb * 22;
+
+    float acc_g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = lane; b < nb; b += 32) {
+        const uint8_t* bg = rg + b * 22;
+        const uint8_t* bu = ru + b * 22;
+        const float dg = (float)(*reinterpret_cast<const _Float16*>(bg));
+        const uint32_t qhg = *reinterpret_cast<const uint32_t*>(bg + 2);
+        const float du = (float)(*reinterpret_cast<const _Float16*>(bu));
+        const uint32_t qhu = *reinterpret_cast<const uint32_t*>(bu + 2);
+        const uint8_t* qsg = bg + 6;
+        const uint8_t* qsu = bu + 6;
+        const int i0 = b << 5;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const float* ar = a + (size_t)r * k + i0;
+                float sg = 0.0f, su = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float a0 = ar[j];
+                    const float a1 = ar[j + 16];
+                    const uint8_t gbyte = qsg[j];
+                    const uint8_t ubyte = qsu[j];
+                    sg = fmaf((float)((int)((gbyte & 0x0F) | (((qhg >> j) & 1) << 4)) - 16), a0, sg);
+                    sg = fmaf((float)((int)((gbyte >> 4) | (((qhg >> (j + 16)) & 1) << 4)) - 16), a1, sg);
+                    su = fmaf((float)((int)((ubyte & 0x0F) | (((qhu >> j) & 1) << 4)) - 16), a0, su);
+                    su = fmaf((float)((int)((ubyte >> 4) | (((qhu >> (j + 16)) & 1) << 4)) - 16), a1, su);
+                }
+                acc_g[r] = fmaf(dg, sg, acc_g[r]);
+                acc_u[r] = fmaf(du, su, acc_u[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc_g[r] += __shfl_down(acc_g[r], 16, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 8, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 4, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 2, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 1, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 16, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 8, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 4, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 2, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 1, 32);
+        if (lane == 0 && r < m_lim) {
+            out_gate[(size_t)r * n + col] = acc_g[r];
+            out_up[(size_t)r * n + col]   = acc_u[r];
+        }
+    }
+}
+
+// Per-format block decoder: GGML Q5_1 (24 B / 32 elems) fused gate+up
+extern "C" __global__ void grim_ghost_crow_q5_1_pair_nk_row8_f32(
+    const float* __restrict__ a,
+    const uint8_t* __restrict__ blk_gate,
+    const uint8_t* __restrict__ blk_up,
+    float* __restrict__ out_gate,
+    float* __restrict__ out_up,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int nb = k >> 5;
+    const uint8_t* rg = blk_gate + (size_t)col * nb * 24;
+    const uint8_t* ru = blk_up + (size_t)col * nb * 24;
+
+    float acc_g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = lane; b < nb; b += 32) {
+        const uint8_t* bg = rg + b * 24;
+        const uint8_t* bu = ru + b * 24;
+        const float dg = (float)(*reinterpret_cast<const _Float16*>(bg));
+        const float mg = (float)(*reinterpret_cast<const _Float16*>(bg + 2));
+        const uint32_t qhg = *reinterpret_cast<const uint32_t*>(bg + 4);
+        const float du = (float)(*reinterpret_cast<const _Float16*>(bu));
+        const float mu = (float)(*reinterpret_cast<const _Float16*>(bu + 2));
+        const uint32_t qhu = *reinterpret_cast<const uint32_t*>(bu + 4);
+        const uint8_t* qsg = bg + 8;
+        const uint8_t* qsu = bu + 8;
+        const int i0 = b << 5;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const float* ar = a + (size_t)r * k + i0;
+                float sqg = 0.0f, squ = 0.0f, sa = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float a0 = ar[j];
+                    const float a1 = ar[j + 16];
+                    const uint8_t gbyte = qsg[j];
+                    const uint8_t ubyte = qsu[j];
+                    sqg = fmaf((float)((gbyte & 0x0F) | (((qhg >> j) & 1) << 4)), a0, sqg);
+                    sqg = fmaf((float)((gbyte >> 4) | (((qhg >> (j + 16)) & 1) << 4)), a1, sqg);
+                    squ = fmaf((float)((ubyte & 0x0F) | (((qhu >> j) & 1) << 4)), a0, squ);
+                    squ = fmaf((float)((ubyte >> 4) | (((qhu >> (j + 16)) & 1) << 4)), a1, squ);
+                    sa += a0 + a1;
+                }
+                acc_g[r] = fmaf(dg, sqg, fmaf(mg, sa, acc_g[r]));
+                acc_u[r] = fmaf(du, squ, fmaf(mu, sa, acc_u[r]));
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc_g[r] += __shfl_down(acc_g[r], 16, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 8, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 4, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 2, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 1, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 16, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 8, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 4, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 2, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 1, 32);
+        if (lane == 0 && r < m_lim) {
+            out_gate[(size_t)r * n + col] = acc_g[r];
+            out_up[(size_t)r * n + col]   = acc_u[r];
+        }
+    }
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_CROW_HIP_SRC`].
@@ -243,6 +533,10 @@ pub const GHOST_CROW_KERNELS: &[&str] = &[
     "grim_ghost_crow_w4_pair_nk_row8_f32",
     "grim_ghost_crow_q8_0_pair_nk_row8_f32",
     "grim_ghost_crow_wc128_pair_nk_row8_f32",
+    "grim_ghost_crow_q4_0_pair_nk_row8_f32",
+    "grim_ghost_crow_q4_1_pair_nk_row8_f32",
+    "grim_ghost_crow_q5_0_pair_nk_row8_f32",
+    "grim_ghost_crow_q5_1_pair_nk_row8_f32",
 ];
 
 /// Runtime gate for the GhostCrow fused paired-projection W4 arm (`GRIM_GHOST_CROW=1|true|on`).
