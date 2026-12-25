@@ -8907,18 +8907,36 @@ impl Inkling2Loop {
             return Ok(Vec::new());
         }
         let h = self.cfg.hidden_size;
-        let storage = std::sync::Arc::new(grim_backend_cpu::CpuStorage::new(
-            hidden_row.to_vec(),
-            grim_tensor::Shape::new(vec![1, h]),
-            grim_tensor::DType::F32,
-        )) as std::sync::Arc<dyn grim_tensor::BackendStorage>;
-        let h_tensor = Tensor::new(
-            storage,
-            grim_tensor::Shape::new(vec![1, h]),
-            grim_tensor::DType::F32,
-            grim_tensor::QuantProvenance::GrimNative,
-            Device::Cpu,
-        );
+        let h_tensor = if let Device::Rocm(ord) = self.device {
+            let rocm = grim_backend_rocm::RocmDevice::shared(ord as usize);
+            let st = grim_tensor::CoreTensorOps::from_cpu(
+                rocm.as_ref(),
+                hidden_row,
+                &grim_tensor::Shape::new(vec![1, h]),
+                grim_tensor::DType::F32,
+            )
+            .map_err(grim_core::Error::Tensor)?;
+            Tensor::new(
+                std::sync::Arc::from(st),
+                grim_tensor::Shape::new(vec![1, h]),
+                grim_tensor::DType::F32,
+                grim_tensor::QuantProvenance::GrimNative,
+                self.device.clone(),
+            )
+        } else {
+            let storage = std::sync::Arc::new(grim_backend_cpu::CpuStorage::new(
+                hidden_row.to_vec(),
+                grim_tensor::Shape::new(vec![1, h]),
+                grim_tensor::DType::F32,
+            )) as std::sync::Arc<dyn grim_tensor::BackendStorage>;
+            Tensor::new(
+                storage,
+                grim_tensor::Shape::new(vec![1, h]),
+                grim_tensor::DType::F32,
+                grim_tensor::QuantProvenance::GrimNative,
+                Device::Cpu,
+            )
+        };
         let logits_t = self.unembed.forward(&h_tensor)?;
         let logits = logits_t
             .to_vec_f32()

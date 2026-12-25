@@ -312,11 +312,20 @@ impl BlockDrafter for DFlash2ModelDrafter {
                 m.forward_block_with_kv_cpu(&embeds, 1 + steps)?
             }
         };
+        if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
+            let e_ssq: f32 = embeds.iter().map(|v| v * v).sum();
+            let h_ssq: f32 = hidden.iter().map(|v| v * v).sum();
+            eprintln!("[dflash2-draft] anchor={anchor} steps={steps} mask_id={mask_id} e_ssq={e_ssq:.4e} h_ssq={h_ssq:.4e}");
+        }
 
         let mut per_step_cands = Vec::with_capacity(steps);
         for s in 0..steps {
             let row = &hidden[(s + 1) * hidden_size..(s + 2) * hidden_size];
             let cands = head.lm_head_topk(row, topk)?;
+            if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() && s == 0 {
+                let top5: Vec<(u32, f32)> = cands.iter().take(5).copied().collect();
+                eprintln!("[dflash2-draft] s=0 top5={top5:?}");
+            }
             if cands.is_empty() {
                 break;
             }
