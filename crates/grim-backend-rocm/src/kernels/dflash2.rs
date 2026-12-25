@@ -1113,6 +1113,167 @@ extern "C" __global__ void grim_dflash2_add_inplace_f32(
     if (idx >= n) return;
     x[idx] += y[idx];
 }
+
+// GhostRaven Wave64 (64-lane logical subgroup over 256-thread blocks via LDS half-wave reduce)
+extern "C" __global__ void grim_dflash2_w4_ghostraven_nk_row8_w64_f32(
+    const uint16_t* __restrict__ a_bf16,
+    const uint32_t* __restrict__ qw,
+    float scale,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int tid = threadIdx.x;
+    const int wg_lane = tid & 63;            // 0..63 logical Wave64 lane
+    const int w64_in_blk = tid >> 6;         // 0..3 (4 Wave64 groups / 256-thread block)
+    const int w32_lane = tid & 31;
+    const int half_w = (tid >> 5) & 1;       // 0 or 1 inside the 64-lane group
+    const int col = blockIdx.x * 4 + w64_in_blk;
+    if (col >= n) return;
+    const int m_lim = m < 8 ? m : 8;
+    const int k_u32 = k >> 3;
+    const uint32_t* qw_col = qw + (size_t)col * k_u32;
+    const float minimum = -8.0f * scale;
+
+    float dot_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float sum_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int u = wg_lane; u < k_u32; u += 64) {
+        const uint32_t word = qw_col[u];
+        const int i0 = u << 3;
+        float codes[8];
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) codes[t] = (float)((word >> (t * 4)) & 0x0F);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const uint32_t* ar2 = (const uint32_t*)(a_bf16 + (size_t)r * k + i0);
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const uint32_t pair = ar2[p];
+                    const float a0 = dflash2_bf16_to_f32((uint16_t)(pair & 0xFFFF));
+                    const float a1 = dflash2_bf16_to_f32((uint16_t)(pair >> 16));
+                    dot_acc[r] = fmaf(codes[p * 2], a0, dot_acc[r]);
+                    dot_acc[r] = fmaf(codes[p * 2 + 1], a1, dot_acc[r]);
+                    sum_acc[r] += a0 + a1;
+                }
+            }
+        }
+    }
+    __shared__ float s_dot[4][8][2];
+    __shared__ float s_sum[4][8][2];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float d = dot_acc[r];
+        float s = sum_acc[r];
+        d += __shfl_down(d, 16, 32);
+        d += __shfl_down(d, 8, 32);
+        d += __shfl_down(d, 4, 32);
+        d += __shfl_down(d, 2, 32);
+        d += __shfl_down(d, 1, 32);
+        s += __shfl_down(s, 16, 32);
+        s += __shfl_down(s, 8, 32);
+        s += __shfl_down(s, 4, 32);
+        s += __shfl_down(s, 2, 32);
+        s += __shfl_down(s, 1, 32);
+        if (w32_lane == 0) {
+            s_dot[w64_in_blk][r][half_w] = d;
+            s_sum[w64_in_blk][r][half_w] = s;
+        }
+    }
+    __syncthreads();
+    if (wg_lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const float d = s_dot[w64_in_blk][r][0] + s_dot[w64_in_blk][r][1];
+                const float s = s_sum[w64_in_blk][r][0] + s_sum[w64_in_blk][r][1];
+                out[(size_t)r * n + col] = fmaf(d, scale, s * minimum);
+            }
+        }
+    }
+}
+
+// GhostCrow Wave64 (64-lane logical subgroup over 256-thread blocks, fused 2xproj)
+extern "C" __global__ void grim_dflash2_w4_ghostcrow_nk_row8_w64_f32(
+    const float* __restrict__ a,
+    const uint32_t* __restrict__ qw_gate,
+    const uint32_t* __restrict__ qw_up,
+    float scale,
+    float* __restrict__ out_gate,
+    float* __restrict__ out_up,
+    int m,
+    int k,
+    int n)
+{
+    const int tid = threadIdx.x;
+    const int wg_lane = tid & 63;
+    const int w64_in_blk = tid >> 6;
+    const int w32_lane = tid & 31;
+    const int half_w = (tid >> 5) & 1;
+    const int col = blockIdx.x * 4 + w64_in_blk;
+    if (col >= n) return;
+    const int m_lim = m < 8 ? m : 8;
+    const int k_u32 = k >> 3;
+    const uint32_t* g_col = qw_gate + (size_t)col * k_u32;
+    const uint32_t* u_col = qw_up + (size_t)col * k_u32;
+
+    float acc_g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int u = wg_lane; u < k_u32; u += 64) {
+        const uint32_t wg = g_col[u];
+        const uint32_t wu = u_col[u];
+        const int i0 = u << 3;
+        float g[8], up[8];
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            g[t]  = (float)((int)((wg >> (t * 4)) & 0x0F) - 8);
+            up[t] = (float)((int)((wu >> (t * 4)) & 0x0F) - 8);
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const float* ar = a + (size_t)r * k + i0;
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const float av = ar[t];
+                    acc_g[r] = fmaf(av, g[t], acc_g[r]);
+                    acc_u[r] = fmaf(av, up[t], acc_u[r]);
+                }
+            }
+        }
+    }
+    __shared__ float s_g[4][8][2];
+    __shared__ float s_u[4][8][2];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc_g[r] += __shfl_down(acc_g[r], 16, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 8, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 4, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 2, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 1, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 16, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 8, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 4, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 2, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 1, 32);
+        if (w32_lane == 0) {
+            s_g[w64_in_blk][r][half_w] = acc_g[r];
+            s_u[w64_in_blk][r][half_w] = acc_u[r];
+        }
+    }
+    __syncthreads();
+    if (wg_lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                out_gate[(size_t)r * n + col] = (s_g[w64_in_blk][r][0] + s_g[w64_in_blk][r][1]) * scale;
+                out_up[(size_t)r * n + col]   = (s_u[w64_in_blk][r][0] + s_u[w64_in_blk][r][1]) * scale;
+            }
+        }
+    }
+}
 "#;
 
 /// Kernel symbol names compiled from [`DFLASH2_HIP_SRC`].
@@ -1139,6 +1300,8 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_w4_ghostraven_nk_row8_f32",
     "grim_dflash2_q8_f16mix_nk_row8_f32",
     "grim_dflash2_w4_ghostcrow_nk_row8_f32",
+    "grim_dflash2_w4_ghostraven_nk_row8_w64_f32",
+    "grim_dflash2_w4_ghostcrow_nk_row8_w64_f32",
     "grim_dflash2_window_attn_f32",
     "grim_dflash2_rmsnorm_f32",
     "grim_dflash2_add_inplace_f32",
@@ -1514,7 +1677,14 @@ pub fn launch_dflash2_rmsnorm_on_stream(
     let mut rr = rows;
     let mut dd = dim;
     let mut ee = eps;
-    let mut params = [arg(&mut xp), arg(&mut wp), arg(&mut op), arg(&mut rr), arg(&mut dd), arg(&mut ee)];
+    let mut params = [
+        arg(&mut xp),
+        arg(&mut wp),
+        arg(&mut op),
+        arg(&mut rr),
+        arg(&mut dd),
+        arg(&mut ee),
+    ];
     match device.launch_compute_kernel_on_stream(
         "grim_dflash2_rmsnorm_f32",
         HipDim3::new(grid, 1, 1),
@@ -1525,7 +1695,12 @@ pub fn launch_dflash2_rmsnorm_on_stream(
     ) {
         Ok(_) => Ok(()),
         Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel("grim_dflash2_rmsnorm_f32", HipDim3::new(grid, 1, 1), HipDim3::new(block, 1, 1), &mut params)
+            .launch_compute_kernel(
+                "grim_dflash2_rmsnorm_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
             .map(|_| ()),
         Err(e) => Err(e),
     }
@@ -1556,7 +1731,12 @@ pub fn launch_dflash2_add_inplace_on_stream(
     ) {
         Ok(_) => Ok(()),
         Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel("grim_dflash2_add_inplace_f32", HipDim3::new(grid, 1, 1), HipDim3::new(block, 1, 1), &mut params)
+            .launch_compute_kernel(
+                "grim_dflash2_add_inplace_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
             .map(|_| ()),
         Err(e) => Err(e),
     }
