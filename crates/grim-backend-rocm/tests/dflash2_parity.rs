@@ -8,7 +8,7 @@ use grim_backend_rocm::kernels::dflash2::{DFLASH2_HIP_SRC, DFLASH2_KERNELS};
 
 #[test]
 fn dflash2_hip_source_has_all_kernels_and_explicit_params() {
-    assert_eq!(DFLASH2_KERNELS.len(), 8);
+    assert_eq!(DFLASH2_KERNELS.len(), 15);
     for sym in DFLASH2_KERNELS {
         assert!(
             DFLASH2_HIP_SRC.contains(&format!("extern \"C\" __global__ void {sym}(")),
@@ -306,4 +306,86 @@ fn dflash2_interconnect_acceptance_on_rocm() {
     let chosen = u32::from_le_bytes(sel_bytes);
     unsafe { grim_hip_sys::hipStreamDestroy(stream) };
     assert_eq!(chosen, 2, "selector should choose token 2 (unary 2.0 > 0.1)");
+}
+
+#[test]
+fn dflash2_gemm_prototype_bench_on_rocm() {
+    use grim_backend_rocm::kernels::dflash2::{
+        launch_dflash2_gemm_proto_on_stream, launch_dflash2_q8_gemm_on_stream,
+    };
+    use grim_backend_rocm::RocmDevice;
+    use grim_tensor::{CoreTensorOps, DType, MemoryOps, Shape};
+    use std::time::Instant;
+
+    let dev = RocmDevice::new(0);
+    let stream = dev
+        .create_non_blocking_stream()
+        .expect("create stream")
+        .cast::<grim_hip_sys::ihipStream_t>();
+
+    // DFlash2 Inkling-2-Mini Q-proj shape: m=8 (full block), k=2304, n=4096
+    let (m, k, n) = (8usize, 2304usize, 4096usize);
+    let a_host = vec![0.25f32; m * k];
+    let b_q8_host = vec![1u8; k * n];
+    let b_w4_host = vec![0x99u8; (k / 2) * n]; // 9-8 = +1 for both nibbles
+    let out_zeros = vec![0.0f32; m * n];
+
+    let d_a = CoreTensorOps::from_cpu(&dev, &a_host, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let d_b_q8 = MemoryOps::from_cpu_bytes(&dev, &b_q8_host, &Shape::new(vec![k, n]), DType::U8).unwrap();
+    let d_b_w4 = MemoryOps::from_cpu_bytes(&dev, &b_w4_host, &Shape::new(vec![k / 2, n]), DType::U8).unwrap();
+    let d_o = CoreTensorOps::from_cpu(&dev, &out_zeros, &Shape::new(vec![m, n]), DType::F32).unwrap();
+
+    let ap = d_a.device_ptr().unwrap();
+    let bp8 = d_b_q8.device_ptr().unwrap();
+    let bp4 = d_b_w4.device_ptr().unwrap();
+    let op = d_o.device_ptr().unwrap();
+    let iters = 100usize;
+    let flops = 2.0 * (m * k * n) as f64;
+    let q8_bytes = (m * k * 4 + k * n + m * n * 4) as f64;
+    let w4_bytes = (m * k * 4 + (k / 2) * n + m * n * 4) as f64;
+    let expected = (k as f32) * 0.25f32;
+
+    // Warmup + bench row1 (baseline)
+    launch_dflash2_q8_gemm_on_stream(&dev, ap, bp8, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+    unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        launch_dflash2_q8_gemm_on_stream(&dev, ap, bp8, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+    }
+    unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
+    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    let got = d_o.to_cpu_vec_f32().unwrap();
+    assert!((got[0] - expected).abs() < 1e-2, "row1 mismatch: {}", got[0]);
+    eprintln!(
+        "[dflash2-gemm-bench] m={m} k={k} n={n} | q8_row1: {us:.1} us | {:.1} GB/s | {:.1} GFLOP/s",
+        (q8_bytes / 1e9) / (us * 1e-6),
+        (flops / 1e9) / (us * 1e-6)
+    );
+
+    for (name, rpw, bp, bytes) in [
+        ("grim_dflash2_q8_gemm_row2_f32", 2, bp8, q8_bytes),
+        ("grim_dflash2_q8_gemm_row4_f32", 4, bp8, q8_bytes),
+        ("grim_dflash2_q8_gemm_row8_f32", 8, bp8, q8_bytes),
+        ("grim_dflash2_w4_gemm_row8_f32", 8, bp4, w4_bytes),
+        ("grim_dflash2_q8_gemm_nk_row4_f32", 4, bp8, q8_bytes),
+        ("grim_dflash2_q8_gemm_nk_row8_f32", 8, bp8, q8_bytes),
+        ("grim_dflash2_w4_gemm_nk_row8_f32", 8, bp4, w4_bytes),
+    ] {
+        launch_dflash2_gemm_proto_on_stream(&dev, name, rpw, ap, bp, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+        unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            launch_dflash2_gemm_proto_on_stream(&dev, name, rpw, ap, bp, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+        }
+        unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let got = d_o.to_cpu_vec_f32().unwrap();
+        assert!((got[0] - expected).abs() < 1e-2, "{name} mismatch: {}", got[0]);
+        eprintln!(
+            "[dflash2-gemm-bench] m={m} k={k} n={n} | {name}: {us:.1} us | {:.1} GB/s | {:.1} GFLOP/s",
+            (bytes / 1e9) / (us * 1e-6),
+            (flops / 1e9) / (us * 1e-6)
+        );
+    }
+    unsafe { grim_hip_sys::hipStreamDestroy(stream) };
 }

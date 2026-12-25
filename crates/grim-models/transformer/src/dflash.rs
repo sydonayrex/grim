@@ -608,23 +608,21 @@ impl DFlash2GpuState {
         // Transpose HuggingFace [out, in] row-major weights to [in, out] once at load time
         // so `device.matmul_into(A[m, in], B[in, out], OUT[m, out])` runs natively on GPU.
         let mut q8_scales = std::collections::HashMap::new();
+        // Store Q8 weights in native HuggingFace [out_dim, in_dim] ([n, k]) row-major layout
+        // with zero transpose for the coalesced `grim_dflash2_q8_gemm_nk_row8_f32` kernel.
         let mut up2d_t_q8 = |name: &str, data: &[f32], out_dim: usize, in_dim: usize| -> Result<Box<dyn grim_tensor::BackendStorage>> {
             let max_abs = data.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
             let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
             let inv = 1.0 / scale;
-            let mut q = vec![0u8; out_dim * in_dim];
-            for o in 0..out_dim {
-                let row = &data[o * in_dim..(o + 1) * in_dim];
-                for i in 0..in_dim {
-                    let v = (row[i] * inv).round().clamp(-127.0, 127.0) as i8;
-                    q[i * out_dim + o] = v as u8;
-                }
-            }
+            let q: Vec<u8> = data
+                .iter()
+                .map(|&v| (v * inv).round().clamp(-127.0, 127.0) as i8 as u8)
+                .collect();
             q8_scales.insert(name.to_string(), scale);
             grim_tensor::MemoryOps::from_cpu_bytes(
                 device,
                 &q,
-                &Shape::new(vec![in_dim, out_dim]),
+                &Shape::new(vec![out_dim, in_dim]),
                 DType::U8,
             )
             .map_err(grim_core::Error::Tensor)
