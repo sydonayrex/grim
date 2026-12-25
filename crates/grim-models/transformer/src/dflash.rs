@@ -564,6 +564,8 @@ pub struct DFlash2GpuState {
     pub scratch_v: Box<dyn grim_tensor::BackendStorage>,
     pub scratch_attn_out: Box<dyn grim_tensor::BackendStorage>,
     pub scratch_o_out: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_x: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_slot_pos: Box<dyn grim_tensor::BackendStorage>,
 }
 
 unsafe impl Send for DFlash2GpuState {}
@@ -675,6 +677,8 @@ impl DFlash2GpuState {
             scratch_v: zeros2d(blk, kv_dim)?,
             scratch_attn_out: zeros2d(blk, q_dim)?,
             scratch_o_out: zeros2d(blk, h_dim)?,
+            scratch_x: zeros2d(blk, h_dim)?,
+            scratch_slot_pos: zeros(blk)?,
         })
     }
 }
@@ -916,6 +920,22 @@ impl DFlash2Model {
             grim_tensor::DType::F32,
         )
         .map_err(grim_core::Error::Tensor)?;
+        let block_start_pos = self.paged_kv.live_tokens + self.paged_kv.staged_tokens;
+        let slot_pos_bytes: Vec<u8> = (0..block)
+            .flat_map(|i| ((block_start_pos + i) as i32).to_le_bytes())
+            .collect();
+        let slot_pos_dev = grim_tensor::MemoryOps::from_cpu_bytes(
+            device,
+            &slot_pos_bytes,
+            &grim_tensor::Shape::new(vec![slot_pos_bytes.len()]),
+            grim_tensor::DType::U8,
+        )
+        .ok();
+        let slot_pos_ptr = slot_pos_dev
+            .as_ref()
+            .and_then(|s| s.device_ptr())
+            .unwrap_or(0);
+        let x_dev_ref = x_dev.as_ref();
         let h_shape = grim_tensor::Shape::new(vec![block, h_dim]);
         let h_out = gpu
             .scratch_h
@@ -941,25 +961,10 @@ impl DFlash2Model {
         let c_ptr = gpu.scratch_coef.device_ptr().unwrap_or(0);
         let h2_ptr = gpu.scratch_h2.device_ptr().unwrap_or(0);
         let k_ptr = gpu.scratch_k.device_ptr().unwrap_or(0);
-        let block_start_pos = self.paged_kv.live_tokens + self.paged_kv.staged_tokens;
-        let slot_pos_bytes: Vec<u8> = (0..block)
-            .flat_map(|i| ((block_start_pos + i) as i32).to_le_bytes())
-            .collect();
-        let slot_pos_dev = grim_tensor::MemoryOps::from_cpu_bytes(
-            device,
-            &slot_pos_bytes,
-            &grim_tensor::Shape::new(vec![slot_pos_bytes.len()]),
-            grim_tensor::DType::U8,
-        )
-        .ok();
-        let slot_pos_ptr = slot_pos_dev
-            .as_ref()
-            .and_then(|s| s.device_ptr())
-            .unwrap_or(0);
         for (l, lw) in gpu.layers.iter().enumerate() {
             if let Some(h_rocm) = h_out {
                 let _ = device.rms_norm_into(
-                    x_dev.as_ref(),
+                    x_dev_ref,
                     lw.attn_norm.as_ref(),
                     self.cfg.rms_norm_eps,
                     h_rocm,
@@ -980,7 +985,7 @@ impl DFlash2Model {
                 );
             }
             if let Some(q_rocm) = q_out {
-                if gpu.scratch_h2.shape().dims() == lw.q_proj.shape().dims() {
+                if gpu.scratch_h2.shape().dims().last() == lw.q_proj.shape().dims().first() {
                     let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.q_proj.as_ref(), q_rocm);
                 }
             }

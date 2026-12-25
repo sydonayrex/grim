@@ -8928,8 +8928,12 @@ impl Inkling2Loop {
             .enumerate()
             .map(|(i, v)| (i as u32, v))
             .collect();
+        let k = topk.min(pairs.len());
+        if k > 0 && k < pairs.len() {
+            pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+            pairs.truncate(k);
+        }
         pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-        pairs.truncate(topk);
         Ok(pairs)
     }
 
