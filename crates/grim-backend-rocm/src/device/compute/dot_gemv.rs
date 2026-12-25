@@ -4912,6 +4912,11 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        let sym = if crate::kernels::ghost_raven::ghost_raven_enabled() {
+            "grim_ghost_raven_q3k_q81_gemv_sub_v4_vec"
+        } else {
+            "grim_dot4_q3k_q81_gemv_sub_v4_vec"
+        };
         self.launch_dot4_q3k_q81_gemv_with(
             act_q81,
             b_storage,
@@ -4919,7 +4924,7 @@ impl RocmDevice {
             m,
             n,
             k,
-            "grim_dot4_q3k_q81_gemv_sub_v4_vec",
+            sym,
         )
     }
 
