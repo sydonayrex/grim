@@ -198,7 +198,10 @@ impl Engine {
                     dflash2.cfg.vocab_size,
                     dflash2.verified_tensor_count
                 );
-                let _ = dflash2;
+                let drafter = Arc::new(grim_speculative::DFlash2ModelDrafter::new((*dflash2).clone()));
+                let adapter = Arc::new(grim_speculative::DFlash2Adapter::eager(drafter));
+                self.register_dflash2_model(id, base_model, adapter);
+                return Ok(());
             }
             if let Ok(eagle3) = crate::model_loader::load_eagle3_from_path(d_path, dev.clone()) {
                 self.register_eagle3_model(id, base_model, eagle3);
