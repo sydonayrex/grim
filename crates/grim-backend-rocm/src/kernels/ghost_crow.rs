@@ -82,6 +82,14 @@ extern "C" __global__ void grim_ghost_crow_w4_pair_nk_row8_f32(
 /// Kernel symbol names exported by [`GHOST_CROW_HIP_SRC`].
 pub const GHOST_CROW_KERNELS: &[&str] = &["grim_ghost_crow_w4_pair_nk_row8_f32"];
 
+/// Runtime gate for the GhostCrow fused paired-projection W4 arm (`GRIM_GHOST_CROW=1|true|on`).
+pub fn ghost_crow_enabled() -> bool {
+    match std::env::var("GRIM_GHOST_CROW").ok().as_deref() {
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
+        _ => false,
+    }
+}
+
 #[inline]
 fn arg<T>(v: &mut T) -> *mut c_void {
     (v as *mut T).cast::<c_void>()

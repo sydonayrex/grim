@@ -85,6 +85,14 @@ extern "C" __global__ void grim_ghost_raven_w4_bf16dot_nk_row8_f32(
 /// Kernel symbol names exported by [`GHOST_RAVEN_HIP_SRC`].
 pub const GHOST_RAVEN_KERNELS: &[&str] = &["grim_ghost_raven_w4_bf16dot_nk_row8_f32"];
 
+/// Runtime gate for the GhostRaven W4 BF16-dot arm (`GRIM_GHOST_RAVEN=1|true|on`).
+pub fn ghost_raven_enabled() -> bool {
+    match std::env::var("GRIM_GHOST_RAVEN").ok().as_deref() {
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
+        _ => false,
+    }
+}
+
 #[inline]
 fn arg<T>(v: &mut T) -> *mut c_void {
     (v as *mut T).cast::<c_void>()
