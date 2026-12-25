@@ -79,6 +79,7 @@ pub fn strategy_label(s: &Strategy) -> &'static str {
         Strategy::Plain => "plain (no speculation)",
         Strategy::DSpark => "DSpark",
         Strategy::NativeMtp => "native MTP",
+        Strategy::DFlash2 => "DFlash2",
     }
 }
 

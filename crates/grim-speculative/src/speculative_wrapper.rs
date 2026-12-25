@@ -469,6 +469,9 @@ pub enum Strategy {
     DSpark,
     /// Native MTP path: target exposes model-native prediction heads.
     NativeMtp,
+    /// DFlash2 block-diffusion drafter path: consumes target tap hidden states
+    /// and verifies point-mass proposals through the exact verify lane.
+    DFlash2,
 }
 
 /// Runtime speculative decoding telemetry (§5.3).
@@ -557,6 +560,8 @@ pub struct SpeculativeCausalLm {
     /// tensor to the host in order to accept. Emit-side reads (emitted ids and
     /// rows handed to the sampler) are outputs and are not counted. The D2D
     /// contract is zero on the primary route.
+    /// DFlash2 adapter — None unless `strategy == DFlash2`.
+    dflash2_adapter: Option<Arc<crate::dflash2_adapter::DFlash2Adapter>>,
     host_decision_reads: std::sync::atomic::AtomicU64,
 }
 
@@ -675,6 +680,7 @@ impl SpeculativeCausalLm {
         Self {
             target,
             strategy: Strategy::Plain,
+            dflash2_adapter: None,
             mtp_target: None,
             draft: None,
             markov: None,
@@ -737,6 +743,7 @@ impl SpeculativeCausalLm {
         Self {
             target,
             strategy: Strategy::DSpark,
+            dflash2_adapter: None,
             mtp_target: None,
             draft: Some(draft),
             markov: Some(markov),
@@ -770,6 +777,7 @@ impl SpeculativeCausalLm {
         Self {
             target,
             strategy: Strategy::NativeMtp,
+            dflash2_adapter: None,
             mtp_target: Some(mtp_target),
             draft: None,
             markov: None,
@@ -799,6 +807,51 @@ impl SpeculativeCausalLm {
             greedy_verifier: None,
             host_decision_reads: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Construct wrapped around a [`DFlash2Adapter`](crate::dflash2_adapter::DFlash2Adapter).
+    pub fn with_dflash2(
+        target: Box<dyn CausalLm>,
+        adapter: Arc<crate::dflash2_adapter::DFlash2Adapter>,
+    ) -> Self {
+        Self {
+            target,
+            strategy: Strategy::DFlash2,
+            dflash2_adapter: Some(adapter),
+            mtp_target: None,
+            draft: None,
+            markov: None,
+            confidence: None,
+            scheduler: Mutex::new(ConfidenceScheduler::new(
+                ThroughputProfile::default(),
+                SpeculationConfig::default(),
+            )),
+            depth_tuner: Mutex::new(DepthController::from_env()),
+            astrum_draft_policy: crate::draft_policy::DraftPolicy::from_env().map(std::sync::Mutex::new),
+            astrum_suffix_drafter: Mutex::new(crate::suffix_drafter::SuffixDrafter::new(8192)),
+            wide_suffix_aimd: Mutex::new(crate::suffix_drafter::WideSuffixAimd::new(16)),
+            astum_last_draft_ms: Mutex::new(0.0),
+            width_controller: crate::verify_width::WidthController::from_env().map(std::sync::Mutex::new),
+            replay_ring: replay_state_enabled()
+                .then(|| Mutex::new(crate::replay_state::ReplayRing::new(16))),
+            gpu_verifier: None,
+            pending_mtp_draft: Mutex::new(None),
+            chained_active: std::sync::atomic::AtomicBool::new(false),
+            drafting_disabled: std::sync::atomic::AtomicBool::new(false),
+            graph_m2: Mutex::new(None),
+            graph_m1: std::sync::Arc::new(Mutex::new(None)),
+            may_verify: crate::may_verify::spec_may_verify_enabled()
+                .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
+            stop_tokens: Mutex::new(Vec::new()),
+            spec_stats: Mutex::new(Default::default()),
+            greedy_verifier: None,
+            host_decision_reads: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Runtime counters from the attached [`DFlash2Adapter`], if any.
+    pub fn dflash2_counters(&self) -> Option<crate::dflash2_adapter::DFlash2Counters> {
+        self.dflash2_adapter.as_ref().map(|a| a.counters())
     }
 
     /// Construct from a target + optional bundle or native MTP.
@@ -1532,6 +1585,7 @@ impl SpeculativeCausalLm {
                 Strategy::Plain => "plain".to_string(),
                 Strategy::DSpark => "dspark".to_string(),
                 Strategy::NativeMtp => "native_mtp".to_string(),
+                Strategy::DFlash2 => "dflash2".to_string(),
             },
             accept_rate_ema: state.accept_rate_ema,
             steps_observed: state.steps_observed,
@@ -1539,7 +1593,10 @@ impl SpeculativeCausalLm {
             total_accepted_tokens: state.total_accepted_tokens,
             min_accept_rate: config.min_accept_rate,
             should_adapt,
-            draft_depth_k: if matches!(self.strategy, Strategy::DSpark | Strategy::NativeMtp) {
+            draft_depth_k: if matches!(
+                self.strategy,
+                Strategy::DSpark | Strategy::NativeMtp | Strategy::DFlash2
+            ) {
                 Some(
                     self.depth_tuner
                         .lock()
@@ -1625,6 +1682,28 @@ impl SpeculativeCausalLm {
         // successful stochastic verify installs exact emitted token ids.
         session.set_emitted_token_ids(Vec::new());
         let result = match self.strategy {
+            Strategy::DFlash2 => {
+                // Phase 1 seam: depth authority is the shared DepthController.
+                // Phase 5 connects target hidden-state taps (Phase 2) and the
+                // DFlash2 forward (Phase 3/4) to the exact verify lane here.
+                let step_t0 = std::time::Instant::now();
+                let max_depth = self
+                    .dflash2_adapter
+                    .as_ref()
+                    .map(|a| a.block_len().saturating_sub(1))
+                    .unwrap_or(0);
+                let _draft_depth_k = self
+                    .depth_tuner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .choose(max_depth);
+                let out = self.target.forward(session, input_ids, positions, adapters)?;
+                self.depth_tuner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record(0, 0, step_t0.elapsed().as_secs_f64() * 1e3);
+                Ok(out)
+            }
             Strategy::Plain => {
                 let out = self.target.forward(session, input_ids, positions, adapters)?;
                 // Ground-truth state fingerprint for the KDA/conv bisect: the

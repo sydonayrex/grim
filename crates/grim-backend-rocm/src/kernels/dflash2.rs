@@ -1,0 +1,146 @@
+//! DFlash2 block-diffusion drafter HIP kernels for RDNA3/RDNA4.
+//!
+//! Includes:
+//! - `grim_dflash2_conv_f32`: grouped short causal convolution with dynamic coefficients.
+//! - `grim_dflash2_select_f32`: low-rank bilinear edge scorer + greedy walk over top-K candidates.
+//! - `grim_dflash2_slot_rope_f32`: HiDraft-ready per-slot RoPE rotation for pre-RoPE paged keys.
+//!
+//! Every kernel accepts an explicit stream at launch time; no default/null stream is used.
+
+/// HIP kernel source for DFlash2 drafter operations.
+pub const DFLASH2_HIP_SRC: &str = r#"
+#include <hip/hip_runtime.h>
+#include <math.h>
+#include <stdint.h>
+
+extern "C" __global__ void grim_dflash2_conv_f32(
+    const float* __restrict__ hidden,
+    const float* __restrict__ coef,
+    const float* __restrict__ base,
+    float* __restrict__ out,
+    int seq_len,
+    int hidden_size,
+    int kernel_size,
+    int group_size,
+    int side)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = seq_len * hidden_size;
+    if (idx >= total) return;
+
+    const int t = idx / hidden_size;
+    const int c = idx % hidden_size;
+    const int num_groups = hidden_size / group_size;
+    const int g = c / group_size;
+    const int coef_stride = 2 * kernel_size * num_groups;
+    const int side_coef_off = side * kernel_size * num_groups;
+    const int side_base_off = side * kernel_size * hidden_size;
+
+    const float* coef_row = coef + t * coef_stride + side_coef_off;
+    float acc = 0.0f;
+    for (int k = 0; k < kernel_size; ++k) {
+        if (t >= k) {
+            const float h = hidden[(t - k) * hidden_size + c];
+            const float w_base = base[side_base_off + k * hidden_size + c];
+            const float w_dyn = coef_row[k * num_groups + g];
+            acc += (w_base + w_dyn) * h;
+        }
+    }
+    out[idx] = acc;
+}
+
+extern "C" __global__ void grim_dflash2_select_f32(
+    const uint32_t* __restrict__ cand,
+    const float* __restrict__ unary,
+    const float* __restrict__ hp,
+    const float* __restrict__ prev_cb,
+    const float* __restrict__ next_cb,
+    uint32_t* __restrict__ out_tokens,
+    uint32_t anchor,
+    int steps,
+    int topk,
+    int rank)
+{
+    // Single-lane deterministic greedy walk per request sequence.
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+
+    uint32_t prev_tok = anchor;
+    for (int s = 0; s < steps; ++s) {
+        const float* hp_row = hp + s * rank;
+        const float* prev_row = prev_cb + (size_t)prev_tok * rank;
+
+        uint32_t best_tok = cand[s * topk];
+        float best_score = -1e30f;
+
+        for (int k = 0; k < topk; ++k) {
+            const uint32_t tok = cand[s * topk + k];
+            const float* next_row = next_cb + (size_t)tok * rank;
+            float edge = 0.0f;
+            for (int r = 0; r < rank; ++r) {
+                edge += prev_row[r] * next_row[r] * hp_row[r];
+            }
+            const float score = unary[s * topk + k] + edge;
+            if (score > best_score) {
+                best_score = score;
+                best_tok = tok;
+            }
+        }
+        out_tokens[s] = best_tok;
+        prev_tok = best_tok;
+    }
+}
+
+extern "C" __global__ void grim_dflash2_slot_rope_f32(
+    const float* __restrict__ keys_in,
+    const int32_t* __restrict__ slot_pos,
+    float* __restrict__ keys_out,
+    int num_tokens,
+    int num_kv_heads,
+    int head_dim,
+    float rope_theta)
+{
+    const int half_dim = head_dim / 2;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = num_tokens * num_kv_heads * half_dim;
+    if (idx >= total) return;
+
+    const int d = idx % half_dim;
+    const int tmp = idx / half_dim;
+    const int h = tmp % num_kv_heads;
+    const int t = tmp / num_kv_heads;
+
+    const float pos = (float)slot_pos[t];
+    const float inv_freq = powf(rope_theta, -2.0f * (float)d / (float)head_dim);
+    const float angle = pos * inv_freq;
+    const float cs = cosf(angle);
+    const float sn = sinf(angle);
+
+    const int base = (t * num_kv_heads + h) * head_dim;
+    const float x0 = keys_in[base + d];
+    const float x1 = keys_in[base + d + half_dim];
+    keys_out[base + d] = x0 * cs - x1 * sn;
+    keys_out[base + d + half_dim] = x0 * sn + x1 * cs;
+}
+"#;
+
+/// Kernel symbol names compiled from [`DFLASH2_HIP_SRC`].
+pub const DFLASH2_KERNELS: &[&str] = &[
+    "grim_dflash2_conv_f32",
+    "grim_dflash2_select_f32",
+    "grim_dflash2_slot_rope_f32",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hip_source_exports_all_expected_symbols() {
+        for sym in DFLASH2_KERNELS {
+            assert!(
+                DFLASH2_HIP_SRC.contains(&format!("__global__ void {sym}")),
+                "missing kernel symbol {sym}"
+            );
+        }
+    }
+}

@@ -8553,6 +8553,18 @@ impl Inkling2Loop {
             .unwrap_or_default()
     }
 
+    /// Pack the last captured tap rows into DFlash2's `[ctx_seq, n_taps * hidden]`
+    /// row-major layout. Returns `None` when no taps were captured (zero-cost off path).
+    pub fn inkling2_dflash2_taps_packed(&self) -> Option<(usize, usize, Vec<f32>)> {
+        let (base_pos, ctx_seq, per_layer) = self.inkling2_last_taps();
+        if ctx_seq == 0 || per_layer.is_empty() {
+            return None;
+        }
+        let hidden = self.cfg.hidden_size;
+        let packed = crate::dflash2_taps::pack_taps_row_major(&per_layer, ctx_seq, hidden);
+        Some((base_pos, ctx_seq, packed))
+    }
+
     /// Debug: read back the per-application hidden states recorded by
     /// `GRIM_INKLING2_GRAPH_DBG` (warmup or replayed graph), `[total_slots, hidden]`.
     pub fn inkling2_read_dbg(&self, ord: usize) -> Option<Vec<f32>> {
