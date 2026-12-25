@@ -7193,6 +7193,14 @@ pub fn visible_rocm_devices() -> Vec<Device> {
 }
 
 /// Load an EAGLE3 speculative drafter model from a safetensors checkpoint.
+/// Load and validate a DFlash2 block-diffusion drafter checkpoint from a safetensors file.
+pub fn load_dflash2_from_path(
+    path: &str,
+) -> Result<std::sync::Arc<grim_models_transformer::dflash::DFlash2Model>> {
+    let model = grim_models_transformer::dflash::DFlash2Model::from_safetensors_path(path)?;
+    Ok(std::sync::Arc::new(model))
+}
+
 pub fn load_eagle3_from_path(
     path: &str,
     device: Device,

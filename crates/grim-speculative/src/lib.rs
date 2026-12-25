@@ -1,9 +1,11 @@
 //! `grim-speculative` - default-on speculative decoding for Grim.
 //! Per §5.3, the engine picks one of three paths automatically: - **Native MTP** - when.
 
+pub mod block_drafter;
 pub mod confidence_head;
 pub mod confidence_scheduler;
 pub mod depth_tuner;
+pub mod dflash2_adapter;
 pub mod distill;
 pub mod draft_backbone;
 pub mod draft_vocab_tiers;
@@ -32,7 +34,11 @@ pub mod tiny_draft_backbone;
 pub mod uniform_markov_head;
 pub mod verify_width;
 
+pub use block_drafter::{BlockDrafter, DeviceTaps, VerifyPath};
 pub use confidence_head::ConfidenceHead;
+pub use dflash2_adapter::{
+    DFlash2Adapter, DFlash2Counters, DFlash2ModelDrafter, Inkling2TargetHead, TargetHeadBorrow,
+};
 pub use confidence_scheduler::{
     ConfidenceScheduler, SpeculationConfig, SpeculationDepthConfig, ThroughputProfile,
 };

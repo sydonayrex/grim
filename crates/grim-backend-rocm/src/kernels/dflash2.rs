@@ -1,0 +1,291 @@
+//! DFlash2 block-diffusion drafter HIP kernels for RDNA3/RDNA4.
+//!
+//! Includes:
+//! - `grim_dflash2_conv_f32`: grouped short causal convolution with dynamic coefficients.
+//! - `grim_dflash2_select_f32`: low-rank bilinear edge scorer + greedy walk over top-K candidates.
+//! - `grim_dflash2_slot_rope_f32`: HiDraft-ready per-slot RoPE rotation for pre-RoPE paged keys.
+//!
+//! Every kernel accepts an explicit stream at launch time; no default/null stream is used.
+
+/// HIP kernel source for DFlash2 drafter operations.
+pub const DFLASH2_HIP_SRC: &str = r#"
+extern "C" __global__ void grim_dflash2_conv_f32(
+    const float* __restrict__ hidden,
+    const float* __restrict__ coef,
+    const float* __restrict__ base,
+    float* __restrict__ out,
+    int seq_len,
+    int hidden_size,
+    int kernel_size,
+    int group_size,
+    int side)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = seq_len * hidden_size;
+    if (idx >= total) return;
+
+    const int t = idx / hidden_size;
+    const int c = idx % hidden_size;
+    const int num_groups = hidden_size / group_size;
+    const int g = c / group_size;
+    const int coef_stride = 2 * kernel_size * num_groups;
+    const int side_coef_off = side * kernel_size * num_groups;
+    const int side_base_off = side * kernel_size * hidden_size;
+
+    const float* coef_row = coef + t * coef_stride + side_coef_off;
+    float acc = 0.0f;
+    for (int k = 0; k < kernel_size; ++k) {
+        if (t >= k) {
+            const float h = hidden[(t - k) * hidden_size + c];
+            const float w_base = base[side_base_off + k * hidden_size + c];
+            const float w_dyn = coef_row[k * num_groups + g];
+            acc += (w_base + w_dyn) * h;
+        }
+    }
+    out[idx] = acc;
+}
+
+extern "C" __global__ void grim_dflash2_select_f32(
+    const uint32_t* __restrict__ cand,
+    const float* __restrict__ unary,
+    const float* __restrict__ hp,
+    const float* __restrict__ prev_cb,
+    const float* __restrict__ next_cb,
+    uint32_t* __restrict__ out_tokens,
+    uint32_t anchor,
+    int steps,
+    int topk,
+    int rank)
+{
+    // Single-lane deterministic greedy walk per request sequence.
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+
+    uint32_t prev_tok = anchor;
+    for (int s = 0; s < steps; ++s) {
+        const float* hp_row = hp + s * rank;
+        const float* prev_row = prev_cb + (size_t)prev_tok * rank;
+
+        uint32_t best_tok = cand[s * topk];
+        float best_score = -1e30f;
+
+        for (int k = 0; k < topk; ++k) {
+            const uint32_t tok = cand[s * topk + k];
+            const float* next_row = next_cb + (size_t)tok * rank;
+            float edge = 0.0f;
+            for (int r = 0; r < rank; ++r) {
+                edge += prev_row[r] * next_row[r] * hp_row[r];
+            }
+            const float score = unary[s * topk + k] + edge;
+            if (score > best_score) {
+                best_score = score;
+                best_tok = tok;
+            }
+        }
+        out_tokens[s] = best_tok;
+        prev_tok = best_tok;
+    }
+}
+
+extern "C" __global__ void grim_dflash2_slot_rope_f32(
+    const float* __restrict__ keys_in,
+    const int32_t* __restrict__ slot_pos,
+    float* __restrict__ keys_out,
+    int num_tokens,
+    int num_kv_heads,
+    int head_dim,
+    float rope_theta)
+{
+    const int half_dim = head_dim / 2;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = num_tokens * num_kv_heads * half_dim;
+    if (idx >= total) return;
+
+    const int d = idx % half_dim;
+    const int tmp = idx / half_dim;
+    const int h = tmp % num_kv_heads;
+    const int t = tmp / num_kv_heads;
+
+    const float pos = (float)slot_pos[t];
+    const float inv_freq = powf(rope_theta, -2.0f * (float)d / (float)head_dim);
+    const float angle = pos * inv_freq;
+    const float cs = cosf(angle);
+    const float sn = sinf(angle);
+
+    const int base = (t * num_kv_heads + h) * head_dim;
+    const float x0 = keys_in[base + d];
+    const float x1 = keys_in[base + d + half_dim];
+    keys_out[base + d] = x0 * cs - x1 * sn;
+    keys_out[base + d + half_dim] = x0 * sn + x1 * cs;
+}
+"#;
+
+/// Kernel symbol names compiled from [`DFLASH2_HIP_SRC`].
+pub const DFLASH2_KERNELS: &[&str] = &[
+    "grim_dflash2_conv_f32",
+    "grim_dflash2_select_f32",
+    "grim_dflash2_slot_rope_f32",
+];
+
+use grim_hip_sys::hipStream_t as HipStream;
+use grim_tensor::error::Result;
+use std::ffi::c_void;
+
+use crate::{HipDim3, RocmDevice};
+
+#[inline]
+fn arg<T>(v: &mut T) -> *mut c_void {
+    (v as *mut T).cast::<c_void>()
+}
+
+/// Launch `grim_dflash2_conv_f32` on an explicit stream (never the default/null stream).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_conv_on_stream(
+    device: &RocmDevice,
+    hidden_ptr: u64,
+    coef_ptr: u64,
+    base_ptr: u64,
+    out_ptr: u64,
+    seq_len: i32,
+    hidden_size: i32,
+    kernel_size: i32,
+    group_size: i32,
+    side: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let total = (seq_len * hidden_size).max(1) as u32;
+    let block = 256u32;
+    let grid = (total + block - 1) / block;
+    let mut hp = hidden_ptr;
+    let mut cp = coef_ptr;
+    let mut bp = base_ptr;
+    let mut op = out_ptr;
+    let mut sl = seq_len;
+    let mut hs = hidden_size;
+    let mut ks = kernel_size;
+    let mut gs = group_size;
+    let mut sd = side;
+    device.launch_compute_kernel_on_stream(
+        "grim_dflash2_conv_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut [
+            arg(&mut hp),
+            arg(&mut cp),
+            arg(&mut bp),
+            arg(&mut op),
+            arg(&mut sl),
+            arg(&mut hs),
+            arg(&mut ks),
+            arg(&mut gs),
+            arg(&mut sd),
+        ],
+        stream.cast::<c_void>(),
+        0,
+    )
+    .map(|_| ())
+}
+
+/// Launch `grim_dflash2_select_f32` on an explicit stream (single-lane greedy walk).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_select_on_stream(
+    device: &RocmDevice,
+    cand_ptr: u64,
+    unary_ptr: u64,
+    hp_ptr: u64,
+    prev_cb_ptr: u64,
+    next_cb_ptr: u64,
+    out_tokens_ptr: u64,
+    anchor: u32,
+    steps: i32,
+    topk: i32,
+    rank: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let mut cp = cand_ptr;
+    let mut up = unary_ptr;
+    let mut hpp = hp_ptr;
+    let mut pp = prev_cb_ptr;
+    let mut np = next_cb_ptr;
+    let mut op = out_tokens_ptr;
+    let mut anc = anchor;
+    let mut st = steps;
+    let mut tk = topk;
+    let mut rk = rank;
+    device.launch_compute_kernel_on_stream(
+        "grim_dflash2_select_f32",
+        HipDim3::new(1, 1, 1),
+        HipDim3::new(1, 1, 1),
+        &mut [
+            arg(&mut cp),
+            arg(&mut up),
+            arg(&mut hpp),
+            arg(&mut pp),
+            arg(&mut np),
+            arg(&mut op),
+            arg(&mut anc),
+            arg(&mut st),
+            arg(&mut tk),
+            arg(&mut rk),
+        ],
+        stream.cast::<c_void>(),
+        0,
+    )
+    .map(|_| ())
+}
+
+/// Launch `grim_dflash2_slot_rope_f32` on an explicit stream (HiDraft pre-RoPE rotation).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_slot_rope_on_stream(
+    device: &RocmDevice,
+    keys_in_ptr: u64,
+    slot_pos_ptr: u64,
+    keys_out_ptr: u64,
+    num_tokens: i32,
+    num_kv_heads: i32,
+    head_dim: i32,
+    rope_theta: f32,
+    stream: HipStream,
+) -> Result<()> {
+    let total = (num_tokens * num_kv_heads * (head_dim / 2)).max(1) as u32;
+    let block = 256u32;
+    let grid = (total + block - 1) / block;
+    let mut ki = keys_in_ptr;
+    let mut sp = slot_pos_ptr;
+    let mut ko = keys_out_ptr;
+    let mut nt = num_tokens;
+    let mut nh = num_kv_heads;
+    let mut hd = head_dim;
+    let mut rt = rope_theta;
+    device.launch_compute_kernel_on_stream(
+        "grim_dflash2_slot_rope_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut [
+            arg(&mut ki),
+            arg(&mut sp),
+            arg(&mut ko),
+            arg(&mut nt),
+            arg(&mut nh),
+            arg(&mut hd),
+            arg(&mut rt),
+        ],
+        stream.cast::<c_void>(),
+        0,
+    )
+    .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hip_source_exports_all_expected_symbols() {
+        for sym in DFLASH2_KERNELS {
+            assert!(
+                DFLASH2_HIP_SRC.contains(&format!("__global__ void {sym}")),
+                "missing kernel symbol {sym}"
+            );
+        }
+    }
+}

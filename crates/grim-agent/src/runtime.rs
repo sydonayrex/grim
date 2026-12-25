@@ -497,6 +497,7 @@ impl AgentRuntime {
                 Strategy::Plain => "plain (no speculation)",
                 Strategy::DSpark => "DSpark",
                 Strategy::NativeMtp => "native MTP",
+                Strategy::DFlash2 => "DFlash2",
             })
             .unwrap_or("plain")
             .to_string();

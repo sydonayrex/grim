@@ -257,6 +257,33 @@ impl Engine {
             );
         }
         Ok(())
+    /// Register a DFlash2 block-diffusion drafter coupled with a base model.
+    pub fn register_dflash2_model(
+        &mut self,
+        id: &str,
+        base_model: Box<dyn CausalLm>,
+        adapter: Arc<grim_speculative::DFlash2Adapter>,
+    ) {
+        let dev = base_model.device().clone();
+        let modality = base_model.config().modality();
+        let hyper = base_model.arch_hyperparams();
+        let wrapped = Box::new(grim_speculative::SpeculativeCausalLm::with_dflash2(
+            base_model, adapter,
+        ));
+        self.models.insert(
+            id.to_string(),
+            LoadedModel {
+                model: wrapped,
+                config: Box::new(grim_core::config::GenericModelConfig {
+                    name: id.to_string(),
+                    modality,
+                }),
+                device: dev,
+                tp_config: self.tp_config(),
+                arch_hyperparams: hyper,
+                small_m_policy: None,
+            },
+        );
     }
 
     /// Register an EAGLE3 speculative drafter model coupled with a base model.
@@ -285,6 +312,19 @@ impl Engine {
         let base_model = crate::model_loader::load_from_path(base_path)?;
         if let Some(d_path) = draft_path {
             let dev = base_model.device().clone();
+            if let Ok(dflash2) = crate::model_loader::load_dflash2_from_path(d_path) {
+                tracing::info!(
+                    "Loaded DFlash2 drafter from {d_path} (layers={}, hidden={}, vocab={}, tensors={})",
+                    dflash2.cfg.num_layers,
+                    dflash2.cfg.hidden_size,
+                    dflash2.cfg.vocab_size,
+                    dflash2.verified_tensor_count
+                );
+                let drafter = Arc::new(grim_speculative::DFlash2ModelDrafter::new((*dflash2).clone()));
+                let adapter = Arc::new(grim_speculative::DFlash2Adapter::eager(drafter));
+                self.register_dflash2_model(id, base_model, adapter);
+                return Ok(());
+            }
             if let Ok(eagle3) = crate::model_loader::load_eagle3_from_path(d_path, dev.clone()) {
                 self.register_eagle3_model(id, base_model, eagle3);
             } else {
