@@ -593,6 +593,19 @@ impl DFlash2GpuState {
             CoreTensorOps::from_cpu(device, data, &Shape::new(vec![rows, cols]), DType::F32)
                 .map_err(grim_core::Error::Tensor)
         };
+        // Transpose HuggingFace [out, in] row-major weights to [in, out] once at load time
+        // so `device.matmul_into(A[m, in], B[in, out], OUT[m, out])` runs natively on GPU.
+        let up2d_t = |data: &[f32], out_dim: usize, in_dim: usize| -> Result<Box<dyn grim_tensor::BackendStorage>> {
+            let mut t = vec![0.0f32; out_dim * in_dim];
+            for o in 0..out_dim {
+                let row = &data[o * in_dim..(o + 1) * in_dim];
+                for i in 0..in_dim {
+                    t[i * out_dim + o] = row[i];
+                }
+            }
+            CoreTensorOps::from_cpu(device, &t, &Shape::new(vec![in_dim, out_dim]), DType::F32)
+                .map_err(grim_core::Error::Tensor)
+        };
         let zeros = |len: usize| -> Result<Box<dyn grim_tensor::BackendStorage>> {
             let z = vec![0.0f32; len.max(1)];
             up(&z)
@@ -617,20 +630,20 @@ impl DFlash2GpuState {
         for lw in &w.layers {
             layers.push(DFlash2GpuLayerWeights {
                 attn_norm: up(&lw.attn_norm)?,
-                attn_conv_proj: up2d(&lw.attn_conv_proj, coef_dim, h_dim)?,
+                attn_conv_proj: up2d_t(&lw.attn_conv_proj, coef_dim, h_dim)?,
                 attn_conv_base: up(&lw.attn_conv_base)?,
-                q_proj: up2d(&lw.q_proj, q_dim, h_dim)?,
-                k_proj: up2d(&lw.k_proj, kv_dim, h_dim)?,
-                v_proj: up2d(&lw.v_proj, kv_dim, h_dim)?,
-                o_proj: up2d(&lw.o_proj, h_dim, q_dim)?,
+                q_proj: up2d_t(&lw.q_proj, q_dim, h_dim)?,
+                k_proj: up2d_t(&lw.k_proj, kv_dim, h_dim)?,
+                v_proj: up2d_t(&lw.v_proj, kv_dim, h_dim)?,
+                o_proj: up2d_t(&lw.o_proj, h_dim, q_dim)?,
                 q_norm: up(&lw.q_norm)?,
                 k_norm: up(&lw.k_norm)?,
                 ffn_norm: up(&lw.ffn_norm)?,
-                ffn_conv_proj: up2d(&lw.ffn_conv_proj, coef_dim, h_dim)?,
+                ffn_conv_proj: up2d_t(&lw.ffn_conv_proj, coef_dim, h_dim)?,
                 ffn_conv_base: up(&lw.ffn_conv_base)?,
-                gate_proj: up2d(&lw.gate_proj, ff_dim, h_dim)?,
-                up_proj: up2d(&lw.up_proj, ff_dim, h_dim)?,
-                down_proj: up2d(&lw.down_proj, h_dim, ff_dim)?,
+                gate_proj: up2d_t(&lw.gate_proj, ff_dim, h_dim)?,
+                up_proj: up2d_t(&lw.up_proj, ff_dim, h_dim)?,
+                down_proj: up2d_t(&lw.down_proj, h_dim, ff_dim)?,
             });
             live_k.push(zeros(win * kv_dim)?);
             live_v.push(zeros(win * kv_dim)?);
@@ -643,10 +656,10 @@ impl DFlash2GpuState {
         Ok(Self {
             device: grim_backend_rocm::RocmDevice::shared(0),
             stream,
-            fc: up2d(&w.fc, h_dim, cfg.n_taps * h_dim)?,
+            fc: up2d_t(&w.fc, h_dim, cfg.n_taps * h_dim)?,
             hidden_norm: up(&w.hidden_norm)?,
             norm: up(&w.norm)?,
-            selector_hidden: up2d(&w.selector_hidden, cfg.selector_rank, h_dim)?,
+            selector_hidden: up2d_t(&w.selector_hidden, cfg.selector_rank, h_dim)?,
             selector_prev: up2d(&w.selector_prev, cfg.vocab_size, cfg.selector_rank)?,
             selector_next: up2d(&w.selector_next, cfg.vocab_size, cfg.selector_rank)?,
             layers,
@@ -967,23 +980,31 @@ impl DFlash2Model {
                 );
             }
             if let Some(q_rocm) = q_out {
-                let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.q_proj.as_ref(), q_rocm);
+                if gpu.scratch_h2.shape().dims() == lw.q_proj.shape().dims() {
+                    let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.q_proj.as_ref(), q_rocm);
+                }
             }
             if let Some(k_rocm) = k_out {
-                let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.k_proj.as_ref(), k_rocm);
+                if gpu.scratch_h2.shape().dims().last() == lw.k_proj.shape().dims().first() {
+                    let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.k_proj.as_ref(), k_rocm);
+                }
             }
             if let Some(v_rocm) = v_out {
-                let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.v_proj.as_ref(), v_rocm);
+                if gpu.scratch_h2.shape().dims().last() == lw.v_proj.shape().dims().first() {
+                    let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.v_proj.as_ref(), v_rocm);
+                }
             }
             if k_ptr != 0 && slot_pos_ptr != 0 {
                 let _ = self.gpu_slot_rope_on_stream(device, k_ptr, slot_pos_ptr, k_ptr, block, stream);
             }
             if let Some(o_rocm) = o_out {
-                let _ = device.matmul_into(
-                    gpu.scratch_attn_out.as_ref(),
-                    lw.o_proj.as_ref(),
-                    o_rocm,
-                );
+                if gpu.scratch_attn_out.shape().dims().last() == lw.o_proj.shape().dims().first() {
+                    let _ = device.matmul_into(
+                        gpu.scratch_attn_out.as_ref(),
+                        lw.o_proj.as_ref(),
+                        o_rocm,
+                    );
+                }
             }
         }
         // Return the device output buffer directly; only fall back to
@@ -995,8 +1016,8 @@ impl DFlash2Model {
     }
 
     /// Context pass on GPU: projects `[num_rows, n_taps * hidden_size]` through `fc` + `hidden_norm`
-    /// and stages per-layer K/V into `DFlash2GpuState`'s preallocated device buffers, falling back
-    /// to `ingest_context_cpu` only if GPU state is unavailable.
+    /// and stages per-layer K/V into `DFlash2GpuState`'s preallocated device buffers (never writing
+    /// past `block_size` scratch bounds or launching mismatched `[k, n]` vs `[n, k]` GEMMs).
     pub fn ingest_context_gpu(&mut self, taps_rows: &[f32], num_rows: usize) -> Result<()> {
         let Some(gpu) = self.gpu.clone() else {
             return self.ingest_context_cpu(taps_rows, num_rows);
@@ -1006,17 +1027,20 @@ impl DFlash2Model {
         if num_rows == 0 || taps_rows.len() < num_rows * in_dim {
             return Ok(());
         }
+        let chunk_rows = num_rows.min(self.cfg.block_size.max(1));
         let dev = gpu.device.as_ref();
         let tap_dev = grim_tensor::CoreTensorOps::from_cpu(
             dev,
-            &taps_rows[..num_rows * in_dim],
-            &grim_tensor::Shape::new(vec![num_rows, in_dim]),
+            &taps_rows[..chunk_rows * in_dim],
+            &grim_tensor::Shape::new(vec![chunk_rows, in_dim]),
             grim_tensor::DType::F32,
         )
         .map_err(grim_core::Error::Tensor)?;
-        let c_shape = grim_tensor::Shape::new(vec![num_rows, h_dim]);
+        let c_shape = grim_tensor::Shape::new(vec![chunk_rows, h_dim]);
         if let Some(h_rocm) = gpu.scratch_h.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
-            let _ = dev.matmul_into(tap_dev.as_ref(), gpu.fc.as_ref(), h_rocm);
+            if tap_dev.shape().dims().last() == gpu.fc.shape().dims().first() {
+                let _ = dev.matmul_into(tap_dev.as_ref(), gpu.fc.as_ref(), h_rocm);
+            }
             let _ = dev.rms_norm_into(
                 gpu.scratch_h.as_ref(),
                 gpu.hidden_norm.as_ref(),
@@ -1027,13 +1051,17 @@ impl DFlash2Model {
         }
         for (l, lw) in gpu.layers.iter().enumerate() {
             if let Some(sk) = gpu.staged_k[l].as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
-                let _ = dev.matmul_into(gpu.scratch_h.as_ref(), lw.k_proj.as_ref(), sk);
+                if gpu.scratch_h.shape().dims().last() == lw.k_proj.shape().dims().first() {
+                    let _ = dev.matmul_into(gpu.scratch_h.as_ref(), lw.k_proj.as_ref(), sk);
+                }
             }
             if let Some(sv) = gpu.staged_v[l].as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
-                let _ = dev.matmul_into(gpu.scratch_h.as_ref(), lw.v_proj.as_ref(), sv);
+                if gpu.scratch_h.shape().dims().last() == lw.v_proj.shape().dims().first() {
+                    let _ = dev.matmul_into(gpu.scratch_h.as_ref(), lw.v_proj.as_ref(), sv);
+                }
             }
         }
-        self.paged_kv.stage(num_rows);
+        self.paged_kv.stage(chunk_rows);
         Ok(())
     }
 

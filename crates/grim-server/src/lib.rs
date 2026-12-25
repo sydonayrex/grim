@@ -4428,6 +4428,41 @@ fn chrono_utc_now_rfc3339() -> String {
 /// Paths reachable without a bearer key even when auth is enabled.
 const AUTH_EXEMPT_PATHS: &[&str] = &["/health", "/healthz", "/readyz", "/metrics"];
 
+const DEFAULT_RATE_LIMIT_RPM: u32 = 100;
+
+static RATE_LIMIT_STATE: LazyLock<Mutex<HashMap<String, (std::time::Instant, u32)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn rate_limit_rpm() -> u32 {
+    std::env::var("GRIM_RATE_LIMIT_RPM")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_RATE_LIMIT_RPM)
+}
+
+fn rate_limit_allow(key: &str) -> std::result::Result<(), u64> {
+    let limit = rate_limit_rpm();
+    if limit == 0 {
+        return Ok(());
+    }
+    let now = std::time::Instant::now();
+    let mut guard = RATE_LIMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard
+        .entry(key.to_string())
+        .or_insert((now, 0));
+    let elapsed = now.duration_since(entry.0);
+    if elapsed >= std::time::Duration::from_secs(60) {
+        *entry = (now, 1);
+        return Ok(());
+    }
+    if entry.1 >= limit {
+        let retry_after = 60u64.saturating_sub(elapsed.as_secs()).max(1);
+        return Err(retry_after);
+    }
+    entry.1 += 1;
+    Ok(())
+}
+
 /// Open server (loopback posture unchanged). See [`build_router_with_auth`].
 pub fn build_router(state: Arc<AppState>) -> Router {
     build_router_with_auth(state, Vec::new())
@@ -4534,6 +4569,40 @@ pub fn build_router_with_auth(state: Arc<AppState>, api_keys: Vec<String>) -> Ro
             },
         ))
     };
+    let router = router.layer(axum::middleware::from_fn(
+        |req: axum::extract::Request, next: axum::middleware::Next| async move {
+            let path = req.uri().path();
+            if AUTH_EXEMPT_PATHS.contains(&path) {
+                return next.run(req).await;
+            }
+            let key = req
+                .headers()
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|h| h.strip_prefix("Bearer "))
+                .filter(|k| !k.is_empty())
+                .map(|k| format!("bearer:{k}"))
+                .unwrap_or_else(|| "anon".to_string());
+            if let Err(retry_after) = rate_limit_allow(&key) {
+                let mut resp = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": {
+                            "message": format!("Rate limit exceeded (max {} requests/minute).", rate_limit_rpm()),
+                            "type": "rate_limit_error",
+                            "code": "rate_limited"
+                        }
+                    })),
+                )
+                    .into_response();
+                if let Ok(v) = axum::http::HeaderValue::from_str(&retry_after.to_string()) {
+                    resp.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
+                }
+                return resp;
+            }
+            next.run(req).await
+        },
+    ));
     router
         .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
         .with_state(state)
