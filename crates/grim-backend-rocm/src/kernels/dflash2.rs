@@ -637,6 +637,218 @@ extern "C" __global__ void grim_dflash2_w4_iceraven_nk_row8_f32(
     }
 }
 
+// Prototype 12: Multi-wave FP8-activation + W4 [n, k/2] 8-row GEMM (vectorized uint32 W4)
+__device__ __forceinline__ float dflash2_fp8_e4m3_to_f32(uint8_t b)
+{
+    uint32_t sign = (uint32_t)(b >> 7) << 31;
+    uint32_t exp  = (uint32_t)((b >> 3) & 0x0F);
+    uint32_t mant = (uint32_t)(b & 0x07);
+    if (exp == 0) {
+        return __int_as_float(sign) * ((float)mant * 0.001953125f);
+    }
+    uint32_t f32_bits = sign | ((exp + 120u) << 23) | (mant << 20);
+    return __uint_as_float(f32_bits);
+}
+
+extern "C" __global__ void grim_dflash2_w4_vec4_nk_row8_fp8(
+    const uint8_t* __restrict__ a_fp8,
+    const uint8_t* __restrict__ b_w4,
+    float scale,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp_in_blk = threadIdx.x >> 5;       // 0..7 (8 waves/block)
+    const int warps_per_blk = blockDim.x >> 5;
+    // 2 waves collaborate per column across K, 4 columns per 256-thread block
+    const int waves_per_col = 2;
+    const int col_in_blk = warp_in_blk / waves_per_col;
+    const int k_wave = warp_in_blk % waves_per_col;
+    const int cols_per_blk = warps_per_blk / waves_per_col;
+    const int col = blockIdx.x * cols_per_blk + col_in_blk;
+    if (col >= n) return;
+    const int m_lim = m < 8 ? m : 8;
+    const int k_u32 = k >> 3;
+    const uint32_t* b_row = (const uint32_t*)(b_w4 + (size_t)col * (k >> 1));
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int u = lane + k_wave * 32; u < k_u32; u += 32 * waves_per_col) {
+        const uint32_t pack = b_row[u];
+        const int i0 = u << 3;
+        float w[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            w[j] = (float)((int)((pack >> (j * 4)) & 0x0F) - 8);
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const uint8_t* ar = a_fp8 + (size_t)r * k + i0;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) acc[r] += dflash2_fp8_e4m3_to_f32(ar[j]) * w[j];
+            }
+        }
+    }
+    __shared__ float s_part[4][8][2]; // [cols_per_blk][row][k_wave]
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc[r] += __shfl_down(acc[r], 16, 32);
+        acc[r] += __shfl_down(acc[r], 8, 32);
+        acc[r] += __shfl_down(acc[r], 4, 32);
+        acc[r] += __shfl_down(acc[r], 2, 32);
+        acc[r] += __shfl_down(acc[r], 1, 32);
+        if (lane == 0) s_part[col_in_blk][r][k_wave] = acc[r];
+    }
+    __syncthreads();
+    if (k_wave == 0 && lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                out[(size_t)r * n + col] = (s_part[col_in_blk][r][0] + s_part[col_in_blk][r][1]) * scale;
+            }
+        }
+    }
+}
+
+// Prototype 13: IceRaven persistent grid-stride multi-wave FP8-activation + W4 [n, k/2] 8-row GEMM
+extern "C" __global__ void grim_dflash2_w4_iceraven_nk_row8_fp8(
+    const uint8_t* __restrict__ a_fp8,
+    const uint8_t* __restrict__ b_w4,
+    float scale,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int warps_per_blk = blockDim.x >> 5;      // 8 waves/block
+    const int waves_per_col = 2;
+    const int col_in_blk = warp_in_blk / waves_per_col;
+    const int k_wave = warp_in_blk % waves_per_col;
+    const int cols_per_blk = warps_per_blk / waves_per_col; // 4 cols/block
+    const int col_id = blockIdx.x * cols_per_blk + col_in_blk;
+    const int total_cols_step = gridDim.x * cols_per_blk;
+    const int k_u32 = k >> 3;
+    const int m_lim = m < 8 ? m : 8;
+    __shared__ float s_part[4][8][2];
+
+    for (int col = col_id; col < n; col += total_cols_step) {
+        const uint32_t* b_row = (const uint32_t*)(b_w4 + (size_t)col * (k >> 1));
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int u = lane + k_wave * 32; u < k_u32; u += 32 * waves_per_col) {
+            const uint32_t pack = b_row[u];
+            const int i0 = u << 3;
+            float w[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                w[j] = (float)((int)((pack >> (j * 4)) & 0x0F) - 8);
+            }
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r < m_lim) {
+                    const uint8_t* ar = a_fp8 + (size_t)r * k + i0;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[r] += dflash2_fp8_e4m3_to_f32(ar[j]) * w[j];
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            acc[r] += __shfl_down(acc[r], 16, 32);
+            acc[r] += __shfl_down(acc[r], 8, 32);
+            acc[r] += __shfl_down(acc[r], 4, 32);
+            acc[r] += __shfl_down(acc[r], 2, 32);
+            acc[r] += __shfl_down(acc[r], 1, 32);
+            if (lane == 0) s_part[col_in_blk][r][k_wave] = acc[r];
+        }
+        __syncthreads();
+        if (k_wave == 0 && lane == 0) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r < m_lim) {
+                    out[(size_t)r * n + col] = (s_part[col_in_blk][r][0] + s_part[col_in_blk][r][1]) * scale;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Prototype 14: WhiteCrow u4-group128 [n, k/2] + bf16 scales + u8 zeros, 8-row W32 GEMM
+// Uses the exact WhiteCrow zero-point algebra: acc = fmaf(d, sum(a*q) - z * sum(a), acc)
+__device__ __forceinline__ float dflash2_wc_bf16(uint16_t v) {
+    return __int_as_float(((uint32_t)v) << 16);
+}
+
+extern "C" __global__ void grim_dflash2_w4_whitecrow_nk_row8_f32(
+    const float* __restrict__ a,
+    const uint32_t* __restrict__ qw,
+    const uint16_t* __restrict__ scales_bf16,
+    const uint8_t* __restrict__ zeros_u8,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int n_groups = k >> 7; // group_size = 128 (16 u32 words per group)
+    const uint32_t* qw_col = qw + (size_t)col * (k >> 3);
+    const uint16_t* sc_col = scales_bf16 + (size_t)col * n_groups;
+    const uint8_t* zr_col = zeros_u8 + (size_t)col * n_groups;
+
+    // 32 lanes process 2 groups (32 u32 words = 256 elements) per outer step
+    // lane 0..15 -> group g0; lane 16..31 -> group g0 + 1
+    const int g_off = lane >> 4;
+    const int wi = lane & 15;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int g0 = 0; g0 < n_groups; g0 += 2) {
+        const int g = g0 + g_off;
+        if (g < n_groups) {
+            const float d = dflash2_wc_bf16(sc_col[g]);
+            const float z = (float)zr_col[g];
+            const uint32_t word = qw_col[(g << 4) + wi];
+            const int i0 = (g << 7) + (wi << 3);
+            float q[8];
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                q[t] = (float)((word >> (t * 4)) & 0x0F);
+            }
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r < m_lim) {
+                    const float* ar = a + (size_t)r * k + i0;
+                    float sq = 0.0f;
+                    float sa = 0.0f;
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const float av = ar[t];
+                        sq = fmaf(av, q[t], sq);
+                        sa += av;
+                    }
+                    acc[r] = fmaf(d, sq - z * sa, acc[r]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc[r] += __shfl_down(acc[r], 16, 32);
+        acc[r] += __shfl_down(acc[r], 8, 32);
+        acc[r] += __shfl_down(acc[r], 4, 32);
+        acc[r] += __shfl_down(acc[r], 2, 32);
+        acc[r] += __shfl_down(acc[r], 1, 32);
+        if (lane == 0 && r < m_lim) out[(size_t)r * n + col] = acc[r];
+    }
+}
+
 extern "C" __global__ void grim_dflash2_window_attn_f32(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -733,6 +945,9 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_w4_vec4_nk_row8_f32",
     "grim_dflash2_q8_vec4_nk_row4_f32",
     "grim_dflash2_w4_iceraven_nk_row8_f32",
+    "grim_dflash2_w4_vec4_nk_row8_fp8",
+    "grim_dflash2_w4_iceraven_nk_row8_fp8",
+    "grim_dflash2_w4_whitecrow_nk_row8_f32",
     "grim_dflash2_window_attn_f32",
     "grim_dflash2_rmsnorm_f32",
     "grim_dflash2_add_inplace_f32",
@@ -1151,6 +1366,62 @@ pub fn launch_dflash2_add_inplace_on_stream(
         Ok(_) => Ok(()),
         Err(e) if format!("{e}").contains("not pre-resolved") => device
             .launch_compute_kernel("grim_dflash2_add_inplace_f32", HipDim3::new(grid, 1, 1), HipDim3::new(block, 1, 1), &mut params)
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_dflash2_w4_whitecrow_nk_row8_f32` (WhiteCrow u4-group128 with bf16 scales + u8 zeros).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_whitecrow_nk_row8_on_stream(
+    device: &RocmDevice,
+    a_ptr: u64,
+    qw_ptr: u64,
+    scales_bf16_ptr: u64,
+    zeros_u8_ptr: u64,
+    out_ptr: u64,
+    m: i32,
+    k: i32,
+    n: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let block = 256u32;
+    let warps_per_blk = block / 32;
+    let grid = ((n.max(1) as u32) + warps_per_blk - 1) / warps_per_blk;
+    let mut ap = a_ptr;
+    let mut qp = qw_ptr;
+    let mut sp = scales_bf16_ptr;
+    let mut zp = zeros_u8_ptr;
+    let mut op = out_ptr;
+    let mut mm = m;
+    let mut kk = k;
+    let mut nn = n;
+    let mut params = [
+        arg(&mut ap),
+        arg(&mut qp),
+        arg(&mut sp),
+        arg(&mut zp),
+        arg(&mut op),
+        arg(&mut mm),
+        arg(&mut kk),
+        arg(&mut nn),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_dflash2_w4_whitecrow_nk_row8_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash2_w4_whitecrow_nk_row8_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
             .map(|_| ()),
         Err(e) => Err(e),
     }

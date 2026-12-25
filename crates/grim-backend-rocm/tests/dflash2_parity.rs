@@ -394,6 +394,7 @@ fn dflash2_gemm_prototype_bench_on_rocm() {
 fn dflash2_unembed_bench_on_rocm() {
     use grim_backend_rocm::kernels::dflash2::{
         launch_dflash2_gemm_proto_on_stream, launch_dflash2_q8_gemm_on_stream,
+        launch_dflash2_whitecrow_nk_row8_on_stream,
     };
     use grim_backend_rocm::RocmDevice;
     use grim_tensor::{CoreTensorOps, DType, MemoryOps, Shape};
@@ -428,6 +429,7 @@ fn dflash2_unembed_bench_on_rocm() {
     let q8_bytes = (m * k * 4 + k * n + m * n * 4) as f64;
     let sdot4_bytes = (m * k + k * n + m * n * 4) as f64;
     let w4_bytes = (m * k * 4 + (k / 2) * n + m * n * 4) as f64;
+    let w4_fp8_bytes = (m * k + (k / 2) * n + m * n * 4) as f64;
 
     for (name, rpw, aptr, bp, bytes) in [
         ("grim_dflash2_q8_gemm_nk_row4_f32", 4, ap, bp8, q8_bytes),
@@ -437,6 +439,8 @@ fn dflash2_unembed_bench_on_rocm() {
         ("grim_dflash2_w4_gemm_nk_row8_f32", 8, ap, bp4, w4_bytes),
         ("grim_dflash2_w4_vec4_nk_row8_f32", 8, ap, bp4, w4_bytes),
         ("grim_dflash2_w4_iceraven_nk_row8_f32", 8, ap, bp4, w4_bytes),
+        ("grim_dflash2_w4_vec4_nk_row8_fp8", 8, ap8, bp4, w4_fp8_bytes),
+        ("grim_dflash2_w4_iceraven_nk_row8_fp8", 8, ap8, bp4, w4_fp8_bytes),
     ] {
         launch_dflash2_gemm_proto_on_stream(&dev, name, rpw, aptr, bp, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
         unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
@@ -452,6 +456,37 @@ fn dflash2_unembed_bench_on_rocm() {
             (flops / 1e9) / (us * 1e-6)
         );
     }
+    // WhiteCrow u4-group128 benchmark (scales bf16 + zeros u8 per 128 elements)
+    let n_groups = k / 128;
+    let wc_scales_bytes = vec![0x3F80u16.to_le_bytes(); n * n_groups] // bf16 1.0
+        .into_iter()
+        .flatten()
+        .collect::<Vec<u8>>();
+    let wc_zeros_host = vec![8u8; n * n_groups];
+    let d_wc_sc = MemoryOps::from_cpu_bytes(&dev, &wc_scales_bytes, &Shape::new(vec![n, n_groups * 2]), DType::U8).unwrap();
+    let d_wc_zr = MemoryOps::from_cpu_bytes(&dev, &wc_zeros_host, &Shape::new(vec![n, n_groups]), DType::U8).unwrap();
+    let wc_sc_ptr = d_wc_sc.device_ptr().unwrap();
+    let wc_zr_ptr = d_wc_zr.device_ptr().unwrap();
+    let wc_bytes = w4_bytes + (n * n_groups * 3) as f64;
+    launch_dflash2_whitecrow_nk_row8_on_stream(
+        &dev, ap, bp4, wc_sc_ptr, wc_zr_ptr, op, m as i32, k as i32, n as i32, stream,
+    )
+    .unwrap();
+    unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        launch_dflash2_whitecrow_nk_row8_on_stream(
+            &dev, ap, bp4, wc_sc_ptr, wc_zr_ptr, op, m as i32, k as i32, n as i32, stream,
+        )
+        .unwrap();
+    }
+    unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
+    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    eprintln!(
+        "[dflash2-unembed-bench] m={m} k={k} v={n} | grim_dflash2_w4_whitecrow_nk_row8_f32: {us:.1} us | {:.1} GB/s | {:.1} GFLOP/s",
+        (wc_bytes / 1e9) / (us * 1e-6),
+        (flops / 1e9) / (us * 1e-6)
+    );
     let _ = launch_dflash2_q8_gemm_on_stream;
     unsafe { grim_hip_sys::hipStreamDestroy(stream) };
 }
