@@ -8565,6 +8565,45 @@ impl Inkling2Loop {
         Some((base_pos, ctx_seq, packed))
     }
 
+    /// Borrowed target embedding lookup for a DFlash2 drafter (`[tokens.len() * hidden]`).
+    pub fn dflash2_embed_tokens(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let emb = self.embed.forward(tokens, tokens.len(), self.cfg.hidden_size)?;
+        emb.to_vec_f32()
+            .map_err(grim_core::Error::Tensor)
+    }
+
+    /// Borrowed target `unembed` projection returning top-`k` `(token_id, logit)` pairs.
+    pub fn dflash2_unembed_topk(&self, hidden_row: &[f32], topk: usize) -> Result<Vec<(u32, f32)>> {
+        if topk == 0 || hidden_row.is_empty() {
+            return Ok(Vec::new());
+        }
+        let h = self.cfg.hidden_size;
+        let storage = std::sync::Arc::new(grim_backend_cpu::CpuStorage::new(
+            hidden_row.to_vec(),
+            grim_tensor::Shape::new(vec![1, h]),
+            grim_tensor::DType::F32,
+        )) as std::sync::Arc<dyn grim_tensor::BackendStorage>;
+        let h_tensor = Tensor::new(
+            storage,
+            grim_tensor::Shape::new(vec![1, h]),
+            grim_tensor::DType::F32,
+            grim_tensor::QuantProvenance::GrimNative,
+            Device::Cpu,
+        );
+        let logits_t = self.unembed.forward(&h_tensor)?;
+        let logits = logits_t
+            .to_vec_f32()
+            .map_err(grim_core::Error::Tensor)?;
+        let mut pairs: Vec<(u32, f32)> = logits
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (i as u32, v))
+            .collect();
+        pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(topk);
+        Ok(pairs)
+    }
+
     /// Debug: read back the per-application hidden states recorded by
     /// `GRIM_INKLING2_GRAPH_DBG` (warmup or replayed graph), `[total_slots, hidden]`.
     pub fn inkling2_read_dbg(&self, ord: usize) -> Option<Vec<f32>> {
