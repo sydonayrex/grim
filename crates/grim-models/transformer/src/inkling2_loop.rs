@@ -1442,7 +1442,13 @@ impl BankLayout {
             }
             Self::Iq4Nl => "grim_dot4_iq4nl_q81_moe_grouped",
             Self::Q80 => "grim_dot4_q80_q81_moe_grouped",
-            Self::Q3K => "grim_dot4_q3k_q81_moe_grouped",
+            Self::Q3K => {
+                if grim_backend_rocm::kernels::ghost_raven::moe_ghost_raven_enabled() {
+                    "grim_ghost_raven_q3k_q81_moe_grouped"
+                } else {
+                    "grim_dot4_q3k_q81_moe_grouped"
+                }
+            }
             Self::Q4K => "grim_dot4_q4k_q81_moe_grouped",
             Self::Q5K => "grim_dot4_q5k_q81_moe_grouped",
             Self::Q6K => "grim_dot4_q6k_q81_moe_grouped",
