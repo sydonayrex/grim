@@ -1027,11 +1027,24 @@ impl DFlash2Model {
             if let Some(qp) = lw.q_proj.device_ptr() {
                 let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, qp, sc_q, q_ptr, b_i, h_i, q_dim, sc);
             }
-            if let Some(kp) = lw.k_proj.device_ptr() {
-                let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, kp, sc_k, k_ptr, b_i, h_i, kv_dim, sc);
-            }
-            if let Some(vp) = lw.v_proj.device_ptr() {
-                let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, vp, sc_v, v_ptr, b_i, h_i, kv_dim, sc);
+            match (lw.k_proj.device_ptr(), lw.v_proj.device_ptr()) {
+                (Some(kp), Some(vp))
+                    if grim_backend_rocm::kernels::ghost_crow::ghost_crow_enabled()
+                        && b_i <= 8
+                        && (h_i % 4 == 0) =>
+                {
+                    let _ = grim_backend_rocm::kernels::ghost_crow::launch_ghost_crow_q8_pair_nk_row8_on_stream(
+                        device, h2_ptr, kp, vp, sc_k, sc_v, k_ptr, v_ptr, b_i, h_i, kv_dim, sc,
+                    );
+                }
+                (kp_opt, vp_opt) => {
+                    if let Some(kp) = kp_opt {
+                        let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, kp, sc_k, k_ptr, b_i, h_i, kv_dim, sc);
+                    }
+                    if let Some(vp) = vp_opt {
+                        let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, vp, sc_v, v_ptr, b_i, h_i, kv_dim, sc);
+                    }
+                }
             }
             // 5. Per-head q_norm / k_norm.
             if let Some(qn) = lw.q_norm.device_ptr() {
@@ -1196,21 +1209,36 @@ impl DFlash2Model {
             for (l, lw) in gpu.layers.iter().enumerate() {
                 let sk_ptr = gpu.staged_k[l].device_ptr().unwrap_or(0);
                 let sv_ptr = gpu.staged_v[l].device_ptr().unwrap_or(0);
-                if let Some(kp) = lw.k_proj.device_ptr() {
-                    let sc_k = *gpu.q8_scales.get(&format!("l{l}.k_proj")).unwrap_or(&1.0);
-                    let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
-                        dev, h_ptr, kp, sc_k, sk_ptr, c_i, h_i, kv_dim, sc,
-                    );
+                match (lw.k_proj.device_ptr(), lw.v_proj.device_ptr()) {
+                    (Some(kp), Some(vp))
+                        if grim_backend_rocm::kernels::ghost_crow::ghost_crow_enabled()
+                            && c_i <= 8
+                            && (h_i % 4 == 0) =>
+                    {
+                        let sc_k = *gpu.q8_scales.get(&format!("l{l}.k_proj")).unwrap_or(&1.0);
+                        let sc_v = *gpu.q8_scales.get(&format!("l{l}.v_proj")).unwrap_or(&1.0);
+                        let _ = grim_backend_rocm::kernels::ghost_crow::launch_ghost_crow_q8_pair_nk_row8_on_stream(
+                            dev, h_ptr, kp, vp, sc_k, sc_v, sk_ptr, sv_ptr, c_i, h_i, kv_dim, sc,
+                        );
+                    }
+                    (kp_opt, vp_opt) => {
+                        if let Some(kp) = kp_opt {
+                            let sc_k = *gpu.q8_scales.get(&format!("l{l}.k_proj")).unwrap_or(&1.0);
+                            let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
+                                dev, h_ptr, kp, sc_k, sk_ptr, c_i, h_i, kv_dim, sc,
+                            );
+                        }
+                        if let Some(vp) = vp_opt {
+                            let sc_v = *gpu.q8_scales.get(&format!("l{l}.v_proj")).unwrap_or(&1.0);
+                            let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
+                                dev, h_ptr, vp, sc_v, sv_ptr, c_i, h_i, kv_dim, sc,
+                            );
+                        }
+                    }
                 }
                 if let Some(kn) = lw.k_norm.device_ptr() {
                     let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_rmsnorm_on_stream(
                         dev, sk_ptr, kn, sk_ptr, c_i * nkvh_i, hd_i, self.cfg.rms_norm_eps, sc,
-                    );
-                }
-                if let Some(vp) = lw.v_proj.device_ptr() {
-                    let sc_v = *gpu.q8_scales.get(&format!("l{l}.v_proj")).unwrap_or(&1.0);
-                    let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
-                        dev, h_ptr, vp, sc_v, sv_ptr, c_i, h_i, kv_dim, sc,
                     );
                 }
             }
