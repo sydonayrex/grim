@@ -8,7 +8,7 @@ use grim_backend_rocm::kernels::dflash2::{DFLASH2_HIP_SRC, DFLASH2_KERNELS};
 
 #[test]
 fn dflash2_hip_source_has_all_kernels_and_explicit_params() {
-    assert_eq!(DFLASH2_KERNELS.len(), 15);
+    assert_eq!(DFLASH2_KERNELS.len(), 18);
     for sym in DFLASH2_KERNELS {
         assert!(
             DFLASH2_HIP_SRC.contains(&format!("extern \"C\" __global__ void {sym}(")),
@@ -387,5 +387,70 @@ fn dflash2_gemm_prototype_bench_on_rocm() {
             (flops / 1e9) / (us * 1e-6)
         );
     }
+    unsafe { grim_hip_sys::hipStreamDestroy(stream) };
+}
+
+#[test]
+fn dflash2_unembed_bench_on_rocm() {
+    use grim_backend_rocm::kernels::dflash2::{
+        launch_dflash2_gemm_proto_on_stream, launch_dflash2_q8_gemm_on_stream,
+    };
+    use grim_backend_rocm::RocmDevice;
+    use grim_tensor::{CoreTensorOps, DType, MemoryOps, Shape};
+    use std::time::Instant;
+
+    let dev = RocmDevice::new(0);
+    let stream = dev
+        .create_non_blocking_stream()
+        .expect("create stream")
+        .cast::<grim_hip_sys::ihipStream_t>();
+
+    // Inkling-2-Mini unembed shape: k=2304, v=201024 (use full 201024 vocab in Q8 = ~442 MB)
+    let (m, k, n) = (8usize, 2304usize, 201024usize);
+    let a_host = vec![0.01f32; m * k];
+    let b_q8_host = vec![1u8; k * n];
+    let b_w4_host = vec![0x99u8; (k / 2) * n];
+    let out_zeros = vec![0.0f32; m * n];
+
+    let d_a = CoreTensorOps::from_cpu(&dev, &a_host, &Shape::new(vec![m, k]), DType::F32).unwrap();
+    let d_a_q8 = MemoryOps::from_cpu_bytes(&dev, &vec![1u8; m * k], &Shape::new(vec![m, k]), DType::U8).unwrap();
+    let d_b_q8 = MemoryOps::from_cpu_bytes(&dev, &b_q8_host, &Shape::new(vec![n, k]), DType::U8).unwrap();
+    let d_b_w4 = MemoryOps::from_cpu_bytes(&dev, &b_w4_host, &Shape::new(vec![n, k / 2]), DType::U8).unwrap();
+    let d_o = CoreTensorOps::from_cpu(&dev, &out_zeros, &Shape::new(vec![m, n]), DType::F32).unwrap();
+
+    let ap = d_a.device_ptr().unwrap();
+    let ap8 = d_a_q8.device_ptr().unwrap();
+    let bp8 = d_b_q8.device_ptr().unwrap();
+    let bp4 = d_b_w4.device_ptr().unwrap();
+    let op = d_o.device_ptr().unwrap();
+    let iters = 20usize;
+    let flops = 2.0 * (m * k * n) as f64;
+    let q8_bytes = (m * k * 4 + k * n + m * n * 4) as f64;
+    let sdot4_bytes = (m * k + k * n + m * n * 4) as f64;
+    let w4_bytes = (m * k * 4 + (k / 2) * n + m * n * 4) as f64;
+
+    for (name, rpw, aptr, bp, bytes) in [
+        ("grim_dflash2_q8_gemm_nk_row4_f32", 4, ap, bp8, q8_bytes),
+        ("grim_dflash2_q8_gemm_nk_row8_f32", 8, ap, bp8, q8_bytes),
+        ("grim_dflash2_q8_vec4_nk_row4_f32", 4, ap, bp8, q8_bytes),
+        ("grim_dflash2_q8_sdot4_nk_row4_f32", 4, ap8, bp8, sdot4_bytes),
+        ("grim_dflash2_w4_gemm_nk_row8_f32", 8, ap, bp4, w4_bytes),
+        ("grim_dflash2_w4_vec4_nk_row8_f32", 8, ap, bp4, w4_bytes),
+    ] {
+        launch_dflash2_gemm_proto_on_stream(&dev, name, rpw, aptr, bp, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+        unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            launch_dflash2_gemm_proto_on_stream(&dev, name, rpw, aptr, bp, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+        }
+        unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!(
+            "[dflash2-unembed-bench] m={m} k={k} v={n} | {name}: {us:.1} us | {:.1} GB/s | {:.1} GFLOP/s",
+            (bytes / 1e9) / (us * 1e-6),
+            (flops / 1e9) / (us * 1e-6)
+        );
+    }
+    let _ = launch_dflash2_q8_gemm_on_stream;
     unsafe { grim_hip_sys::hipStreamDestroy(stream) };
 }

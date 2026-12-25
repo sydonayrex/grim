@@ -451,6 +451,141 @@ extern "C" __global__ void grim_dflash2_w4_gemm_nk_row8_f32(
     }
 }
 
+// Prototype 8: Q8xQ8 DP4A (__builtin_amdgcn_sdot4) coalesced [n, k] 4-row GEMM (RDNA4 native)
+extern "C" __global__ void grim_dflash2_q8_sdot4_nk_row4_f32(
+    const int8_t* __restrict__ a_q8,
+    const int8_t* __restrict__ b_q8,
+    float scale,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int col = warp % n;
+    const int row0 = (warp / n) * 4;
+    if (row0 >= m) return;
+    const int k4 = k >> 2;
+    const int32_t* b4 = (const int32_t*)(b_q8 + (size_t)col * k);
+    int32_t acc[4] = {0, 0, 0, 0};
+    for (int i4 = lane; i4 < k4; i4 += 32) {
+        const int32_t bv = b4[i4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (row0 + r < m) {
+                const int32_t av = ((const int32_t*)(a_q8 + (size_t)(row0 + r) * k))[i4];
+                acc[r] = __builtin_amdgcn_sudot4(true, av, true, bv, acc[r], false);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        acc[r] += __shfl_down(acc[r], 16, 32);
+        acc[r] += __shfl_down(acc[r], 8, 32);
+        acc[r] += __shfl_down(acc[r], 4, 32);
+        acc[r] += __shfl_down(acc[r], 2, 32);
+        acc[r] += __shfl_down(acc[r], 1, 32);
+        if (lane == 0 && row0 + r < m) out[(size_t)(row0 + r) * n + col] = (float)acc[r] * scale;
+    }
+}
+
+// Prototype 9: Vectorized uint32_t (8 nibbles/load) coalesced [n, k/2] 8-row W4 GEMM
+extern "C" __global__ void grim_dflash2_w4_vec4_nk_row8_f32(
+    const float* __restrict__ a,
+    const uint8_t* __restrict__ b_w4,
+    float scale,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int col = warp % n;
+    const int row0 = (warp / n) * 8;
+    if (row0 >= m) return;
+    const int k_u32 = k >> 3; // 8 int4 weights per uint32_t
+    const uint32_t* b_row = (const uint32_t*)(b_w4 + (size_t)col * (k >> 1));
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int u = lane; u < k_u32; u += 32) {
+        const uint32_t pack = b_row[u];
+        const int i0 = u << 3;
+        float w[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            w[j] = (float)((int)((pack >> (j * 4)) & 0x0F) - 8);
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (row0 + r < m) {
+                const float* ar = a + (size_t)(row0 + r) * k + i0;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) acc[r] += ar[j] * w[j];
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc[r] += __shfl_down(acc[r], 16, 32);
+        acc[r] += __shfl_down(acc[r], 8, 32);
+        acc[r] += __shfl_down(acc[r], 4, 32);
+        acc[r] += __shfl_down(acc[r], 2, 32);
+        acc[r] += __shfl_down(acc[r], 1, 32);
+        if (lane == 0 && row0 + r < m) out[(size_t)(row0 + r) * n + col] = acc[r] * scale;
+    }
+}
+
+// Prototype 10: 128-bit int4 vectorized coalesced [n, k] 4-row Q8 GEMM (16 weights/load)
+extern "C" __global__ void grim_dflash2_q8_vec4_nk_row4_f32(
+    const float* __restrict__ a,
+    const int8_t* __restrict__ b_q8,
+    float scale,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int col = warp % n;
+    const int row0 = (warp / n) * 4;
+    if (row0 >= m) return;
+    const int k16 = k >> 4;
+    const int4* b16 = (const int4*)(b_q8 + (size_t)col * k);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int p = lane; p < k16; p += 32) {
+        const int4 v = b16[p];
+        const int32_t words[4] = {v.x, v.y, v.z, v.w};
+        const int base_i = p << 4;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int32_t pack = words[q];
+            const float w0 = (float)(int8_t)(pack & 0xFF);
+            const float w1 = (float)(int8_t)((pack >> 8) & 0xFF);
+            const float w2 = (float)(int8_t)((pack >> 16) & 0xFF);
+            const float w3 = (float)(int8_t)((pack >> 24) & 0xFF);
+            const int i = base_i + (q << 2);
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (row0 + r < m) {
+                    const float* ar = a + (size_t)(row0 + r) * k + i;
+                    acc[r] += ar[0] * w0 + ar[1] * w1 + ar[2] * w2 + ar[3] * w3;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        acc[r] += __shfl_down(acc[r], 16, 32);
+        acc[r] += __shfl_down(acc[r], 8, 32);
+        acc[r] += __shfl_down(acc[r], 4, 32);
+        acc[r] += __shfl_down(acc[r], 2, 32);
+        acc[r] += __shfl_down(acc[r], 1, 32);
+        if (lane == 0 && row0 + r < m) out[(size_t)(row0 + r) * n + col] = acc[r] * scale;
+    }
+}
+
 extern "C" __global__ void grim_dflash2_window_attn_f32(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -543,6 +678,9 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_q8_gemm_nk_row4_f32",
     "grim_dflash2_q8_gemm_nk_row8_f32",
     "grim_dflash2_w4_gemm_nk_row8_f32",
+    "grim_dflash2_q8_sdot4_nk_row4_f32",
+    "grim_dflash2_w4_vec4_nk_row8_f32",
+    "grim_dflash2_q8_vec4_nk_row4_f32",
     "grim_dflash2_window_attn_f32",
     "grim_dflash2_rmsnorm_f32",
     "grim_dflash2_add_inplace_f32",
