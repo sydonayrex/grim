@@ -8,7 +8,7 @@ use grim_backend_rocm::kernels::dflash2::{DFLASH2_HIP_SRC, DFLASH2_KERNELS};
 
 #[test]
 fn dflash2_hip_source_has_all_kernels_and_explicit_params() {
-    assert_eq!(DFLASH2_KERNELS.len(), 6);
+    assert_eq!(DFLASH2_KERNELS.len(), 8);
     for sym in DFLASH2_KERNELS {
         assert!(
             DFLASH2_HIP_SRC.contains(&format!("extern \"C\" __global__ void {sym}(")),
@@ -200,4 +200,110 @@ fn dflash2_select_gpu_parity_on_rocm() {
     // step 0: prev=0([1,0]), cand 1: 0.5+0=0.5, cand 2: 1.0+1.0=2.0 -> picks 2
     // step 1: prev=2([1,1]), cand 0: 0.2+1.0=1.2, cand 3: 0.9+1.0=1.9 -> picks 3
     assert_eq!((t0, t1), (2, 3));
+}
+
+#[test]
+fn dflash2_interconnect_acceptance_on_rocm() {
+    use grim_backend_rocm::kernels::dflash2::{
+        download_bytes_from_ptr, launch_dflash2_q8_gemm_on_stream, launch_dflash2_select_on_stream,
+        launch_dflash2_slot_rope_on_stream, launch_dflash2_swiglu_on_stream,
+        launch_dflash2_window_attn_on_stream, upload_bytes_to_ptr,
+    };
+    use grim_backend_rocm::RocmDevice;
+    use grim_tensor::{CoreTensorOps, DType, MemoryOps, Shape};
+
+    let dev = RocmDevice::new(0);
+    let stream = dev
+        .create_non_blocking_stream()
+        .expect("create stream")
+        .cast::<grim_hip_sys::ihipStream_t>();
+
+    // Minimal shape: seq=2, hidden=4, heads=1, kv_heads=1, head_dim=4
+    let seq = 2usize;
+    let dim = 4usize;
+    let n = seq * dim;
+    let zeros = vec![0.0f32; n];
+
+    // 1. In-place H2D upload into preallocated buffer
+    let d_x = CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
+    let x_host = [1.0f32, 0.5, -0.5, 2.0, 0.25, -1.0, 1.5, 0.5];
+    let x_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(x_host.as_ptr().cast::<u8>(), x_host.len() * 4) };
+    upload_bytes_to_ptr(d_x.device_ptr().unwrap(), x_bytes).expect("upload x");
+
+    // 2. Identity Q8 weight matrix [4, 4] with scale=1.0
+    let mut w_q8 = vec![0u8; dim * dim];
+    for i in 0..dim {
+        w_q8[i * dim + i] = 1u8;
+    }
+    let d_w = MemoryOps::from_cpu_bytes(&dev, &w_q8, &Shape::new(vec![dim, dim]), DType::U8).unwrap();
+    let d_q = CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
+    let d_k = CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
+    let d_v = CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
+    let d_attn = CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
+    let d_ffn = CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
+
+    launch_dflash2_q8_gemm_on_stream(
+        &dev, d_x.device_ptr().unwrap(), d_w.device_ptr().unwrap(), 1.0,
+        d_q.device_ptr().unwrap(), seq as i32, dim as i32, dim as i32, stream,
+    ).expect("q8 gemm q");
+    launch_dflash2_q8_gemm_on_stream(
+        &dev, d_x.device_ptr().unwrap(), d_w.device_ptr().unwrap(), 1.0,
+        d_k.device_ptr().unwrap(), seq as i32, dim as i32, dim as i32, stream,
+    ).expect("q8 gemm k");
+    launch_dflash2_q8_gemm_on_stream(
+        &dev, d_x.device_ptr().unwrap(), d_w.device_ptr().unwrap(), 1.0,
+        d_v.device_ptr().unwrap(), seq as i32, dim as i32, dim as i32, stream,
+    ).expect("q8 gemm v");
+
+    // 3. Slot RoPE on k
+    let pos_bytes: Vec<u8> = [0i32, 1i32].iter().flat_map(|p| p.to_le_bytes()).collect();
+    let d_pos = MemoryOps::from_cpu_bytes(&dev, &pos_bytes, &Shape::new(vec![8]), DType::U8).unwrap();
+    launch_dflash2_slot_rope_on_stream(
+        &dev, d_k.device_ptr().unwrap(), d_pos.device_ptr().unwrap(), d_k.device_ptr().unwrap(),
+        seq as i32, 1, dim as i32, 10000.0, stream,
+    ).expect("slot rope");
+
+    // 4. Non-causal window attention
+    launch_dflash2_window_attn_on_stream(
+        &dev, d_q.device_ptr().unwrap(), d_k.device_ptr().unwrap(), d_v.device_ptr().unwrap(),
+        d_attn.device_ptr().unwrap(), seq as i32, seq as i32, 1, 1, dim as i32, stream,
+    ).expect("window attn");
+
+    // 5. SwiGLU on (attn_out, v)
+    launch_dflash2_swiglu_on_stream(
+        &dev, d_attn.device_ptr().unwrap(), d_v.device_ptr().unwrap(),
+        d_ffn.device_ptr().unwrap(), n as i32, stream,
+    ).expect("swiglu");
+
+    // 6. Bilinear selector
+    let cand_bytes: Vec<u8> = [1u32, 2u32].iter().flat_map(|c| c.to_le_bytes()).collect();
+    let d_cand = MemoryOps::from_cpu_bytes(&dev, &cand_bytes, &Shape::new(vec![8]), DType::U8).unwrap();
+    let d_unary = CoreTensorOps::from_cpu(&dev, &[0.1f32, 2.0f32], &Shape::new(vec![2]), DType::F32).unwrap();
+    let d_hp = CoreTensorOps::from_cpu(&dev, &[1.0f32, 1.0f32], &Shape::new(vec![2]), DType::F32).unwrap();
+    let d_cb = CoreTensorOps::from_cpu(&dev, &[0.0f32; 8], &Shape::new(vec![8]), DType::F32).unwrap();
+    let d_sel = MemoryOps::from_cpu_bytes(&dev, &[0u8; 4], &Shape::new(vec![4]), DType::U8).unwrap();
+    launch_dflash2_select_on_stream(
+        &dev, d_cand.device_ptr().unwrap(), d_unary.device_ptr().unwrap(),
+        d_hp.device_ptr().unwrap(), d_cb.device_ptr().unwrap(), d_cb.device_ptr().unwrap(),
+        d_sel.device_ptr().unwrap(), 0, 1, 2, 2, stream,
+    ).expect("select");
+
+    unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
+
+    // 7. Download and assert finiteness + exact selector output
+    let mut ffn_bytes = vec![0u8; n * 4];
+    download_bytes_from_ptr(d_ffn.device_ptr().unwrap(), &mut ffn_bytes).expect("download ffn");
+    let ffn_vals: Vec<f32> = ffn_bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    for (i, &val) in ffn_vals.iter().enumerate() {
+        assert!(val.is_finite(), "non-finite ffn output at {i}: {val}");
+    }
+    let mut sel_bytes = [0u8; 4];
+    download_bytes_from_ptr(d_sel.device_ptr().unwrap(), &mut sel_bytes).expect("download sel");
+    let chosen = u32::from_le_bytes(sel_bytes);
+    unsafe { grim_hip_sys::hipStreamDestroy(stream) };
+    assert_eq!(chosen, 2, "selector should choose token 2 (unary 2.0 > 0.1)");
 }

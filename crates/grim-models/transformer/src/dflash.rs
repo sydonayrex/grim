@@ -952,118 +952,91 @@ impl DFlash2Model {
                 &slot_pos_bytes,
             );
         }
-        let x_dev_ref = gpu.scratch_x.as_ref();
-        let h_shape = grim_tensor::Shape::new(vec![block, h_dim]);
-        let h_out = gpu
-            .scratch_h
-            .as_any()
-            .downcast_ref::<grim_backend_rocm::RocmStorage>();
         let h_ptr = gpu.scratch_h.device_ptr().unwrap_or(0);
         let c_ptr = gpu.scratch_coef.device_ptr().unwrap_or(0);
         let h2_ptr = gpu.scratch_h2.device_ptr().unwrap_or(0);
         let k_ptr = gpu.scratch_k.device_ptr().unwrap_or(0);
+        let q_ptr = gpu.scratch_q.device_ptr().unwrap_or(0);
+        let v_ptr = gpu.scratch_v.device_ptr().unwrap_or(0);
+        let attn_ptr = gpu.scratch_attn_out.device_ptr().unwrap_or(0);
+        let o_ptr = gpu.scratch_o_out.device_ptr().unwrap_or(0);
+        let q_dim = (self.cfg.num_heads * self.cfg.head_dim) as i32;
+        let kv_dim = (self.cfg.num_kv_heads * self.cfg.head_dim) as i32;
+        let coef_dim = self.cfg.conv_coef_dim() as i32;
+        let h_i = h_dim as i32;
+        let b_i = block as i32;
+        let hd_i = self.cfg.head_dim as i32;
+        let nh_i = self.cfg.num_heads as i32;
+        let nkvh_i = self.cfg.num_kv_heads as i32;
+        let eps = self.cfg.rms_norm_eps;
+        let sc = stream.cast();
+        use grim_backend_rocm::kernels::dflash2::{
+            launch_dflash2_add_inplace_on_stream, launch_dflash2_q8_gemm_on_stream,
+            launch_dflash2_rmsnorm_on_stream, launch_dflash2_window_attn_on_stream,
+        };
         for (l, lw) in gpu.layers.iter().enumerate() {
-            if let Some(h_rocm) = h_out {
-                let _ = device.rms_norm_into(
-                    x_dev_ref,
-                    lw.attn_norm.as_ref(),
-                    self.cfg.rms_norm_eps,
-                    h_rocm,
-                    &h_shape,
-                );
+            // 1. Attention RMSNorm on `gpu.stream` (single stream, no inter-stream race).
+            if let Some(wn) = lw.attn_norm.device_ptr() {
+                let _ = launch_dflash2_rmsnorm_on_stream(device, x_ptr, wn, h_ptr, b_i, h_i, eps, sc);
             }
-            if h_ptr != 0 && c_ptr != 0 && h2_ptr != 0 {
-                let _ = self.gpu_conv_on_stream(
-                    device,
-                    l,
-                    false,
-                    block,
-                    0,
-                    h_ptr,
-                    c_ptr,
-                    h2_ptr,
-                    stream,
-                );
+            // 2. Dynamic conv coefficient projection (`attn_conv_proj`).
+            if let Some(cp) = lw.attn_conv_proj.device_ptr() {
+                let sc_cp = *gpu.q8_scales.get(&format!("l{l}.attn_conv_proj")).unwrap_or(&1.0);
+                let _ = launch_dflash2_q8_gemm_on_stream(device, h_ptr, cp, sc_cp, c_ptr, b_i, h_i, coef_dim, sc);
             }
-            let q_ptr = gpu.scratch_q.device_ptr().unwrap_or(0);
-            let v_ptr = gpu.scratch_v.device_ptr().unwrap_or(0);
-            let attn_ptr = gpu.scratch_attn_out.device_ptr().unwrap_or(0);
-            let o_ptr = gpu.scratch_o_out.device_ptr().unwrap_or(0);
-            let q_dim = (self.cfg.num_heads * self.cfg.head_dim) as i32;
-            let kv_dim = (self.cfg.num_kv_heads * self.cfg.head_dim) as i32;
-            let h_i = h_dim as i32;
-            let b_i = block as i32;
+            // 3. Conv side=0 (`h -> h2`).
+            let _ = self.gpu_conv_on_stream(device, l, false, block, 0, h_ptr, c_ptr, h2_ptr, stream);
+            // 4. Q/K/V Q8 GEMMs.
             let sc_q = *gpu.q8_scales.get(&format!("l{l}.q_proj")).unwrap_or(&1.0);
             let sc_k = *gpu.q8_scales.get(&format!("l{l}.k_proj")).unwrap_or(&1.0);
             let sc_v = *gpu.q8_scales.get(&format!("l{l}.v_proj")).unwrap_or(&1.0);
             let sc_o = *gpu.q8_scales.get(&format!("l{l}.o_proj")).unwrap_or(&1.0);
-            if h2_ptr != 0 && q_ptr != 0 {
-                if let Some(qp) = lw.q_proj.device_ptr() {
-                    let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
-                        device, h2_ptr, qp, sc_q, q_ptr, b_i, h_i, q_dim, stream.cast(),
-                    );
-                }
+            if let Some(qp) = lw.q_proj.device_ptr() {
+                let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, qp, sc_q, q_ptr, b_i, h_i, q_dim, sc);
             }
-            if h2_ptr != 0 && k_ptr != 0 {
-                if let Some(kp) = lw.k_proj.device_ptr() {
-                    let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
-                        device, h2_ptr, kp, sc_k, k_ptr, b_i, h_i, kv_dim, stream.cast(),
-                    );
-                }
+            if let Some(kp) = lw.k_proj.device_ptr() {
+                let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, kp, sc_k, k_ptr, b_i, h_i, kv_dim, sc);
             }
-            if h2_ptr != 0 && v_ptr != 0 {
-                if let Some(vp) = lw.v_proj.device_ptr() {
-                    let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
-                        device, h2_ptr, vp, sc_v, v_ptr, b_i, h_i, kv_dim, stream.cast(),
-                    );
-                }
+            if let Some(vp) = lw.v_proj.device_ptr() {
+                let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, vp, sc_v, v_ptr, b_i, h_i, kv_dim, sc);
             }
-            if k_ptr != 0 && slot_pos_ptr != 0 {
+            // 5. Per-head q_norm / k_norm.
+            if let Some(qn) = lw.q_norm.device_ptr() {
+                let _ = launch_dflash2_rmsnorm_on_stream(device, q_ptr, qn, q_ptr, b_i * nh_i, hd_i, eps, sc);
+            }
+            if let Some(kn) = lw.k_norm.device_ptr() {
+                let _ = launch_dflash2_rmsnorm_on_stream(device, k_ptr, kn, k_ptr, b_i * nkvh_i, hd_i, eps, sc);
+            }
+            // 6. RoPE on BOTH q and k.
+            if slot_pos_ptr != 0 {
+                let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream(
+                    device, q_ptr, slot_pos_ptr, q_ptr, b_i, nh_i, hd_i, self.cfg.rope_theta, sc,
+                );
                 let _ = self.gpu_slot_rope_on_stream(device, k_ptr, slot_pos_ptr, k_ptr, block, stream);
             }
-            if q_ptr != 0 && k_ptr != 0 && v_ptr != 0 && attn_ptr != 0 {
-                let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_window_attn_on_stream(
-                    device,
-                    q_ptr,
-                    k_ptr,
-                    v_ptr,
-                    attn_ptr,
-                    b_i,
-                    b_i,
-                    self.cfg.num_heads as i32,
-                    self.cfg.num_kv_heads as i32,
-                    self.cfg.head_dim as i32,
-                    stream.cast(),
-                );
+            // 7. Non-causal windowed GQA attention.
+            let _ = launch_dflash2_window_attn_on_stream(device, q_ptr, k_ptr, v_ptr, attn_ptr, b_i, b_i, nh_i, nkvh_i, hd_i, sc);
+            // 8. O projection + conv side=1 + residual add (`x += attn_fin`).
+            if let Some(op) = lw.o_proj.device_ptr() {
+                let _ = launch_dflash2_q8_gemm_on_stream(device, attn_ptr, op, sc_o, o_ptr, b_i, q_dim, h_i, sc);
             }
-            if attn_ptr != 0 && o_ptr != 0 {
-                if let Some(op) = lw.o_proj.device_ptr() {
-                    let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_q8_gemm_on_stream(
-                        device, attn_ptr, op, sc_o, o_ptr, b_i, q_dim, h_i, stream.cast(),
-                    );
-                }
-            }
+            let _ = self.gpu_conv_on_stream(device, l, false, block, 1, o_ptr, c_ptr, h2_ptr, stream);
+            let _ = launch_dflash2_add_inplace_on_stream(device, x_ptr, h2_ptr, b_i * h_i, sc);
         }
-        // Final RMSNorm over `scratch_o_out` using `gpu.norm`.
-        if let Some(o_rocm) = gpu
-            .scratch_o_out
-            .as_any()
-            .downcast_ref::<grim_backend_rocm::RocmStorage>()
-        {
-            let _ = device.rms_norm_into(
-                gpu.scratch_o_out.as_ref(),
-                gpu.norm.as_ref(),
-                self.cfg.rms_norm_eps,
-                o_rocm,
-                &h_shape,
-            );
+        // Final RMSNorm over `x` into `scratch_o_out` using `gpu.norm`.
+        if let Some(wn) = gpu.norm.device_ptr() {
+            let _ = launch_dflash2_rmsnorm_on_stream(device, x_ptr, wn, o_ptr, b_i, h_i, eps, sc);
         }
-        // Return the device output buffer directly; only fall back to
-        // `forward_block_with_kv_cpu` if the device read fails.
-        match gpu.scratch_o_out.to_cpu_vec_f32() {
-            Ok(v) if v.len() >= block * h_dim => Ok(v[..block * h_dim].to_vec()),
-            _ => self.forward_block_with_kv_cpu(x_block, block),
+        // Download final normalized hidden states directly from `scratch_o_out`.
+        let mut out_bytes = vec![0u8; block * h_dim * 4];
+        if grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(o_ptr, &mut out_bytes).is_ok() {
+            let vals: Vec<f32> = out_bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            return Ok(vals);
         }
+        self.forward_block_with_kv_cpu(x_block, block)
     }
 
     /// Context pass on GPU: projects `[num_rows, n_taps * hidden_size]` through `fc` + `hidden_norm`

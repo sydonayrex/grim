@@ -8923,10 +8923,11 @@ impl Inkling2Loop {
         let logits = logits_t
             .to_vec_f32()
             .map_err(grim_core::Error::Tensor)?;
+        let softcap = 30.0f32;
         let mut pairs: Vec<(u32, f32)> = logits
             .into_iter()
             .enumerate()
-            .map(|(i, v)| (i as u32, v))
+            .map(|(i, v)| (i as u32, softcap * (v / softcap).tanh()))
             .collect();
         let k = topk.min(pairs.len());
         if k > 0 && k < pairs.len() {
