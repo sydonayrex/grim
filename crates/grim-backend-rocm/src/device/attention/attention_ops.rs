@@ -4444,8 +4444,13 @@ impl RocmDevice {
             moe_arm::fmt::F32,
             m,
         );
+        let swiglu_sym = if crate::kernels::ghost_crow::moe_ghost_crow_enabled() {
+            "grim_ghost_crow_moe_swiglu_softcap_q8_1"
+        } else {
+            "grim_inkling2_moe_swiglu_softcap_q8_1"
+        };
         self.launch_compute_kernel(
-            "grim_inkling2_moe_swiglu_softcap_q8_1",
+            swiglu_sym,
             crate::HipDim3::new(n_blks as u32, m as u32, 1),
             crate::HipDim3::new(32, 1, 1),
             &mut [
