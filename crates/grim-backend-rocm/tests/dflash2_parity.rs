@@ -760,6 +760,33 @@ fn dflash2_unembed_bench_on_rocm() {
         (pair_bytes / 1e9) / (us * 1e-6),
         (2.0 * flops / 1e9) / (us * 1e-6)
     );
+    // Novel IU4 x FP8(E4M3) row8 wave64 benchmark (per-column f32 scales[n])
+    {
+        let col_scales = vec![1.0f32; n];
+        let d_col_sc =
+            CoreTensorOps::from_cpu(&dev, &col_scales, &Shape::new(vec![n]), DType::F32).unwrap();
+        let sc_ptr = d_col_sc.device_ptr().unwrap();
+        grim_backend_rocm::kernels::wave64_iu4_fp8_dot::launch_novel_iu4_fp8e4m3_dot_row8_on_stream(
+            &dev, bp4, sc_ptr, ap8, op, m as i32, k as i32, n as i32, stream,
+        )
+        .unwrap();
+        unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            grim_backend_rocm::kernels::wave64_iu4_fp8_dot::launch_novel_iu4_fp8e4m3_dot_row8_on_stream(
+                &dev, bp4, sc_ptr, ap8, op, m as i32, k as i32, n as i32, stream,
+            )
+            .unwrap();
+        }
+        unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let iu4_bytes = w4_fp8_bytes + (n * 4) as f64;
+        eprintln!(
+            "[dflash2-unembed-bench] m={m} k={k} v={n} | grim_novel_iu4_fp8e4m3_dot_row8_wave64_f32: {us:.1} us | {:.1} GB/s | {:.1} GFLOP/s",
+            (iu4_bytes / 1e9) / (us * 1e-6),
+            (flops / 1e9) / (us * 1e-6)
+        );
+    }
     let _ = launch_dflash2_q8_gemm_on_stream;
     unsafe { grim_hip_sys::hipStreamDestroy(stream) };
 }
