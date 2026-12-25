@@ -2347,12 +2347,18 @@ impl SpeculativeCausalLm {
                         let graph_served = if let Some(mtp) = &self.mtp_target {
                             if mtp.supports_m2_graph() {
                                 let mut g = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
-                                let can_use_slot = g.0.is_none() || g.0 == Some(m);
+                                let can_use_slot = g.0.is_none() || g.0.map(|cm| m <= cm).unwrap_or(false);
                                 if can_use_slot {
-                                    let v_ids_u32: Vec<u32> = v_ids_raw.iter().map(|&x| x as u32).collect();
+                                    let mut v_ids_u32: Vec<u32> = v_ids_raw.iter().map(|&x| x as u32).collect();
+                                    if let Some(cm) = g.0 {
+                                        if v_ids_u32.len() < cm {
+                                            let pad_tok = v_ids_u32.last().copied().unwrap_or(0);
+                                            v_ids_u32.resize(cm, pad_tok);
+                                        }
+                                    }
                                     let res = mtp.forward_m2_graph(&mut g.1, session, &v_ids_u32, base_pos as u32);
                                     if g.0.is_none() && g.1.is_some() {
-                                        g.0 = Some(m);
+                                        g.0 = Some(v_ids_u32.len());
                                     }
                                     match res {
                                         Ok(Some(t)) => Some((t, !mtp.m2_graph_served_eager())),
