@@ -9,10 +9,6 @@
 
 /// HIP kernel source for DFlash2 drafter operations.
 pub const DFLASH2_HIP_SRC: &str = r#"
-#include <hip/hip_runtime.h>
-#include <math.h>
-#include <stdint.h>
-
 extern "C" __global__ void grim_dflash2_conv_f32(
     const float* __restrict__ hidden,
     const float* __restrict__ coef,

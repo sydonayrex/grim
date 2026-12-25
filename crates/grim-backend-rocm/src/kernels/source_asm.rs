@@ -164,6 +164,8 @@ pub fn compute_kernel_source() -> String {
     s.push_str(crate::kernels::device_sampler::DEVICE_SAMPLER_KERNEL_SOURCE);
     // B1: repeat-penalty pre-pass (grim_repeat_penalty_apply) — same TU requirement.
     s.push_str(crate::kernels::device_sampler::DEVICE_REPEAT_PENALTY_SOURCE);
+    // DFlash2 block-diffusion drafter kernels (conv, selector, slot-RoPE) — same TU requirement.
+    s.push_str(crate::kernels::dflash2::DFLASH2_HIP_SRC);
     s.push_str(crate::kernels::mxfp4_gemm::KERNEL_SOURCE);
     s.push_str(crate::kernels::compressed_gemm::WEIGHT_NA16_KERNEL);
     s.push_str(crate::kernels::compressed_gemm::EMBEDDING_NA16_INT_KERNEL);
