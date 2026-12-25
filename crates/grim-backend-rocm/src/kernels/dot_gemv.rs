@@ -1201,6 +1201,64 @@ extern "C" __global__ void grim_dot4_q80_f32act_add_gemv(
 }
 
 __launch_bounds__(32)
+// GhostRaven parallel-shuffle Q8_1 activation quantizer (exact ABI drop-in for grim_quantize_q8_1).
+// Eliminates both serial 32-iteration lane-0 global-memory loops via in-register warp __shfl_xor.
+extern "C" __global__ void grim_ghost_raven_quantize_q8_1(
+    const float* __restrict__ src,
+    unsigned char* __restrict__ dst,
+    int K,
+    int n_rows)
+{
+    const int global_blk = blockIdx.x;
+    const int n_q_blocks = K / GRIM_Q8_1_BLOCK_SIZE;
+    const int row = global_blk / n_q_blocks;
+    const int blk = global_blk % n_q_blocks;
+    if (row >= n_rows) return;
+
+    const int tid = threadIdx.x;
+    const float* row_src = src + (long long)row * K + blk * GRIM_Q8_1_BLOCK_SIZE;
+    unsigned char* row_dst = dst + (long long)row * n_q_blocks * GRIM_Q8_1_BYTES
+                                 + blk * GRIM_Q8_1_BYTES;
+
+    const float val = (tid < GRIM_Q8_1_BLOCK_SIZE) ? row_src[tid] : 0.0f;
+    float amax = __builtin_fabsf(val);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float other = __shfl_xor(amax, off, 32);
+        if (other > amax) amax = other;
+    }
+
+    const float d = (amax > 1e-9f) ? (amax / 127.0f) : 0.0f;
+    float q_flt = (d > 0.0f) ? __builtin_roundf(val / d) : 0.0f;
+    if (q_flt > 127.0f) q_flt = 127.0f;
+    if (q_flt < -127.0f) q_flt = -127.0f;
+    const signed char qi = (signed char)q_flt;
+
+    float fsum = (tid < GRIM_Q8_1_BLOCK_SIZE) ? q_flt : 0.0f;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        fsum += __shfl_xor(fsum, off, 32);
+    }
+
+    if (tid == 0) {
+        const float d_finite = (d > 65504.0f) ? 65504.0f : d;
+        const float s_val = fsum * d;
+        const float s_finite = (s_val > 65504.0f) ? 65504.0f : ((s_val < -65504.0f) ? -65504.0f : s_val);
+        _Float16 hd = (_Float16)d_finite;
+        _Float16 hs = (_Float16)s_finite;
+        unsigned short wd, ws;
+        __builtin_memcpy(&wd, &hd, 2);
+        __builtin_memcpy(&ws, &hs, 2);
+        row_dst[0] = (unsigned char)(wd & 0xFF);
+        row_dst[1] = (unsigned char)(wd >> 8);
+        row_dst[2] = (unsigned char)(ws & 0xFF);
+        row_dst[3] = (unsigned char)(ws >> 8);
+    }
+    if (tid < GRIM_Q8_1_BLOCK_SIZE) {
+        ((signed char*)(row_dst + 4))[tid] = qi;
+    }
+}
+
 extern "C" __global__ void grim_quantize_q8_1(
     const float* __restrict__ src,
     unsigned char* __restrict__ dst,

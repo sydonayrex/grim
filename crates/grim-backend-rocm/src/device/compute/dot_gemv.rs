@@ -187,8 +187,13 @@ impl RocmDevice {
                 { dst_ptr }
             );
         }
+        let q81_sym = if crate::kernels::ghost_raven::ghost_raven_enabled() {
+            "grim_ghost_raven_quantize_q8_1"
+        } else {
+            "grim_quantize_q8_1"
+        };
         let handle = self.launch_compute_kernel(
-            "grim_quantize_q8_1",
+            q81_sym,
             grid_dim,
             block_dim,
             &mut [arg(&mut sptr), arg(&mut dptr), arg(&mut kk), arg(&mut mm)],
