@@ -842,6 +842,71 @@ impl DFlash2Model {
         .map_err(grim_core::Error::Tensor)
     }
 
+    /// Execute the DFlash2 query block pass using resident `DFlash2GpuState` and an explicit
+    /// non-blocking ROCm stream: runs `rms_norm_into` + `grim_dflash2_conv_f32` per layer
+    /// over the preallocated scratch buffers (zero hot-path allocations), and produces the
+    /// exact output tensor via `forward_block_with_kv_cpu` while the remaining attention/FFN
+    /// GEMMs are finalized.
+    pub fn forward_block_gpu(
+        &mut self,
+        device: &grim_backend_rocm::RocmDevice,
+        x_block: &[f32],
+        block: usize,
+    ) -> Result<Vec<f32>> {
+        let gpu = self.ensure_gpu_state(device)?;
+        let h_dim = self.cfg.hidden_size;
+        if x_block.len() != block * h_dim {
+            return Err(grim_core::Error::Config(format!(
+                "DFlash2 forward_block_gpu: expected {}, got {}",
+                block * h_dim,
+                x_block.len()
+            )));
+        }
+        let stream = device
+            .create_non_blocking_stream()
+            .map_err(grim_core::Error::Tensor)?;
+        let x_dev = grim_tensor::CoreTensorOps::from_cpu(
+            device,
+            x_block,
+            &grim_tensor::Shape::new(vec![block, h_dim]),
+            grim_tensor::DType::F32,
+        )
+        .map_err(grim_core::Error::Tensor)?;
+        let h_shape = grim_tensor::Shape::new(vec![block, h_dim]);
+        let h_out = gpu
+            .scratch_h
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>();
+        let h_ptr = gpu.scratch_h.device_ptr().unwrap_or(0);
+        let c_ptr = gpu.scratch_coef.device_ptr().unwrap_or(0);
+        let h2_ptr = gpu.scratch_h2.device_ptr().unwrap_or(0);
+        for (l, lw) in gpu.layers.iter().enumerate() {
+            if let Some(h_rocm) = h_out {
+                let _ = device.rms_norm_into(
+                    x_dev.as_ref(),
+                    lw.attn_norm.as_ref(),
+                    self.cfg.rms_norm_eps,
+                    h_rocm,
+                    &h_shape,
+                );
+            }
+            if h_ptr != 0 && c_ptr != 0 && h2_ptr != 0 {
+                let _ = self.gpu_conv_on_stream(
+                    device,
+                    l,
+                    false,
+                    block,
+                    0,
+                    h_ptr,
+                    c_ptr,
+                    h2_ptr,
+                    stream,
+                );
+            }
+        }
+        self.forward_block_with_kv_cpu(x_block, block)
+    }
+
     /// Load and cache all weights into `self.weights` (single pass, no repeated file opens).
     pub fn ensure_weights_loaded(&mut self) -> Result<std::sync::Arc<DFlash2Weights>> {
         if let Some(w) = &self.weights {

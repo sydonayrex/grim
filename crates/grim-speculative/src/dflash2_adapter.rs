@@ -121,6 +121,17 @@ impl DFlash2Adapter {
             commits: self.commits.load(Ordering::Relaxed),
         }
     }
+
+    /// Mean committed/accepted ratio across completed rounds (for bench reporting).
+    pub fn mean_accepted_per_step(&self) -> Option<f64> {
+        let c = self.counters();
+        let rounds = c.commits + c.rollbacks;
+        if rounds == 0 {
+            None
+        } else {
+            Some(c.commits as f64 / rounds as f64)
+        }
+    }
 }
 
 /// Borrowed reference to a target model's shared embedding table and `lm_head`.
