@@ -877,9 +877,41 @@ impl DFlash2Model {
             .scratch_h
             .as_any()
             .downcast_ref::<grim_backend_rocm::RocmStorage>();
+        let q_out = gpu
+            .scratch_q
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>();
+        let k_out = gpu
+            .scratch_k
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>();
+        let v_out = gpu
+            .scratch_v
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>();
+        let o_out = gpu
+            .scratch_o_out
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>();
         let h_ptr = gpu.scratch_h.device_ptr().unwrap_or(0);
         let c_ptr = gpu.scratch_coef.device_ptr().unwrap_or(0);
         let h2_ptr = gpu.scratch_h2.device_ptr().unwrap_or(0);
+        let k_ptr = gpu.scratch_k.device_ptr().unwrap_or(0);
+        let block_start_pos = self.paged_kv.live_tokens + self.paged_kv.staged_tokens;
+        let slot_pos_bytes: Vec<u8> = (0..block)
+            .flat_map(|i| ((block_start_pos + i) as i32).to_le_bytes())
+            .collect();
+        let slot_pos_dev = grim_tensor::MemoryOps::from_cpu_bytes(
+            device,
+            &slot_pos_bytes,
+            &grim_tensor::Shape::new(vec![slot_pos_bytes.len()]),
+            grim_tensor::DType::U8,
+        )
+        .ok();
+        let slot_pos_ptr = slot_pos_dev
+            .as_ref()
+            .and_then(|s| s.device_ptr())
+            .unwrap_or(0);
         for (l, lw) in gpu.layers.iter().enumerate() {
             if let Some(h_rocm) = h_out {
                 let _ = device.rms_norm_into(
@@ -901,6 +933,25 @@ impl DFlash2Model {
                     c_ptr,
                     h2_ptr,
                     stream,
+                );
+            }
+            if let Some(q_rocm) = q_out {
+                let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.q_proj.as_ref(), q_rocm);
+            }
+            if let Some(k_rocm) = k_out {
+                let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.k_proj.as_ref(), k_rocm);
+            }
+            if let Some(v_rocm) = v_out {
+                let _ = device.matmul_into(gpu.scratch_h2.as_ref(), lw.v_proj.as_ref(), v_rocm);
+            }
+            if k_ptr != 0 && slot_pos_ptr != 0 {
+                let _ = self.gpu_slot_rope_on_stream(device, k_ptr, slot_pos_ptr, k_ptr, block, stream);
+            }
+            if let Some(o_rocm) = o_out {
+                let _ = device.matmul_into(
+                    gpu.scratch_attn_out.as_ref(),
+                    lw.o_proj.as_ref(),
+                    o_rocm,
                 );
             }
         }

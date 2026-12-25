@@ -292,7 +292,12 @@ impl BlockDrafter for DFlash2ModelDrafter {
 
         let hidden = {
             let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
-            m.forward_block_with_kv_cpu(&embeds, 1 + steps)?
+            if m.gpu.is_some() {
+                let dev = grim_backend_rocm::RocmDevice::new(0);
+                m.forward_block_gpu(&dev, &embeds, 1 + steps)?
+            } else {
+                m.forward_block_with_kv_cpu(&embeds, 1 + steps)?
+            }
         };
 
         let mut per_step_cands = Vec::with_capacity(steps);

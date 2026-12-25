@@ -2283,6 +2283,12 @@ impl SpeculativeCausalLm {
                     };
                     let verify_ids = mk_row(v_ids)?;
                     let verify_pos = mk_row(v_pos)?;
+                    // Snapshot recurrent/GDN state before multi-row verify so rejected
+                    // draft rows never corrupt Inkling2Loop's recurrent state.
+                    let rec_snap = match (session.recurrent_hooks(), session.model_state()) {
+                        (Some(h), Some(st)) => h.snapshot_recurrent(st, base_pos as usize).ok().flatten(),
+                        _ => None,
+                    };
                     let v_out = self.target.forward(session, &verify_ids, &verify_pos, adapters)?;
 
                     // Greedy prefix verification across all `m` rows.
@@ -2322,11 +2328,16 @@ impl SpeculativeCausalLm {
                             .append(&emitted);
                         session.set_emitted_token_ids(emitted);
                     }
-                    // Roll back rejected draft rows so target KV/cursor match the
+                    // Roll back rejected draft rows so target KV/GDN/cursor match the
                     // verified prefix `[anchor, d_1, ..., d_accepted]`.
                     if accepted < draft_tokens.len() {
                         let target_pos = base_pos as usize + 1 + accepted;
                         let _ = session.rollback_kv_to(target_pos);
+                        if let (Some(h), Some(snap)) = (session.recurrent_hooks(), rec_snap) {
+                            if let Some(st) = session.model_state_mut() {
+                                let _ = h.restore_recurrent(st, snap.as_ref());
+                            }
+                        }
                         session.set_pos(target_pos);
                     }
                     v_out
