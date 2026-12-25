@@ -779,6 +779,13 @@ pub fn moe_ghost_crow_enabled() -> bool {
     )
 }
 
+/// Returns `true` when `wk` and `wv` share the exact same input buffer and can safely
+/// fuse via GhostCrow (`!is_full && !has_msgs && k_ptr == v_ptr && k_ptr != 0`).
+#[inline]
+pub fn ghost_crow_can_fuse_kv(k_in_ptr: u64, v_in_ptr: u64, is_full: bool, has_msgs: bool) -> bool {
+    ghost_crow_enabled() && !is_full && !has_msgs && k_in_ptr != 0 && k_in_ptr == v_in_ptr
+}
+
 /// Returns `true` when GhostCrow fused `gate+up` is the ideal default kernel for `(m, k, fmt)`.
 pub fn ghost_crow_ideal_for(
     m: usize,

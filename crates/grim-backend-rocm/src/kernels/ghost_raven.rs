@@ -745,6 +745,87 @@ extern "C" __global__ void grim_ghost_raven_iq4_nl_bf16dot_nk_row8_f32(
         if (lane == 0 && r < m_lim) out[(size_t)r * n + col] = acc[r];
     }
 }
+
+// Step 2 (validated fusion plan): Dual-output RMSNorm -> (f32_normed for router, q8_1 for w13_bank).
+// Eliminates the redundant VRAM readback of mlp_normed by grim_ghost_raven_quantize_q8_1.
+extern "C" __global__ void grim_ghost_raven_rmsnorm_q8_1(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out_f32,
+    unsigned char* __restrict__ out_q81,
+    int rows,
+    int dim,
+    float eps)
+{
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int bdim = blockDim.x;
+    const float* xr = x + (size_t)r * dim;
+    float* orow = out_f32 + (size_t)r * dim;
+
+    // 1. Parallel sum-of-squares across row
+    float ssq = 0.0f;
+    for (int i = tid; i < dim; i += bdim) {
+        const float v = xr[i];
+        ssq += v * v;
+    }
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nwarps = bdim >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ssq += __shfl_xor(ssq, off, 32);
+    __shared__ float s_red[8];
+    if (lane == 0 && wid < 8) s_red[wid] = ssq;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < nwarps) ? s_red[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) t += __shfl_xor(t, off, 32);
+        if (lane == 0) s_red[0] = rsqrtf(t / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_red[0];
+
+    // 2. Normalize -> emit BOTH f32 (for MoE router) and q8_1 (for w13_bank) in one pass
+    const int n_q_blks = dim >> 5;
+    unsigned char* qrow = out_q81 + (size_t)r * n_q_blks * 36;
+    for (int blk = wid; blk < n_q_blks; blk += nwarps) {
+        const int idx = (blk << 5) + lane;
+        const float normed = xr[idx] * inv_rms * (w ? w[idx] : 1.0f);
+        orow[idx] = normed;
+
+        float amax = fabsf(normed);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+        const float d = (amax > 1e-9f) ? (amax / 127.0f) : 0.0f;
+        float qf = (d > 0.0f) ? rintf(normed / d) : 0.0f;
+        if (qf > 127.0f) qf = 127.0f;
+        if (qf < -127.0f) qf = -127.0f;
+        const signed char qi = (signed char)qf;
+
+        float fsum = qf;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) fsum += __shfl_xor(fsum, off, 32);
+
+        unsigned char* dst = qrow + blk * 36;
+        if (lane == 0) {
+            const float d_fin = (d > 65504.0f) ? 65504.0f : d;
+            const float sv = fsum * d;
+            const float s_fin = (sv > 65504.0f) ? 65504.0f : ((sv < -65504.0f) ? -65504.0f : sv);
+            _Float16 hd = (_Float16)d_fin;
+            _Float16 hs = (_Float16)s_fin;
+            unsigned short wd, ws;
+            __builtin_memcpy(&wd, &hd, 2);
+            __builtin_memcpy(&ws, &hs, 2);
+            dst[0] = (unsigned char)(wd & 0xFF);
+            dst[1] = (unsigned char)(wd >> 8);
+            dst[2] = (unsigned char)(ws & 0xFF);
+            dst[3] = (unsigned char)(ws >> 8);
+        }
+        ((signed char*)(dst + 4))[lane] = qi;
+    }
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_RAVEN_HIP_SRC`].
@@ -761,6 +842,7 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_q6_k_bf16dot_nk_row8_f32",
     "grim_ghost_raven_q3_k_bf16dot_nk_row8_f32",
     "grim_ghost_raven_iq4_nl_bf16dot_nk_row8_f32",
+    "grim_ghost_raven_rmsnorm_q8_1",
 ];
 
 /// Runtime gate for the GhostRaven W4 BF16-dot arm (default ON; `GRIM_GHOST_RAVEN=0|false|off` disables).
@@ -829,6 +911,58 @@ pub fn launch_ghost_raven_moe_down_on_stream(
 #[inline]
 fn arg<T>(v: &mut T) -> *mut c_void {
     (v as *mut T).cast::<c_void>()
+}
+
+/// Launch dual-output `grim_ghost_raven_rmsnorm_q8_1` (`f32` normed + `q8_1` quantized in one pass).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_rmsnorm_q8_1_on_stream(
+    device: &RocmDevice,
+    x_ptr: u64,
+    w_ptr: u64,
+    out_f32_ptr: u64,
+    out_q81_ptr: u64,
+    rows: i32,
+    dim: i32,
+    eps: f32,
+    stream: HipStream,
+) -> Result<()> {
+    let grid = rows.max(1) as u32;
+    let block = 256u32; // 8 W32 wavefronts per row
+    let mut xp = x_ptr;
+    let mut wp = w_ptr;
+    let mut ofp = out_f32_ptr;
+    let mut oqp = out_q81_ptr;
+    let mut rr = rows;
+    let mut dd = dim;
+    let mut ee = eps;
+    let mut params = [
+        arg(&mut xp),
+        arg(&mut wp),
+        arg(&mut ofp),
+        arg(&mut oqp),
+        arg(&mut rr),
+        arg(&mut dd),
+        arg(&mut ee),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_rmsnorm_q8_1",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_rmsnorm_q8_1",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Launch `grim_ghost_raven_w4_bf16dot_nk_row8_f32` on an explicit stream.
