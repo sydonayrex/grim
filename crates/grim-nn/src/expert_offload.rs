@@ -349,8 +349,14 @@ impl ExpertOffloadBanks {
                 Linear::from_tensor(triple.1, None).staged_to(target)?,
                 Linear::from_tensor(triple.2, None).staged_to(target)?,
             );
-            self.cache.lock().unwrap().insert(idx, lins);
-            self.pinned.lock().unwrap().insert(idx);
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(idx, lins);
+            self.pinned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(idx);
             pinned_count += 1;
         }
         Ok(pinned_count)
@@ -418,7 +424,7 @@ impl ExpertOffloadBanks {
             }
         }
         {
-            let cache = self.cache.lock().unwrap();
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = cache.get(&idx) {
                 if hit.0.weight.device() == target {
                     return Ok(hit.clone());
@@ -450,8 +456,8 @@ impl ExpertOffloadBanks {
             Linear::from_tensor(triple.1, None).staged_to(target)?,
             Linear::from_tensor(triple.2, None).staged_to(target)?,
         );
-        let pinned_guard = self.pinned.lock().unwrap();
-        let mut cache = self.cache.lock().unwrap();
+        let pinned_guard = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let dynamic_cap = std::env::var("GRIM_MOE_CACHE_CAP")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())

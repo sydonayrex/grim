@@ -172,7 +172,9 @@ impl MoeRouter {
             };
             // Rank by selection scores, take top_k.
             let mut order: Vec<usize> = (0..self.num_experts).collect();
-            order.sort_by(|&a, &b| sel_scores[b].partial_cmp(&sel_scores[a]).unwrap());
+            // `total_cmp` keeps a deterministic order even if a score is NaN
+            // (a numeric blow-up must not panic routing).
+            order.sort_by(|&a, &b| sel_scores[b].total_cmp(&sel_scores[a]));
             let chosen = &order[..k];
 
             // Combine weights. For the softmax kinds `sel_scores` is already
@@ -525,6 +527,11 @@ pub(crate) fn wna16_split_or_dequant(
     out: usize,
     k: usize,
 ) -> Result<Vec<Vec<u8>>, grim_tensor::error::Error> {
+    if bytes.len() < 8 {
+        return Err(grim_tensor::error::Error::Backend(
+            "wna16 bank: blob shorter than 8-byte header".into(),
+        ));
+    }
     let n_bit = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
     let blocks = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
     let total_weights = num_experts * out * k;
@@ -1906,17 +1913,29 @@ impl MoeFfn {
                     .0
                     .as_any()
                     .downcast_ref::<grim_backend_rocm::RocmStorage>()
-                    .unwrap();
+                    .ok_or_else(|| {
+                        grim_tensor::error::Error::Backend(
+                            "resident MoE gate weight is not ROCmStorage".into(),
+                        )
+                    })?;
                 let up_r = resident
                     .1
                     .as_any()
                     .downcast_ref::<grim_backend_rocm::RocmStorage>()
-                    .unwrap();
+                    .ok_or_else(|| {
+                        grim_tensor::error::Error::Backend(
+                            "resident MoE up weight is not ROCmStorage".into(),
+                        )
+                    })?;
                 let down_r = resident
                     .2
                     .as_any()
                     .downcast_ref::<grim_backend_rocm::RocmStorage>()
-                    .unwrap();
+                    .ok_or_else(|| {
+                        grim_tensor::error::Error::Backend(
+                            "resident MoE down weight is not ROCmStorage".into(),
+                        )
+                    })?;
 
                 let x_storage: &dyn BackendStorage = &**x.storage();
                 if let Some(x_rocm) = x_storage
@@ -1929,7 +1948,11 @@ impl MoeFfn {
                     let out_storage = out_box
                         .as_any()
                         .downcast_ref::<grim_backend_rocm::RocmStorage>()
-                        .unwrap();
+                        .ok_or_else(|| {
+                            grim_tensor::error::Error::Backend(
+                                "MoE mega dispatch output is not ROCmStorage".into(),
+                            )
+                        })?;
 
                     dev.launch_moe_mega_dispatch(
                         x_rocm,

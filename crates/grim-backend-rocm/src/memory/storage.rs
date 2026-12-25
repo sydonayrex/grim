@@ -1437,7 +1437,7 @@ static CAPTURE_SCRATCH: std::sync::Mutex<Option<CaptureScratch>> = std::sync::Mu
 /// Arm the capture scratch over `ptr` (device memory owned by the caller for
 /// the graph lifetime) and reset the bump offset. Returns total capacity.
 pub fn capture_scratch_arm(ptr: u64, total: usize, ordinal: usize) -> usize {
-    let mut g = CAPTURE_SCRATCH.lock().unwrap();
+    let mut g = CAPTURE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
     *g = Some(CaptureScratch {
         ptr,
         total,
@@ -1449,11 +1449,11 @@ pub fn capture_scratch_arm(ptr: u64, total: usize, ordinal: usize) -> usize {
 
 /// Disarm (idempotent).
 pub fn capture_scratch_disarm() {
-    *CAPTURE_SCRATCH.lock().unwrap() = None;
+    *CAPTURE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn capture_scratch_carve(bytes: usize, ordinal: usize) -> Option<u64> {
-    let mut g = CAPTURE_SCRATCH.lock().unwrap();
+    let mut g = CAPTURE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.as_mut()?;
     if s.ordinal != ordinal || s.offset + bytes > s.total {
         return None;
@@ -1475,7 +1475,7 @@ fn capture_scratch_armed_for(ordinal: usize) -> bool {
 
 /// Peek: would the carve succeed? Returns the pointer without consuming.
 fn capture_scratch_carve_peek(bytes: usize, ordinal: usize) -> Option<u64> {
-    let g = CAPTURE_SCRATCH.lock().unwrap();
+    let g = CAPTURE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.as_ref()?;
     if s.ordinal != ordinal || s.offset + bytes > s.total {
         return None;

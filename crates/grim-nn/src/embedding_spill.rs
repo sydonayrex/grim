@@ -98,10 +98,11 @@ impl SpillableEmbedding {
         }
 
         // Resident path: gather directly from the resident table.
-        let embedding = self
-            .resident
-            .as_ref()
-            .expect("SpillableEmbedding: no resident table and spill is None");
+        let embedding = self.resident.as_ref().ok_or_else(|| {
+            grim_tensor::Error::Backend(
+                "SpillableEmbedding: no resident table and no spill path".into(),
+            )
+        })?;
         let row = embedding.forward(&[token_id], 1, self.hidden_dim)?;
         row.to_vec_f32()
     }

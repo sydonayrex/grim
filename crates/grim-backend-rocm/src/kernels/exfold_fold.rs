@@ -44,9 +44,43 @@ extern "C" __global__ void grim_exfold_fold(
 }
 "#;
 
+/// Validate the buffer geometries the fold kernel will index against.
+///
+/// The kernel takes raw device pointers and strides by the dimensions passed
+/// on the host, so this check is the safe wrapper's memory-safety boundary:
+/// a shape mismatch here would become an out-of-bounds GPU read/write.
+fn validate_exfold_fold_shapes(
+    retained: &[usize],
+    excluded: &[usize],
+    projectors: &[usize],
+    out: &[usize],
+    num_retained: usize,
+    num_excluded: usize,
+    hidden: usize,
+) -> Result<(), String> {
+    let expect = |name: &str, got: &[usize], want: [usize; 2]| -> Result<(), String> {
+        if got != want {
+            return Err(format!(
+                "exfold_fold: {name} shape {got:?} != expected {want:?}"
+            ));
+        }
+        Ok(())
+    };
+    expect("retained", retained, [num_retained, hidden])?;
+    expect("out", out, [num_retained, hidden])?;
+    expect("excluded", excluded, [num_excluded, hidden])?;
+    expect("projectors", projectors, [num_retained, num_excluded])?;
+    Ok(())
+}
+
 /// Launch `grim_exfold_fold`.
 ///
 /// Returns the launch handle (or null when there is nothing to fold).
+///
+/// # Panics / error contract
+/// All four operands must be f32 device tensors with the exact shapes
+/// `[R, H]`, `[E, H]`, `[R, E]`, `[R, H]`; violations return an `Error`
+/// rather than launching a kernel that would index out of bounds.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_exfold_fold(
     dev: &crate::RocmDevice,
@@ -61,16 +95,51 @@ pub fn launch_exfold_fold(
     if num_retained == 0 || hidden == 0 {
         return Ok(std::ptr::null_mut());
     }
-    fn dptr(b: &dyn BackendStorage, what: &str) -> Result<u64, crate::Error> {
-        b.as_any()
+    validate_exfold_fold_shapes(
+        retained.shape().dims(),
+        excluded.shape().dims(),
+        projectors.shape().dims(),
+        out.shape().dims(),
+        num_retained as usize,
+        num_excluded as usize,
+        hidden as usize,
+    )
+    .map_err(crate::Error::Shape)?;
+
+    fn storage<'a>(
+        b: &'a dyn BackendStorage,
+        what: &str,
+    ) -> Result<&'a crate::memory::storage::RocmStorage, crate::Error> {
+        let s = b
+            .as_any()
             .downcast_ref::<crate::memory::storage::RocmStorage>()
-            .and_then(|s| s.device_ptr)
+            .ok_or_else(|| crate::Error::Backend(format!("exfold_fold: {what} must be RocmStorage")))?;
+        if s.dtype.arith != grim_tensor::dtype::ArithType::F32 {
+            return Err(crate::Error::Backend(format!(
+                "exfold_fold: {what} must be f32, got {:?}",
+                s.dtype
+            )));
+        }
+        Ok(s)
+    }
+    fn dptr(s: &crate::memory::storage::RocmStorage, what: &str) -> Result<u64, crate::Error> {
+        s.device_ptr
             .ok_or_else(|| crate::Error::Backend(format!("exfold_fold: {what} has no device ptr")))
     }
-    let mut rp = dptr(retained, "retained")?;
-    let mut ep = dptr(excluded, "excluded")?;
-    let mut pp = dptr(projectors, "projectors")?;
-    let mut op = dptr(out, "out")?;
+    let rs = storage(retained, "retained")?;
+    let os = storage(out, "out")?;
+    let mut rp = dptr(rs, "retained")?;
+    let mut op = dptr(os, "out")?;
+    // Zero excluded experts means nothing is folded; excluded/projectors are
+    // never dereferenced by the kernel, so allow empty tensors here.
+    let mut ep = 0u64;
+    let mut pp = 0u64;
+    if num_excluded > 0 {
+        let es = storage(excluded, "excluded")?;
+        let ps = storage(projectors, "projectors")?;
+        ep = dptr(es, "excluded")?;
+        pp = dptr(ps, "projectors")?;
+    }
     let mut nr = num_retained as i32;
     let mut ne = num_excluded as i32;
     let mut hd = hidden as i32;
@@ -102,5 +171,75 @@ mod tests {
         assert!(KERNEL_SOURCE.contains("projectors"));
         // Folding must accumulate the retained row rather than overwrite it.
         assert!(KERNEL_SOURCE.contains("float acc = r_row[h];"));
+    }
+
+    #[test]
+    fn exfold_fold_rejects_mismatched_shapes() {
+        // Valid geometry passes.
+        assert!(validate_exfold_fold_shapes(
+            &[2, 8],
+            &[3, 8],
+            &[2, 3],
+            &[2, 8],
+            2,
+            3,
+            8,
+        )
+        .is_ok());
+        // Every operand must match the host dimensions used as kernel strides.
+        assert!(validate_exfold_fold_shapes(
+            &[3, 8],
+            &[3, 8],
+            &[2, 3],
+            &[2, 8],
+            2,
+            3,
+            8,
+        )
+        .is_err());
+        assert!(validate_exfold_fold_shapes(
+            &[2, 8],
+            &[3, 7],
+            &[2, 3],
+            &[2, 8],
+            2,
+            3,
+            8,
+        )
+        .is_err());
+        assert!(validate_exfold_fold_shapes(
+            &[2, 8],
+            &[3, 8],
+            &[2, 4],
+            &[2, 8],
+            2,
+            3,
+            8,
+        )
+        .is_err());
+        assert!(validate_exfold_fold_shapes(
+            &[2, 8],
+            &[3, 8],
+            &[2, 3],
+            &[1, 8],
+            2,
+            3,
+            8,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn exfold_fold_allows_zero_excluded_dimension() {
+        assert!(validate_exfold_fold_shapes(
+            &[2, 8],
+            &[0, 8],
+            &[2, 0],
+            &[2, 8],
+            2,
+            0,
+            8,
+        )
+        .is_ok());
     }
 }

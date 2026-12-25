@@ -225,7 +225,9 @@ pub(crate) fn run_compute_shader(
         }
         cleanup.pipeline_layout = pipeline_layout;
 
-        let entry_name = std::ffi::CString::new("main").unwrap();
+        let entry_name = std::ffi::CString::new("main").map_err(|e| {
+            Error::Backend(format!("kernel entry name 'main' is not valid CString: {e}"))
+        })?;
         let stage_ci = VkPipelineShaderStageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             p_next: std::ptr::null(),

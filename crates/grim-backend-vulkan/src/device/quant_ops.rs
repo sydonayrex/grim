@@ -16,6 +16,44 @@ use crate::kernel::{
 use crate::{VulkanDevice, VulkanHandle, VulkanStorage, extract_raw_bytes};
 use grim_tensor::MemoryOps;
 
+/// Split a `CompressedTensorsW8A8` blob into its `(scales, codes)` planes.
+///
+/// Layout: `[u64 LE scale_len][scales: F32][codes: u8]`.
+///
+/// Returns an error rather than panicking when the blob is truncated, when the
+/// declared scale length overflows host slice arithmetic, or when the code plane
+/// is shorter than `k * n`. Both W8A8 arms of the CPU fallback share this so a
+/// malformed weight blob cannot index past the end of the buffer.
+fn split_w8a8_blob(b_bytes: &[u8], k: usize, n: usize) -> Result<(&[u8], &[u8])> {
+    if b_bytes.len() < 8 {
+        return Err(Error::Backend(
+            "W8A8 blob shorter than 8-byte length prefix".into(),
+        ));
+    }
+    let scale_len = u64::from_le_bytes(
+        b_bytes[..8]
+            .try_into()
+            .map_err(|_| Error::Backend("W8A8 length prefix malformed".into()))?,
+    ) as usize;
+    let scale_end = 8usize
+        .checked_add(scale_len)
+        .ok_or_else(|| Error::Backend("W8A8 scale length overflow".into()))?;
+    let scales_needed = n.saturating_mul(4);
+    if b_bytes.len() < scale_end || (scale_len < scales_needed && scale_len < 4) {
+        return Err(Error::Backend(
+            "W8A8 blob has a truncated scale segment".into(),
+        ));
+    }
+    let scales = &b_bytes[8..scale_end];
+    let codes = &b_bytes[scale_end..];
+    if codes.len() < k.saturating_mul(n) {
+        return Err(Error::Backend(
+            "W8A8 blob has fewer code bytes than k*n".into(),
+        ));
+    }
+    Ok((scales, codes))
+}
+
 impl QuantOps for VulkanDevice {
     fn quantized_matmul(
         &self,
@@ -231,15 +269,22 @@ impl QuantOps for VulkanDevice {
             Storage::CompressedTensorsW8A8Fp8 => {
                 let b_bytes_cpu: Vec<u8> = extract_raw_bytes(b_packed)?;
                 // [u64 scale_len][scales F32][FP8 codes]
-                let scale_len = u64::from_le_bytes(b_bytes_cpu[..8].try_into().unwrap()) as usize;
-                let scales = &b_bytes_cpu[8..8 + scale_len];
-                let codes = &b_bytes_cpu[8 + scale_len..];
+                let (scales, codes) = split_w8a8_blob(&b_bytes_cpu, k, n)?;
+                let scale_len = scales.len();
                 let mut out = Vec::with_capacity(k * n);
                 for col in 0..n {
                     let scale = if scale_len >= n * 4 {
-                        f32::from_le_bytes(scales[col * 4..col * 4 + 4].try_into().unwrap())
+                        f32::from_le_bytes(
+                            scales[col * 4..col * 4 + 4]
+                                .try_into()
+                                .map_err(|_| Error::Backend("W8A8 scale width invalid".into()))?,
+                        )
                     } else {
-                        f32::from_le_bytes(scales[..4].try_into().unwrap())
+                        f32::from_le_bytes(
+                            scales[..4]
+                                .try_into()
+                                .map_err(|_| Error::Backend("W8A8 scale width invalid".into()))?,
+                        )
                     };
                     for r in 0..k {
                         let code = codes[col * k + r];
@@ -250,15 +295,22 @@ impl QuantOps for VulkanDevice {
             }
             Storage::CompressedTensorsW8A8Int8 => {
                 let b_bytes_cpu: Vec<u8> = extract_raw_bytes(b_packed)?;
-                let scale_len = u64::from_le_bytes(b_bytes_cpu[..8].try_into().unwrap()) as usize;
-                let scales = &b_bytes_cpu[8..8 + scale_len];
-                let codes = &b_bytes_cpu[8 + scale_len..];
+                let (scales, codes) = split_w8a8_blob(&b_bytes_cpu, k, n)?;
+                let scale_len = scales.len();
                 let mut out = Vec::with_capacity(k * n);
                 for col in 0..n {
                     let scale = if scale_len >= n * 4 {
-                        f32::from_le_bytes(scales[col * 4..col * 4 + 4].try_into().unwrap())
+                        f32::from_le_bytes(
+                            scales[col * 4..col * 4 + 4]
+                                .try_into()
+                                .map_err(|_| Error::Backend("W8A8 scale width invalid".into()))?,
+                        )
                     } else {
-                        f32::from_le_bytes(scales[..4].try_into().unwrap())
+                        f32::from_le_bytes(
+                            scales[..4]
+                                .try_into()
+                                .map_err(|_| Error::Backend("W8A8 scale width invalid".into()))?,
+                        )
                     };
                     for r in 0..k {
                         let code = codes[col * k + r] as i8;
@@ -608,5 +660,70 @@ impl QuantOps for VulkanDevice {
         )?;
 
         Ok((Box::new(dx), Box::new(grim_tensor::backend::ReadyHandle)))
+    }
+}
+
+#[cfg(test)]
+mod w8a8_blob_tests {
+    use super::split_w8a8_blob;
+
+    /// Build a blob with the given declared scale length and trailing code bytes.
+    fn blob(scale_len: usize, code_bytes: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + scale_len + code_bytes);
+        v.extend_from_slice(&(scale_len as u64).to_le_bytes());
+        v.extend(std::iter::repeat(0x3f_u8).take(scale_len)); // 1.0f32
+        v.extend(std::iter::repeat(0u8).take(code_bytes));
+        v
+    }
+
+    #[test]
+    fn accepts_shared_scale_blob() {
+        // k=4, n=2 -> 8 code bytes; one shared scale is legal.
+        let b = blob(4, 8);
+        let (scales, codes) = split_w8a8_blob(&b, 4, 2).expect("valid blob");
+        assert_eq!(scales.len(), 4);
+        assert_eq!(codes.len(), 8);
+    }
+
+    #[test]
+    fn accepts_per_column_scale_blob() {
+        let b = blob(2 * 4, 8);
+        let (scales, codes) = split_w8a8_blob(&b, 4, 2).expect("valid blob");
+        assert_eq!(scales.len(), 8);
+        assert_eq!(codes.len(), 8);
+    }
+
+    #[test]
+    fn rejects_shorter_than_prefix() {
+        assert!(split_w8a8_blob(&[], 4, 2).is_err());
+        assert!(split_w8a8_blob(&blob(4, 8)[..4], 4, 2).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_scale_segment() {
+        assert!(split_w8a8_blob(&blob(0, 8), 4, 2).is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_scale_segment() {
+        // Declares 16 scale bytes but the buffer ends before 8 + 16.
+        let mut v = Vec::new();
+        v.extend_from_slice(&16u64.to_le_bytes());
+        v.extend(std::iter::repeat(0x3f_u8).take(12));
+        assert!(split_w8a8_blob(&v, 4, 2).is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_codes() {
+        let b = blob(4, 3); // needs 8
+        assert!(split_w8a8_blob(&b, 4, 2).is_err());
+    }
+
+    #[test]
+    fn rejects_overflowing_scale_length() {
+        let mut v = Vec::new();
+        v.extend_from_slice(&u64::MAX.to_le_bytes());
+        v.extend_from_slice(&[0u8; 16]);
+        assert!(split_w8a8_blob(&v, 4, 2).is_err());
     }
 }

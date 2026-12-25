@@ -147,12 +147,16 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
         accepted_tokens: usize,
     ) -> Result<bool> {
         let _ = graph_slot;
-        // Commit = 1 base token + accepted drafts. Ring state restores from the
-        // per-replay in-graph snapshots (zero recomputation); device KV rows
-        // beyond the target are dead (never read; overwritten by the next
-        // replay's cache_offset).
-        let target = base_pos as usize + 1 + accepted_tokens;
-        Ok(self.inner.inkling2_rollback_mn(target, 1 + accepted_tokens))
+        // The wrapper's `accepted_tokens` parameter is the window's committed
+        // ROW count (1 base + accepted drafts) — NOT the draft count. Adding
+        // another +1 here double-counted the base row on every reject: the
+        // rollback target sat one row past the frontier and the ring rebuild
+        // kept a REJECTED draft row (ledger probe, 2026-12-24: reject at
+        // window 51/accepted=0 rewound to 53/keep=2 instead of 52/keep=1;
+        // arena drifted +1 per reject).
+        let rows = accepted_tokens;
+        let target = base_pos as usize + rows;
+        Ok(self.inner.inkling2_rollback_mn(target, rows))
     }
 
     fn supports_m2_graph(&self) -> bool {

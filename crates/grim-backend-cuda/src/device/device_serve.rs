@@ -89,7 +89,8 @@ impl CudaDevice {
             self.ordinal,
         )?;
         let mut kernel: *mut c_void = std::ptr::null_mut();
-        let name = std::ffi::CString::new(KernelId::SPECULATIVE_REJECTION_SAMPLE.name()).unwrap();
+        let name = std::ffi::CString::new(KernelId::SPECULATIVE_REJECTION_SAMPLE.name())
+            .map_err(|e| Error::Backend(format!("spec_sample kernel name contains NUL: {e}")))?;
         unsafe {
             let res = cuModuleGetFunction(&mut kernel, module, name.as_ptr());
             if res != 0 {

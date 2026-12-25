@@ -57,6 +57,45 @@ fn verify_row_history(emitted: &[u32], base_tok: u32, drafts: &[u32], row: usize
     h
 }
 
+// ─── Per-step MTP pipeline trace (GRIM_MTP_TRACE=1) ─────────────────────────
+//
+// One structured line per pipeline stage, numbered by verify step, printed
+// IDENTICALLY in every arm (graph / eager / off) so two runs diff
+// step-by-step and the first divergent stage falls out mechanically:
+//
+//   stage=draft    pos, base token, draft tokens, verify width
+//   stage=serve    which path served the window (graph_m2 / eager rows)
+//   stage=verify   per-row raw argmax, drafts, accepted count
+//   stage=penalty  row0 history size, penalized top-5, committed pick
+//   stage=commit   full/partial, position after, rollback recovered
+//   stage=realign  committed token recorded for the next draft anchor
+//
+// Model-side companions (GRIM_MTP_DEBUG): [draft-taps] (anchor bookkeeping),
+// [tap-row] (per-layer tap digests), [verify-row] (row argmax detail).
+static MTP_TRACE_STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn mtp_trace(stage: &str, fields: String) {
+    if std::env::var_os("GRIM_MTP_TRACE").is_some() {
+        let step = MTP_TRACE_STEP.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("[mtp-trace] step={step} stage={stage} {fields}");
+    }
+}
+
+/// Penalized top-k of one logits row under `history`, (id, value) pairs
+/// descending, ties by lowest id — the same key the greedy accept uses.
+fn penalized_top_k(
+    row: &[f32],
+    vocab: usize,
+    rp: f32,
+    history: &[u32],
+    k: usize,
+) -> Vec<(usize, f32)> {
+    let pen = grim_tensor::apply_repeat_penalty(row, rp, history);
+    let mut idx: Vec<usize> = (0..vocab).collect();
+    idx.sort_by(|&a, &b| pen[b].total_cmp(&pen[a]));
+    idx.iter().take(k).map(|&i| (i, pen[i])).collect()
+}
+
 /// Pure: apply the sampler's repeat_penalty to one logits row, then argmax.
 /// Shares `grim_tensor::apply_repeat_penalty` with the M=1 sampler, so the
 /// window/dedup rule is the same source as the sampler, not a copied constant.
@@ -1534,6 +1573,24 @@ impl SpeculativeCausalLm {
             let histories: Vec<Vec<u32>> = (0..=draft_tokens.len())
                 .map(|i| verify_row_history(session.generated_history(), base_tok, draft_tokens, i))
                 .collect();
+            if std::env::var_os("GRIM_MTP_TRACE").is_some() {
+                if let Ok(flat) = target_logits.to_vec_f32() {
+                    if flat.len() >= vocab_size {
+                        let row = &flat[target_row_offset * vocab_size
+                            ..(target_row_offset + 1) * vocab_size];
+                        let top = penalized_top_k(row, vocab_size, rp, &histories[0], 5);
+                        mtp_trace(
+                            "penalty",
+                            format!(
+                                "route=device hist={} top5={:?} pick={:?}",
+                                histories[0].len(),
+                                top,
+                                top.first().map(|&(i, _)| i)
+                            ),
+                        );
+                    }
+                }
+            }
             if let Some(verifier) = self.gpu_verifier.as_ref() {
                 match verifier.verify_greedy_penalized(
                     target_logits,
@@ -1576,6 +1633,30 @@ impl SpeculativeCausalLm {
                     "[verify-row] base_row={base_row} argmax_by_row={rows:?} drafts={:?}",
                     &draft_tokens[..verify_len],
                 );
+                // Drift probe: row 0's penalized top-5 under the same history,
+                // so a graph-vs-eager commit divergence is attributable to
+                // LOGIT VALUES vs HISTORY in one line.
+                if let Ok(flat) = target_logits.to_vec_f32() {
+                    if flat.len() >= vocab_size {
+                        let h0 = verify_row_history(
+                            session.generated_history(),
+                            base_tok,
+                            draft_tokens,
+                            0,
+                        );
+                        let row = &flat[base_row * vocab_size..(base_row + 1) * vocab_size];
+                        let top = penalized_top_k(row, vocab_size, rp, &h0, 5);
+                        mtp_trace(
+                            "penalty",
+                            format!(
+                                "route=host hist={} top5={:?} pick={:?}",
+                                h0.len(),
+                                top,
+                                top.first().map(|&(i, _)| i)
+                            ),
+                        );
+                    }
+                }
             }
             // WI-2: the M=1 sampler penalises the logits (repeat_penalty) BEFORE
             // its argmax. The verify must apply the IDENTICAL processor, reading
@@ -3257,6 +3338,24 @@ impl SpeculativeCausalLm {
                     session.current_pos(),
                 )
             };
+            // Trace step boundary: bump AFTER the previous step's commit, so
+            // every stage line of one verify window shares the step number.
+            let trace_step = MTP_TRACE_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let _ = trace_step;
+            if verify_len > 0 && mtp_1pass {
+                mtp_trace(
+                    "draft",
+                    format!(
+                        "pos={} base_tok={:?} drafts={:?} width={verify_len}",
+                        session.current_pos(),
+                        input_ids
+                            .to_vec_f32()
+                            .ok()
+                            .map(|v| v.first().map(|&f| f as u32)),
+                        &draft_block.tokens[..verify_len],
+                    ),
+                );
+            }
             if verify_len > 0 && mtp_1pass {
                 let kv_len_before = session.kv_mut().map(|kv| kv.len());
                 // ReplaySSM-style flush decision depends only on the committed
@@ -3717,6 +3816,15 @@ impl SpeculativeCausalLm {
                     self.target.forward(session, &batched_input, &batched_positions, adapters)
                 };
                 session.set_full_output_logits(prev_full);
+                mtp_trace(
+                    "serve",
+                    format!(
+                        "path={} graph={} eager_fb={} rows={verify_len}",
+                        if use_m2_graph && !eager_fallback { "graph_m2" } else { "eager_draft_rows" },
+                        use_m2_graph,
+                        eager_fallback,
+                    ),
+                );
                 let batched_logits = match batched_res {
                     Ok(t) => t,
                     Err(e) => {
@@ -3967,8 +4075,20 @@ impl SpeculativeCausalLm {
                 if session.repeat_penalty() > 1.0 {
                     if let Some(&committed) = session.emitted_token_ids().last() {
                         let _ = mtp.realign_after_emission(committed);
+                        mtp_trace("realign", format!("committed={committed}"));
                     }
                 }
+                mtp_trace(
+                    "verify",
+                    format!(
+                        "base={:?} drafts={:?} row0argmax={row0_argmax} accepted={accepted_count}",
+                        input_ids
+                            .to_vec_f32()
+                            .ok()
+                            .and_then(|v| v.first().map(|&f| f as u32)),
+                        &draft_block.tokens[..verify_len],
+                    ),
+                );
                 if let Some(gate_mtx) = &self.may_verify {
                     gate_mtx
                         .lock()
@@ -4845,6 +4965,14 @@ impl SpeculativeCausalLm {
                 );
             }
         }
+        mtp_trace(
+            "commit",
+            format!(
+                "kind=full accepted={accepted_count} pos_after={} emitted_last={:?}",
+                session.current_pos(),
+                session.emitted_token_ids().last().copied(),
+            ),
+        );
         if let Some(kv) = session.kv_mut() {
             kv.commit(accepted_count)?;
         }
@@ -5256,6 +5384,12 @@ impl SpeculativeCausalLm {
                             "[partial-accept] m2 rollback: recovered={recovered} base={base_pos_rec} accepted={accepted_count}"
                         );
                     }
+                    mtp_trace(
+                        "commit",
+                        format!(
+                            "kind=partial accepted={accepted_count} rb_recovered={recovered} base={base_pos_rec}"
+                        ),
+                    );
                     recovered
                 } else {
                     false

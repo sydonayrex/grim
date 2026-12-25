@@ -19703,6 +19703,13 @@ impl crate::inkling2_loop::Inkling2Loop {
             )
             .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
         }
+        if std::env::var_os("GRIM_MTP_TRACE").is_some() {
+            if let Some((kv_len, k_len, v_len)) = self.inkling2_trace_slot0() {
+                eprintln!(
+                    "[mtp-trace] stage=state(graph-replay) pos={pos} kv_len={kv_len} k_len={k_len} v_len={v_len}"
+                );
+            }
+        }
         g.replay().map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
         if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
             self.inkling2_debug_tap_digest("replay");

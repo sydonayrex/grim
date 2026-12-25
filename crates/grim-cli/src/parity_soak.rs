@@ -288,7 +288,6 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
     // REFERENCE unpenalized while the MTP-on arm applied rp - comparing two
     // different decoders. The candidate's rows are only used for margins when it
     // emits pre-penalized ids, so applying it there is harmless.
-    let host_penalty = cfg.repeat_penalty.is_some();
     let mut history: Vec<u32> = Vec::new();
     let mut trace = Trace::default();
 
@@ -304,8 +303,8 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
         .unwrap_or(flat.len())
         .max(1);
     let mut row = last_row(&flat, vocab).to_vec();
-    if host_penalty {
-        apply_repeat_penalty(&mut row, &history, cfg.repeat_penalty.unwrap());
+    if let Some(penalty) = cfg.repeat_penalty {
+        apply_repeat_penalty(&mut row, &history, penalty);
     }
     let tok = if sampled { sample(&row, &mut host_rng) } else { argmax(&row) };
     trace.margins.push(top2_margin(&row));
@@ -357,8 +356,8 @@ pub fn greedy_trace(model: &dyn CausalLm, prompt: &[u32], cfg: &SoakConfig) -> R
             } else {
                 last_row(&flat, vocab).to_vec()
             };
-            if host_penalty {
-                apply_repeat_penalty(&mut row, &history, cfg.repeat_penalty.unwrap());
+            if let Some(penalty) = cfg.repeat_penalty {
+                apply_repeat_penalty(&mut row, &history, penalty);
             }
             let tok = if !emitted.is_empty() {
                 emitted[j]

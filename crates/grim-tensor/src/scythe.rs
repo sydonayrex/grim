@@ -327,7 +327,11 @@ impl ScytheRingWorker {
             .map(|v| v.to_bits())
             .unwrap_or(0);
         let slot = head % self.capacity.max(1);
-        // SAFETY: the descriptor is a plain repr(C) POD; the slice covers it.
+        // SAFETY: `desc` is a live `&ScytheTaskDescriptor` (the parameter is a
+        // reference, so it is non-null and valid for `size_of::<...>()` bytes
+        // for the duration of this call); the descriptor is a plain repr(C) POD,
+        // so the byte slice is a valid view of it. The slice is borrowed only
+        // for the `write_bytes` call.
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 desc as *const ScytheTaskDescriptor as *const u8,

@@ -1182,13 +1182,20 @@ impl Engine {
             let storage: &grim_backend_rocm::RocmStorage =
                 pool.replay_batch(bucket, &rocm, &[tid]).ok()?;
             use grim_tensor::backend::BackendStorage as _;
-            let src_ptr = storage.device_ptr().unwrap_or(0);
-            let dst_ptr = slot.device_ptr().unwrap_or(0);
             let nbytes = vocab * std::mem::size_of::<f32>();
+            // Both sides must actually hold the `vocab * 4` bytes this copy
+            // will touch; reject before issuing the raw D2D copy.
+            if storage.shape().elem_count() * std::mem::size_of::<f32>() < nbytes
+                || slot.bytes() < nbytes
+            {
+                return None;
+            }
+            let src_ptr = storage.device_ptr()?;
+            let dst_ptr = slot.device_ptr()?;
             let _guard = grim_backend_rocm::DeviceGuard::set(ordinal as i32);
             // SAFETY: pool buffer and ring slot are both live `vocab * 4`-
-            // byte device allocations on this context; the copy is
-            // stream-ordered after the replay and before any consumer.
+            // byte device allocations on this context (checked above); the copy
+            // is stream-ordered after the replay and before any consumer.
             let res = unsafe {
                 grim_backend_rocm::hipMemcpyAsync(
                     dst_ptr as *mut std::ffi::c_void,
@@ -2034,6 +2041,12 @@ impl Engine {
                 return Err(Error::Backend(format!(
                     "batch graph logits len {} != {bsz}*{vocab}",
                     logits_storage.shape().elem_count()
+                )));
+            }
+            if slot.bytes() < need_bytes {
+                return Err(Error::Backend(format!(
+                    "batch graph logits: ring slot is {} bytes, need {need_bytes}",
+                    slot.bytes()
                 )));
             }
             let src_ptr = logits_storage.device_ptr().ok_or_else(|| {

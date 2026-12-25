@@ -8,7 +8,7 @@ use grim_core::error::Result as GrimResult;
 use grim_tensor::{Device, Shape};
 
 use grim_models_transformer::qwen4exp_flash_next::{
-    qsa_device_gather_attention, qsa_device_gather_attention_arena, ArenaKv, Qwen38DevKvArena,
+    qsa_device_gather_attention, qsa_device_gather_attention_arena, Qwen38DevKvArena,
 };
 use grim_models_transformer::qwen4exp_qsa::{build_top_k_mask, masked_gqa_attention};
 
@@ -279,7 +279,7 @@ fn qsa_arena_gather_matches_host_past_2048_cells() -> GrimResult<()> {
     unsafe { std::env::remove_var("GRIM_KV_CACHE_LEN") };
     assert_eq!(arena.cap, 512, "fixture must start at the smallest cap so appends grow it");
     assert!(
-        matches!(arena.kv, ArenaKv::K8V4 { .. }),
+        arena.k_k8.is_some(),
         "this gate requires the K8V4 arena (default at head_dim 256)"
     );
 

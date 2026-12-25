@@ -22,7 +22,11 @@ pub struct HostBank {
     pinned: bool,
 }
 
-// Safety: HostBank owns its allocated buffer and guarantees valid exclusive access.
+// Safety: HostBank owns its mmap'd buffer for its whole lifetime (munmap in
+// Drop), exposes no interior mutability except through &mut self methods,
+// and hands out slices only through as_slice/as_mut_slice, so moving the
+// bank between threads transfers exclusive ownership of the same pages.
+// Send/Sync are therefore sound without additional synchronization.
 unsafe impl Send for HostBank {}
 unsafe impl Sync for HostBank {}
 
@@ -38,8 +42,16 @@ impl HostBank {
 
         // Align len to 4096-byte page boundary
         let page_size = 4096usize;
-        let aligned_len = len.div_ceil(page_size) * page_size;
+        let aligned_len = len
+            .div_ceil(page_size)
+            .checked_mul(page_size)
+            .ok_or_else(|| Error::Backend("HostBank: length overflows page-aligned size".into()))?;
 
+        // SAFETY: `ptr` is null (let the kernel choose), `aligned_len > 0`
+        // (len > 0 was checked and the page alignment cannot overflow), the
+        // mapping is private anonymous readable/writable memory, and fd -1/offset
+        // 0 describe no file. The returned pointer is valid for `aligned_len`
+        // bytes until Drop munmaps it.
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -64,6 +76,10 @@ impl HostBank {
 
     /// Read data from `file` directly into the bank.
     pub fn fill_from_disk(&mut self, file: &mut File, _flags: FillFlags) -> Result<usize> {
+        // SAFETY: `self.ptr` is a live mmap base and `self.len` its requested
+        // length (the mapping is page-aligned and at least `self.len` bytes);
+        // the slice is used only for the duration of this read call and no
+        // other reference to the buffer is alive (exclusive &mut self).
         let slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) };
         let mut total_read = 0;
         while total_read < self.len {
@@ -86,6 +102,9 @@ impl HostBank {
                 self.len
             )));
         }
+        // SAFETY: `self.ptr` is a live mmap base and `data.len() <= self.len` was
+        // checked above, so the destination region is valid and exclusive
+        // (&mut self).
         let slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, data.len()) };
         slice.copy_from_slice(data);
         Ok(())
@@ -97,6 +116,10 @@ impl HostBank {
             return Ok(());
         }
 
+        // SAFETY: `self.ptr` is a live mmap base and `self.len` its requested
+        // length (the mapping is page-aligned and at least `self.len` bytes);
+        // mlock only reads page tables and does not modify the mapping, so the
+        // shared &self is sufficient.
         let ret = unsafe { libc::mlock(self.ptr as *const c_void, self.len) };
         if ret != 0 {
             // Note: mlock may fail without CAP_IPC_LOCK on some containers,
@@ -113,6 +136,9 @@ impl HostBank {
         let page_size = 4096usize;
         let num_pages = self.len.div_ceil(page_size);
         let mut vec = vec![0u8; num_pages];
+        // SAFETY: `self.ptr` is a live mapping of `self.len` bytes and `vec` has
+        // one element per page (num_pages), which is what mincore's output
+        // buffer requires; the call only writes vec and reads the mapping.
         let ret = unsafe {
             libc::mincore(
                 self.ptr as *mut c_void,
@@ -155,11 +181,18 @@ impl HostBank {
     }
 
     /// View contents as an immutable byte slice.
+    ///
+    /// SAFETY: `self.ptr` is a live mmap base and `self.len` its length; the
+    /// mapping is private and not shared with other owners, and the borrow
+    /// keeps the bank alive for the duration of the returned slice.
     pub fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
     /// View contents as a mutable byte slice.
+    ///
+    /// SAFETY: exclusive `&mut self` guarantees no other reference to the
+    /// buffer exists; the pointer is live for the bank's lifetime.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
@@ -168,12 +201,16 @@ impl HostBank {
 impl Drop for HostBank {
     fn drop(&mut self) {
         if self.pinned {
+            // SAFETY: the pointer was mmap'd by this bank and is still live
+            // (Drop runs before munmap below), so munlock on it is valid.
             unsafe {
                 libc::munlock(self.ptr as *const c_void, self.len);
             }
         }
         let page_size = 4096usize;
         let aligned_len = self.len.div_ceil(page_size) * page_size;
+        // SAFETY: the base/length pair is exactly what mmap_lazy created
+        // (same page rounding); unmapping it terminates the mapping.
         unsafe {
             libc::munmap(self.ptr as *mut c_void, aligned_len);
         }

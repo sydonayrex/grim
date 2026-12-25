@@ -166,9 +166,29 @@ impl GrimHeaderV2 {
                 "grim v2 header: CRC mismatch (stored {stored_crc:#010x}, computed {actual:#010x})"
             )));
         }
-        let u64_at = |o: usize| u64::from_le_bytes(check[o..o + 8].try_into().unwrap());
-        let u32_at = |o: usize| u32::from_le_bytes(check[o..o + 4].try_into().unwrap());
-        let header_size = u32_at(8);
+        // Fixed 128-byte header: every offset below is a constant inside the
+        // buffer, but the helpers return Result so a future offset change
+        // cannot turn into an indexing panic.
+        fn header_field(check: &[u8], start: usize, len: usize) -> Result<&[u8]> {
+            check
+                .get(start..start + len)
+                .ok_or_else(|| Error::Backend("v2 header field out of bounds".into()))
+        }
+        let u64_at = |o: usize| -> Result<u64> {
+            Ok(u64::from_le_bytes(
+                header_field(&check, o, 8)?
+                    .try_into()
+                    .map_err(|_| Error::Backend("v2 header u64 width".into()))?,
+            ))
+        };
+        let u32_at = |o: usize| -> Result<u32> {
+            Ok(u32::from_le_bytes(
+                header_field(&check, o, 4)?
+                    .try_into()
+                    .map_err(|_| Error::Backend("v2 header u32 width".into()))?,
+            ))
+        };
+        let header_size = u32_at(8)?;
         if header_size != GRIM_V2_HEADER_SIZE {
             return Err(Error::Backend(format!(
                 "grim v2 header: header_size {header_size} != {GRIM_V2_HEADER_SIZE}"
@@ -184,21 +204,21 @@ impl GrimHeaderV2 {
         uuid.copy_from_slice(&check[112..128]);
         Ok(Self {
             flags: u16::from_le_bytes([check[6], check[7]]),
-            metadata_off: u64_at(16),
-            metadata_len: u64_at(24),
-            tensor_dir_off: u64_at(32),
-            tensor_dir_len: u64_at(40),
-            ext_table_off: u64_at(48),
-            ext_table_len: u64_at(56),
-            sidecar_dir_off: u64_at(64),
-            sidecar_dir_len: u64_at(72),
-            payload_off: u64_at(80),
-            payload_len: u64_at(88),
-            tensor_count: u32_at(96),
-            ext_count: u32_at(100),
+            metadata_off: u64_at(16)?,
+            metadata_len: u64_at(24)?,
+            tensor_dir_off: u64_at(32)?,
+            tensor_dir_len: u64_at(40)?,
+            ext_table_off: u64_at(48)?,
+            ext_table_len: u64_at(56)?,
+            sidecar_dir_off: u64_at(64)?,
+            sidecar_dir_len: u64_at(72)?,
+            payload_off: u64_at(80)?,
+            payload_len: u64_at(88)?,
+            tensor_count: u32_at(96)?,
+            ext_count: u32_at(100)?,
             sidecar_count,
             align_log2: check[105],
-            index_off: u32_at(108),
+            index_off: u32_at(108)?,
             uuid,
         })
     }
@@ -2153,5 +2173,26 @@ mod tests {
         assert!(ids::form_is_writable(form::GQ4_L));
         assert!(!ids::form_is_default_eligible(form::GQ4_L));
         assert!(ids::form_is_default_eligible(form::COMPAT));
+    }
+
+    /// A truncated sidecar prefix must be rejected, not indexed: the reader
+    /// validates the 28-byte header and the JSON region before trusting any
+    /// offset, so a short or payload-less blob returns an error.
+    #[test]
+    fn sidecar_decode_rejects_truncated_blobs() {
+        let side = GrimSidecar {
+            kind: sidecar_kind::MTP,
+            version: 1,
+            config: serde_json::json!({"a": 1}),
+            tensors: Vec::new(),
+            payload: vec![0x5A; 8],
+        };
+        let good = side.encode().expect("encode sidecar");
+        for cut in 0..=GrimSidecar::HEADER_SIZE {
+            assert!(
+                GrimSidecar::decode(&good[..cut]).is_err(),
+                "truncating to {cut} bytes must be rejected"
+            );
+        }
     }
 }

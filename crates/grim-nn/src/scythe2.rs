@@ -172,13 +172,16 @@ fn x_operand_for<'a>(
     rank_device: &Device,
     m: usize,
     k: usize,
-) -> XOperand<'a> {
+) -> Result<XOperand<'a>> {
     if x.device() == rank_device {
-        return XOperand::Resident(x.storage().as_ref());
+        return Ok(XOperand::Resident(x.storage().as_ref()));
     }
     let dev = pick_device_for_storage_device(rank_device);
     let shape = Shape::new(vec![m, k]);
-    XOperand::Uploaded(dev.from_cpu(x_vec, &shape, DType::F32).expect("x upload"))
+    let uploaded = dev
+        .from_cpu(x_vec, &shape, DType::F32)
+        .map_err(|e| Error::Backend(format!("Scythe2Linear: x upload failed: {e}")))?;
+    Ok(XOperand::Uploaded(uploaded))
 }
 
 // ── WeightSource helpers ──────────────────────────────────────────────────────
@@ -360,7 +363,7 @@ impl Scythe2Linear {
                     b_uploaded.as_ref()
                 }
             };
-            let a_op = x_operand_for(x, &x_vec, &rank_device, m, k);
+            let a_op = x_operand_for(x, &x_vec, &rank_device, m, k)?;
             let (out_s, _handle) =
                 rank_dev.matmul(a_op.as_ref(), b_ref, &Shape::new(vec![m, count]))?;
             let shard_shape = Shape::new(vec![m, count]);
@@ -380,7 +383,9 @@ impl Scythe2Linear {
         let all_rocm = shards.iter().all(|(t, _)| rocm_residency(t).is_some());
         let no_bias = self.bias.is_none();
         if all_rocm && no_bias && m <= 64 {
-            let (lead_ord, _) = rocm_residency(&shards[0].0).expect("checked");
+            let (lead_ord, _) = rocm_residency(&shards[0].0).ok_or_else(|| {
+                Error::Backend("device concat: lead shard is not ROCm-resident".into())
+            })?;
             let lead_dev = pick_device_for_storage_device(&Device::Rocm(lead_ord));
             let out_shape = Shape::new(vec![m, shard_out_dim]);
             let out_storage = lead_dev.alloc_storage(&out_shape, DType::F32)?;
@@ -391,7 +396,9 @@ impl Scythe2Linear {
                 .ok_or_else(|| Error::Backend("device concat: output has no device ptr".into()))?;
             let mut col_offset = 0usize;
             for (shard_t, n) in &shards {
-                let (src_ord, src_base) = rocm_residency(shard_t).expect("checked");
+                let (src_ord, src_base) = rocm_residency(shard_t).ok_or_else(|| {
+                    Error::Backend("device concat: shard is not ROCm-resident".into())
+                })?;
                 for r in 0..m {
                     let src_row = src_base + (r * n) as u64 * 4;
                     let dst_row = out_dev_ptr + ((r * shard_out_dim + col_offset) as u64) * 4;
@@ -532,8 +539,9 @@ impl Scythe2Linear {
             let partial_t = shard_output_tensor(partial_s, partial_shape.clone(), &rank_device);
 
             if device_fan_in {
-                let (src_ord, src_ptr) =
-                    rocm_residency(&partial_t).expect("rocml partial residency");
+                let (src_ord, src_ptr) = rocm_residency(&partial_t).ok_or_else(|| {
+                    Error::Backend("device fan-in: partial is not ROCm-resident".into())
+                })?;
                 match acc.take() {
                     None => acc = Some(partial_t),
                     Some(a) => {

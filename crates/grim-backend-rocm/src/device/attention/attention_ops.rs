@@ -2392,8 +2392,8 @@ impl RocmDevice {
                         self.ordinal,
                     )?;
                     let mut kp_arg = kptr;
-                    let mut kmin_p = k_min.device_ptr.unwrap();
-                    let mut kmax_p = k_max.device_ptr.unwrap();
+                    let mut kmin_p = k_min.device_ptr.ok_or_else(|| Error::Backend("attention_ops: k_min has no device ptr".into()))?;
+                    let mut kmax_p = k_max.device_ptr.ok_or_else(|| Error::Backend("attention_ops: k_max has no device ptr".into()))?;
                     let mut kv_i = kv_seq_len as i32;
                     let mut nkv_i = num_kv_heads as i32;
                     let mut hd_i = head_dim as i32;
@@ -2417,7 +2417,7 @@ impl RocmDevice {
                         self.ordinal,
                     )?;
                     let mut qp_arg = qptr;
-                    let mut sc_p = scores_dev.device_ptr.unwrap();
+                    let mut sc_p = scores_dev.device_ptr.ok_or_else(|| Error::Backend("attention_ops: scores_dev has no device ptr".into()))?;
                     let mut seq_i = seq_len as i32;
                     let mut nh_i = num_heads as i32;
                     let mut nb_i = n_blocks as i32;
@@ -2443,7 +2443,7 @@ impl RocmDevice {
                         &self.allocator,
                         self.ordinal,
                     )?;
-                    let mut bp_arg = blk_dev.device_ptr.unwrap();
+                    let mut bp_arg = blk_dev.device_ptr.ok_or_else(|| Error::Backend("attention_ops: blk_dev has no device ptr".into()))?;
                     let mut off_i = cache_offset as i32;
                     let mut kk_i = k_keep as i32;
                     self.launch_compute_kernel(
@@ -2709,8 +2709,8 @@ impl RocmDevice {
                     &self.allocator,
                     self.ordinal,
                 )?;
-                let mut kmin_p = k_min.device_ptr.unwrap();
-                let mut kmax_p = k_max.device_ptr.unwrap();
+                let mut kmin_p = k_min.device_ptr.ok_or_else(|| Error::Backend("attention_ops: k_min has no device ptr".into()))?;
+                let mut kmax_p = k_max.device_ptr.ok_or_else(|| Error::Backend("attention_ops: k_max has no device ptr".into()))?;
                 self.launch_compute_kernel(
                     "grim_q81_k_block_minmax_bc32",
                     crate::HipDim3::new(n_blocks as u32, num_kv_heads as u32, 1),
@@ -2730,7 +2730,7 @@ impl RocmDevice {
                     &self.allocator,
                     self.ordinal,
                 )?;
-                let mut sc_p = scores_dev.device_ptr.unwrap();
+                let mut sc_p = scores_dev.device_ptr.ok_or_else(|| Error::Backend("attention_ops: scores_dev has no device ptr".into()))?;
                 let mut nb_i = n_blocks as i32;
                 self.launch_compute_kernel(
                     "grim_q81_score_qtile_minmax_bc32",
@@ -2754,7 +2754,7 @@ impl RocmDevice {
                     &self.allocator,
                     self.ordinal,
                 )?;
-                let mut bp = blk_dev.device_ptr.unwrap();
+                let mut bp = blk_dev.device_ptr.ok_or_else(|| Error::Backend("attention_ops: blk_dev has no device ptr".into()))?;
                 let mut kk = k_keep as i32;
                 self.launch_compute_kernel(
                     "grim_q81_topk_blocks_bc32",
@@ -3464,8 +3464,8 @@ impl RocmDevice {
                     &self.allocator,
                     self.ordinal,
                 )?;
-                let mut kmin_p = k_min.device_ptr.unwrap();
-                let mut kmax_p = k_max.device_ptr.unwrap();
+                let mut kmin_p = k_min.device_ptr.ok_or_else(|| Error::Backend("attention_ops: k_min has no device ptr".into()))?;
+                let mut kmax_p = k_max.device_ptr.ok_or_else(|| Error::Backend("attention_ops: k_max has no device ptr".into()))?;
                 self.launch_compute_kernel(
                     "grim_q81_k_block_minmax_bc32",
                     crate::HipDim3::new(n_blocks as u32, num_kv_heads as u32, 1),
@@ -3485,7 +3485,7 @@ impl RocmDevice {
                     &self.allocator,
                     self.ordinal,
                 )?;
-                let mut sc_p = scores_dev.device_ptr.unwrap();
+                let mut sc_p = scores_dev.device_ptr.ok_or_else(|| Error::Backend("attention_ops: scores_dev has no device ptr".into()))?;
                 let mut nb_i = n_blocks as i32;
                 self.launch_compute_kernel(
                     "grim_q81_score_qtile_minmax_bc32",
@@ -3509,7 +3509,7 @@ impl RocmDevice {
                     &self.allocator,
                     self.ordinal,
                 )?;
-                let mut bp = blk_dev.device_ptr.unwrap();
+                let mut bp = blk_dev.device_ptr.ok_or_else(|| Error::Backend("attention_ops: blk_dev has no device ptr".into()))?;
                 let mut kk = k_keep as i32;
                 self.launch_compute_kernel(
                     "grim_q81_topk_blocks_bc32",
@@ -5366,10 +5366,10 @@ impl RocmDevice {
             &self.allocator,
             self.ordinal,
         )?;
-        let mut pm_ptr = part_max.device_ptr.unwrap();
-        let mut ps_ptr = part_sum.device_ptr.unwrap();
-        let mut pi_ptr = part_idx.device_ptr.unwrap();
-        let mut op_ptr = out_pair.device_ptr.unwrap();
+        let mut pm_ptr = part_max.device_ptr.ok_or_else(|| Error::Backend("attention_ops: part_max has no device ptr".into()))?;
+        let mut ps_ptr = part_sum.device_ptr.ok_or_else(|| Error::Backend("attention_ops: part_sum has no device ptr".into()))?;
+        let mut pi_ptr = part_idx.device_ptr.ok_or_else(|| Error::Backend("attention_ops: part_idx has no device ptr".into()))?;
+        let mut op_ptr = out_pair.device_ptr.ok_or_else(|| Error::Backend("attention_ops: out_pair has no device ptr".into()))?;
         let mut vocab_i = vocab as i32;
         let mut n_parts_i = n_parts as i32;
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);

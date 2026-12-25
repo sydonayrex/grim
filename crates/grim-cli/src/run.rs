@@ -10,7 +10,7 @@ use grim_backend_metal;
 use grim_backend_rocm;
 #[cfg(feature = "vulkan")]
 use grim_backend_vulkan;
-use grim_core::error::Result;
+use grim_core::error::{Error, Result};
 use grim_core::model::CausalLm;
 use grim_core::sampler::{Sampler, SamplingParams};
 use grim_core::session::{Inner as SessionInner, SessionT};
@@ -2949,7 +2949,7 @@ pub async fn cmd_run(
                             if ok {
                                 g.buffers.current_pos = 0;
                                 graph_just_captured = true;
-                                *decode_graph.lock().unwrap() = Some(g);
+                                *decode_graph.lock().unwrap_or_else(|e| e.into_inner()) = Some(g);
                             } else {
                                 g.is_captured = false;
                             }
@@ -3133,7 +3133,7 @@ pub async fn cmd_run(
                 let score_use_graph = std::env::var("GRIM_SCORE_USE_GRAPH").as_deref() == Ok("1");
                 let mut tf_graph_seeded = false;
                 if score_use_graph {
-                    if let (Some(gm), Some(ref mut g)) = (resolve_graph_model(&*model), decode_graph.lock().unwrap().as_mut()) {
+                    if let (Some(gm), Some(ref mut g)) = (resolve_graph_model(&*model), decode_graph.lock().unwrap_or_else(|e| e.into_inner()).as_mut()) {
                         let dev = grim_backend_rocm::RocmDevice::shared(0);
                         let srcs = gm.eager_kv_seed_sources(&sess, prefill_len as u32)?;
                         g.buffers.seed_kv_arena_from_eager(&dev, &srcs)?;
@@ -3254,7 +3254,7 @@ pub async fn cmd_run(
                     // Step 1 token through M=1 decode
                     let next_token_val = full[global_pos];
                     if tf_graph_seeded {
-                        if let (Some(gm), Some(ref mut g)) = (resolve_graph_model(&*model), decode_graph.lock().unwrap().as_mut()) {
+                        if let (Some(gm), Some(ref mut g)) = (resolve_graph_model(&*model), decode_graph.lock().unwrap_or_else(|e| e.into_inner()).as_mut()) {
                             gm.forward_replay(g, next_token_val)?;
                             g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
                             let logits_vec = grim_tensor::BackendStorage::to_cpu_vec_f32(
@@ -3585,20 +3585,25 @@ pub async fn cmd_run(
             if !is_prefill {
                 decode_input = Some(input_tensor);
                 decode_pos = Some(positions_tensor);
-                // Proof: assigned `Some` two lines above in this same block;
-                // no await/branch between assignment and unwrap. `expect`
-                // stays (not `?`): `None` here is a logic bug, not bad input.
-                let din = decode_input.as_ref().expect("just set");
-                let dpos = decode_pos.as_ref().expect("just set");
+                // Both were assigned `Some` two lines above in this same block;
+                // a None here is a logic bug, not bad input, so surface it as a
+                // typed error instead of panicking.
+                let din = decode_input.as_ref().ok_or_else(|| {
+                    Error::Backend("decode input tensor missing after assignment".into())
+                })?;
+                let dpos = decode_pos.as_ref().ok_or_else(|| {
+                    Error::Backend("decode position tensor missing after assignment".into())
+                })?;
                 (din, dpos)
             } else {
                 // Prefill temps: leak via small Vec to keep borrow simple.
                 // One alloc on prefill only, never on decode.
                 decode_prefill_cache.push((input_tensor, positions_tensor));
-                // Proof: pushed one element on the line above, so `last`
-                // cannot be `None`. Same logic-bug rationale as above.
-                #[allow(clippy::unwrap_used)]
-                let (i, p) = decode_prefill_cache.last().unwrap();
+                // Pushed one element on the line above, so `last` cannot be
+                // None; a logic bug surfaces as a typed error, not a panic.
+                let (i, p) = decode_prefill_cache.last().ok_or_else(|| {
+                    Error::Backend("prefill cache empty after push".into())
+                })?;
                 (i, p)
             }
         };

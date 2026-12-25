@@ -4028,11 +4028,21 @@ pub async fn cmd_tui(
             "[grim-tui SIGNAL] fatal signal {} — terminal restored, re-raising",
             sig
         );
+        // SAFETY: the unsafe part here is only libc::signal/raise, both
+        // async-signal-safe. The crossterm/ratatui/eprintln calls above are not
+        // async-signal-safe, but they run only after a fatal GPU fault, are
+        // best-effort terminal restoration, and the handler re-raises with the
+        // default disposition immediately afterwards so the process dies with
+        // the original signal.
         unsafe {
             libc::signal(sig, libc::SIG_DFL);
             libc::raise(sig);
         }
     }
+    // SAFETY: installing a handler that receives a valid function pointer is
+    // sound; the handler is a plain C-compatible function and the signals are
+    // not blocked at this point (single-threaded startup, before the worker
+    // thread is spawned).
     unsafe {
         libc::signal(
             libc::SIGSEGV,

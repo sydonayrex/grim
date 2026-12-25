@@ -3223,7 +3223,11 @@ fn run_service_loop() -> Result<()> {
         .map_err(|e| grim_core::error::Error::Backend(format!("Failed to set SCM status: {e}")))?;
 
     // Spin up tokio runtime and HTTP server, keeping runtime alive for service lifetime
-    let rt = tokio::runtime::Runtime::new().unwrap();
+    // A tokio runtime cannot be created in practice, but a failed init
+    // (e.g. resource exhaustion) must exit with a typed error rather than
+    // panic inside the Windows service host.
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| Error::Backend(format!("tokio runtime init: {e}")))?;
     let shutdown = shutdown_rx.recv();
     rt.block_on(async {
         let engine = grim_engine::Engine::new(grim_engine::EngineConfig::default());

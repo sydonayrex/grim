@@ -11,7 +11,7 @@ fn metadata_roundtrip_preserves_new_fields() {
         kv_bpw: Some(3.25),
     };
     let mut meta = GrimMetadata::default();
-    meta.set_v2(v2.clone());
+    meta.set_v2(v2.clone()).expect("metadata v2 serializes");
     let restored = GrimMetadata::from_json(&meta.to_json());
     let restored_v2 = restored.v2();
     assert_eq!(restored_v2.rotation_id, v2.rotation_id);

@@ -1232,13 +1232,19 @@ fn dequant_to_f32(raw: &RawTensor, dtype: &DType) -> Result<Vec<f32>> {
             // Unpack the four parallel arrays from raw.bytes
             let mut cursor = 0;
             let read_segment = |bytes: &[u8], cursor: &mut usize| -> Result<Vec<u8>> {
-                if *cursor + 8 > bytes.len() {
+                let header_end = cursor
+                    .checked_add(8)
+                    .ok_or_else(|| Error::Backend("GPTQ packed header offset overflow".into()))?;
+                if header_end > bytes.len() {
                     return Err(Error::Backend("Truncated GPTQ packed header".into()));
                 }
                 let len =
-                    u64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap()) as usize;
-                *cursor += 8;
-                if *cursor + len > bytes.len() {
+                    u64::from_le_bytes(bytes[*cursor..header_end].try_into().unwrap()) as usize;
+                *cursor = header_end;
+                let seg_end = cursor
+                    .checked_add(len)
+                    .ok_or_else(|| Error::Backend("GPTQ packed segment length overflow".into()))?;
+                if seg_end > bytes.len() {
                     return Err(Error::Backend(format!(
                         "Truncated GPTQ packed segment (expected {len} bytes)"
                     )));
@@ -1272,13 +1278,19 @@ fn dequant_to_f32(raw: &RawTensor, dtype: &DType) -> Result<Vec<f32>> {
         Storage::W4A4OstQuant(cfg) => {
             let mut cursor = 0;
             let read_segment = |bytes: &[u8], cursor: &mut usize| -> Result<Vec<u8>> {
-                if *cursor + 8 > bytes.len() {
+                let header_end = cursor
+                    .checked_add(8)
+                    .ok_or_else(|| Error::Backend("OSTQuant packed header offset overflow".into()))?;
+                if header_end > bytes.len() {
                     return Err(Error::Backend("Truncated OSTQuant packed header".into()));
                 }
                 let len =
-                    u64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap()) as usize;
-                *cursor += 8;
-                if *cursor + len > bytes.len() {
+                    u64::from_le_bytes(bytes[*cursor..header_end].try_into().unwrap()) as usize;
+                *cursor = header_end;
+                let seg_end = cursor
+                    .checked_add(len)
+                    .ok_or_else(|| Error::Backend("OSTQuant packed segment length overflow".into()))?;
+                if seg_end > bytes.len() {
                     return Err(Error::Backend(format!(
                         "Truncated OSTQuant packed segment (expected {len} bytes)"
                     )));

@@ -2000,7 +2000,11 @@ impl DecodeGraphBuffers {
             // path leaves untouched must still start at a KNOWN value, or the
             // model's answer depends on the allocator's history.
             if norm_fresh {
-                let last = norm_buf.last().expect("just pushed");
+                let Some(last) = norm_buf.last() else {
+                    return Err(Error::Backend(
+                        "decode_graph_buffers: norm_buf push produced no entry".into(),
+                    ));
+                };
                 let ptr = last
                     .device_ptr_u64()
                     .ok_or_else(|| Error::Backend("norm_buf: no device ptr".into()))?
@@ -2477,7 +2481,11 @@ impl DecodeGraphBuffers {
                     // The short-conv state is a STATE: a fresh session has no
                     // history, so it starts at zero and not at whatever the
                     // recycled block held.
-                    let last = sc_state.last().expect("just pushed");
+                    let Some(last) = sc_state.last() else {
+                        return Err(Error::Backend(
+                            "decode_graph_buffers: sc_state push produced no entry".into(),
+                        ));
+                    };
                     Self::zero_device_buffer(l_dev, last)?;
                 }
                 Ok(())
@@ -2781,15 +2789,18 @@ impl DecodeGraphBuffers {
     pub fn kv_arena_packed_width(&self) -> Option<u32> {
         // Storage truth: the recorded width and the arena's dtype must agree, so
         // a mis-set field cannot route a packed arena to the unpacked launcher.
-        let is_u8 = self
+        // Recurrent (GDN/linear-attention) layers carry F32 dummy arenas, so
+        // the first layer is not representative of the packed dtype. Check the
+        // full-attention layers instead: if a packed format is recorded, at
+        // least one packed (U8) arena must exist; if not, none may.
+        let has_u8 = self
             .k_arena
-            .first()
-            .map(|a| a.dtype.arith == grim_tensor::dtype::ArithType::U8)
-            .unwrap_or(false);
+            .iter()
+            .any(|a| a.dtype.arith == grim_tensor::dtype::ArithType::U8);
         debug_assert_eq!(
-            is_u8,
+            has_u8,
             self.kv_arena_bits.is_some(),
-            "kv_arena_bits ({:?}) disagrees with the arena storage (U8: {is_u8})",
+            "kv_arena_bits ({:?}) disagrees with arena storage (any U8: {has_u8})",
             self.kv_arena_bits
         );
         self.kv_arena_bits
@@ -5293,9 +5304,11 @@ impl DecodeGraph {
                 // OWN segment stream, so the consumer's graph (launched next,
                 // on that same stream) starts only after the handoff landed.
                 let consumer = crate::RocmDevice::shared(self.segments[seg].device);
-                let h = self.boundary_handoffs[seg - 1]
-                    .as_ref()
-                    .expect("handoff presence checked");
+                let Some(h) = self.boundary_handoffs[seg - 1].as_ref() else {
+                    return Err(Error::Backend(
+                        "replay_chain: boundary handoff missing for segment".into(),
+                    ));
+                };
                 h.launch_wait(&consumer, self.segments[seg].stream)?;
             }
             if let Some(&(start_ev, _)) = self.segment_timing_evs.get(seg) {
@@ -5339,9 +5352,11 @@ impl DecodeGraph {
                     // own stream — so it is ordered AFTER the producer's graph,
                     // which was just launched on that same stream.
                     let producer = crate::RocmDevice::shared(s.device);
-                    let h = self.boundary_handoffs[seg]
-                        .as_ref()
-                        .expect("handoff presence checked");
+                    let Some(h) = self.boundary_handoffs[seg].as_ref() else {
+                        return Err(Error::Backend(
+                            "replay_chain: boundary handoff missing for producer segment".into(),
+                        ));
+                    };
                     h.launch_copy(&producer, s.stream)?;
                 } else {
                     let ev = self

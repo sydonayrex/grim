@@ -143,12 +143,12 @@ pub fn compute_ppl(model: &dyn CausalLm, tokens: &[u32]) -> Result<(f32, usize)>
         let ids = tensor_on_device(
             ctx.iter().map(|&t| t as f32).collect::<Vec<f32>>(),
             &grim_tensor::Shape::new(vec![1, ctx.len()]),
-            &model.device(),
+            model.device(),
         );
         let positions = tensor_on_device(
             (0..ctx.len()).map(|p| p as f32).collect::<Vec<f32>>(),
             &grim_tensor::Shape::new(vec![1, ctx.len()]),
-            &model.device(),
+            model.device(),
         );
 
         // Fresh session per window: each window is an independent prediction,

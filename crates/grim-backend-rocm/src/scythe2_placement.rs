@@ -181,15 +181,12 @@ impl C2plrController {
         // Sync epoch before checking cache (may clear fast path).
         self.cache.sync_epoch(epoch);
         let bucket = bucketize(shape);
-        if self.cache.get(layer_id, bucket).is_none() {
-            let p = self.decide_miss(layer_id, shape, caps, links);
-            self.cache.insert(layer_id, bucket, p);
+        if let Some(p) = self.cache.get(layer_id, bucket) {
+            return p.clone();
         }
-        // SAFETY: just inserted or already present.
-        self.cache
-            .get(layer_id, bucket)
-            .expect("placement must exist after insert")
-            .clone()
+        let p = self.decide_miss(layer_id, shape, caps, links);
+        self.cache.insert(layer_id, bucket, p.clone());
+        p
     }
 
     /// Load-aware variant of [`C2plrController::decide`] (WI-SB1 finding): the shape-keyed PlacementCache is load-blind - a placement decided for idle ranks is reused verbatim even after the rank-load vector changed (concurrent farm pins or external GPU utilization).

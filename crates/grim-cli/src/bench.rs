@@ -146,6 +146,18 @@ fn wrap_speculative(model: Box<dyn CausalLm>) -> Box<dyn CausalLm> {
         .downcast_ref::<grim_models_transformer::Qwen35>()
         .map(|q| q.mtp_depth() > 0)
         .unwrap_or(false);
+    let inkling_has_mtp = model
+        .as_any()
+        .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+        .map(|_| true)
+        .unwrap_or(false)
+        && std::env::var("GRIM_MTP_DEPTH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&d| d >= 1)
+            .unwrap_or(2)
+            >= 1;
+
     if wants_mtp && qwen_has_mtp {
         let arc_model: std::sync::Arc<dyn CausalLm> = std::sync::Arc::from(model);
         let adapter =
@@ -212,6 +224,50 @@ fn wrap_speculative(model: Box<dyn CausalLm>) -> Box<dyn CausalLm> {
                 }
             }
         }
+        Box::new(wrapped)
+    } else if wants_mtp && inkling_has_mtp {
+        use std::sync::Arc;
+        let ink_ptr = model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+            .map(|_| ())
+            .ok_or(());
+        if ink_ptr.is_err() {
+            return model;
+        }
+        // SAFETY: downcast verified above.
+        let raw = Box::into_raw(model) as *mut grim_models_transformer::Inkling2Loop;
+        let ink_box = unsafe { Box::from_raw(raw) };
+        let arc_ink = Arc::new(*ink_box);
+        let graph_env = grim_core::graph_policy::GraphEnv::from_env();
+        let verify_policy = grim_core::graph_policy::GraphPolicy::resolve(
+            grim_core::graph_policy::ModelGraphCapability {
+                driver: false,
+                verify: true,
+                block: false,
+            },
+            &graph_env,
+        );
+        let use_graph_verify = verify_policy.verify;
+        let (c_lm, adapter): (Box<dyn grim_core::model::CausalLm>, Arc<dyn grim_speculative::NativeMtp>) =
+            if use_graph_verify {
+                let a: Arc<grim_speculative::Inkling2MtpGraphAdapter> =
+                    Arc::new(grim_speculative::Inkling2MtpGraphAdapter::new(arc_ink.clone()));
+                (
+                    Box::new(grim_speculative::MtpProviderAdapter::new(arc_ink)),
+                    a,
+                )
+            } else {
+                let a: Arc<grim_speculative::MtpProviderAdapter<grim_models_transformer::Inkling2Loop>> =
+                    Arc::new(grim_speculative::MtpProviderAdapter::new(arc_ink.clone()));
+                (
+                    Box::new(grim_speculative::MtpProviderAdapter::new(arc_ink)),
+                    a,
+                )
+            };
+        let mut wrapped =
+            grim_speculative::SpeculativeCausalLm::with_native_mtp(c_lm, adapter);
+        wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
         Box::new(wrapped)
     } else {
         model

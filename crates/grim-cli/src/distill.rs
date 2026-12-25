@@ -280,6 +280,10 @@ fn gates_to_env(gates: &[[f64; 3]]) {
         .map(|g| format!("{:.6},{:.6},{:.6}", g[0], g[1], g[2]))
         .collect::<Vec<_>>()
         .join(";");
+    // SAFETY: `grim distill` is single-threaded — it spawns no threads (no
+    // thread::spawn/rayon/tokio::spawn anywhere in the crate path) — so mutating
+    // the process environment cannot race with another thread. The value is read
+    // by the gate loader on this same thread before any concurrent work starts.
     unsafe {
         std::env::set_var("GRIM_GRAVE_GATES", s);
     }
@@ -325,7 +329,7 @@ pub fn load_corpus_tokens(corpus: &str, tokenizer_gguf: &str) -> Result<Vec<u32>
     // 268 MB file pins all cores for many minutes (parallel BPE pre-split);
     // chunked section encodes + cache make reruns seconds.
     let cache_path = std::format!("{}.tokens.u32", corpus);
-    let corpus_mtime = std::fs::metadata(&corpus).and_then(|m| m.modified()).ok();
+    let corpus_mtime = std::fs::metadata(corpus).and_then(|m| m.modified()).ok();
     let cache_ok = std::fs::metadata(&cache_path)
         .and_then(|m| m.modified())
         .ok()
@@ -407,6 +411,9 @@ pub fn cmd_distill_full(cfg: &DistillRunConfig) -> Result<()> {
 
     // 1. Teacher first with GDL explicitly OFF (checkpoint-driven student
     // comes second with GRIM_GRAVE=1).
+    // SAFETY: single-threaded tool (see gates_to_env); no other thread exists to
+    // observe the removed variables, and the removal happens before the student
+    // forward passes read them.
     unsafe {
         std::env::remove_var("GRIM_GRAVE");
         std::env::remove_var("GRIM_GRAVE_GATES");
@@ -752,7 +759,13 @@ pub fn cmd_distill(cfg: &DistillConfig) -> Result<()> {
     // 1. Smoke loop first (plan §Phase 3.3): 1 batch → loss must collapse.
     let (before, after) = smoke_overfit_batch(500, 2.0);
     println!("[grim distill] smoke overfit: loss {before:.4} → {after:.4}");
-    if !(after < before * 0.05) {
+    // Fail unless the smoke loss drops below 5% of its start. NaN (a diverged
+    // run) must fail too, so compare with partial_cmp rather than `!(a < b)`.
+    let smoke_ok = matches!(
+        after.partial_cmp(&(before * 0.05)),
+        Some(std::cmp::Ordering::Less)
+    );
+    if !smoke_ok {
         return Err(Error::Config(format!(
             "smoke overfit failed: {before:.4} → {after:.4} (need <5% of start)"
         )));
@@ -761,7 +774,7 @@ pub fn cmd_distill(cfg: &DistillConfig) -> Result<()> {
     came_step_on_cpu_params()?;
     println!("[grim distill] CAME step on CPU gate params: ok");
     // 3. Sidecar round-trip (resume contract).
-    let gates = vec![gdl_gate_defaults(64); 6];
+    let gates = [gdl_gate_defaults(64); 6];
     // GRAVE guard: the smoke sidecar must differ from the init triple — a
     // green exit with a no-gradient sidecar is exactly the regression this
     // gate exists to catch (the v3 incident: all-default gates, exit 0).
@@ -902,6 +915,10 @@ fn distill_proj_spsa(
             f_bias: take(o + 3 * seg_w + 2 * seg_b, seg_b),
         }
     };
+    // SAFETY: `base` is the unique owning pointer from `Box::into_raw(student)`
+    // and the Box is held only by `_student_guard`; no other reference to the
+    // model is alive, so each `&mut *base` is exclusive and valid for the
+    // closure call. The downcast above already proved the concrete type.
     let install = |theta: &[f32]| -> Result<()> {
         for (ordinal, &li) in gdl_layers.iter().enumerate() {
             let lp = make_lp(theta, ordinal);
@@ -1121,7 +1138,7 @@ mod tests {
     fn sidecar_round_trip() {
         let dir = std::env::temp_dir();
         let p = dir.join("grave-smoke-test.grave.json");
-        let gates = vec![gdl_gate_defaults(64); 6];
+        let gates = [gdl_gate_defaults(64); 6];
         let s = GraveSidecar::new(6, 8, 64, &gates);
         s.save(&p).unwrap();
         let back = GraveSidecar::load(&p).unwrap();

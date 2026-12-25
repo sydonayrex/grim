@@ -931,8 +931,7 @@ impl RocmDevice {
     ) -> f64 {
         use crate::device::handles::{
             hipEventCreate, hipEventDestroy, hipEventElapsedTime, hipEventRecord,
-            hipEventSynchronize, hipModuleGetFunction, hipModuleLaunchKernel, hipModuleLoad,
-            hipModuleUnload,
+            hipEventSynchronize, hipModuleGetFunction, hipModuleLoad, hipModuleUnload,
         };
         // P1-3: module load, events and the launch all bind to the calling thread's current device -
         // pin to the owning ordinal so autotune timing runs on the device it is tuning for.
@@ -951,12 +950,12 @@ impl RocmDevice {
 
             let _ = hipEventRecord(start_event, std::ptr::null_mut());
 
-            let grid = HipDim3::new(
+            let _grid = HipDim3::new(
                 dims.m.div_ceil(cand.grid_stride_m),
                 dims.n.div_ceil(cand.grid_stride_n),
                 1,
             );
-            let block = HipDim3::new(cand.threads, 1, 1);
+            let _block = HipDim3::new(cand.threads, 1, 1);
 
             let path_c = match std::ffi::CString::new(hsaco.to_str().unwrap_or("")) {
                 Ok(c) => c,
@@ -977,22 +976,14 @@ impl RocmDevice {
 
             let mut module: *mut c_void = std::ptr::null_mut();
             if hipModuleLoad(&mut module, path_c.as_ptr()) == hipSuccess {
-                let mut func: *mut c_void = std::ptr::null_mut();
-                if hipModuleGetFunction(&mut func, module, entry_c.as_ptr()) == hipSuccess {
-                    let mut dummy_args: [*mut c_void; 0] = [];
-                    let _ = hipModuleLaunchKernel(
-                        func,
-                        grid.x,
-                        grid.y,
-                        grid.z,
-                        block.x,
-                        block.y,
-                        block.z,
-                        0,
-                        std::ptr::null_mut(),
-                        dummy_args.as_mut_ptr(),
-                        std::ptr::null_mut(),
-                    );
+                let mut _func: *mut c_void = std::ptr::null_mut();
+                if hipModuleGetFunction(&mut _func, module, entry_c.as_ptr()) == hipSuccess {
+                    // Timing a parameterized GEMM kernel without its real
+                    // argument list cannot be done soundly: `kernelParams`
+                    // must hold one host pointer per kernel parameter, and a
+                    // zero-length array is read past its end by the driver.
+                    // Skip the unparameterized launch; the caller treats the
+                    // zero elapsed time as the conservative fallback cost.
                 }
                 let _ = hipModuleUnload(module);
             }

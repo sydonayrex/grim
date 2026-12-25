@@ -1017,11 +1017,16 @@ impl GrimMetadata {
     }
 
     /// Write v2 payload back into the nested metadata object.
-    pub fn set_v2(&mut self, v2: GrimMetadataV2) {
-        let json = serde_json::to_string(&v2).expect("grim metadata v2 serializes");
+    ///
+    /// Returns an error (rather than panicking) if the payload cannot be
+    /// serialized — e.g. a non-finite `kv_bpw`, which JSON cannot represent.
+    pub fn set_v2(&mut self, v2: GrimMetadataV2) -> Result<()> {
+        let json = serde_json::to_string(&v2)
+            .map_err(|e| Error::Backend(format!("grim metadata v2 serialization failed: {e}")))?;
         let mut map = self.gguf_metadata.take().unwrap_or_default();
         map.insert("grim.ext.v2.json".into(), GgufValue::String(json));
         self.gguf_metadata = Some(map);
+        Ok(())
     }
 
     /// Read v2 payload from the nested metadata object.

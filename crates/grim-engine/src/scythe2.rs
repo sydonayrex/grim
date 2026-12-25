@@ -267,6 +267,10 @@ impl ScytheRing {
         let slot = slot_counter % self.capacity;
         if let (Some(device), Some(staging)) = (self.device, self.staging.get(slot as usize)) {
             let mut staging = staging.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: `staging` is a pinned buffer allocated with exactly
+            // `size_of::<ScytheTaskDescriptor>()` bytes (see `with_device`),
+            // and `slot < capacity` because it is taken modulo capacity. The
+            // descriptor is a plain-old-data value, so the byte copy is valid.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     &desc as *const ScytheTaskDescriptor as *const u8,
@@ -277,6 +281,10 @@ impl ScytheRing {
             let dst = self.slots_device_ptr.load(Ordering::Acquire)
                 + slot as u64 * std::mem::size_of::<ScytheTaskDescriptor>() as u64;
             let up_stream = self.upload_stream.load(Ordering::Acquire);
+            // SAFETY: `device` points at the RocmDevice supplied to
+            // `with_device`, whose documented lifetime requirement is that the
+            // caller keeps it alive for this ring; `staging` is the live
+            // pinned source buffer and `dst` is the ring slot address.
             let copy_result = unsafe {
                 if up_stream != 0 {
                     (&*device).copy_scythe_descriptor_async_on(
@@ -497,6 +505,9 @@ impl ScytheRingExec {
         use grim_backend_rocm::HipMemcpyKind;
         let diag = std::env::var_os("GRIM_RING_DIAG").is_some();
         let mut cell = self.control_cell.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `self.control_cell` is a pinned buffer allocated with 4
+        // bytes in `ScytheRingExec::new`, and `value` is a `[u8; 4]`; the
+        // copy therefore reads 4 and writes 4 valid bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(value.as_ptr(), cell.as_mut_ptr(), 4);
         }
@@ -519,9 +530,10 @@ impl ScytheRingExec {
             (cell.as_mut_ptr() as *mut c_void, dev_ptr as *const c_void)
         };
         let rc = unsafe {
-            // Same seam as `control_read_u32_into`, which pins it: this copy is
-            // enqueued on `self`'s control stream, so the calling thread's
-            // device must be this ring's ordinal.
+            // SAFETY: `dst`/`src` point at the 4-byte pinned cell and the
+            // 4-byte device control scalar (or vice versa) and the D2H/D2H
+            // direction matches; the copy is enqueued on the ring's control
+            // stream under its device guard.
             let _guard =
                 grim_backend_rocm::device::util::DeviceGuard::set(self.device.ordinal() as i32);
             grim_backend_rocm::hipMemcpyAsync(dst, src, 4, kind, self.control_stream_ptr())
@@ -539,6 +551,8 @@ impl ScytheRingExec {
             }
         }
         if !to_device {
+            // SAFETY: `cell` is a 4-byte pinned buffer that was filled by the
+            // completed D2H copy above (rc == 0), and `value` is 4 bytes.
             unsafe {
                 std::ptr::copy_nonoverlapping(cell.as_ptr(), value.as_mut_ptr(), 4);
             }
@@ -743,6 +757,9 @@ impl ScytheRingExec {
         let kind = grim_backend_rocm::HipMemcpyKind::DeviceToHost;
         let _guard =
             grim_backend_rocm::device::util::DeviceGuard::set(self.device.ordinal() as i32);
+        // SAFETY: `pin` is a pinned allocation of exactly 4 bytes and
+        // `dev_ptr` points at the ring's 4-byte device scalar; the copy size
+        // matches the allocation.
         let rc = unsafe {
             grim_backend_rocm::hipMemcpyAsync(
                 pin.as_mut_ptr() as *mut c_void,
@@ -758,6 +775,9 @@ impl ScytheRingExec {
             )));
         }
         grim_backend_rocm::hip_stream_synchronize(self.control_stream_ptr())?;
+        // SAFETY: the 4-byte D2H copy completed and the control stream was
+        // synchronized, so the 4 bytes of `pin` are initialized and live for
+        // the duration of the slice.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(pin.as_ptr(), 4) });
         Ok(())
     }

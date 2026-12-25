@@ -3963,8 +3963,14 @@ impl QuantizedMatmulBackwardResiduals {
     }
 }
 
-// SAFETY: `QuantizedMatmulBackwardResiduals` contains raw GPU device memory pointers (outlier_indices_ptr, outlier_values_ptr) that are valid process-wide on the owning HIP device.
-// Moving a value to another thread (Send) is safe because the pointers remain valid in.
+// SAFETY: `QuantizedMatmulBackwardResiduals` owns no memory and has no
+// destructor. The outlier fields are handles to device buffers owned and
+// freed by the backend/device, not by this value, so Send only moves the
+// handle: the buffers stay where they are and remain valid. The receiving
+// thread must not dereference them without the owning device/stream (the
+// contract `set_outlier_pointers` documents). Sync is sound because `&self`
+// cannot mutate the struct and the accessors only copy the raw pointers out;
+// concurrent readers do not touch the device buffers through this value.
 unsafe impl Send for QuantizedMatmulBackwardResiduals {}
 unsafe impl Sync for QuantizedMatmulBackwardResiduals {}
 

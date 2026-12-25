@@ -10,7 +10,7 @@
 //!      --test qwen4_arena_kv_window -- --nocapture
 
 use grim_backend_cpu::cpu_tensor;
-use grim_models_transformer::qwen4exp_flash_next::{ArenaKv, Qwen38DevKvArena};
+use grim_models_transformer::qwen4exp_flash_next::Qwen38DevKvArena;
 use grim_tensor::{Device, Shape};
 
 const N_KV: usize = 2;
@@ -59,10 +59,11 @@ fn k8v4_arena_is_896_bytes_per_token() {
     }
     let dev = Device::Rocm(0);
     let arena = Qwen38DevKvArena::new_empty(&dev, ROW_DIM, N_KV, HEAD_DIM).expect("arena");
-    assert!(matches!(arena.kv, ArenaKv::K8V4 { .. }), "256-wide head selects K8V4");
+    assert!(arena.k_k8.is_some(), "256-wide head selects K8V4");
     // K: n_kv * (hd/32) * 36 + V: n_kv * (hd/32) * 20 = 896 at Qwen4 geometry.
-    assert_eq!(arena.bytes_per_token(), 896);
-    let (kk, vv) = arena.kv.k8v4().expect("packed pair");
+    let kk = arena.k_k8.as_ref().expect("packed k");
+    let vv = arena.v_v4.as_ref().expect("packed v");
+    assert_eq!((kk.shape().elem_count() + vv.shape().elem_count()) / arena.cap, 896);
     assert_eq!(kk.shape().elem_count(), arena.cap * N_KV * (HEAD_DIM / 32) * 36);
     assert_eq!(vv.shape().elem_count(), arena.cap * N_KV * (HEAD_DIM / 32) * 20);
 }
@@ -86,7 +87,8 @@ fn packed_growth_keeps_the_k8v4_layout_and_the_device_length() {
     assert!(arena.cap > cap0, "append past cap must grow the arena");
     assert_eq!(arena.len, rows);
     assert_eq!(dev_len(&arena), rows as i32, "len_dev must follow the host length");
-    let (kk, vv) = arena.kv.k8v4().expect("still K8V4 after growth");
+    let kk = arena.k_k8.as_ref().expect("still K8V4 after growth");
+    let vv = arena.v_v4.as_ref().expect("still K8V4 after growth");
     assert_eq!(kk.shape().elem_count(), arena.cap * N_KV * (HEAD_DIM / 32) * 36);
     assert_eq!(vv.shape().elem_count(), arena.cap * N_KV * (HEAD_DIM / 32) * 20);
 }

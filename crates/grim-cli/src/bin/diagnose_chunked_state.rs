@@ -58,7 +58,9 @@ fn compute_kl_and_metrics(
 
     // Top-5 tokens of unchunked reference
     let mut indices: Vec<usize> = (0..vocab).collect();
-    indices.sort_by(|&a, &b| u[b].partial_cmp(&u[a]).unwrap());
+    // total_cmp (not partial_cmp+unwrap): NaN logits must not panic the
+    // parity harness; total_cmp gives a deterministic order instead.
+    indices.sort_by(|&a, &b| u[b].total_cmp(&u[a]));
     let top5: Vec<(usize, f32, f32)> = indices
         .iter()
         .take(5)

@@ -1609,10 +1609,28 @@ impl QuantOps for CudaDevice {
                             })?
                         }
                         Storage::CompressedTensorsW8A8Fp8 => {
+                            if b_bytes.len() < 8 {
+                                return Err(Error::Backend(
+                                    "W8A8Fp8 blob shorter than 8-byte length prefix".into(),
+                                ));
+                            }
                             let scale_len =
                                 u64::from_le_bytes(b_bytes[..8].try_into().unwrap()) as usize;
-                            let scales = &b_bytes[8..8 + scale_len];
-                            let codes = &b_bytes[8 + scale_len..];
+                            let scale_end = 8usize.checked_add(scale_len).ok_or_else(|| {
+                                Error::Backend("W8A8Fp8 scale length overflow".into())
+                            })?;
+                            if b_bytes.len() < scale_end || (scale_len < n * 4 && scale_len < 4) {
+                                return Err(Error::Backend(
+                                    "W8A8Fp8 blob has a truncated scale segment".into(),
+                                ));
+                            }
+                            let scales = &b_bytes[8..scale_end];
+                            let codes = &b_bytes[scale_end..];
+                            if codes.len() < k.saturating_mul(n) {
+                                return Err(Error::Backend(
+                                    "W8A8Fp8 blob has fewer code bytes than k*n".into(),
+                                ));
+                            }
                             let mut out = Vec::with_capacity(k * n);
                             for col in 0..n {
                                 let scale = if scale_len >= n * 4 {
@@ -1630,10 +1648,28 @@ impl QuantOps for CudaDevice {
                             out
                         }
                         Storage::CompressedTensorsW8A8Int8 => {
+                            if b_bytes.len() < 8 {
+                                return Err(Error::Backend(
+                                    "W8A8Int8 blob shorter than 8-byte length prefix".into(),
+                                ));
+                            }
                             let scale_len =
                                 u64::from_le_bytes(b_bytes[..8].try_into().unwrap()) as usize;
-                            let scales = &b_bytes[8..8 + scale_len];
-                            let codes = &b_bytes[8 + scale_len..];
+                            let scale_end = 8usize.checked_add(scale_len).ok_or_else(|| {
+                                Error::Backend("W8A8Int8 scale length overflow".into())
+                            })?;
+                            if b_bytes.len() < scale_end || (scale_len < n * 4 && scale_len < 4) {
+                                return Err(Error::Backend(
+                                    "W8A8Int8 blob has a truncated scale segment".into(),
+                                ));
+                            }
+                            let scales = &b_bytes[8..scale_end];
+                            let codes = &b_bytes[scale_end..];
+                            if codes.len() < k.saturating_mul(n) {
+                                return Err(Error::Backend(
+                                    "W8A8Int8 blob has fewer code bytes than k*n".into(),
+                                ));
+                            }
                             let mut out = Vec::with_capacity(k * n);
                             for col in 0..n {
                                 let scale = if scale_len >= n * 4 {

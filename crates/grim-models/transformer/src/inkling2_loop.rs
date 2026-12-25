@@ -6875,6 +6875,19 @@ impl Inkling2Loop {
             } else {
                 None
             };
+            if std::env::var_os("GRIM_MTP_TRACE").is_some() {
+                if let Some(s) = state.slots.first() {
+                    eprintln!(
+                        "[mtp-trace] stage=state(fwd) pos={target_len} kv_len={:?} keep={:?} last_base={} last_seq={} k_len={} v_len={}",
+                        s.gpu_kv.as_ref().map(|a| a.len),
+                        sconv_keep,
+                        state.last_batch_base_pos,
+                        state.last_batch_seq,
+                        s.k_sconv_len,
+                        s.v_sconv_len,
+                    );
+                }
+            }
             for slot in state.slots.iter_mut() {
                 if let Some(ref mut arena) = slot.gpu_kv {
                     if arena.len > target_len {
@@ -6908,6 +6921,16 @@ impl Inkling2Loop {
                 state.last_batch_seq = seq;
             } else {
                 state.last_batch_seq = 0;
+            }
+            if std::env::var_os("GRIM_MTP_TRACE").is_some() {
+                if let Some(s) = state.slots.first() {
+                    eprintln!(
+                        "[mtp-trace] stage=state(fwd-post) pos={target_len} kv_len={:?} k_len={} v_len={}",
+                        s.gpu_kv.as_ref().map(|a| a.len),
+                        s.k_sconv_len,
+                        s.v_sconv_len,
+                    );
+                }
             }
         }
         let mut slot_idx = 0usize;
@@ -9009,6 +9032,15 @@ impl Inkling2Loop {
         // Host-side bookkeeping so eager fallbacks after replays see exact lens.
         // Sconv rings cap at hist = k-1 (kernel updates min(prev_len+seq, hist) rows).
         let hist = self.cfg.sconv_kernel_size.saturating_sub(1).max(1);
+        if std::env::var_os("GRIM_MTP_TRACE").is_some() {
+            if let Some(sl) = gs.slots.first() {
+                eprintln!(
+                    "[mtp-trace] stage=ledger(replay-bump) pos={pos} seq={seq} host_advance={host_advance} kv_before={:?} kv_after={:?}",
+                    sl.gpu_kv.as_ref().map(|a| a.len),
+                    sl.gpu_kv.as_ref().map(|a| (a.len + host_advance).min(a.cap)),
+                );
+            }
+        }
         for slot in gs.slots.iter_mut() {
             if let Some(a) = slot.gpu_kv.as_mut() {
                 a.len = (a.len + host_advance).min(a.cap);
@@ -9109,8 +9141,15 @@ impl Inkling2Loop {
                         slot.mlp_sconv_len = nl;
                     }
                 }
+                let kv_pre = slot.gpu_kv.as_ref().map(|a| a.len);
                 if let Some(a) = slot.gpu_kv.as_mut() {
                     a.len = Self::inkling2_rollback_len(a.len, target_pos);
+                }
+                if std::env::var_os("GRIM_MTP_TRACE").is_some() && si == 0 {
+                    eprintln!(
+                        "[mtp-trace] stage=ledger(rollback) target={target_pos} keep={keep} kv_before={kv_pre:?} kv_after={:?}",
+                        slot.gpu_kv.as_ref().map(|a| a.len),
+                    );
                 }
                 slot.pos_cache
                     .truncate(Self::inkling2_rollback_len(slot.pos_cache.len(), target_pos));
@@ -9208,6 +9247,19 @@ impl Inkling2Loop {
     /// Debug (GRIM_MTP_DEBUG): digest the live graph tap buffers (per tap, the
     /// sum of squares of the first row) without touching `last_mtp_hiddens`.
     /// Used to tell whether a tap is wrong from warmup, capture, or replay.
+    /// Trace (GRIM_MTP_TRACE): slot-0 entry state of a graph-served verify
+    /// step, the graph-arm counterpart of the forward's `[state(fwd-post)]`
+    /// line so the two arms diff at the same granularity.
+    pub fn inkling2_trace_slot0(&self) -> Option<(usize, usize, usize)> {
+        let gs = self.graph_state.lock().unwrap_or_else(|e| e.into_inner());
+        let s = gs.as_ref()?.slots.first()?;
+        Some((
+            s.gpu_kv.as_ref().map(|a| a.len).unwrap_or(0),
+            s.k_sconv_len,
+            s.v_sconv_len,
+        ))
+    }
+
     pub fn inkling2_debug_tap_digest(&self, tag: &str) {
         let gs_guard = self.graph_state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(gs) = gs_guard.as_ref() else { return };
@@ -9478,6 +9530,19 @@ impl CausalLm for Inkling2Loop {
             } else {
                 None
             };
+            if std::env::var_os("GRIM_MTP_TRACE").is_some() {
+                if let Some(s) = state.slots.first() {
+                    eprintln!(
+                        "[mtp-trace] stage=state(fwd) pos={target_len} kv_len={:?} keep={:?} last_base={} last_seq={} k_len={} v_len={}",
+                        s.gpu_kv.as_ref().map(|a| a.len),
+                        sconv_keep,
+                        state.last_batch_base_pos,
+                        state.last_batch_seq,
+                        s.k_sconv_len,
+                        s.v_sconv_len,
+                    );
+                }
+            }
             for slot in state.slots.iter_mut() {
                 if let Some(ref mut arena) = slot.gpu_kv {
                     if arena.len > target_len {
@@ -9511,6 +9576,16 @@ impl CausalLm for Inkling2Loop {
                 state.last_batch_seq = seq;
             } else {
                 state.last_batch_seq = 0;
+            }
+            if std::env::var_os("GRIM_MTP_TRACE").is_some() {
+                if let Some(s) = state.slots.first() {
+                    eprintln!(
+                        "[mtp-trace] stage=state(fwd-post) pos={target_len} kv_len={:?} k_len={} v_len={}",
+                        s.gpu_kv.as_ref().map(|a| a.len),
+                        s.k_sconv_len,
+                        s.v_sconv_len,
+                    );
+                }
             }
         }
         let mut slot_idx = 0usize;

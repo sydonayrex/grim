@@ -253,20 +253,26 @@ pub(crate) fn stage_packed_bytes(packed: &CudaStorage) -> Result<Vec<u8>> {
 
 /// Reads a length-prefixed segment from `bytes` starting at `*cursor`.
 pub(crate) fn read_length_prefixed(bytes: &[u8], cursor: &mut usize) -> Result<Vec<u8>> {
-    if bytes.len() < *cursor + 8 {
+    let header_end = cursor
+        .checked_add(8)
+        .ok_or_else(|| Error::Backend("read_length_prefixed: header offset overflow".into()))?;
+    if bytes.len() < header_end {
         return Err(Error::Backend(
             "read_length_prefixed: truncated segment length prefix".into(),
         ));
     }
-    let len = u64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap()) as usize;
-    *cursor += 8;
-    if bytes.len() < *cursor + len {
+    let len = u64::from_le_bytes(bytes[*cursor..header_end].try_into().unwrap()) as usize;
+    *cursor = header_end;
+    let seg_end = cursor
+        .checked_add(len)
+        .ok_or_else(|| Error::Backend("read_length_prefixed: segment length overflow".into()))?;
+    if bytes.len() < seg_end {
         return Err(Error::Backend(format!(
             "read_length_prefixed: truncated segment (expected {len} bytes)"
         )));
     }
-    let segment = bytes[*cursor..*cursor + len].to_vec();
-    *cursor += len;
+    let segment = bytes[*cursor..seg_end].to_vec();
+    *cursor = seg_end;
     Ok(segment)
 }
 
@@ -481,7 +487,10 @@ impl CudaStorage {
         device_ordinal: usize,
     ) -> Result<Self> {
         let storage = Self::alloc_gpu(shape, dtype, device_ordinal)?;
-        let dev_ptr = storage.device_ptr.unwrap() as *mut c_void;
+        let dev_ptr = storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("CudaStorage::copy_from_host: allocation has no device pointer".into()))?
+            as *mut c_void;
 
         let res = unsafe {
             cudaMemcpy(

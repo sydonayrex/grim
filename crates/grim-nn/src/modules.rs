@@ -1749,7 +1749,10 @@ impl Norm {
                 Shape::new(vec![dim]),
             ));
         }
-        Ok(guard.as_ref().expect("just set").clone())
+        guard
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| Error::Backend("RmsNorm: device_weight cache was not populated".into()))
     }
 
     /// Normalise `x`, then `* weight`, then `+ bias`, each only if present.
