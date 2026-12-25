@@ -2344,7 +2344,19 @@ impl SpeculativeCausalLm {
                                 let mut slots = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
                                 let slot = slots.entry(m).or_insert(None);
                                 let v_ids_u32: Vec<u32> = v_ids_raw.iter().map(|&x| x as u32).collect();
-                                mtp.forward_m2_graph(slot, session, &v_ids_u32, base_pos as u32).ok().flatten()
+                                match mtp.forward_m2_graph(slot, session, &v_ids_u32, base_pos as u32) {
+                                    Ok(Some(t)) => Some(t),
+                                    Ok(None) => {
+                                        if std::env::var("GRIM_DFLASH2_TRACE").as_deref() == Ok("1") {
+                                            eprintln!("[dflash2-graph] forward_m2_graph returned Ok(None) for m={} base_pos={}", v_ids_u32.len(), base_pos as u32);
+                                        }
+                                        None
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[dflash2-graph] forward_m2_graph Err for m={} base_pos={}: {e}", v_ids_u32.len(), base_pos as u32);
+                                        None
+                                    }
+                                }
                             } else {
                                 None
                             }

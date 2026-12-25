@@ -280,7 +280,7 @@ impl Engine {
             let raw = Box::into_raw(base_model) as *mut grim_models_transformer::Inkling2Loop;
             let arc_ink = Arc::new(*unsafe { Box::from_raw(raw) });
             let mtp: Arc<dyn grim_speculative::NativeMtp> = Arc::new(
-                grim_speculative::MtpProviderAdapter::new(arc_ink.clone()),
+                grim_speculative::Inkling2MtpGraphAdapter::new(arc_ink.clone()),
             );
             (Box::new(grim_speculative::MtpProviderAdapter::new(arc_ink)), Some(mtp))
         } else if base_model

@@ -2606,7 +2606,7 @@ pub async fn cmd_run(
                 let raw = Box::into_raw(model) as *mut grim_models_transformer::Inkling2Loop;
                 let arc_ink = Arc::new(*unsafe { Box::from_raw(raw) });
                 let mtp: Arc<dyn grim_speculative::NativeMtp> = Arc::new(
-                    grim_speculative::MtpProviderAdapter::new(arc_ink.clone()),
+                    grim_speculative::Inkling2MtpGraphAdapter::new(arc_ink.clone()),
                 );
                 let causal: Arc<dyn CausalLm> = arc_ink;
                 (causal, Some(mtp))
@@ -4868,7 +4868,7 @@ pub async fn cmd_run_interactive(
                 let raw = Box::into_raw(model) as *mut grim_models_transformer::Inkling2Loop;
                 let arc_ink = Arc::new(*unsafe { Box::from_raw(raw) });
                 let mtp: Arc<dyn grim_speculative::NativeMtp> = Arc::new(
-                    grim_speculative::MtpProviderAdapter::new(arc_ink.clone()),
+                    grim_speculative::Inkling2MtpGraphAdapter::new(arc_ink.clone()),
                 );
                 let causal: Arc<dyn CausalLm> = arc_ink;
                 (causal, Some(mtp))
