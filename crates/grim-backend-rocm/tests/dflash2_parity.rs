@@ -8,7 +8,7 @@ use grim_backend_rocm::kernels::dflash2::{DFLASH2_HIP_SRC, DFLASH2_KERNELS};
 
 #[test]
 fn dflash2_hip_source_has_all_kernels_and_explicit_params() {
-    assert_eq!(DFLASH2_KERNELS.len(), 19);
+    assert_eq!(DFLASH2_KERNELS.len(), 25);
     for sym in DFLASH2_KERNELS {
         assert!(
             DFLASH2_HIP_SRC.contains(&format!("extern \"C\" __global__ void {sym}(")),
@@ -40,8 +40,7 @@ fn dflash2_conv_cpu_reference_matches_expected_side_offsets() {
             let mut acc = 0.0f32;
             for k in 0..2 {
                 if t >= k {
-                    acc += (base[8 + k * 4 + c] + coef_row[k * 2 + g])
-                        * hidden[(t - k) * 4 + c];
+                    acc += (base[8 + k * 4 + c] + coef_row[k * 2 + g]) * hidden[(t - k) * 4 + c];
                 }
             }
             out[t * 4 + c] = acc;
@@ -52,8 +51,8 @@ fn dflash2_conv_cpu_reference_matches_expected_side_offsets() {
 
 #[test]
 fn dflash2_conv_gpu_parity_on_rocm() {
-    use grim_backend_rocm::kernels::dflash2::launch_dflash2_conv_on_stream;
     use grim_backend_rocm::RocmDevice;
+    use grim_backend_rocm::kernels::dflash2::launch_dflash2_conv_on_stream;
     use grim_tensor::{CoreTensorOps, DType, Shape};
     let dev = RocmDevice::new(0);
     let hidden = [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
@@ -70,7 +69,10 @@ fn dflash2_conv_gpu_parity_on_rocm() {
     let d_b = CoreTensorOps::from_cpu(&dev, &base, &Shape::new(vec![16]), DType::F32).unwrap();
     let d_o = CoreTensorOps::from_cpu(&dev, &out_init, &Shape::new(vec![8]), DType::F32).unwrap();
 
-    let stream = dev.create_non_blocking_stream().expect("create stream").cast::<grim_hip_sys::ihipStream_t>();
+    let stream = dev
+        .create_non_blocking_stream()
+        .expect("create stream")
+        .cast::<grim_hip_sys::ihipStream_t>();
     launch_dflash2_conv_on_stream(
         &dev,
         d_h.device_ptr().unwrap(),
@@ -90,14 +92,17 @@ fn dflash2_conv_gpu_parity_on_rocm() {
     unsafe { grim_hip_sys::hipStreamDestroy(stream) };
     let expected = [2.0f32, 4.0, 9.0, 12.0, 20.0, 40.0, 90.0, 120.0];
     for (i, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
-        assert!((g - e).abs() < 1e-5, "conv mismatch at {i}: got={g} expected={e}");
+        assert!(
+            (g - e).abs() < 1e-5,
+            "conv mismatch at {i}: got={g} expected={e}"
+        );
     }
 }
 
 #[test]
 fn dflash2_slot_rope_gpu_parity_on_rocm() {
-    use grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream;
     use grim_backend_rocm::RocmDevice;
+    use grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream;
     use grim_tensor::{CoreTensorOps, DType, MemoryOps, Shape};
     let dev = RocmDevice::new(0);
     let num_tokens = 2usize;
@@ -110,10 +115,14 @@ fn dflash2_slot_rope_gpu_parity_on_rocm() {
     let out_init = [0.0f32; 8];
 
     let d_in = CoreTensorOps::from_cpu(&dev, &keys_in, &Shape::new(vec![8]), DType::F32).unwrap();
-    let d_pos = MemoryOps::from_cpu_bytes(&dev, &pos_bytes, &Shape::new(vec![8]), DType::U8).unwrap();
+    let d_pos =
+        MemoryOps::from_cpu_bytes(&dev, &pos_bytes, &Shape::new(vec![8]), DType::U8).unwrap();
     let d_out = CoreTensorOps::from_cpu(&dev, &out_init, &Shape::new(vec![8]), DType::F32).unwrap();
 
-    let stream = dev.create_non_blocking_stream().expect("create stream").cast::<grim_hip_sys::ihipStream_t>();
+    let stream = dev
+        .create_non_blocking_stream()
+        .expect("create stream")
+        .cast::<grim_hip_sys::ihipStream_t>();
     launch_dflash2_slot_rope_on_stream(
         &dev,
         d_in.device_ptr().unwrap(),
@@ -141,16 +150,23 @@ fn dflash2_slot_rope_gpu_parity_on_rocm() {
             let x1 = keys_in[base + d + half];
             let e0 = x0 * cs - x1 * sn;
             let e1 = x0 * sn + x1 * cs;
-            assert!((got[base + d] - e0).abs() < 1e-5, "rope mismatch t={t} d={d}");
-            assert!((got[base + d + half] - e1).abs() < 1e-5, "rope mismatch t={t} d={}", d + half);
+            assert!(
+                (got[base + d] - e0).abs() < 1e-5,
+                "rope mismatch t={t} d={d}"
+            );
+            assert!(
+                (got[base + d + half] - e1).abs() < 1e-5,
+                "rope mismatch t={t} d={}",
+                d + half
+            );
         }
     }
 }
 
 #[test]
 fn dflash2_select_gpu_parity_on_rocm() {
-    use grim_backend_rocm::kernels::dflash2::launch_dflash2_select_on_stream;
     use grim_backend_rocm::RocmDevice;
+    use grim_backend_rocm::kernels::dflash2::launch_dflash2_select_on_stream;
     use grim_tensor::{CoreTensorOps, DType, MemoryOps, Shape};
     let dev = RocmDevice::new(0);
     // steps=2, topk=2, rank=2, anchor=0
@@ -158,18 +174,27 @@ fn dflash2_select_gpu_parity_on_rocm() {
     let cand_bytes: Vec<u8> = cand.iter().flat_map(|x| x.to_le_bytes()).collect();
     let unary = [0.5f32, 1.0f32, 0.2f32, 0.9f32];
     let hp = [1.0f32, 1.0f32, 1.0f32, 1.0f32];
-    let prev_cb = [1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 0.5f32, 0.5f32];
-    let next_cb = [1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 0.5f32, 0.5f32];
+    let prev_cb = [
+        1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 0.5f32, 0.5f32,
+    ];
+    let next_cb = [
+        1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 0.5f32, 0.5f32,
+    ];
     let out_init = [0u8; 8];
 
-    let d_cand = MemoryOps::from_cpu_bytes(&dev, &cand_bytes, &Shape::new(vec![16]), DType::U8).unwrap();
+    let d_cand =
+        MemoryOps::from_cpu_bytes(&dev, &cand_bytes, &Shape::new(vec![16]), DType::U8).unwrap();
     let d_unary = CoreTensorOps::from_cpu(&dev, &unary, &Shape::new(vec![4]), DType::F32).unwrap();
     let d_hp = CoreTensorOps::from_cpu(&dev, &hp, &Shape::new(vec![4]), DType::F32).unwrap();
     let d_prev = CoreTensorOps::from_cpu(&dev, &prev_cb, &Shape::new(vec![8]), DType::F32).unwrap();
     let d_next = CoreTensorOps::from_cpu(&dev, &next_cb, &Shape::new(vec![8]), DType::F32).unwrap();
-    let d_out = MemoryOps::from_cpu_bytes(&dev, &out_init, &Shape::new(vec![8]), DType::U8).unwrap();
+    let d_out =
+        MemoryOps::from_cpu_bytes(&dev, &out_init, &Shape::new(vec![8]), DType::U8).unwrap();
 
-    let stream = dev.create_non_blocking_stream().expect("create stream").cast::<grim_hip_sys::ihipStream_t>();
+    let stream = dev
+        .create_non_blocking_stream()
+        .expect("create stream")
+        .cast::<grim_hip_sys::ihipStream_t>();
     launch_dflash2_select_on_stream(
         &dev,
         d_cand.device_ptr().unwrap(),
@@ -204,12 +229,12 @@ fn dflash2_select_gpu_parity_on_rocm() {
 
 #[test]
 fn dflash2_interconnect_acceptance_on_rocm() {
+    use grim_backend_rocm::RocmDevice;
     use grim_backend_rocm::kernels::dflash2::{
         download_bytes_from_ptr, launch_dflash2_q8_gemm_on_stream, launch_dflash2_select_on_stream,
         launch_dflash2_slot_rope_on_stream, launch_dflash2_swiglu_on_stream,
         launch_dflash2_window_attn_on_stream, upload_bytes_to_ptr,
     };
-    use grim_backend_rocm::RocmDevice;
     use grim_tensor::{CoreTensorOps, DType, MemoryOps, Shape};
 
     let dev = RocmDevice::new(0);
@@ -225,7 +250,8 @@ fn dflash2_interconnect_acceptance_on_rocm() {
     let zeros = vec![0.0f32; n];
 
     // 1. In-place H2D upload into preallocated buffer
-    let d_x = CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
+    let d_x =
+        CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
     let x_host = [1.0f32, 0.5, -0.5, 2.0, 0.25, -1.0, 1.5, 0.5];
     let x_bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(x_host.as_ptr().cast::<u8>(), x_host.len() * 4) };
@@ -236,58 +262,127 @@ fn dflash2_interconnect_acceptance_on_rocm() {
     for i in 0..dim {
         w_q8[i * dim + i] = 1u8;
     }
-    let d_w = MemoryOps::from_cpu_bytes(&dev, &w_q8, &Shape::new(vec![dim, dim]), DType::U8).unwrap();
-    let d_q = CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
-    let d_k = CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
-    let d_v = CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
-    let d_attn = CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
-    let d_ffn = CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
+    let d_w =
+        MemoryOps::from_cpu_bytes(&dev, &w_q8, &Shape::new(vec![dim, dim]), DType::U8).unwrap();
+    let d_q =
+        CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
+    let d_k =
+        CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
+    let d_v =
+        CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
+    let d_attn =
+        CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
+    let d_ffn =
+        CoreTensorOps::from_cpu(&dev, &zeros, &Shape::new(vec![seq, dim]), DType::F32).unwrap();
 
     launch_dflash2_q8_gemm_on_stream(
-        &dev, d_x.device_ptr().unwrap(), d_w.device_ptr().unwrap(), 1.0,
-        d_q.device_ptr().unwrap(), seq as i32, dim as i32, dim as i32, stream,
-    ).expect("q8 gemm q");
+        &dev,
+        d_x.device_ptr().unwrap(),
+        d_w.device_ptr().unwrap(),
+        1.0,
+        d_q.device_ptr().unwrap(),
+        seq as i32,
+        dim as i32,
+        dim as i32,
+        stream,
+    )
+    .expect("q8 gemm q");
     launch_dflash2_q8_gemm_on_stream(
-        &dev, d_x.device_ptr().unwrap(), d_w.device_ptr().unwrap(), 1.0,
-        d_k.device_ptr().unwrap(), seq as i32, dim as i32, dim as i32, stream,
-    ).expect("q8 gemm k");
+        &dev,
+        d_x.device_ptr().unwrap(),
+        d_w.device_ptr().unwrap(),
+        1.0,
+        d_k.device_ptr().unwrap(),
+        seq as i32,
+        dim as i32,
+        dim as i32,
+        stream,
+    )
+    .expect("q8 gemm k");
     launch_dflash2_q8_gemm_on_stream(
-        &dev, d_x.device_ptr().unwrap(), d_w.device_ptr().unwrap(), 1.0,
-        d_v.device_ptr().unwrap(), seq as i32, dim as i32, dim as i32, stream,
-    ).expect("q8 gemm v");
+        &dev,
+        d_x.device_ptr().unwrap(),
+        d_w.device_ptr().unwrap(),
+        1.0,
+        d_v.device_ptr().unwrap(),
+        seq as i32,
+        dim as i32,
+        dim as i32,
+        stream,
+    )
+    .expect("q8 gemm v");
 
     // 3. Slot RoPE on k
     let pos_bytes: Vec<u8> = [0i32, 1i32].iter().flat_map(|p| p.to_le_bytes()).collect();
-    let d_pos = MemoryOps::from_cpu_bytes(&dev, &pos_bytes, &Shape::new(vec![8]), DType::U8).unwrap();
+    let d_pos =
+        MemoryOps::from_cpu_bytes(&dev, &pos_bytes, &Shape::new(vec![8]), DType::U8).unwrap();
     launch_dflash2_slot_rope_on_stream(
-        &dev, d_k.device_ptr().unwrap(), d_pos.device_ptr().unwrap(), d_k.device_ptr().unwrap(),
-        seq as i32, 1, dim as i32, 10000.0, stream,
-    ).expect("slot rope");
+        &dev,
+        d_k.device_ptr().unwrap(),
+        d_pos.device_ptr().unwrap(),
+        d_k.device_ptr().unwrap(),
+        seq as i32,
+        1,
+        dim as i32,
+        10000.0,
+        stream,
+    )
+    .expect("slot rope");
 
     // 4. Non-causal window attention
     launch_dflash2_window_attn_on_stream(
-        &dev, d_q.device_ptr().unwrap(), d_k.device_ptr().unwrap(), d_v.device_ptr().unwrap(),
-        d_attn.device_ptr().unwrap(), seq as i32, seq as i32, 1, 1, dim as i32, stream,
-    ).expect("window attn");
+        &dev,
+        d_q.device_ptr().unwrap(),
+        d_k.device_ptr().unwrap(),
+        d_v.device_ptr().unwrap(),
+        d_attn.device_ptr().unwrap(),
+        seq as i32,
+        seq as i32,
+        1,
+        1,
+        dim as i32,
+        stream,
+    )
+    .expect("window attn");
 
     // 5. SwiGLU on (attn_out, v)
     launch_dflash2_swiglu_on_stream(
-        &dev, d_attn.device_ptr().unwrap(), d_v.device_ptr().unwrap(),
-        d_ffn.device_ptr().unwrap(), n as i32, stream,
-    ).expect("swiglu");
+        &dev,
+        d_attn.device_ptr().unwrap(),
+        d_v.device_ptr().unwrap(),
+        d_ffn.device_ptr().unwrap(),
+        n as i32,
+        stream,
+    )
+    .expect("swiglu");
 
     // 6. Bilinear selector
     let cand_bytes: Vec<u8> = [1u32, 2u32].iter().flat_map(|c| c.to_le_bytes()).collect();
-    let d_cand = MemoryOps::from_cpu_bytes(&dev, &cand_bytes, &Shape::new(vec![8]), DType::U8).unwrap();
-    let d_unary = CoreTensorOps::from_cpu(&dev, &[0.1f32, 2.0f32], &Shape::new(vec![2]), DType::F32).unwrap();
-    let d_hp = CoreTensorOps::from_cpu(&dev, &[1.0f32, 1.0f32], &Shape::new(vec![2]), DType::F32).unwrap();
-    let d_cb = CoreTensorOps::from_cpu(&dev, &[0.0f32; 8], &Shape::new(vec![8]), DType::F32).unwrap();
-    let d_sel = MemoryOps::from_cpu_bytes(&dev, &[0u8; 4], &Shape::new(vec![4]), DType::U8).unwrap();
+    let d_cand =
+        MemoryOps::from_cpu_bytes(&dev, &cand_bytes, &Shape::new(vec![8]), DType::U8).unwrap();
+    let d_unary =
+        CoreTensorOps::from_cpu(&dev, &[0.1f32, 2.0f32], &Shape::new(vec![2]), DType::F32).unwrap();
+    let d_hp =
+        CoreTensorOps::from_cpu(&dev, &[1.0f32, 1.0f32], &Shape::new(vec![2]), DType::F32).unwrap();
+    let d_cb =
+        CoreTensorOps::from_cpu(&dev, &[0.0f32; 8], &Shape::new(vec![8]), DType::F32).unwrap();
+    let d_sel =
+        MemoryOps::from_cpu_bytes(&dev, &[0u8; 4], &Shape::new(vec![4]), DType::U8).unwrap();
     launch_dflash2_select_on_stream(
-        &dev, d_cand.device_ptr().unwrap(), d_unary.device_ptr().unwrap(),
-        d_hp.device_ptr().unwrap(), d_cb.device_ptr().unwrap(), d_cb.device_ptr().unwrap(),
-        d_sel.device_ptr().unwrap(), 0, 1, 2, 2, stream,
-    ).expect("select");
+        &dev,
+        d_cand.device_ptr().unwrap(),
+        d_unary.device_ptr().unwrap(),
+        d_hp.device_ptr().unwrap(),
+        d_cb.device_ptr().unwrap(),
+        d_cb.device_ptr().unwrap(),
+        d_sel.device_ptr().unwrap(),
+        0,
+        1,
+        2,
+        2,
+        stream,
+    )
+    .expect("select");
 
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
 
@@ -305,15 +400,18 @@ fn dflash2_interconnect_acceptance_on_rocm() {
     download_bytes_from_ptr(d_sel.device_ptr().unwrap(), &mut sel_bytes).expect("download sel");
     let chosen = u32::from_le_bytes(sel_bytes);
     unsafe { grim_hip_sys::hipStreamDestroy(stream) };
-    assert_eq!(chosen, 2, "selector should choose token 2 (unary 2.0 > 0.1)");
+    assert_eq!(
+        chosen, 2,
+        "selector should choose token 2 (unary 2.0 > 0.1)"
+    );
 }
 
 #[test]
 fn dflash2_gemm_prototype_bench_on_rocm() {
+    use grim_backend_rocm::RocmDevice;
     use grim_backend_rocm::kernels::dflash2::{
         launch_dflash2_gemm_proto_on_stream, launch_dflash2_q8_gemm_on_stream,
     };
-    use grim_backend_rocm::RocmDevice;
     use grim_tensor::{CoreTensorOps, DType, MemoryOps, Shape};
     use std::time::Instant;
 
@@ -331,9 +429,13 @@ fn dflash2_gemm_prototype_bench_on_rocm() {
     let out_zeros = vec![0.0f32; m * n];
 
     let d_a = CoreTensorOps::from_cpu(&dev, &a_host, &Shape::new(vec![m, k]), DType::F32).unwrap();
-    let d_b_q8 = MemoryOps::from_cpu_bytes(&dev, &b_q8_host, &Shape::new(vec![k, n]), DType::U8).unwrap();
-    let d_b_w4 = MemoryOps::from_cpu_bytes(&dev, &b_w4_host, &Shape::new(vec![k / 2, n]), DType::U8).unwrap();
-    let d_o = CoreTensorOps::from_cpu(&dev, &out_zeros, &Shape::new(vec![m, n]), DType::F32).unwrap();
+    let d_b_q8 =
+        MemoryOps::from_cpu_bytes(&dev, &b_q8_host, &Shape::new(vec![k, n]), DType::U8).unwrap();
+    let d_b_w4 =
+        MemoryOps::from_cpu_bytes(&dev, &b_w4_host, &Shape::new(vec![k / 2, n]), DType::U8)
+            .unwrap();
+    let d_o =
+        CoreTensorOps::from_cpu(&dev, &out_zeros, &Shape::new(vec![m, n]), DType::F32).unwrap();
 
     let ap = d_a.device_ptr().unwrap();
     let bp8 = d_b_q8.device_ptr().unwrap();
@@ -346,16 +448,24 @@ fn dflash2_gemm_prototype_bench_on_rocm() {
     let expected = (k as f32) * 0.25f32;
 
     // Warmup + bench row1 (baseline)
-    launch_dflash2_q8_gemm_on_stream(&dev, ap, bp8, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+    launch_dflash2_q8_gemm_on_stream(&dev, ap, bp8, 1.0, op, m as i32, k as i32, n as i32, stream)
+        .unwrap();
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
     let t0 = Instant::now();
     for _ in 0..iters {
-        launch_dflash2_q8_gemm_on_stream(&dev, ap, bp8, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+        launch_dflash2_q8_gemm_on_stream(
+            &dev, ap, bp8, 1.0, op, m as i32, k as i32, n as i32, stream,
+        )
+        .unwrap();
     }
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
     let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
     let got = d_o.to_cpu_vec_f32().unwrap();
-    assert!((got[0] - expected).abs() < 1e-2, "row1 mismatch: {}", got[0]);
+    assert!(
+        (got[0] - expected).abs() < 1e-2,
+        "row1 mismatch: {}",
+        got[0]
+    );
     eprintln!(
         "[dflash2-gemm-bench] m={m} k={k} n={n} | q8_row1: {us:.1} us | {:.1} GB/s | {:.1} GFLOP/s",
         (q8_bytes / 1e9) / (us * 1e-6),
@@ -371,16 +481,26 @@ fn dflash2_gemm_prototype_bench_on_rocm() {
         ("grim_dflash2_q8_gemm_nk_row8_f32", 8, bp8, q8_bytes),
         ("grim_dflash2_w4_gemm_nk_row8_f32", 8, bp4, w4_bytes),
     ] {
-        launch_dflash2_gemm_proto_on_stream(&dev, name, rpw, ap, bp, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+        launch_dflash2_gemm_proto_on_stream(
+            &dev, name, rpw, ap, bp, 1.0, op, m as i32, k as i32, n as i32, stream,
+        )
+        .unwrap();
         unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
         let t0 = Instant::now();
         for _ in 0..iters {
-            launch_dflash2_gemm_proto_on_stream(&dev, name, rpw, ap, bp, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+            launch_dflash2_gemm_proto_on_stream(
+                &dev, name, rpw, ap, bp, 1.0, op, m as i32, k as i32, n as i32, stream,
+            )
+            .unwrap();
         }
         unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
         let got = d_o.to_cpu_vec_f32().unwrap();
-        assert!((got[0] - expected).abs() < 1e-2, "{name} mismatch: {}", got[0]);
+        assert!(
+            (got[0] - expected).abs() < 1e-2,
+            "{name} mismatch: {}",
+            got[0]
+        );
         eprintln!(
             "[dflash2-gemm-bench] m={m} k={k} n={n} | {name}: {us:.1} us | {:.1} GB/s | {:.1} GFLOP/s",
             (bytes / 1e9) / (us * 1e-6),
@@ -392,12 +512,12 @@ fn dflash2_gemm_prototype_bench_on_rocm() {
 
 #[test]
 fn dflash2_unembed_bench_on_rocm() {
+    use grim_backend_rocm::RocmDevice;
     use grim_backend_rocm::kernels::dflash2::{
         launch_dflash2_gemm_proto_on_stream, launch_dflash2_q8_f16mix_nk_row8_on_stream,
         launch_dflash2_q8_gemm_on_stream, launch_dflash2_w4_ghostcrow_nk_row8_on_stream,
         launch_dflash2_whitecrow_nk_row8_on_stream,
     };
-    use grim_backend_rocm::RocmDevice;
     use grim_tensor::{CoreTensorOps, DType, MemoryOps, Shape};
     use std::time::Instant;
 
@@ -415,10 +535,16 @@ fn dflash2_unembed_bench_on_rocm() {
     let out_zeros = vec![0.0f32; m * n];
 
     let d_a = CoreTensorOps::from_cpu(&dev, &a_host, &Shape::new(vec![m, k]), DType::F32).unwrap();
-    let d_a_q8 = MemoryOps::from_cpu_bytes(&dev, &vec![1u8; m * k], &Shape::new(vec![m, k]), DType::U8).unwrap();
-    let d_b_q8 = MemoryOps::from_cpu_bytes(&dev, &b_q8_host, &Shape::new(vec![n, k]), DType::U8).unwrap();
-    let d_b_w4 = MemoryOps::from_cpu_bytes(&dev, &b_w4_host, &Shape::new(vec![n, k / 2]), DType::U8).unwrap();
-    let d_o = CoreTensorOps::from_cpu(&dev, &out_zeros, &Shape::new(vec![m, n]), DType::F32).unwrap();
+    let d_a_q8 =
+        MemoryOps::from_cpu_bytes(&dev, &vec![1u8; m * k], &Shape::new(vec![m, k]), DType::U8)
+            .unwrap();
+    let d_b_q8 =
+        MemoryOps::from_cpu_bytes(&dev, &b_q8_host, &Shape::new(vec![n, k]), DType::U8).unwrap();
+    let d_b_w4 =
+        MemoryOps::from_cpu_bytes(&dev, &b_w4_host, &Shape::new(vec![n, k / 2]), DType::U8)
+            .unwrap();
+    let d_o =
+        CoreTensorOps::from_cpu(&dev, &out_zeros, &Shape::new(vec![m, n]), DType::F32).unwrap();
 
     let ap = d_a.device_ptr().unwrap();
     let ap8 = d_a_q8.device_ptr().unwrap();
@@ -436,18 +562,42 @@ fn dflash2_unembed_bench_on_rocm() {
         ("grim_dflash2_q8_gemm_nk_row4_f32", 4, ap, bp8, q8_bytes),
         ("grim_dflash2_q8_gemm_nk_row8_f32", 8, ap, bp8, q8_bytes),
         ("grim_dflash2_q8_vec4_nk_row4_f32", 4, ap, bp8, q8_bytes),
-        ("grim_dflash2_q8_sdot4_nk_row4_f32", 4, ap8, bp8, sdot4_bytes),
+        (
+            "grim_dflash2_q8_sdot4_nk_row4_f32",
+            4,
+            ap8,
+            bp8,
+            sdot4_bytes,
+        ),
         ("grim_dflash2_w4_gemm_nk_row8_f32", 8, ap, bp4, w4_bytes),
         ("grim_dflash2_w4_vec4_nk_row8_f32", 8, ap, bp4, w4_bytes),
         ("grim_dflash2_w4_iceraven_nk_row8_f32", 8, ap, bp4, w4_bytes),
-        ("grim_dflash2_w4_vec4_nk_row8_fp8", 8, ap8, bp4, w4_fp8_bytes),
-        ("grim_dflash2_w4_iceraven_nk_row8_fp8", 8, ap8, bp4, w4_fp8_bytes),
+        (
+            "grim_dflash2_w4_vec4_nk_row8_fp8",
+            8,
+            ap8,
+            bp4,
+            w4_fp8_bytes,
+        ),
+        (
+            "grim_dflash2_w4_iceraven_nk_row8_fp8",
+            8,
+            ap8,
+            bp4,
+            w4_fp8_bytes,
+        ),
     ] {
-        launch_dflash2_gemm_proto_on_stream(&dev, name, rpw, aptr, bp, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+        launch_dflash2_gemm_proto_on_stream(
+            &dev, name, rpw, aptr, bp, 1.0, op, m as i32, k as i32, n as i32, stream,
+        )
+        .unwrap();
         unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
         let t0 = Instant::now();
         for _ in 0..iters {
-            launch_dflash2_gemm_proto_on_stream(&dev, name, rpw, aptr, bp, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+            launch_dflash2_gemm_proto_on_stream(
+                &dev, name, rpw, aptr, bp, 1.0, op, m as i32, k as i32, n as i32, stream,
+            )
+            .unwrap();
         }
         unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
         let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
@@ -464,8 +614,20 @@ fn dflash2_unembed_bench_on_rocm() {
         .flatten()
         .collect::<Vec<u8>>();
     let wc_zeros_host = vec![8u8; n * n_groups];
-    let d_wc_sc = MemoryOps::from_cpu_bytes(&dev, &wc_scales_bytes, &Shape::new(vec![n, n_groups * 2]), DType::U8).unwrap();
-    let d_wc_zr = MemoryOps::from_cpu_bytes(&dev, &wc_zeros_host, &Shape::new(vec![n, n_groups]), DType::U8).unwrap();
+    let d_wc_sc = MemoryOps::from_cpu_bytes(
+        &dev,
+        &wc_scales_bytes,
+        &Shape::new(vec![n, n_groups * 2]),
+        DType::U8,
+    )
+    .unwrap();
+    let d_wc_zr = MemoryOps::from_cpu_bytes(
+        &dev,
+        &wc_zeros_host,
+        &Shape::new(vec![n, n_groups]),
+        DType::U8,
+    )
+    .unwrap();
     let wc_sc_ptr = d_wc_sc.device_ptr().unwrap();
     let wc_zr_ptr = d_wc_zr.device_ptr().unwrap();
     let wc_bytes = w4_bytes + (n * n_groups * 3) as f64;
@@ -489,15 +651,46 @@ fn dflash2_unembed_bench_on_rocm() {
         (flops / 1e9) / (us * 1e-6)
     );
     // GhostRaven format: HRX Flash-Next exact BF16 affine dot (u4 codes -> exact bf16 once across 8 rows)
-    let a_bf16_bytes = vec![0x3C23u16.to_le_bytes(); m * k].into_iter().flatten().collect::<Vec<u8>>();
-    let d_a_bf16 = MemoryOps::from_cpu_bytes(&dev, &a_bf16_bytes, &Shape::new(vec![m, k * 2]), DType::U8).unwrap();
+    let a_bf16_bytes = vec![0x3C23u16.to_le_bytes(); m * k]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<u8>>();
+    let d_a_bf16 =
+        MemoryOps::from_cpu_bytes(&dev, &a_bf16_bytes, &Shape::new(vec![m, k * 2]), DType::U8)
+            .unwrap();
     let ap_bf16 = d_a_bf16.device_ptr().unwrap();
     let bf16_bytes = (m * k * 2 + (k / 2) * n + m * n * 4) as f64;
-    launch_dflash2_gemm_proto_on_stream(&dev, "grim_dflash2_w4_ghostraven_nk_row8_f32", 8, ap_bf16, bp4, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+    launch_dflash2_gemm_proto_on_stream(
+        &dev,
+        "grim_dflash2_w4_ghostraven_nk_row8_f32",
+        8,
+        ap_bf16,
+        bp4,
+        1.0,
+        op,
+        m as i32,
+        k as i32,
+        n as i32,
+        stream,
+    )
+    .unwrap();
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
     let t0 = Instant::now();
     for _ in 0..iters {
-        launch_dflash2_gemm_proto_on_stream(&dev, "grim_dflash2_w4_ghostraven_nk_row8_f32", 8, ap_bf16, bp4, 1.0, op, m as i32, k as i32, n as i32, stream).unwrap();
+        launch_dflash2_gemm_proto_on_stream(
+            &dev,
+            "grim_dflash2_w4_ghostraven_nk_row8_f32",
+            8,
+            ap_bf16,
+            bp4,
+            1.0,
+            op,
+            m as i32,
+            k as i32,
+            n as i32,
+            stream,
+        )
+        .unwrap();
     }
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
     let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
@@ -509,15 +702,30 @@ fn dflash2_unembed_bench_on_rocm() {
 
     // HRX AMDGPU packed-word Q8 + per-32 f16 scale
     let n_q8_sc = k / 32;
-    let q8_sc_bytes = vec![0x3C00u16.to_le_bytes(); n * n_q8_sc].into_iter().flatten().collect::<Vec<u8>>();
-    let d_q8_sc = MemoryOps::from_cpu_bytes(&dev, &q8_sc_bytes, &Shape::new(vec![n, n_q8_sc * 2]), DType::U8).unwrap();
+    let q8_sc_bytes = vec![0x3C00u16.to_le_bytes(); n * n_q8_sc]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<u8>>();
+    let d_q8_sc = MemoryOps::from_cpu_bytes(
+        &dev,
+        &q8_sc_bytes,
+        &Shape::new(vec![n, n_q8_sc * 2]),
+        DType::U8,
+    )
+    .unwrap();
     let q8_sc_ptr = d_q8_sc.device_ptr().unwrap();
     let f16mix_bytes = q8_bytes + (n * n_q8_sc * 2) as f64;
-    launch_dflash2_q8_f16mix_nk_row8_on_stream(&dev, ap, bp8, q8_sc_ptr, op, m as i32, k as i32, n as i32, stream).unwrap();
+    launch_dflash2_q8_f16mix_nk_row8_on_stream(
+        &dev, ap, bp8, q8_sc_ptr, op, m as i32, k as i32, n as i32, stream,
+    )
+    .unwrap();
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
     let t0 = Instant::now();
     for _ in 0..iters {
-        launch_dflash2_q8_f16mix_nk_row8_on_stream(&dev, ap, bp8, q8_sc_ptr, op, m as i32, k as i32, n as i32, stream).unwrap();
+        launch_dflash2_q8_f16mix_nk_row8_on_stream(
+            &dev, ap, bp8, q8_sc_ptr, op, m as i32, k as i32, n as i32, stream,
+        )
+        .unwrap();
     }
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
     let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
@@ -528,14 +736,21 @@ fn dflash2_unembed_bench_on_rocm() {
     );
 
     // GhostCrow format: HRX Flash-Next fused paired-projection (gate+up sharing activation load; report per-projection equiv.)
-    let d_o2 = CoreTensorOps::from_cpu(&dev, &out_zeros, &Shape::new(vec![m, n]), DType::F32).unwrap();
+    let d_o2 =
+        CoreTensorOps::from_cpu(&dev, &out_zeros, &Shape::new(vec![m, n]), DType::F32).unwrap();
     let op2 = d_o2.device_ptr().unwrap();
     let pair_bytes = (m * k * 4 + 2 * (k / 2) * n + 2 * m * n * 4) as f64;
-    launch_dflash2_w4_ghostcrow_nk_row8_on_stream(&dev, ap, bp4, bp4, 1.0, op, op2, m as i32, k as i32, n as i32, stream).unwrap();
+    launch_dflash2_w4_ghostcrow_nk_row8_on_stream(
+        &dev, ap, bp4, bp4, 1.0, op, op2, m as i32, k as i32, n as i32, stream,
+    )
+    .unwrap();
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
     let t0 = Instant::now();
     for _ in 0..iters {
-        launch_dflash2_w4_ghostcrow_nk_row8_on_stream(&dev, ap, bp4, bp4, 1.0, op, op2, m as i32, k as i32, n as i32, stream).unwrap();
+        launch_dflash2_w4_ghostcrow_nk_row8_on_stream(
+            &dev, ap, bp4, bp4, 1.0, op, op2, m as i32, k as i32, n as i32, stream,
+        )
+        .unwrap();
     }
     unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
     let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
