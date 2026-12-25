@@ -833,8 +833,10 @@ pub struct SpeculativeCausalLm {
     /// Optional m=2 DecodeGraph for 1-pass batched NativeMtp.
     #[allow(dead_code)]
     graph_m2: Mutex<Option<Box<dyn std::any::Any + Send>>>,
-    /// Dedicated DecodeGraph verify slots for `Strategy::DFlash2`, bucketed by `m = 1 + k`.
-    graph_dflash2: Mutex<std::collections::HashMap<usize, Option<Box<dyn std::any::Any + Send>>>>,
+    /// Dedicated single fixed-shape DecodeGraph verify slot for `Strategy::DFlash2`.
+    /// Tracks `(captured_m, graph)` so we never capture a second `inkling2 m=n` graph
+    /// on the same `Inkling2Loop` (a second capture overwrites adopted prompt KV/sconv arenas).
+    graph_dflash2: Mutex<(Option<usize>, Option<Box<dyn std::any::Any + Send>>)>,
     /// WI-2 M=1-verify: the CLI's seeded M=1 DecodeGraph, threaded here so the
     /// base row can be served by forward_replay (bit-exact) instead of the M=2 graph.
     graph_m1: std::sync::Arc<Mutex<Option<grim_backend_rocm::FullDecodeGraph>>>,
@@ -1028,7 +1030,7 @@ impl SpeculativeCausalLm {
             chained_active: std::sync::atomic::AtomicBool::new(false),
             drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
-            graph_dflash2: Mutex::new(std::collections::HashMap::new()),
+            graph_dflash2: Mutex::new((None, None)),
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
@@ -1090,7 +1092,7 @@ impl SpeculativeCausalLm {
             chained_active: std::sync::atomic::AtomicBool::new(false),
             drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
-            graph_dflash2: Mutex::new(std::collections::HashMap::new()),
+            graph_dflash2: Mutex::new((None, None)),
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
@@ -1129,7 +1131,7 @@ impl SpeculativeCausalLm {
             chained_active: std::sync::atomic::AtomicBool::new(false),
             drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
-            graph_dflash2: Mutex::new(std::collections::HashMap::new()),
+            graph_dflash2: Mutex::new((None, None)),
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
@@ -1172,7 +1174,7 @@ impl SpeculativeCausalLm {
             chained_active: std::sync::atomic::AtomicBool::new(false),
             drafting_disabled: std::sync::atomic::AtomicBool::new(false),
             graph_m2: Mutex::new(None),
-            graph_dflash2: Mutex::new(std::collections::HashMap::new()),
+            graph_dflash2: Mutex::new((None, None)),
             graph_m1: std::sync::Arc::new(Mutex::new(None)),
             may_verify: crate::may_verify::spec_may_verify_enabled()
                 .then(|| Mutex::new(crate::may_verify::MayVerifyGate::with_defaults(4))),
@@ -2020,7 +2022,7 @@ impl SpeculativeCausalLm {
     }
 
     /// Attach a `NativeMtp` graph provider so `Strategy::DFlash2` can replay its
-    /// bucketed `graph_dflash2` verify slots even when `GRIM_MTP=off`.
+    /// single fixed-shape `graph_dflash2` verify slot even when `GRIM_MTP=off`.
     pub fn set_mtp_target(&mut self, mtp: Arc<dyn NativeMtp>) {
         self.mtp_target = Some(mtp);
     }
@@ -2033,13 +2035,13 @@ impl SpeculativeCausalLm {
             .is_some()
     }
 
-    /// True when any `Strategy::DFlash2` bucketed verify `DecodeGraph` slot holds an active graph.
+    /// True when the `Strategy::DFlash2` single fixed-shape verify `DecodeGraph` slot holds an active graph.
     pub fn has_active_dflash2_graph(&self) -> bool {
         self.graph_dflash2
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|v| v.is_some())
+            .1
+            .is_some()
     }
 
     /// Query runtime speculative decoding telemetry snapshot.
@@ -2344,21 +2346,32 @@ impl SpeculativeCausalLm {
                     let (v_out, served_by_graph) = {
                         let graph_served = if let Some(mtp) = &self.mtp_target {
                             if mtp.supports_m2_graph() {
-                                let mut slots = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
-                                let slot = slots.entry(m).or_insert(None);
-                                let v_ids_u32: Vec<u32> = v_ids_raw.iter().map(|&x| x as u32).collect();
-                                match mtp.forward_m2_graph(slot, session, &v_ids_u32, base_pos as u32) {
-                                    Ok(Some(t)) => Some((t, !mtp.m2_graph_served_eager())),
-                                    Ok(None) => {
-                                        if std::env::var("GRIM_DFLASH2_TRACE").as_deref() == Ok("1") {
-                                            eprintln!("[dflash2-graph] forward_m2_graph returned Ok(None) for m={} base_pos={}", v_ids_u32.len(), base_pos as u32);
+                                let mut g = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
+                                let can_use_slot = g.0.is_none() || g.0 == Some(m);
+                                if can_use_slot {
+                                    let v_ids_u32: Vec<u32> = v_ids_raw.iter().map(|&x| x as u32).collect();
+                                    let res = mtp.forward_m2_graph(&mut g.1, session, &v_ids_u32, base_pos as u32);
+                                    if g.0.is_none() && g.1.is_some() {
+                                        g.0 = Some(m);
+                                    }
+                                    match res {
+                                        Ok(Some(t)) => Some((t, !mtp.m2_graph_served_eager())),
+                                        Ok(None) => {
+                                            if std::env::var("GRIM_DFLASH2_TRACE").as_deref() == Ok("1") {
+                                                eprintln!("[dflash2-graph] forward_m2_graph returned Ok(None) for m={} base_pos={}", v_ids_u32.len(), base_pos as u32);
+                                            }
+                                            None
                                         }
-                                        None
+                                        Err(e) => {
+                                            eprintln!("[dflash2-graph] forward_m2_graph Err for m={} base_pos={}: {e}", v_ids_u32.len(), base_pos as u32);
+                                            None
+                                        }
                                     }
-                                    Err(e) => {
-                                        eprintln!("[dflash2-graph] forward_m2_graph Err for m={} base_pos={}: {e}", v_ids_u32.len(), base_pos as u32);
-                                        None
+                                } else {
+                                    if std::env::var("GRIM_DFLASH2_TRACE").as_deref() == Ok("1") {
+                                        eprintln!("[dflash2-graph] skipping graph for m={} (single fixed slot captured m={:?}) base_pos={}", m, g.0, base_pos as u32);
                                     }
+                                    None
                                 }
                             } else {
                                 None
@@ -2431,13 +2444,12 @@ impl SpeculativeCausalLm {
                     let target_pos = base_pos as usize + 1 + accepted;
                     if served_by_graph {
                         if let Some(mtp) = &self.mtp_target {
-                            let mut slots = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
-                            let slot = slots.entry(m).or_insert(None);
-                            let _ = mtp.publish_m2_graph_hidden_row(slot, session, accepted);
+                            let mut g = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = mtp.publish_m2_graph_hidden_row(&mut g.1, session, accepted);
                             if accepted == draft_tokens.len() {
-                                let _ = mtp.commit_m2_graph_spec_state(slot);
+                                let _ = mtp.commit_m2_graph_spec_state(&mut g.1);
                             } else {
-                                let _ = mtp.rollback_m2_graph_to_accepted(slot, base_pos as u32, 1 + accepted);
+                                let _ = mtp.rollback_m2_graph_to_accepted(&mut g.1, base_pos as u32, 1 + accepted);
                             }
                         }
                         if let Some(kv) = session.kv_mut() {
