@@ -622,19 +622,42 @@ pub const GHOST_CROW_KERNELS: &[&str] = &[
     "grim_ghost_crow_q4_k_pair_nk_row8_f32",
 ];
 
-/// Runtime gate for the GhostCrow fused paired-projection W4 arm (`GRIM_GHOST_CROW=1|true|on`).
+/// Runtime gate for the GhostCrow fused paired-projection arm (default ON; `GRIM_GHOST_CROW=0|false|off` disables).
 pub fn ghost_crow_enabled() -> bool {
-    match std::env::var("GRIM_GHOST_CROW").ok().as_deref() {
-        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
-        _ => false,
-    }
+    !matches!(
+        std::env::var("GRIM_GHOST_CROW").ok().as_deref(),
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+    )
 }
 
-/// Runtime gate for using GhostCrow fused `gate+up` in MoE dispatch (`GRIM_MOE_GHOST_CROW=1|true|on`).
+/// Runtime gate for using GhostCrow fused `gate+up` in MoE dispatch (default ON; `GRIM_MOE_GHOST_CROW=0|false|off` disables).
 pub fn moe_ghost_crow_enabled() -> bool {
-    match std::env::var("GRIM_MOE_GHOST_CROW").ok().as_deref() {
-        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
-        _ => false,
+    !matches!(
+        std::env::var("GRIM_MOE_GHOST_CROW").ok().as_deref(),
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+    )
+}
+
+/// Returns `true` when GhostCrow fused `gate+up` is the ideal default kernel for `(m, k, fmt)`.
+pub fn ghost_crow_ideal_for(
+    m: usize,
+    k: usize,
+    fmt: crate::kernels::ghost_raven::GhostQuantFormat,
+) -> bool {
+    use crate::kernels::ghost_raven::GhostQuantFormat;
+    if !ghost_crow_enabled() || m == 0 || m > 8 || k == 0 {
+        return false;
+    }
+    match fmt {
+        GhostQuantFormat::W4Global => k % 8 == 0,
+        GhostQuantFormat::Q8_0
+        | GhostQuantFormat::Q4_0
+        | GhostQuantFormat::Q4_1
+        | GhostQuantFormat::Q5_0
+        | GhostQuantFormat::Q5_1 => k % 32 == 0,
+        GhostQuantFormat::WhiteCrowU4G128 => k % 128 == 0,
+        GhostQuantFormat::Q4K => k % 256 == 0,
+        GhostQuantFormat::Q5K | GhostQuantFormat::Q6K => false,
     }
 }
 

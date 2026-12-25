@@ -634,19 +634,36 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_q6_k_bf16dot_nk_row8_f32",
 ];
 
-/// Runtime gate for the GhostRaven W4 BF16-dot arm (`GRIM_GHOST_RAVEN=1|true|on`).
+/// Runtime gate for the GhostRaven W4 BF16-dot arm (default ON; `GRIM_GHOST_RAVEN=0|false|off` disables).
 pub fn ghost_raven_enabled() -> bool {
-    match std::env::var("GRIM_GHOST_RAVEN").ok().as_deref() {
-        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
-        _ => false,
-    }
+    !matches!(
+        std::env::var("GRIM_GHOST_RAVEN").ok().as_deref(),
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+    )
 }
 
-/// Runtime gate for using GhostRaven in MoE projections (`GRIM_MOE_GHOST_RAVEN=1|true|on`).
+/// Runtime gate for using GhostRaven in MoE projections (default ON; `GRIM_MOE_GHOST_RAVEN=0|false|off` disables).
 pub fn moe_ghost_raven_enabled() -> bool {
-    match std::env::var("GRIM_MOE_GHOST_RAVEN").ok().as_deref() {
-        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
-        _ => false,
+    !matches!(
+        std::env::var("GRIM_MOE_GHOST_RAVEN").ok().as_deref(),
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+    )
+}
+
+/// Returns `true` when GhostRaven is the ideal default kernel for `(m, k, fmt)`.
+pub fn ghost_raven_ideal_for(m: usize, k: usize, fmt: GhostQuantFormat) -> bool {
+    if !ghost_raven_enabled() || m == 0 || m > 8 || k == 0 {
+        return false;
+    }
+    match fmt {
+        GhostQuantFormat::W4Global => k % 8 == 0,
+        GhostQuantFormat::Q8_0
+        | GhostQuantFormat::Q4_0
+        | GhostQuantFormat::Q4_1
+        | GhostQuantFormat::Q5_0
+        | GhostQuantFormat::Q5_1 => k % 32 == 0,
+        GhostQuantFormat::WhiteCrowU4G128 => k % 128 == 0,
+        GhostQuantFormat::Q4K | GhostQuantFormat::Q5K | GhostQuantFormat::Q6K => k % 256 == 0,
     }
 }
 
