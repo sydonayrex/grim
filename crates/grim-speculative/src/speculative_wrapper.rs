@@ -2283,6 +2283,9 @@ impl SpeculativeCausalLm {
                     };
                     let verify_ids = mk_row(v_ids)?;
                     let verify_pos = mk_row(v_pos)?;
+                    // Request all `m` output logit rows so multi-row verify can check
+                    // every draft row (Inkling2Loop slices to 1 row otherwise).
+                    session.set_full_output_logits(true);
                     // Snapshot recurrent/GDN state before multi-row verify so rejected
                     // draft rows never corrupt Inkling2Loop's recurrent state.
                     let rec_snap = match (session.recurrent_hooks(), session.model_state()) {
@@ -2290,6 +2293,7 @@ impl SpeculativeCausalLm {
                         _ => None,
                     };
                     let v_out = self.target.forward(session, &verify_ids, &verify_pos, adapters)?;
+                    session.set_full_output_logits(false);
 
                     // Greedy prefix verification across all `m` rows.
                     let mut emitted = Vec::with_capacity(m);
@@ -2376,12 +2380,19 @@ impl SpeculativeCausalLm {
                         }
                     }
                     if !used_suffix && proposed > 0 {
-                        if accepted > 0 {
-                            adapter.commit(session, accepted)?;
-                        } else {
-                            adapter.rollback(session)?;
+                        // Anchor row is always committed; commit `1 + accepted` rows.
+                        adapter.commit(session, 1 + accepted)?;
+                    } else if !is_decode {
+                        // Prefill: commit staged prompt rows so first reject doesn't wipe them.
+                        let staged_n = anchor_ids.len();
+                        if staged_n > 0 {
+                            adapter.commit(session, staged_n)?;
                         }
                     }
+                }
+                if is_decode && proposed > 0 {
+                    session.set_last_accepted_tokens(1 + accepted);
+                    self.note_step(proposed, accepted, 1 + accepted);
                 }
                 self.depth_tuner
                     .lock()

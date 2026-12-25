@@ -7197,7 +7197,13 @@ pub fn visible_rocm_devices() -> Vec<Device> {
 pub fn load_dflash2_from_path(
     path: &str,
 ) -> Result<std::sync::Arc<grim_models_transformer::dflash::DFlash2Model>> {
-    let model = grim_models_transformer::dflash::DFlash2Model::from_safetensors_path(path)?;
+    let mut model = grim_models_transformer::dflash::DFlash2Model::from_safetensors_path(path)?;
+    let rocm = grim_backend_rocm::RocmDevice::shared(0);
+    if let Err(e) = model.ensure_gpu_state(&rocm) {
+        tracing::warn!("DFlash2 GPU state init failed for {path}: {e}; falling back to CPU");
+    } else {
+        tracing::info!("DFlash2 GPU state initialized on ROCm device 0 for {path}");
+    }
     Ok(std::sync::Arc::new(model))
 }
 

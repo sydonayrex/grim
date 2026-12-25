@@ -153,6 +153,12 @@ pub struct Inkling2TargetHead {
 
 impl Inkling2TargetHead {
     pub fn new(model: Arc<dyn grim_core::model::CausalLm>) -> Self {
+        if let Some(ink) = model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::inkling2_loop::Inkling2Loop>()
+        {
+            ink.set_dflash2_taps_enabled(true);
+        }
         Self { model }
     }
 }
@@ -292,9 +298,8 @@ impl BlockDrafter for DFlash2ModelDrafter {
 
         let hidden = {
             let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
-            if m.gpu.is_some() {
-                let dev = grim_backend_rocm::RocmDevice::new(0);
-                m.forward_block_gpu(&dev, &embeds, 1 + steps)?
+            if let Some(gpu) = m.gpu.clone() {
+                m.forward_block_gpu(&gpu.device, &embeds, 1 + steps)?
             } else {
                 m.forward_block_with_kv_cpu(&embeds, 1 + steps)?
             }
@@ -312,7 +317,7 @@ impl BlockDrafter for DFlash2ModelDrafter {
         let selected = {
             let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
             let start = hidden_size.min(hidden.len());
-            m.select_block_cpu(&hidden[start..], &per_step_cands)?
+            m.select_block_cpu(&hidden[start..], &per_step_cands, anchor)?
         };
         let mut tokens = Vec::with_capacity(selected.len());
         let mut confidence = Vec::with_capacity(selected.len());

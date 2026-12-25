@@ -92,6 +92,11 @@ impl Engine {
         draft_path: Option<&str>,
         lookahead: bool,
     ) -> Result<()> {
+        if let Some(d_path) = draft_path {
+            if crate::model_loader::load_dflash2_from_path(d_path).is_ok() {
+                return self.load_and_register_speculative(id, base_path, Some(d_path), lookahead);
+            }
+        }
         let base_model = crate::model_loader::load_from_path(base_path)?;
         let drafter = if let Some(d_path) = draft_path {
             match crate::model_loader::load_eagle3_from_path(d_path, base_model.device().clone()) {

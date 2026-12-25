@@ -526,6 +526,9 @@ pub struct DFlash2GpuLayerWeights {
 /// Resident GPU state for DFlash2: weights uploaded once, preallocated per-layer
 /// live/staged KV pools, and reusable scratch buffers (zero hot-path allocations).
 pub struct DFlash2GpuState {
+    pub device: std::sync::Arc<grim_backend_rocm::RocmDevice>,
+    /// Reusable explicit non-blocking HIP stream (never created per step).
+    pub stream: *mut std::ffi::c_void,
     pub fc: Box<dyn grim_tensor::BackendStorage>,
     pub hidden_norm: Box<dyn grim_tensor::BackendStorage>,
     pub norm: Box<dyn grim_tensor::BackendStorage>,
@@ -549,6 +552,9 @@ pub struct DFlash2GpuState {
     pub scratch_attn_out: Box<dyn grim_tensor::BackendStorage>,
     pub scratch_o_out: Box<dyn grim_tensor::BackendStorage>,
 }
+
+unsafe impl Send for DFlash2GpuState {}
+unsafe impl Sync for DFlash2GpuState {}
 
 impl std::fmt::Debug for DFlash2GpuState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -609,7 +615,12 @@ impl DFlash2GpuState {
             staged_k.push(zeros(blk * kv_dim)?);
             staged_v.push(zeros(blk * kv_dim)?);
         }
+        let stream = device
+            .create_non_blocking_stream()
+            .map_err(grim_core::Error::Tensor)?;
         Ok(Self {
+            device: grim_backend_rocm::RocmDevice::shared(0),
+            stream,
             fc: up(&w.fc)?,
             hidden_norm: up(&w.hidden_norm)?,
             norm: up(&w.norm)?,
@@ -862,9 +873,7 @@ impl DFlash2Model {
                 x_block.len()
             )));
         }
-        let stream = device
-            .create_non_blocking_stream()
-            .map_err(grim_core::Error::Tensor)?;
+        let stream = gpu.stream;
         let x_dev = grim_tensor::CoreTensorOps::from_cpu(
             device,
             x_block,
@@ -1083,6 +1092,7 @@ impl DFlash2Model {
         &mut self,
         hidden: &[f32],
         candidates: &[Vec<(u32, f32)>],
+        anchor: u32,
     ) -> Result<Vec<(u32, f32)>> {
         if candidates.is_empty() {
             return Ok(Vec::new());
@@ -1099,7 +1109,7 @@ impl DFlash2Model {
         }
         let mut h_proj = vec![0.0f32; rank];
         let mut out = Vec::with_capacity(candidates.len());
-        let mut prev_tok: Option<u32> = None;
+        let mut prev_tok = anchor;
         for (s, cands) in candidates.iter().enumerate() {
             if cands.is_empty() {
                 break;
@@ -1113,9 +1123,9 @@ impl DFlash2Model {
                     &mut h_proj,
                 );
             }
-            let prev_row = prev_tok
-                .filter(|&t| (t as usize) < vocab && (t as usize + 1) * rank <= w.selector_prev.len())
-                .map(|t| &w.selector_prev[(t as usize) * rank..(t as usize + 1) * rank]);
+            let prev_row = ((prev_tok as usize) < vocab
+                && (prev_tok as usize + 1) * rank <= w.selector_prev.len())
+                .then(|| &w.selector_prev[(prev_tok as usize) * rank..(prev_tok as usize + 1) * rank]);
             let mut best = cands[0];
             let mut best_score = f32::NEG_INFINITY;
             for &(tok, logit) in cands {
@@ -1125,7 +1135,7 @@ impl DFlash2Model {
                     if ti < vocab && (ti + 1) * rank <= w.selector_next.len() {
                         let nr = &w.selector_next[ti * rank..(ti + 1) * rank];
                         for r in 0..rank {
-                            edge += pr[r] * (nr[r] + h_proj[r]);
+                            edge += pr[r] * nr[r] * h_proj[r];
                         }
                     }
                 }
@@ -1135,7 +1145,7 @@ impl DFlash2Model {
                     best = (tok, logit);
                 }
             }
-            prev_tok = Some(best.0);
+            prev_tok = best.0;
             out.push(best);
         }
         Ok(out)
@@ -1372,6 +1382,10 @@ impl DFlash2Model {
             _ => (0..n_taps).collect(),
         };
 
+        let (rope_theta, softcap) = match n_taps {
+            4 => (1_000_000.0, 30.0),
+            _ => (10000.0, 0.0),
+        };
         let cfg = DFlash2Config {
             vocab_size,
             hidden_size,
@@ -1381,7 +1395,7 @@ impl DFlash2Model {
             num_layers,
             intermediate_size,
             rms_norm_eps: 1e-6,
-            rope_theta: 10000.0,
+            rope_theta,
             n_taps,
             target_layer_ids,
             block_size: 8,
@@ -1390,7 +1404,7 @@ impl DFlash2Model {
             selector_rank,
             selector_topk: 16,
             window_size: 2048,
-            softcap: 0.0,
+            softcap,
             mask_token_id: 0,
             scoring_layer: None,
         };

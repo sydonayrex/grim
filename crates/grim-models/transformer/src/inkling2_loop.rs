@@ -1557,6 +1557,7 @@ pub struct Inkling2Loop {
     /// Intermediate hidden states `(base_pos, seq, [n_targets][seq * H])` at `target_layer_ids`
     /// (`[5, 23, 41, 48]`) captured during forward for `MtpDepthProvider`.
     last_mtp_hiddens: std::sync::Mutex<(usize, usize, Vec<Vec<f32>>)>,
+    dflash2_taps_enabled: std::sync::atomic::AtomicBool,
     /// `GRIM_INKLING2_ROUTE_HIST=1`: per-device `[num_layers * num_experts]` U32
     /// router top-k histograms, accumulated on the device and read back once via
     /// [`Inkling2Loop::read_route_hist`]. Empty when disabled.
@@ -3902,6 +3903,7 @@ impl Inkling2Loop {
             w13_interleaved_default,
             mtp_head,
             last_mtp_hiddens: std::sync::Mutex::new((0, 0, Vec::new())),
+            dflash2_taps_enabled: std::sync::atomic::AtomicBool::new(false),
             route_hist_dev,
             router_bias,
             router_bias_dev,
@@ -6990,11 +6992,17 @@ impl Inkling2Loop {
         let row_bytes = seq * hidden * 4;
         let mut block_states_dev = rocm_cur.zeros(&Shape::new(vec![max_blocks, seq, hidden]), grim_tensor::DType::F32)?;
         let mut n_blocks = 0usize;
-        let mtp_targets: &[usize] = self
-            .mtp_head
-            .as_ref()
-            .map(|m| m.cfg.target_layer_ids.as_slice())
-            .unwrap_or(&[]);
+        const DFLASH2_INKLING2_TAPS: &[usize] = &[5, 23, 41, 48];
+        let mtp_targets: &[usize] = if let Some(m) = self.mtp_head.as_ref() {
+            m.cfg.target_layer_ids.as_slice()
+        } else if self
+            .dflash2_taps_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            DFLASH2_INKLING2_TAPS
+        } else {
+            &[]
+        };
         let mut mtp_taps: Vec<Vec<f32>> = vec![Vec::new(); mtp_targets.len()];
         // Per-ordinal device scratch so tap capture moves only seq*hidden bytes
         // D2H instead of the full layer output buffer (the buffer can be far
@@ -7273,7 +7281,11 @@ impl Inkling2Loop {
             grim_tensor::QuantProvenance::default(),
             self.device.clone(),
         );
-        if self.mtp_head.is_some() {
+        if self.mtp_head.is_some()
+            || self
+                .dflash2_taps_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             let base_pos = pos_v.first().copied().unwrap_or(0) as usize;
             if let Ok(all_h) = n_tensor.to_vec_f32() {
                 if all_h.len() >= hidden {
@@ -8852,6 +8864,11 @@ impl Inkling2Loop {
     /// Debug: the last graph-captured tap rows `(base_pos, ctx_seq, per-layer)`,
     /// one `[ctx_seq * hidden]` row set per tapped layer (see
     /// [`Self::mtp_tap_layers`]).
+    pub fn set_dflash2_taps_enabled(&self, enabled: bool) {
+        self.dflash2_taps_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn inkling2_last_taps(&self) -> (usize, usize, Vec<Vec<f32>>) {
         self.last_mtp_hiddens
             .lock()
