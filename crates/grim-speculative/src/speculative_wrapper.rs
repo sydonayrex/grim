@@ -2259,7 +2259,14 @@ impl SpeculativeCausalLm {
                     if let Some(adapter) = &self.dflash2_adapter {
                         let block = adapter.draft(session, anchor, draft_depth_k)?;
                         draft_tokens = block.tokens;
+                        if draft_tokens.is_empty() && std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
+                            eprintln!("[dflash2-zero] stage=draft_empty pos={} anchor={anchor} k={draft_depth_k}", session.current_pos());
+                        }
+                    } else if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
+                        eprintln!("[dflash2-zero] stage=no_adapter pos={}", session.current_pos());
                     }
+                } else if is_decode && draft_depth_k == 0 && std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
+                    eprintln!("[dflash2-zero] stage=depth_zero pos={} max_depth={max_depth}", session.current_pos());
                 }
 
                 // 2. Multi-row verify when we have draft tokens during decode.
@@ -2333,8 +2340,18 @@ impl SpeculativeCausalLm {
                                 if accepted == draft_tokens.len() {
                                     emitted.push(argmax_row(draft_tokens.len()));
                                 }
+                            } else if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
+                                eprintln!(
+                                    "[dflash2-zero] stage=verify_logits_short len={} expected={} vocab={vocab} m={m}",
+                                    logits.len(),
+                                    m * vocab
+                                );
                             }
+                        } else if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
+                            eprintln!("[dflash2-zero] stage=verify_dims_empty dims={dims:?}");
                         }
+                    } else if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
+                        eprintln!("[dflash2-zero] stage=verify_to_vec_f32_err m={m}");
                     }
                     if !emitted.is_empty() {
                         if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
