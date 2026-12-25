@@ -147,6 +147,23 @@ pub trait TargetHeadBorrow: Send + Sync {
     fn embed_tokens(&self, tokens: &[u32]) -> Result<Vec<f32>>;
     /// Compute top-`k` candidate `(token_id, logit)` pairs from a final hidden state row.
     fn lm_head_topk(&self, hidden_row: &[f32], topk: usize) -> Result<Vec<(u32, f32)>>;
+    /// Batched top-`k` candidate `(token_id, logit)` pairs for `rows` hidden state rows (`[rows, hidden]`).
+    fn lm_head_topk_batch(
+        &self,
+        hidden_rows: &[f32],
+        rows: usize,
+        topk: usize,
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
+        let stride = hidden_rows.len() / rows;
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            out.push(self.lm_head_topk(&hidden_rows[r * stride..(r + 1) * stride], topk)?);
+        }
+        Ok(out)
+    }
 }
 
 /// [`TargetHeadBorrow`] adapter lending an [`Inkling2Loop`](grim_models_transformer::inkling2_loop::Inkling2Loop)'s
@@ -184,6 +201,20 @@ impl TargetHeadBorrow for Inkling2TargetHead {
             .downcast_ref::<grim_models_transformer::inkling2_loop::Inkling2Loop>()
             .ok_or_else(|| grim_core::Error::Config("Inkling2TargetHead: target is not Inkling2Loop".into()))?;
         m.dflash2_unembed_topk(hidden_row, topk)
+    }
+
+    fn lm_head_topk_batch(
+        &self,
+        hidden_rows: &[f32],
+        rows: usize,
+        topk: usize,
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        let m = self
+            .model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::inkling2_loop::Inkling2Loop>()
+            .ok_or_else(|| grim_core::Error::Config("Inkling2TargetHead: target is not Inkling2Loop".into()))?;
+        m.dflash2_unembed_topk_batch(hidden_rows, rows, topk)
     }
 }
 
@@ -318,10 +349,10 @@ impl BlockDrafter for DFlash2ModelDrafter {
             eprintln!("[dflash2-draft] anchor={anchor} steps={steps} mask_id={mask_id} e_ssq={e_ssq:.4e} h_ssq={h_ssq:.4e}");
         }
 
+        let batch_rows = &hidden[hidden_size..(1 + steps) * hidden_size];
+        let raw_cands = head.lm_head_topk_batch(batch_rows, steps, topk)?;
         let mut per_step_cands = Vec::with_capacity(steps);
-        for s in 0..steps {
-            let row = &hidden[(s + 1) * hidden_size..(s + 2) * hidden_size];
-            let cands = head.lm_head_topk(row, topk)?;
+        for (s, cands) in raw_cands.into_iter().enumerate() {
             if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() && s == 0 {
                 let top5: Vec<(u32, f32)> = cands.iter().take(5).copied().collect();
                 eprintln!("[dflash2-draft] s=0 top5={top5:?}");
