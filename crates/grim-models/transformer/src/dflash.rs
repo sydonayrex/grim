@@ -578,6 +578,13 @@ pub struct DFlash2GpuState {
     pub scratch_kv_v: Box<dyn grim_tensor::BackendStorage>,
     /// Preallocated `[0, 1, ..., window_size - 1]` i32 slot positions for context-key RoPE.
     pub scratch_ctx_pos: Box<dyn grim_tensor::BackendStorage>,
+    /// Preallocated selector scratch buffers (zero per-step `hipMalloc`).
+    pub scratch_sel_cand: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_sel_unary: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_sel_hp: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_sel_out: Box<dyn grim_tensor::BackendStorage>,
+    /// Preallocated context-tap upload buffer (`[block_size, n_taps * hidden_size]`).
+    pub scratch_taps: Box<dyn grim_tensor::BackendStorage>,
 }
 
 unsafe impl Send for DFlash2GpuState {}
@@ -720,6 +727,11 @@ impl DFlash2GpuState {
                 )
                 .map_err(grim_core::Error::Tensor)?
             },
+            scratch_sel_cand: zeros(blk * cfg.selector_topk.max(1))?,
+            scratch_sel_unary: zeros(blk * cfg.selector_topk.max(1))?,
+            scratch_sel_hp: zeros(blk * cfg.selector_rank.max(1))?,
+            scratch_sel_out: zeros(blk)?,
+            scratch_taps: zeros(blk * cfg.n_taps * h_dim)?,
         })
     }
 }
@@ -1149,17 +1161,17 @@ impl DFlash2Model {
         let kv_dim = (self.cfg.num_kv_heads * self.cfg.head_dim) as i32;
         let nkvh_i = self.cfg.num_kv_heads as i32;
         let hd_i = self.cfg.head_dim as i32;
+        let tap_ptr = gpu.scratch_taps.device_ptr().unwrap_or(0);
         let mut offset = 0usize;
         while offset < num_rows {
             let chunk_rows = (num_rows - offset).min(blk_cap);
-            let tap_dev = grim_tensor::CoreTensorOps::from_cpu(
-                dev,
-                &taps_rows[offset * in_dim..(offset + chunk_rows) * in_dim],
-                &grim_tensor::Shape::new(vec![chunk_rows, in_dim]),
-                grim_tensor::DType::F32,
-            )
-            .map_err(grim_core::Error::Tensor)?;
-            let tap_ptr = tap_dev.device_ptr().unwrap_or(0);
+            let tap_slice = &taps_rows[offset * in_dim..(offset + chunk_rows) * in_dim];
+            if tap_ptr != 0 {
+                let tap_bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(tap_slice.as_ptr().cast::<u8>(), tap_slice.len() * 4)
+                };
+                let _ = grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(tap_ptr, tap_bytes);
+            }
             let c_i = chunk_rows as i32;
             if let Some(fc_ptr) = gpu.fc.device_ptr() {
                 let sc_fc = *gpu.q8_scales.get("fc").unwrap_or(&1.0);
@@ -1228,6 +1240,15 @@ impl DFlash2Model {
                     let _ = grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(
                         lv_ptr + dst_off, sv_ptr, bytes1, sc,
                     );
+                    if pub_n > first_chunk {
+                        let bytes2 = (pub_n - first_chunk) * row_bytes;
+                        let _ = grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(
+                            lk_ptr, sk_ptr + bytes1 as u64, bytes2, sc,
+                        );
+                        let _ = grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(
+                            lv_ptr, sv_ptr + bytes1 as u64, bytes2, sc,
+                        );
+                    }
                 }
             }
         }
@@ -1394,42 +1415,26 @@ impl DFlash2Model {
             }
         }
         let cand_bytes: Vec<u8> = cand_flat.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let unary_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(unary_flat.as_ptr().cast::<u8>(), unary_flat.len() * 4)
+        };
+        let hp_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(hp_flat.as_ptr().cast::<u8>(), hp_flat.len() * 4)
+        };
+        let cand_ptr = gpu.scratch_sel_cand.device_ptr().unwrap_or(0);
+        let unary_ptr = gpu.scratch_sel_unary.device_ptr().unwrap_or(0);
+        let hp_ptr = gpu.scratch_sel_hp.device_ptr().unwrap_or(0);
+        let out_ptr = gpu.scratch_sel_out.device_ptr().unwrap_or(0);
+        let _ = grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(cand_ptr, &cand_bytes);
+        let _ = grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(unary_ptr, unary_bytes);
+        let _ = grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(hp_ptr, hp_bytes);
         let dev = gpu.device.as_ref();
-        let d_cand = grim_tensor::MemoryOps::from_cpu_bytes(
-            dev,
-            &cand_bytes,
-            &grim_tensor::Shape::new(vec![cand_bytes.len()]),
-            grim_tensor::DType::U8,
-        )
-        .map_err(grim_core::Error::Tensor)?;
-        let d_unary = grim_tensor::CoreTensorOps::from_cpu(
-            dev,
-            &unary_flat,
-            &grim_tensor::Shape::new(vec![unary_flat.len()]),
-            grim_tensor::DType::F32,
-        )
-        .map_err(grim_core::Error::Tensor)?;
-        let d_hp = grim_tensor::CoreTensorOps::from_cpu(
-            dev,
-            &hp_flat,
-            &grim_tensor::Shape::new(vec![hp_flat.len()]),
-            grim_tensor::DType::F32,
-        )
-        .map_err(grim_core::Error::Tensor)?;
-        let out_bytes_init = vec![0u8; steps * 4];
-        let d_out = grim_tensor::MemoryOps::from_cpu_bytes(
-            dev,
-            &out_bytes_init,
-            &grim_tensor::Shape::new(vec![out_bytes_init.len()]),
-            grim_tensor::DType::U8,
-        )
-        .map_err(grim_core::Error::Tensor)?;
         self.gpu_select_on_stream(
             dev,
-            d_cand.device_ptr().unwrap_or(0),
-            d_unary.device_ptr().unwrap_or(0),
-            d_hp.device_ptr().unwrap_or(0),
-            d_out.device_ptr().unwrap_or(0),
+            cand_ptr,
+            unary_ptr,
+            hp_ptr,
+            out_ptr,
             anchor,
             steps,
             topk,
@@ -1437,11 +1442,8 @@ impl DFlash2Model {
         )?;
         let _ = grim_backend_rocm::kernels::dflash2::sync_stream(gpu.stream.cast());
         let mut out_bytes = vec![0u8; steps * 4];
-        grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(
-            d_out.device_ptr().unwrap_or(0),
-            &mut out_bytes,
-        )
-        .map_err(grim_core::Error::Tensor)?;
+        grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(out_ptr, &mut out_bytes)
+            .map_err(grim_core::Error::Tensor)?;
         let mut result = Vec::with_capacity(steps);
         for s in 0..steps {
             let tok = u32::from_le_bytes([

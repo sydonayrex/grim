@@ -331,7 +331,12 @@ impl BlockDrafter for DFlash2ModelDrafter {
             }
             per_step_cands.push(cands);
         }
-        let selected = {
+        let selected = if std::env::var_os("GRIM_DFLASH2_UNARY_ONLY").is_some() {
+            per_step_cands
+                .iter()
+                .filter_map(|c| c.first().copied())
+                .collect()
+        } else {
             let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
             let start = hidden_size.min(hidden.len());
             if m.gpu.is_some() {

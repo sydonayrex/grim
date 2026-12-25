@@ -2337,6 +2337,12 @@ impl SpeculativeCausalLm {
                         }
                     }
                     if !emitted.is_empty() {
+                        if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
+                            eprintln!(
+                                "[dflash2-trace] pos={} anchor={anchor} k={draft_depth_k} suffix={used_suffix} draft={draft_tokens:?} accepted={accepted} emitted={emitted:?}",
+                                base_pos as usize
+                            );
+                        }
                         self.astrum_suffix_drafter
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
