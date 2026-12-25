@@ -615,6 +615,191 @@ impl DFlash2Model {
         }
         Ok(Self::rms_norm(&c, &hn_w, self.cfg.rms_norm_eps))
     }
+
+    /// Execute one DFlash2 block forward layer (conv-attn-conv + conv-FFN-conv)
+    /// over `block` query rows (`[block, hidden_size]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer_cpu(
+        &self,
+        layer_idx: usize,
+        x: &[f32],
+        block: usize,
+        attn_norm_w: &[f32],
+        attn_conv_proj_w: &[f32],
+        attn_conv_base: &[f32],
+        q_w: &[f32],
+        k_w: &[f32],
+        v_w: &[f32],
+        o_w: &[f32],
+        q_norm_w: &[f32],
+        k_norm_w: &[f32],
+        ffn_norm_w: &[f32],
+        ffn_conv_proj_w: &[f32],
+        ffn_conv_base: &[f32],
+        gate_w: &[f32],
+        up_w: &[f32],
+        down_w: &[f32],
+    ) -> Vec<f32> {
+        let _ = layer_idx;
+        let h_dim = self.cfg.hidden_size;
+        let q_dim = self.cfg.num_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
+        let ff_dim = self.cfg.intermediate_size;
+        let coef_dim = self.cfg.conv_coef_dim();
+        let eps = self.cfg.rms_norm_eps;
+        let mut out_x = x.to_vec();
+
+        // --- Attention sub-block: norm -> conv(0) -> Q/K/V -> non-causal attn -> O -> conv(1) -> residual ---
+        let mut h = vec![0.0f32; block * h_dim];
+        let mut coef = vec![0.0f32; block * coef_dim];
+        for t in 0..block {
+            let normed = Self::rms_norm(&out_x[t * h_dim..(t + 1) * h_dim], attn_norm_w, eps);
+            h[t * h_dim..(t + 1) * h_dim].copy_from_slice(&normed);
+            linear_row(&normed, attn_conv_proj_w, coef_dim, h_dim, &mut coef[t * coef_dim..(t + 1) * coef_dim]);
+        }
+        let h2 = crate::dflash2_conv::dflash2_conv_ref(
+            &h,
+            &coef,
+            attn_conv_base,
+            block,
+            h_dim,
+            self.cfg.conv_kernel_size,
+            self.cfg.conv_group_size,
+            0,
+        );
+
+        let mut q = vec![0.0f32; block * q_dim];
+        let mut k = vec![0.0f32; block * kv_dim];
+        let mut v = vec![0.0f32; block * kv_dim];
+        for t in 0..block {
+            let row = &h2[t * h_dim..(t + 1) * h_dim];
+            linear_row(row, q_w, q_dim, h_dim, &mut q[t * q_dim..(t + 1) * q_dim]);
+            linear_row(row, k_w, kv_dim, h_dim, &mut k[t * kv_dim..(t + 1) * kv_dim]);
+            linear_row(row, v_w, kv_dim, h_dim, &mut v[t * kv_dim..(t + 1) * kv_dim]);
+            for hd in 0..self.cfg.num_heads {
+                let s = t * q_dim + hd * self.cfg.head_dim;
+                let nq = Self::rms_norm(&q[s..s + self.cfg.head_dim], q_norm_w, eps);
+                q[s..s + self.cfg.head_dim].copy_from_slice(&nq);
+            }
+            for hd in 0..self.cfg.num_kv_heads {
+                let s = t * kv_dim + hd * self.cfg.head_dim;
+                let nk = Self::rms_norm(&k[s..s + self.cfg.head_dim], k_norm_w, eps);
+                k[s..s + self.cfg.head_dim].copy_from_slice(&nk);
+            }
+        }
+
+        // Non-causal attention across the query block.
+        let mut attn_out = vec![0.0f32; block * q_dim];
+        let gqa = self.cfg.num_heads / self.cfg.num_kv_heads;
+        let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+        for t in 0..block {
+            for hd in 0..self.cfg.num_heads {
+                let kvh = hd / gqa;
+                let q_slice = &q[t * q_dim + hd * self.cfg.head_dim..t * q_dim + (hd + 1) * self.cfg.head_dim];
+                let mut scores = vec![0.0f32; block];
+                let mut max_s = f32::NEG_INFINITY;
+                for s in 0..block {
+                    let k_slice = &k[s * kv_dim + kvh * self.cfg.head_dim..s * kv_dim + (kvh + 1) * self.cfg.head_dim];
+                    let dot: f32 = q_slice.iter().zip(k_slice.iter()).map(|(a, b)| a * b).sum();
+                    scores[s] = dot * scale;
+                    if scores[s] > max_s {
+                        max_s = scores[s];
+                    }
+                }
+                let mut sum_e = 0.0f32;
+                for sc in &mut scores {
+                    *sc = (*sc - max_s).exp();
+                    sum_e += *sc;
+                }
+                let out_slice = &mut attn_out[t * q_dim + hd * self.cfg.head_dim..t * q_dim + (hd + 1) * self.cfg.head_dim];
+                for s in 0..block {
+                    let w = scores[s] / sum_e;
+                    let v_slice = &v[s * kv_dim + kvh * self.cfg.head_dim..s * kv_dim + (kvh + 1) * self.cfg.head_dim];
+                    for d in 0..self.cfg.head_dim {
+                        out_slice[d] += w * v_slice[d];
+                    }
+                }
+            }
+        }
+
+        let mut o_out = vec![0.0f32; block * h_dim];
+        for t in 0..block {
+            linear_row(
+                &attn_out[t * q_dim..(t + 1) * q_dim],
+                o_w,
+                h_dim,
+                q_dim,
+                &mut o_out[t * h_dim..(t + 1) * h_dim],
+            );
+        }
+        let attn_fin = crate::dflash2_conv::dflash2_conv_ref(
+            &o_out,
+            &coef,
+            attn_conv_base,
+            block,
+            h_dim,
+            self.cfg.conv_kernel_size,
+            self.cfg.conv_group_size,
+            1,
+        );
+        for i in 0..out_x.len() {
+            out_x[i] += attn_fin[i];
+        }
+
+        // --- FFN sub-block: norm -> conv(0) -> SwiGLU -> down -> conv(1) -> residual ---
+        for t in 0..block {
+            let normed = Self::rms_norm(&out_x[t * h_dim..(t + 1) * h_dim], ffn_norm_w, eps);
+            h[t * h_dim..(t + 1) * h_dim].copy_from_slice(&normed);
+            linear_row(&normed, ffn_conv_proj_w, coef_dim, h_dim, &mut coef[t * coef_dim..(t + 1) * coef_dim]);
+        }
+        let ffn_h2 = crate::dflash2_conv::dflash2_conv_ref(
+            &h,
+            &coef,
+            ffn_conv_base,
+            block,
+            h_dim,
+            self.cfg.conv_kernel_size,
+            self.cfg.conv_group_size,
+            0,
+        );
+        let mut ffn_out = vec![0.0f32; block * h_dim];
+        let mut gate = vec![0.0f32; ff_dim];
+        let mut up = vec![0.0f32; ff_dim];
+        for t in 0..block {
+            let row = &ffn_h2[t * h_dim..(t + 1) * h_dim];
+            linear_row(row, gate_w, ff_dim, h_dim, &mut gate);
+            linear_row(row, up_w, ff_dim, h_dim, &mut up);
+            for i in 0..ff_dim {
+                gate[i] = (gate[i] / (1.0 + (-gate[i]).exp())) * up[i];
+            }
+            linear_row(&gate, down_w, h_dim, ff_dim, &mut ffn_out[t * h_dim..(t + 1) * h_dim]);
+        }
+        let ffn_fin = crate::dflash2_conv::dflash2_conv_ref(
+            &ffn_out,
+            &coef,
+            ffn_conv_base,
+            block,
+            h_dim,
+            self.cfg.conv_kernel_size,
+            self.cfg.conv_group_size,
+            1,
+        );
+        for i in 0..out_x.len() {
+            out_x[i] += ffn_fin[i];
+        }
+        out_x
+    }
+}
+
+fn linear_row(x: &[f32], w: &[f32], out_dim: usize, in_dim: usize, out: &mut [f32]) {
+    for o in 0..out_dim {
+        let row = &w[o * in_dim..(o + 1) * in_dim];
+        let mut acc = 0.0f32;
+        for i in 0..in_dim {
+            acc += row[i] * x[i];
+        }
+        out[o] = acc;
+    }
 }
 
 #[cfg(test)]
@@ -775,5 +960,65 @@ mod tests {
         assert_eq!(c.len(), 2304);
         assert!(c.iter().all(|v| v.is_finite()));
         assert!(c.iter().any(|v| v.abs() > 1e-6));
+    }
+
+    #[test]
+    fn five_layer_forward_pass_is_finite_and_preserves_shape() {
+        let cfg = DFlash2Config {
+            vocab_size: 32,
+            hidden_size: 16,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 8,
+            num_layers: 5,
+            intermediate_size: 32,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            n_taps: 4,
+            target_layer_ids: vec![1, 2, 3, 4],
+            block_size: 4,
+            conv_kernel_size: 2,
+            conv_group_size: 8,
+            selector_rank: 4,
+            selector_topk: 4,
+            window_size: 64,
+            softcap: 0.0,
+            mask_token_id: 0,
+            scoring_layer: None,
+        };
+        let model = DFlash2Model {
+            paged_kv: PagedDrafterKv::new(64, cfg.window_size),
+            cfg: cfg.clone(),
+            weights_path: String::new(),
+            verified_tensor_count: 0,
+        };
+        let block = cfg.block_size;
+        let h = cfg.hidden_size;
+        let q = cfg.num_heads * cfg.head_dim;
+        let kv = cfg.num_kv_heads * cfg.head_dim;
+        let ff = cfg.intermediate_size;
+        let cd = cfg.conv_coef_dim();
+
+        let ones_h = vec![1.0f32; h];
+        let ones_hd = vec![1.0f32; cfg.head_dim];
+        let cproj = vec![0.01f32; cd * h];
+        let cbase = vec![0.1f32; 2 * cfg.conv_kernel_size * h];
+        let qw = vec![0.02f32; q * h];
+        let kw = vec![0.02f32; kv * h];
+        let vw = vec![0.02f32; kv * h];
+        let ow = vec![0.02f32; h * q];
+        let gw = vec![0.02f32; ff * h];
+        let uw = vec![0.02f32; ff * h];
+        let dw = vec![0.02f32; h * ff];
+
+        let mut x: Vec<f32> = (0..block * h).map(|i| (i as f32) * 0.05 + 0.1).collect();
+        for layer_idx in 0..cfg.num_layers {
+            x = model.forward_layer_cpu(
+                layer_idx, &x, block, &ones_h, &cproj, &cbase, &qw, &kw, &vw, &ow, &ones_hd,
+                &ones_hd, &ones_h, &cproj, &cbase, &gw, &uw, &dw,
+            );
+        }
+        assert_eq!(x.len(), block * h);
+        assert!(x.iter().all(|v| v.is_finite()));
     }
 }
