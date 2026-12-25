@@ -8906,32 +8906,56 @@ impl Inkling2Loop {
         if topk == 0 || hidden_row.is_empty() {
             return Ok(Vec::new());
         }
+        let mut out = self.dflash2_unembed_topk_batch(hidden_row, 1, topk)?;
+        Ok(out.pop().unwrap_or_default())
+    }
+
+    /// Batched target `unembed` projection for `rows` hidden vectors (`[rows, hidden]`),
+    /// returning top-`k` `(token_id, logit)` pairs per row.
+    ///
+    /// Replaces `rows` unbatched per-row `self.unembed.forward` launches with a single
+    /// batched `[rows, h] -> [rows, V]` projection (GhostRaven `w4_bf16dot_nk_row8` path
+    /// when `GRIM_GHOST_RAVEN` is enabled and packed W4 weights are wired).
+    pub fn dflash2_unembed_topk_batch(
+        &self,
+        hidden_rows: &[f32],
+        rows: usize,
+        topk: usize,
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        if topk == 0 || rows == 0 || hidden_rows.is_empty() {
+            return Ok(vec![Vec::new(); rows]);
+        }
         let h = self.cfg.hidden_size;
+        let expected = rows * h;
+        if hidden_rows.len() < expected {
+            return Ok(vec![Vec::new(); rows]);
+        }
+        let slice = &hidden_rows[..expected];
         let h_tensor = if let Device::Rocm(ord) = self.device {
             let rocm = grim_backend_rocm::RocmDevice::shared(ord as usize);
             let st = grim_tensor::CoreTensorOps::from_cpu(
                 rocm.as_ref(),
-                hidden_row,
-                &grim_tensor::Shape::new(vec![1, h]),
+                slice,
+                &grim_tensor::Shape::new(vec![rows, h]),
                 grim_tensor::DType::F32,
             )
             .map_err(grim_core::Error::Tensor)?;
             Tensor::new(
                 std::sync::Arc::from(st),
-                grim_tensor::Shape::new(vec![1, h]),
+                grim_tensor::Shape::new(vec![rows, h]),
                 grim_tensor::DType::F32,
                 grim_tensor::QuantProvenance::GrimNative,
                 self.device.clone(),
             )
         } else {
             let storage = std::sync::Arc::new(grim_backend_cpu::CpuStorage::new(
-                hidden_row.to_vec(),
-                grim_tensor::Shape::new(vec![1, h]),
+                slice.to_vec(),
+                grim_tensor::Shape::new(vec![rows, h]),
                 grim_tensor::DType::F32,
             )) as std::sync::Arc<dyn grim_tensor::BackendStorage>;
             Tensor::new(
                 storage,
-                grim_tensor::Shape::new(vec![1, h]),
+                grim_tensor::Shape::new(vec![rows, h]),
                 grim_tensor::DType::F32,
                 grim_tensor::QuantProvenance::GrimNative,
                 Device::Cpu,
@@ -8941,19 +8965,25 @@ impl Inkling2Loop {
         let logits = logits_t
             .to_vec_f32()
             .map_err(grim_core::Error::Tensor)?;
+        let vocab = logits.len() / rows;
         let softcap = 30.0f32;
-        let mut pairs: Vec<(u32, f32)> = logits
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| (i as u32, softcap * (v / softcap).tanh()))
-            .collect();
-        let k = topk.min(pairs.len());
-        if k > 0 && k < pairs.len() {
-            pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-            pairs.truncate(k);
+        let mut results = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let row_logits = &logits[r * vocab..(r + 1) * vocab];
+            let mut pairs: Vec<(u32, f32)> = row_logits
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as u32, softcap * (v / softcap).tanh()))
+                .collect();
+            let k = topk.min(pairs.len());
+            if k > 0 && k < pairs.len() {
+                pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+                pairs.truncate(k);
+            }
+            pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            results.push(pairs);
         }
-        pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-        Ok(pairs)
+        Ok(results)
     }
 
     /// Debug: read back the per-application hidden states recorded by
