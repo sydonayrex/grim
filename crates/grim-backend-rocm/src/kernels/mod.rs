@@ -36,6 +36,10 @@ pub mod fused_dequant_gemm;
 pub mod fused_linear_ce;
 /// Prism/Bonsai FWHT-1024 (Hadamard) HIP kernels — port of PrismML fwht.cu.
 pub mod fwht;
+/// GhostCrow: fused paired-projection W4 kernel (`gate+up` sharing activation loads).
+pub mod ghost_crow;
+/// GhostRaven: exact BF16 affine dot W4 kernel (`u4` codes → exact `bf16` once across 8 rows).
+pub mod ghost_raven;
 pub mod gla_kernels;
 pub mod gla_mega_kernel;
 /// GPTQ/EfficientQAT GroupInt fused dequant-GEMM (forward + backward).
