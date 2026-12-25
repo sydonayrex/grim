@@ -32,7 +32,9 @@ pub mod verify_width;
 
 pub use block_drafter::{BlockDrafter, DeviceTaps, VerifyPath};
 pub use confidence_head::ConfidenceHead;
-pub use dflash2_adapter::{DFlash2Adapter, DFlash2Counters, DFlash2ModelDrafter};
+pub use dflash2_adapter::{
+    DFlash2Adapter, DFlash2Counters, DFlash2ModelDrafter, TargetHeadBorrow,
+};
 pub use confidence_scheduler::{
     ConfidenceScheduler, SpeculationConfig, SpeculationDepthConfig, ThroughputProfile,
 };

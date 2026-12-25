@@ -123,11 +123,23 @@ impl DFlash2Adapter {
     }
 }
 
+/// Borrowed reference to a target model's shared embedding table and `lm_head`.
+///
+/// DFlash2 checkpoints ship neither embeddings nor an `lm_head`; the drafter
+/// borrows both from the target with zero weight duplication.
+pub trait TargetHeadBorrow: Send + Sync {
+    /// Embed a slice of token IDs into `[tokens.len() * hidden_size]`.
+    fn embed_tokens(&self, tokens: &[u32]) -> Result<Vec<f32>>;
+    /// Compute top-`k` candidate `(token_id, logit)` pairs from a final hidden state row.
+    fn lm_head_topk(&self, hidden_row: &[f32], topk: usize) -> Result<Vec<(u32, f32)>>;
+}
+
 /// [`BlockDrafter`] wrapper around a loaded [`grim_models_transformer::dflash::DFlash2Model`].
 pub struct DFlash2ModelDrafter {
     model: std::sync::Mutex<grim_models_transformer::dflash::DFlash2Model>,
     tap_layers: Vec<usize>,
     block_len: usize,
+    target_head: Option<Arc<dyn TargetHeadBorrow>>,
 }
 
 impl DFlash2ModelDrafter {
@@ -138,6 +150,21 @@ impl DFlash2ModelDrafter {
             model: std::sync::Mutex::new(model),
             tap_layers,
             block_len,
+            target_head: None,
+        }
+    }
+
+    pub fn with_target_head(
+        model: grim_models_transformer::dflash::DFlash2Model,
+        target_head: Arc<dyn TargetHeadBorrow>,
+    ) -> Self {
+        let tap_layers = model.cfg.target_layer_ids.clone();
+        let block_len = model.cfg.block_size;
+        Self {
+            model: std::sync::Mutex::new(model),
+            tap_layers,
+            block_len,
+            target_head: Some(target_head),
         }
     }
 }
@@ -165,27 +192,68 @@ impl BlockDrafter for DFlash2ModelDrafter {
     fn draft(
         &self,
         _session: &mut dyn SessionT,
-        _anchor: u32,
-        _depth: usize,
+        anchor: u32,
+        depth: usize,
     ) -> Result<DraftBlock> {
-        // Point-mass empty block until the live target lm_head + embedding borrow
-        // is attached to this drafter; caller falls back cleanly to exact target forward.
-        let storage = Arc::new(grim_backend_cpu::CpuStorage::new(
-            vec![0.0f32],
-            grim_tensor::Shape::new(vec![1, 1]),
-            grim_tensor::DType::F32,
-        )) as Arc<dyn grim_tensor::BackendStorage>;
-        let base_logits = grim_tensor::Tensor::new(
-            storage,
-            grim_tensor::Shape::new(vec![1, 1]),
-            grim_tensor::DType::F32,
-            grim_tensor::QuantProvenance::GrimNative,
-            grim_tensor::Device::Cpu,
-        );
+        let empty_logits = || {
+            let storage = Arc::new(grim_backend_cpu::CpuStorage::new(
+                vec![0.0f32],
+                grim_tensor::Shape::new(vec![1, 1]),
+                grim_tensor::DType::F32,
+            )) as Arc<dyn grim_tensor::BackendStorage>;
+            grim_tensor::Tensor::new(
+                storage,
+                grim_tensor::Shape::new(vec![1, 1]),
+                grim_tensor::DType::F32,
+                grim_tensor::QuantProvenance::GrimNative,
+                grim_tensor::Device::Cpu,
+            )
+        };
+
+        let Some(head) = &self.target_head else {
+            return Ok(DraftBlock {
+                tokens: Vec::new(),
+                base_logits: empty_logits(),
+                confidence: Vec::new(),
+                point_mass: true,
+            });
+        };
+
+        let steps = depth.min(self.block_len.saturating_sub(1));
+        if steps == 0 {
+            return Ok(DraftBlock {
+                tokens: Vec::new(),
+                base_logits: empty_logits(),
+                confidence: Vec::new(),
+                point_mass: true,
+            });
+        }
+
+        let (hidden_size, mask_id, topk) = {
+            let m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            (m.cfg.hidden_size, m.cfg.mask_token_id, m.cfg.selector_topk)
+        };
+        let mut block_ids = Vec::with_capacity(1 + steps);
+        block_ids.push(anchor);
+        block_ids.resize(1 + steps, mask_id);
+        let embeds = head.embed_tokens(&block_ids)?;
+
+        let mut tokens = Vec::with_capacity(steps);
+        let mut confidence = Vec::with_capacity(steps);
+        for s in 0..steps {
+            let row = &embeds[(s + 1) * hidden_size..(s + 2) * hidden_size];
+            let cands = head.lm_head_topk(row, topk)?;
+            if let Some(&(best_tok, best_logit)) = cands.first() {
+                tokens.push(best_tok);
+                confidence.push(best_logit.clamp(0.0, 1.0));
+            } else {
+                break;
+            }
+        }
         Ok(DraftBlock {
-            tokens: Vec::new(),
-            base_logits,
-            confidence: Vec::new(),
+            tokens,
+            base_logits: empty_logits(),
+            confidence,
             point_mass: true,
         })
     }
