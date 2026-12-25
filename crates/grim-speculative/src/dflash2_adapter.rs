@@ -321,7 +321,11 @@ impl BlockDrafter for DFlash2ModelDrafter {
         let selected = {
             let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
             let start = hidden_size.min(hidden.len());
-            m.select_block_cpu(&hidden[start..], &per_step_cands, anchor)?
+            if m.gpu.is_some() {
+                m.select_block_gpu(&hidden[start..], &per_step_cands, anchor)?
+            } else {
+                m.select_block_cpu(&hidden[start..], &per_step_cands, anchor)?
+            }
         };
         let mut tokens = Vec::with_capacity(selected.len());
         let mut confidence = Vec::with_capacity(selected.len());

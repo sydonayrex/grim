@@ -308,6 +308,46 @@ pub fn launch_dflash2_slot_rope_on_stream(
     }
 }
 
+/// In-place host-to-device copy into a preallocated device buffer pointer (zero `hipMalloc`).
+pub fn upload_bytes_to_ptr(dst_ptr: u64, src: &[u8]) -> Result<()> {
+    if dst_ptr == 0 || src.is_empty() {
+        return Ok(());
+    }
+    let err = unsafe {
+        grim_hip_sys::hipMemcpyHtoD(
+            dst_ptr as *mut c_void,
+            src.as_ptr() as *mut c_void,
+            src.len(),
+        )
+    };
+    if err != 0 {
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "dflash2 upload_bytes_to_ptr failed: {err:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// In-place device-to-host copy from a preallocated device buffer pointer.
+pub fn download_bytes_from_ptr(src_ptr: u64, dst: &mut [u8]) -> Result<()> {
+    if src_ptr == 0 || dst.is_empty() {
+        return Ok(());
+    }
+    let err = unsafe {
+        grim_hip_sys::hipMemcpyDtoH(
+            dst.as_mut_ptr() as *mut c_void,
+            src_ptr as *mut c_void,
+            dst.len(),
+        )
+    };
+    if err != 0 {
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "dflash2 download_bytes_from_ptr failed: {err:?}"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

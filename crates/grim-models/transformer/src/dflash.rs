@@ -542,6 +542,10 @@ pub struct DFlash2GpuState {
     pub device: std::sync::Arc<grim_backend_rocm::RocmDevice>,
     /// Reusable explicit non-blocking HIP stream (never created per step).
     pub stream: *mut std::ffi::c_void,
+    /// Storage format for quantized resident weights (`DType::I8` when Q8-packed).
+    pub weight_dtype: grim_tensor::DType,
+    /// Per-tensor symmetric Q8 dequantization scales (`max(|w|) / 127.0`).
+    pub q8_scales: std::collections::HashMap<String, f32>,
     pub fc: Box<dyn grim_tensor::BackendStorage>,
     pub hidden_norm: Box<dyn grim_tensor::BackendStorage>,
     pub norm: Box<dyn grim_tensor::BackendStorage>,
@@ -597,17 +601,29 @@ impl DFlash2GpuState {
         };
         // Transpose HuggingFace [out, in] row-major weights to [in, out] once at load time
         // so `device.matmul_into(A[m, in], B[in, out], OUT[m, out])` runs natively on GPU.
-        let up2d_t = |data: &[f32], out_dim: usize, in_dim: usize| -> Result<Box<dyn grim_tensor::BackendStorage>> {
-            let mut t = vec![0.0f32; out_dim * in_dim];
+        let mut q8_scales = std::collections::HashMap::new();
+        let mut up2d_t_q8 = |name: &str, data: &[f32], out_dim: usize, in_dim: usize| -> Result<Box<dyn grim_tensor::BackendStorage>> {
+            let max_abs = data.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+            let inv = 1.0 / scale;
+            let mut q = vec![0u8; out_dim * in_dim];
             for o in 0..out_dim {
                 let row = &data[o * in_dim..(o + 1) * in_dim];
                 for i in 0..in_dim {
-                    t[i * out_dim + o] = row[i];
+                    let v = (row[i] * inv).round().clamp(-127.0, 127.0) as i8;
+                    q[i * out_dim + o] = v as u8;
                 }
             }
-            CoreTensorOps::from_cpu(device, &t, &Shape::new(vec![in_dim, out_dim]), DType::F32)
-                .map_err(grim_core::Error::Tensor)
+            q8_scales.insert(name.to_string(), scale);
+            grim_tensor::MemoryOps::from_cpu_bytes(
+                device,
+                &q,
+                &Shape::new(vec![in_dim, out_dim]),
+                DType::U8,
+            )
+            .map_err(grim_core::Error::Tensor)
         };
+        let _ = &mut up2d_t_q8;
         let zeros = |len: usize| -> Result<Box<dyn grim_tensor::BackendStorage>> {
             let z = vec![0.0f32; len.max(1)];
             up(&z)
@@ -629,39 +645,43 @@ impl DFlash2GpuState {
         let mut live_v = Vec::with_capacity(w.layers.len());
         let mut staged_k = Vec::with_capacity(w.layers.len());
         let mut staged_v = Vec::with_capacity(w.layers.len());
-        for lw in &w.layers {
+        for (li, lw) in w.layers.iter().enumerate() {
             layers.push(DFlash2GpuLayerWeights {
                 attn_norm: up(&lw.attn_norm)?,
-                attn_conv_proj: up2d_t(&lw.attn_conv_proj, coef_dim, h_dim)?,
+                attn_conv_proj: up2d_t_q8(&format!("l{li}.attn_conv_proj"), &lw.attn_conv_proj, coef_dim, h_dim)?,
                 attn_conv_base: up(&lw.attn_conv_base)?,
-                q_proj: up2d_t(&lw.q_proj, q_dim, h_dim)?,
-                k_proj: up2d_t(&lw.k_proj, kv_dim, h_dim)?,
-                v_proj: up2d_t(&lw.v_proj, kv_dim, h_dim)?,
-                o_proj: up2d_t(&lw.o_proj, h_dim, q_dim)?,
+                q_proj: up2d_t_q8(&format!("l{li}.q_proj"), &lw.q_proj, q_dim, h_dim)?,
+                k_proj: up2d_t_q8(&format!("l{li}.k_proj"), &lw.k_proj, kv_dim, h_dim)?,
+                v_proj: up2d_t_q8(&format!("l{li}.v_proj"), &lw.v_proj, kv_dim, h_dim)?,
+                o_proj: up2d_t_q8(&format!("l{li}.o_proj"), &lw.o_proj, h_dim, q_dim)?,
                 q_norm: up(&lw.q_norm)?,
                 k_norm: up(&lw.k_norm)?,
                 ffn_norm: up(&lw.ffn_norm)?,
-                ffn_conv_proj: up2d_t(&lw.ffn_conv_proj, coef_dim, h_dim)?,
+                ffn_conv_proj: up2d_t_q8(&format!("l{li}.ffn_conv_proj"), &lw.ffn_conv_proj, coef_dim, h_dim)?,
                 ffn_conv_base: up(&lw.ffn_conv_base)?,
-                gate_proj: up2d_t(&lw.gate_proj, ff_dim, h_dim)?,
-                up_proj: up2d_t(&lw.up_proj, ff_dim, h_dim)?,
-                down_proj: up2d_t(&lw.down_proj, h_dim, ff_dim)?,
+                gate_proj: up2d_t_q8(&format!("l{li}.gate_proj"), &lw.gate_proj, ff_dim, h_dim)?,
+                up_proj: up2d_t_q8(&format!("l{li}.up_proj"), &lw.up_proj, ff_dim, h_dim)?,
+                down_proj: up2d_t_q8(&format!("l{li}.down_proj"), &lw.down_proj, h_dim, ff_dim)?,
             });
             live_k.push(zeros(win * kv_dim)?);
             live_v.push(zeros(win * kv_dim)?);
             staged_k.push(zeros(blk * kv_dim)?);
             staged_v.push(zeros(blk * kv_dim)?);
         }
+        let fc = up2d_t_q8("fc", &w.fc, h_dim, cfg.n_taps * h_dim)?;
+        let selector_hidden = up2d_t_q8("selector_hidden", &w.selector_hidden, cfg.selector_rank, h_dim)?;
         let stream = device
             .create_non_blocking_stream()
             .map_err(grim_core::Error::Tensor)?;
         Ok(Self {
             device: grim_backend_rocm::RocmDevice::shared(0),
             stream,
-            fc: up2d_t(&w.fc, h_dim, cfg.n_taps * h_dim)?,
+            weight_dtype: DType::U8,
+            q8_scales,
+            fc,
             hidden_norm: up(&w.hidden_norm)?,
             norm: up(&w.norm)?,
-            selector_hidden: up2d_t(&w.selector_hidden, cfg.selector_rank, h_dim)?,
+            selector_hidden,
             selector_prev: up2d(&w.selector_prev, cfg.vocab_size, cfg.selector_rank)?,
             selector_next: up2d(&w.selector_next, cfg.vocab_size, cfg.selector_rank)?,
             layers,
@@ -913,29 +933,26 @@ impl DFlash2Model {
             )));
         }
         let stream = gpu.stream;
-        let x_dev = grim_tensor::CoreTensorOps::from_cpu(
-            device,
-            x_block,
-            &grim_tensor::Shape::new(vec![block, h_dim]),
-            grim_tensor::DType::F32,
-        )
-        .map_err(grim_core::Error::Tensor)?;
+        // In-place H2D copy into preallocated scratch buffers (zero per-step hipMalloc).
+        let x_ptr = gpu.scratch_x.device_ptr().unwrap_or(0);
+        if x_ptr != 0 {
+            let x_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(x_block.as_ptr().cast::<u8>(), x_block.len() * 4)
+            };
+            let _ = grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(x_ptr, x_bytes);
+        }
         let block_start_pos = self.paged_kv.live_tokens + self.paged_kv.staged_tokens;
         let slot_pos_bytes: Vec<u8> = (0..block)
             .flat_map(|i| ((block_start_pos + i) as i32).to_le_bytes())
             .collect();
-        let slot_pos_dev = grim_tensor::MemoryOps::from_cpu_bytes(
-            device,
-            &slot_pos_bytes,
-            &grim_tensor::Shape::new(vec![slot_pos_bytes.len()]),
-            grim_tensor::DType::U8,
-        )
-        .ok();
-        let slot_pos_ptr = slot_pos_dev
-            .as_ref()
-            .and_then(|s| s.device_ptr())
-            .unwrap_or(0);
-        let x_dev_ref = x_dev.as_ref();
+        let slot_pos_ptr = gpu.scratch_slot_pos.device_ptr().unwrap_or(0);
+        if slot_pos_ptr != 0 {
+            let _ = grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(
+                slot_pos_ptr,
+                &slot_pos_bytes,
+            );
+        }
+        let x_dev_ref = gpu.scratch_x.as_ref();
         let h_shape = grim_tensor::Shape::new(vec![block, h_dim]);
         let h_out = gpu
             .scratch_h
@@ -1186,6 +1203,113 @@ impl DFlash2Model {
             x[t * h_dim..(t + 1) * h_dim].copy_from_slice(&normed);
         }
         Ok(x)
+    }
+
+    /// Execute the low-rank bilinear greedy selector (`grim_dflash2_select_f32`) on GPU
+    /// using resident `selector_prev` / `selector_next` codebooks from `DFlash2GpuState`.
+    /// Falls back to `select_block_cpu` if GPU state is unavailable.
+    pub fn select_block_gpu(
+        &mut self,
+        hidden: &[f32],
+        candidates: &[Vec<(u32, f32)>],
+        anchor: u32,
+    ) -> Result<Vec<(u32, f32)>> {
+        let Some(gpu) = self.gpu.clone() else {
+            return self.select_block_cpu(hidden, candidates, anchor);
+        };
+        let steps = candidates.len();
+        if steps == 0 {
+            return Ok(Vec::new());
+        }
+        let topk = candidates.iter().map(|c| c.len()).min().unwrap_or(0);
+        if topk == 0 {
+            return Ok(Vec::new());
+        }
+        let rank = self.cfg.selector_rank;
+        let h_dim = self.cfg.hidden_size;
+        let w = self.ensure_weights_loaded()?;
+        let mut cand_flat = Vec::with_capacity(steps * topk);
+        let mut unary_flat = Vec::with_capacity(steps * topk);
+        let mut hp_flat = vec![0.0f32; steps * rank];
+        for (s, cands) in candidates.iter().enumerate() {
+            for &(tok, logit) in cands.iter().take(topk) {
+                cand_flat.push(tok);
+                unary_flat.push(logit);
+            }
+            if (s + 1) * h_dim <= hidden.len() && w.selector_hidden.len() >= rank * h_dim {
+                linear_row(
+                    &hidden[s * h_dim..(s + 1) * h_dim],
+                    &w.selector_hidden,
+                    rank,
+                    h_dim,
+                    &mut hp_flat[s * rank..(s + 1) * rank],
+                );
+            }
+        }
+        let cand_bytes: Vec<u8> = cand_flat.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let dev = gpu.device.as_ref();
+        let d_cand = grim_tensor::MemoryOps::from_cpu_bytes(
+            dev,
+            &cand_bytes,
+            &grim_tensor::Shape::new(vec![cand_bytes.len()]),
+            grim_tensor::DType::U8,
+        )
+        .map_err(grim_core::Error::Tensor)?;
+        let d_unary = grim_tensor::CoreTensorOps::from_cpu(
+            dev,
+            &unary_flat,
+            &grim_tensor::Shape::new(vec![unary_flat.len()]),
+            grim_tensor::DType::F32,
+        )
+        .map_err(grim_core::Error::Tensor)?;
+        let d_hp = grim_tensor::CoreTensorOps::from_cpu(
+            dev,
+            &hp_flat,
+            &grim_tensor::Shape::new(vec![hp_flat.len()]),
+            grim_tensor::DType::F32,
+        )
+        .map_err(grim_core::Error::Tensor)?;
+        let out_bytes_init = vec![0u8; steps * 4];
+        let d_out = grim_tensor::MemoryOps::from_cpu_bytes(
+            dev,
+            &out_bytes_init,
+            &grim_tensor::Shape::new(vec![out_bytes_init.len()]),
+            grim_tensor::DType::U8,
+        )
+        .map_err(grim_core::Error::Tensor)?;
+        self.gpu_select_on_stream(
+            dev,
+            d_cand.device_ptr().unwrap_or(0),
+            d_unary.device_ptr().unwrap_or(0),
+            d_hp.device_ptr().unwrap_or(0),
+            d_out.device_ptr().unwrap_or(0),
+            anchor,
+            steps,
+            topk,
+            gpu.stream,
+        )?;
+        let mut out_bytes = vec![0u8; steps * 4];
+        grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(
+            d_out.device_ptr().unwrap_or(0),
+            &mut out_bytes,
+        )
+        .map_err(grim_core::Error::Tensor)?;
+        let mut result = Vec::with_capacity(steps);
+        for s in 0..steps {
+            let tok = u32::from_le_bytes([
+                out_bytes[s * 4],
+                out_bytes[s * 4 + 1],
+                out_bytes[s * 4 + 2],
+                out_bytes[s * 4 + 3],
+            ]);
+            let logit = candidates[s]
+                .iter()
+                .find(|&&(t, _)| t == tok)
+                .map(|&(_, l)| l)
+                .unwrap_or(candidates[s][0].1);
+            result.push((tok, logit));
+        }
+        Ok(result)
     }
 
     /// Low-rank bilinear candidate selector (`selector_{hidden,prev,next}`).
