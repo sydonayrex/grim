@@ -608,6 +608,71 @@ extern "C" __global__ void grim_ghost_crow_q4_k_pair_nk_row8_f32(
         }
     }
 }
+
+// Per-tensor Q8 fused gate+up (matches DFlash2GpuState U8 [n, k] layout with separate scales)
+extern "C" __global__ void grim_ghost_crow_q8_pair_nk_row8_f32(
+    const float* __restrict__ a,
+    const int8_t* __restrict__ q8_gate,
+    const int8_t* __restrict__ q8_up,
+    float scale_gate,
+    float scale_up,
+    float* __restrict__ out_gate,
+    float* __restrict__ out_up,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int k_words = k >> 2;
+    const int32_t* gw_col = (const int32_t*)(q8_gate + (size_t)col * k);
+    const int32_t* uw_col = (const int32_t*)(q8_up + (size_t)col * k);
+
+    float acc_g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int w = lane; w < k_words; w += 32) {
+        const int32_t pg = gw_col[w];
+        const int32_t pu = uw_col[w];
+        const float g0 = (float)(int8_t)(pg & 0xFF);
+        const float g1 = (float)(int8_t)((pg >> 8) & 0xFF);
+        const float g2 = (float)(int8_t)((pg >> 16) & 0xFF);
+        const float g3 = (float)(int8_t)((pg >> 24) & 0xFF);
+        const float u0 = (float)(int8_t)(pu & 0xFF);
+        const float u1 = (float)(int8_t)((pu >> 8) & 0xFF);
+        const float u2 = (float)(int8_t)((pu >> 16) & 0xFF);
+        const float u3 = (float)(int8_t)((pu >> 24) & 0xFF);
+        const int i0 = w << 2;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const float* ar = a + (size_t)r * k + i0;
+                const float a0 = ar[0], a1 = ar[1], a2 = ar[2], a3 = ar[3];
+                acc_g[r] = fmaf(a0, g0, fmaf(a1, g1, fmaf(a2, g2, fmaf(a3, g3, acc_g[r]))));
+                acc_u[r] = fmaf(a0, u0, fmaf(a1, u1, fmaf(a2, u2, fmaf(a3, u3, acc_u[r]))));
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc_g[r] += __shfl_down(acc_g[r], 16, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 8, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 4, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 2, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 1, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 16, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 8, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 4, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 2, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 1, 32);
+        if (lane == 0 && r < m_lim) {
+            out_gate[(size_t)r * n + col] = acc_g[r] * scale_gate;
+            out_up[(size_t)r * n + col]   = acc_u[r] * scale_up;
+        }
+    }
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_CROW_HIP_SRC`].
@@ -620,6 +685,7 @@ pub const GHOST_CROW_KERNELS: &[&str] = &[
     "grim_ghost_crow_q5_0_pair_nk_row8_f32",
     "grim_ghost_crow_q5_1_pair_nk_row8_f32",
     "grim_ghost_crow_q4_k_pair_nk_row8_f32",
+    "grim_ghost_crow_q8_pair_nk_row8_f32",
 ];
 
 /// Runtime gate for the GhostCrow fused paired-projection arm (default ON; `GRIM_GHOST_CROW=0|false|off` disables).
@@ -694,6 +760,68 @@ pub fn launch_ghost_crow_moe_gate_up_on_stream(
 #[inline]
 fn arg<T>(v: &mut T) -> *mut c_void {
     (v as *mut T).cast::<c_void>()
+}
+
+/// Launch `grim_ghost_crow_q8_pair_nk_row8_f32` (fused per-tensor Q8 `gate+up` for DFlash2 FFN).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_crow_q8_pair_nk_row8_on_stream(
+    device: &RocmDevice,
+    a_ptr: u64,
+    q8_gate_ptr: u64,
+    q8_up_ptr: u64,
+    scale_gate: f32,
+    scale_up: f32,
+    out_gate_ptr: u64,
+    out_up_ptr: u64,
+    m: i32,
+    k: i32,
+    n: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let block = 256u32;
+    let warps_per_blk = block / 32;
+    let grid = ((n.max(1) as u32) + warps_per_blk - 1) / warps_per_blk;
+    let mut ap = a_ptr;
+    let mut gp = q8_gate_ptr;
+    let mut up = q8_up_ptr;
+    let mut sg = scale_gate;
+    let mut su = scale_up;
+    let mut og = out_gate_ptr;
+    let mut ou = out_up_ptr;
+    let mut mm = m;
+    let mut kk = k;
+    let mut nn = n;
+    let mut params = [
+        arg(&mut ap),
+        arg(&mut gp),
+        arg(&mut up),
+        arg(&mut sg),
+        arg(&mut su),
+        arg(&mut og),
+        arg(&mut ou),
+        arg(&mut mm),
+        arg(&mut kk),
+        arg(&mut nn),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_crow_q8_pair_nk_row8_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_crow_q8_pair_nk_row8_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Launch `grim_ghost_crow_w4_pair_nk_row8_f32` on an explicit stream.

@@ -1112,8 +1112,17 @@ impl DFlash2Model {
                 let sc_g = *gpu.q8_scales.get(&format!("l{l}.gate_proj")).unwrap_or(&1.0);
                 let sc_u = *gpu.q8_scales.get(&format!("l{l}.up_proj")).unwrap_or(&1.0);
                 let sc_d = *gpu.q8_scales.get(&format!("l{l}.down_proj")).unwrap_or(&1.0);
-                let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, gp, sc_g, g_ptr, b_i, h_i, ff_i, sc);
-                let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, up, sc_u, u_ptr, b_i, h_i, ff_i, sc);
+                if grim_backend_rocm::kernels::ghost_crow::ghost_crow_enabled()
+                    && b_i <= 8
+                    && (h_i % 4 == 0)
+                {
+                    let _ = grim_backend_rocm::kernels::ghost_crow::launch_ghost_crow_q8_pair_nk_row8_on_stream(
+                        device, h2_ptr, gp, up, sc_g, sc_u, g_ptr, u_ptr, b_i, h_i, ff_i, sc,
+                    );
+                } else {
+                    let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, gp, sc_g, g_ptr, b_i, h_i, ff_i, sc);
+                    let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, up, sc_u, u_ptr, b_i, h_i, ff_i, sc);
+                }
                 let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_swiglu_on_stream(
                     device, g_ptr, u_ptr, m_ptr, b_i * ff_i, sc,
                 );
