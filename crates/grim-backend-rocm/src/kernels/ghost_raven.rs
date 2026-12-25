@@ -93,6 +93,40 @@ pub fn ghost_raven_enabled() -> bool {
     }
 }
 
+/// Runtime gate for using GhostRaven in MoE projections (`GRIM_MOE_GHOST_RAVEN=1|true|on`).
+pub fn moe_ghost_raven_enabled() -> bool {
+    match std::env::var("GRIM_MOE_GHOST_RAVEN").ok().as_deref() {
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
+        _ => false,
+    }
+}
+
+/// MoE expert `down_proj` wrapper dispatching to `grim_ghost_raven_w4_bf16dot_nk_row8_f32`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_moe_down_on_stream(
+    device: &RocmDevice,
+    a_bf16_ptr: u64,
+    down_qw_ptr: u64,
+    scale: f32,
+    out_ptr: u64,
+    tokens: i32,
+    inter: i32,
+    hidden: i32,
+    stream: HipStream,
+) -> Result<()> {
+    launch_ghost_raven_w4_bf16dot_nk_row8_on_stream(
+        device,
+        a_bf16_ptr,
+        down_qw_ptr,
+        scale,
+        out_ptr,
+        tokens,
+        inter,
+        hidden,
+        stream,
+    )
+}
+
 #[inline]
 fn arg<T>(v: &mut T) -> *mut c_void {
     (v as *mut T).cast::<c_void>()

@@ -90,6 +90,44 @@ pub fn ghost_crow_enabled() -> bool {
     }
 }
 
+/// Runtime gate for using GhostCrow fused `gate+up` in MoE dispatch (`GRIM_MOE_GHOST_CROW=1|true|on`).
+pub fn moe_ghost_crow_enabled() -> bool {
+    match std::env::var("GRIM_MOE_GHOST_CROW").ok().as_deref() {
+        Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON") => true,
+        _ => false,
+    }
+}
+
+/// MoE expert fused `gate+up` wrapper dispatching to `grim_ghost_crow_w4_pair_nk_row8_f32`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_crow_moe_gate_up_on_stream(
+    device: &RocmDevice,
+    a_ptr: u64,
+    gate_qw_ptr: u64,
+    up_qw_ptr: u64,
+    scale: f32,
+    out_gate_ptr: u64,
+    out_up_ptr: u64,
+    tokens: i32,
+    hidden: i32,
+    inter: i32,
+    stream: HipStream,
+) -> Result<()> {
+    launch_ghost_crow_w4_pair_nk_row8_on_stream(
+        device,
+        a_ptr,
+        gate_qw_ptr,
+        up_qw_ptr,
+        scale,
+        out_gate_ptr,
+        out_up_ptr,
+        tokens,
+        hidden,
+        inter,
+        stream,
+    )
+}
+
 #[inline]
 fn arg<T>(v: &mut T) -> *mut c_void {
     (v as *mut T).cast::<c_void>()
