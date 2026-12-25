@@ -849,6 +849,194 @@ extern "C" __global__ void grim_dflash2_w4_whitecrow_nk_row8_f32(
     }
 }
 
+// Prototype 15: HRX Flash-Next exact BF16 affine dot (u4 codes -> exact bf16 once across 8 rows)
+// Mirrors `flash_next_affine_dot16` from hrx-loom-library-main/model/Qwen/Qwen3.8-Flash-Next/program/kernel/quantized.loom
+__device__ __forceinline__ float dflash2_bf16_to_f32(uint16_t b) {
+    return __int_as_float(((uint32_t)b) << 16);
+}
+
+extern "C" __global__ void grim_dflash2_w4_bf16dot_nk_row8_f32(
+    const uint16_t* __restrict__ a_bf16,
+    const uint32_t* __restrict__ qw,
+    float scale,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int k_u32 = k >> 3; // 8 u4 nibbles per u32
+    const uint32_t* qw_col = qw + (size_t)col * k_u32;
+    const float minimum = -8.0f * scale;
+
+    float dot_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float sum_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int u = lane; u < k_u32; u += 32) {
+        const uint32_t word = qw_col[u];
+        const int i0 = u << 3;
+        // Unpack unsigned u4 codes once (row-independent)
+        float codes[8];
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            codes[t] = (float)((word >> (t * 4)) & 0x0F);
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const uint32_t* ar2 = (const uint32_t*)(a_bf16 + (size_t)r * k + i0);
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const uint32_t pair = ar2[p];
+                    const float a0 = dflash2_bf16_to_f32((uint16_t)(pair & 0xFFFF));
+                    const float a1 = dflash2_bf16_to_f32((uint16_t)(pair >> 16));
+                    dot_acc[r] = fmaf(codes[p * 2], a0, dot_acc[r]);
+                    dot_acc[r] = fmaf(codes[p * 2 + 1], a1, dot_acc[r]);
+                    sum_acc[r] += a0 + a1;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float d = dot_acc[r];
+        float s = sum_acc[r];
+        d += __shfl_down(d, 16, 32);
+        d += __shfl_down(d, 8, 32);
+        d += __shfl_down(d, 4, 32);
+        d += __shfl_down(d, 2, 32);
+        d += __shfl_down(d, 1, 32);
+        s += __shfl_down(s, 16, 32);
+        s += __shfl_down(s, 8, 32);
+        s += __shfl_down(s, 4, 32);
+        s += __shfl_down(s, 2, 32);
+        s += __shfl_down(s, 1, 32);
+        if (lane == 0 && r < m_lim) out[(size_t)r * n + col] = fmaf(d, scale, s * minimum);
+    }
+}
+
+// Prototype 16: HRX AMDGPU packed-word Q8 + per-32 f16 scale (v_fma_mix_f32_f16lo pattern)
+// Mirrors `q8_packed_word_dequant_dot4` from hrx-system-main/.../packed_q8_dequant_dot.loom-test
+extern "C" __global__ void grim_dflash2_q8_f16mix_nk_row8_f32(
+    const float* __restrict__ a,
+    const int32_t* __restrict__ b_q8_words,
+    const uint16_t* __restrict__ scales_f16,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int k_words = k >> 2;   // 4 i8 per i32 word
+    const int n_scales = k >> 5;  // 1 f16 scale per 32 elements (8 words)
+    const int32_t* bw_col = b_q8_words + (size_t)col * k_words;
+    const uint16_t* sc_col = scales_f16 + (size_t)col * n_scales;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int w = lane; w < k_words; w += 32) {
+        const int32_t pack = bw_col[w];
+        const float d = (float)(*reinterpret_cast<const _Float16*>(&sc_col[w >> 3]));
+        const float q0 = (float)(int8_t)(pack & 0xFF) * d;
+        const float q1 = (float)(int8_t)((pack >> 8) & 0xFF) * d;
+        const float q2 = (float)(int8_t)((pack >> 16) & 0xFF) * d;
+        const float q3 = (float)(int8_t)((pack >> 24) & 0xFF) * d;
+        const int i0 = w << 2;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const float* ar = a + (size_t)r * k + i0;
+                acc[r] = fmaf(q0, ar[0], acc[r]);
+                acc[r] = fmaf(q1, ar[1], acc[r]);
+                acc[r] = fmaf(q2, ar[2], acc[r]);
+                acc[r] = fmaf(q3, ar[3], acc[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc[r] += __shfl_down(acc[r], 16, 32);
+        acc[r] += __shfl_down(acc[r], 8, 32);
+        acc[r] += __shfl_down(acc[r], 4, 32);
+        acc[r] += __shfl_down(acc[r], 2, 32);
+        acc[r] += __shfl_down(acc[r], 1, 32);
+        if (lane == 0 && r < m_lim) out[(size_t)r * n + col] = acc[r];
+    }
+}
+
+// Prototype 17: HRX Flash-Next fused paired-projection (gate+up sharing activation load)
+// Mirrors `flash_next_qk_pair_partial` from hrx-loom-library-main/.../quantized.loom
+extern "C" __global__ void grim_dflash2_w4_pair_nk_row8_f32(
+    const float* __restrict__ a,
+    const uint32_t* __restrict__ qw_gate,
+    const uint32_t* __restrict__ qw_up,
+    float scale,
+    float* __restrict__ out_gate,
+    float* __restrict__ out_up,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int k_u32 = k >> 3;
+    const uint32_t* g_col = qw_gate + (size_t)col * k_u32;
+    const uint32_t* u_col = qw_up + (size_t)col * k_u32;
+
+    float acc_g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int u = lane; u < k_u32; u += 32) {
+        const uint32_t wg = g_col[u];
+        const uint32_t wu = u_col[u];
+        const int i0 = u << 3;
+        float g[8], up[8];
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            g[t]  = (float)((int)((wg >> (t * 4)) & 0x0F) - 8);
+            up[t] = (float)((int)((wu >> (t * 4)) & 0x0F) - 8);
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const float* ar = a + (size_t)r * k + i0;
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const float av = ar[t];
+                    acc_g[r] = fmaf(av, g[t], acc_g[r]);
+                    acc_u[r] = fmaf(av, up[t], acc_u[r]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc_g[r] += __shfl_down(acc_g[r], 16, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 8, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 4, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 2, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 1, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 16, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 8, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 4, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 2, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 1, 32);
+        if (lane == 0 && r < m_lim) {
+            out_gate[(size_t)r * n + col] = acc_g[r] * scale;
+            out_up[(size_t)r * n + col]   = acc_u[r] * scale;
+        }
+    }
+}
+
 extern "C" __global__ void grim_dflash2_window_attn_f32(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -948,6 +1136,9 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_w4_vec4_nk_row8_fp8",
     "grim_dflash2_w4_iceraven_nk_row8_fp8",
     "grim_dflash2_w4_whitecrow_nk_row8_f32",
+    "grim_dflash2_w4_bf16dot_nk_row8_f32",
+    "grim_dflash2_q8_f16mix_nk_row8_f32",
+    "grim_dflash2_w4_pair_nk_row8_f32",
     "grim_dflash2_window_attn_f32",
     "grim_dflash2_rmsnorm_f32",
     "grim_dflash2_add_inplace_f32",
@@ -1366,6 +1557,118 @@ pub fn launch_dflash2_add_inplace_on_stream(
         Ok(_) => Ok(()),
         Err(e) if format!("{e}").contains("not pre-resolved") => device
             .launch_compute_kernel("grim_dflash2_add_inplace_f32", HipDim3::new(grid, 1, 1), HipDim3::new(block, 1, 1), &mut params)
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_dflash2_q8_f16mix_nk_row8_f32` (HRX packed-word Q8 + per-32 f16 scale).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_q8_f16mix_nk_row8_on_stream(
+    device: &RocmDevice,
+    a_ptr: u64,
+    bw_ptr: u64,
+    scales_f16_ptr: u64,
+    out_ptr: u64,
+    m: i32,
+    k: i32,
+    n: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let block = 256u32;
+    let warps_per_blk = block / 32;
+    let grid = ((n.max(1) as u32) + warps_per_blk - 1) / warps_per_blk;
+    let mut ap = a_ptr;
+    let mut bp = bw_ptr;
+    let mut sp = scales_f16_ptr;
+    let mut op = out_ptr;
+    let mut mm = m;
+    let mut kk = k;
+    let mut nn = n;
+    let mut params = [
+        arg(&mut ap),
+        arg(&mut bp),
+        arg(&mut sp),
+        arg(&mut op),
+        arg(&mut mm),
+        arg(&mut kk),
+        arg(&mut nn),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_dflash2_q8_f16mix_nk_row8_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash2_q8_f16mix_nk_row8_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_dflash2_w4_pair_nk_row8_f32` (HRX fused paired-projection gate+up).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_w4_pair_nk_row8_on_stream(
+    device: &RocmDevice,
+    a_ptr: u64,
+    qw_gate_ptr: u64,
+    qw_up_ptr: u64,
+    scale: f32,
+    out_gate_ptr: u64,
+    out_up_ptr: u64,
+    m: i32,
+    k: i32,
+    n: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let block = 256u32;
+    let warps_per_blk = block / 32;
+    let grid = ((n.max(1) as u32) + warps_per_blk - 1) / warps_per_blk;
+    let mut ap = a_ptr;
+    let mut gp = qw_gate_ptr;
+    let mut up = qw_up_ptr;
+    let mut sc = scale;
+    let mut og = out_gate_ptr;
+    let mut ou = out_up_ptr;
+    let mut mm = m;
+    let mut kk = k;
+    let mut nn = n;
+    let mut params = [
+        arg(&mut ap),
+        arg(&mut gp),
+        arg(&mut up),
+        arg(&mut sc),
+        arg(&mut og),
+        arg(&mut ou),
+        arg(&mut mm),
+        arg(&mut kk),
+        arg(&mut nn),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_dflash2_w4_pair_nk_row8_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash2_w4_pair_nk_row8_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
             .map(|_| ()),
         Err(e) => Err(e),
     }
