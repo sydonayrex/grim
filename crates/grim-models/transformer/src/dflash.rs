@@ -570,6 +570,9 @@ pub struct DFlash2GpuState {
     pub scratch_o_out: Box<dyn grim_tensor::BackendStorage>,
     pub scratch_x: Box<dyn grim_tensor::BackendStorage>,
     pub scratch_slot_pos: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_gate: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_up: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_ffn_mid: Box<dyn grim_tensor::BackendStorage>,
 }
 
 unsafe impl Send for DFlash2GpuState {}
@@ -699,6 +702,9 @@ impl DFlash2GpuState {
             scratch_o_out: zeros2d(blk, h_dim)?,
             scratch_x: zeros2d(blk, h_dim)?,
             scratch_slot_pos: zeros(blk)?,
+            scratch_gate: zeros2d(blk, cfg.intermediate_size)?,
+            scratch_up: zeros2d(blk, cfg.intermediate_size)?,
+            scratch_ffn_mid: zeros2d(blk, cfg.intermediate_size)?,
         })
     }
 }
@@ -1022,6 +1028,36 @@ impl DFlash2Model {
             }
             let _ = self.gpu_conv_on_stream(device, l, false, block, 1, o_ptr, c_ptr, h2_ptr, stream);
             let _ = launch_dflash2_add_inplace_on_stream(device, x_ptr, h2_ptr, b_i * h_i, sc);
+            // 9. FFN sub-block: ffn_norm -> ffn_conv_proj -> ffn_conv(0) -> gate/up -> swiglu -> down -> ffn_conv(1) -> x += ffn_fin.
+            let ff_i = self.cfg.intermediate_size as i32;
+            let g_ptr = gpu.scratch_gate.device_ptr().unwrap_or(0);
+            let u_ptr = gpu.scratch_up.device_ptr().unwrap_or(0);
+            let m_ptr = gpu.scratch_ffn_mid.device_ptr().unwrap_or(0);
+            if let Some(wn) = lw.ffn_norm.device_ptr() {
+                let _ = launch_dflash2_rmsnorm_on_stream(device, x_ptr, wn, h_ptr, b_i, h_i, eps, sc);
+            }
+            if let Some(cp) = lw.ffn_conv_proj.device_ptr() {
+                let sc_cp = *gpu.q8_scales.get(&format!("l{l}.ffn_conv_proj")).unwrap_or(&1.0);
+                let _ = launch_dflash2_q8_gemm_on_stream(device, h_ptr, cp, sc_cp, c_ptr, b_i, h_i, coef_dim, sc);
+            }
+            let _ = self.gpu_conv_on_stream(device, l, true, block, 0, h_ptr, c_ptr, h2_ptr, stream);
+            if let (Some(gp), Some(up), Some(dp)) = (
+                lw.gate_proj.device_ptr(),
+                lw.up_proj.device_ptr(),
+                lw.down_proj.device_ptr(),
+            ) {
+                let sc_g = *gpu.q8_scales.get(&format!("l{l}.gate_proj")).unwrap_or(&1.0);
+                let sc_u = *gpu.q8_scales.get(&format!("l{l}.up_proj")).unwrap_or(&1.0);
+                let sc_d = *gpu.q8_scales.get(&format!("l{l}.down_proj")).unwrap_or(&1.0);
+                let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, gp, sc_g, g_ptr, b_i, h_i, ff_i, sc);
+                let _ = launch_dflash2_q8_gemm_on_stream(device, h2_ptr, up, sc_u, u_ptr, b_i, h_i, ff_i, sc);
+                let _ = grim_backend_rocm::kernels::dflash2::launch_dflash2_swiglu_on_stream(
+                    device, g_ptr, u_ptr, m_ptr, b_i * ff_i, sc,
+                );
+                let _ = launch_dflash2_q8_gemm_on_stream(device, m_ptr, dp, sc_d, o_ptr, b_i, ff_i, h_i, sc);
+                let _ = self.gpu_conv_on_stream(device, l, true, block, 1, o_ptr, c_ptr, h2_ptr, stream);
+                let _ = launch_dflash2_add_inplace_on_stream(device, x_ptr, h2_ptr, b_i * h_i, sc);
+            }
         }
         // Final RMSNorm over `x` into `scratch_o_out` using `gpu.norm`.
         if let Some(wn) = gpu.norm.device_ptr() {
