@@ -2019,6 +2019,12 @@ impl SpeculativeCausalLm {
         Ok(())
     }
 
+    /// Attach a `NativeMtp` graph provider so `Strategy::DFlash2` can replay its
+    /// bucketed `graph_dflash2` verify slots even when `GRIM_MTP=off`.
+    pub fn set_mtp_target(&mut self, mtp: Arc<dyn NativeMtp>) {
+        self.mtp_target = Some(mtp);
+    }
+
     /// True when the 1-pass MTP `DecodeGraph` slot holds an active captured graph.
     pub fn has_active_m2_graph(&self) -> bool {
         self.graph_m2

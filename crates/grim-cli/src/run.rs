@@ -2595,7 +2595,24 @@ pub async fn cmd_run(
         let dev = model.device().clone();
         if let Ok(dflash2) = grim_engine::model_loader::load_dflash2_from_path(d_path) {
             eprintln!("[grim] Speculative decoding: DFlash2 drafter loaded from {d_path}");
-            let arc_model: Arc<dyn CausalLm> = Arc::from(model);
+            let (arc_model, mtp_opt): (
+                Arc<dyn CausalLm>,
+                Option<Arc<dyn grim_speculative::NativeMtp>>,
+            ) = if model
+                .as_any()
+                .downcast_ref::<grim_models_transformer::Inkling2Loop>()
+                .is_some()
+            {
+                let raw = Box::into_raw(model) as *mut grim_models_transformer::Inkling2Loop;
+                let arc_ink = Arc::new(*unsafe { Box::from_raw(raw) });
+                let mtp: Arc<dyn grim_speculative::NativeMtp> = Arc::new(
+                    grim_speculative::MtpProviderAdapter::new(arc_ink.clone()),
+                );
+                let causal: Arc<dyn CausalLm> = arc_ink;
+                (causal, Some(mtp))
+            } else {
+                (Arc::from(model), None)
+            };
             let head = Arc::new(grim_speculative::Inkling2TargetHead::new(arc_model.clone()));
             let drafter = Arc::new(grim_speculative::DFlash2ModelDrafter::with_target_head(
                 (*dflash2).clone(),
@@ -2621,8 +2638,13 @@ pub async fn cmd_run(
                     self.0.forward(session, input_ids, positions, adapters)
                 }
             }
-            let target_box: Box<dyn CausalLm> = Box::new(RunArcCausalLm(arc_model));
+            let target_box: Box<dyn CausalLm> = Box::new(RunArcCausalLm(arc_model.clone()));
             let mut wrapped = grim_speculative::SpeculativeCausalLm::with_dflash2(target_box, adapter);
+            // Attach Inkling2Loop's M2GraphProvider so DFlash2's bucketed `graph_dflash2`
+            // verify slot replays instead of falling back to eager when GRIM_MTP=off.
+            if let Some(mtp) = mtp_opt {
+                wrapped.set_mtp_target(mtp);
+            }
             wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
             Box::new(wrapped) as Box<dyn CausalLm>
         } else {
