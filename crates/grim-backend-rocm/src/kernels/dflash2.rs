@@ -1069,6 +1069,17 @@ pub fn upload_bytes_to_ptr(dst_ptr: u64, src: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Synchronize an explicit non-blocking HIP stream before reading back device buffers.
+pub fn sync_stream(stream: HipStream) -> Result<()> {
+    let err = unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
+    if err != 0 {
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "dflash2 sync_stream failed: {err:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// In-place device-to-host copy from a preallocated device buffer pointer.
 pub fn download_bytes_from_ptr(src_ptr: u64, dst: &mut [u8]) -> Result<()> {
     if src_ptr == 0 || dst.is_empty() {
