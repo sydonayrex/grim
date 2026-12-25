@@ -526,6 +526,88 @@ extern "C" __global__ void grim_ghost_crow_q5_1_pair_nk_row8_f32(
         }
     }
 }
+
+// Per-format super-block decoder: GGML Q4_K (144 B / 256 elems) fused gate+up
+extern "C" __global__ void grim_ghost_crow_q4_k_pair_nk_row8_f32(
+    const float* __restrict__ a,
+    const uint8_t* __restrict__ blk_gate,
+    const uint8_t* __restrict__ blk_up,
+    float* __restrict__ out_gate,
+    float* __restrict__ out_up,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int nsb = k >> 8;
+    const int sub = lane & 7;
+    const uint8_t* rg = blk_gate + (size_t)col * nsb * 144;
+    const uint8_t* ru = blk_up + (size_t)col * nsb * 144;
+
+    float acc_g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int sb = lane >> 3; sb < nsb; sb += 4) {
+        const uint8_t* bg = rg + sb * 144;
+        const uint8_t* bu = ru + sb * 144;
+        const float dg = (float)(*reinterpret_cast<const _Float16*>(bg));
+        const float dmg = (float)(*reinterpret_cast<const _Float16*>(bg + 2));
+        const float du = (float)(*reinterpret_cast<const _Float16*>(bu));
+        const float dmu = (float)(*reinterpret_cast<const _Float16*>(bu + 2));
+        uint8_t scg, mng, scu, mnu;
+        if (sub < 4) {
+            scg = bg[4 + sub] & 63; mng = bg[8 + sub] & 63;
+            scu = bu[4 + sub] & 63; mnu = bu[8 + sub] & 63;
+        } else {
+            scg = (bg[8 + sub] & 0x0F) | ((bg[sub] >> 6) << 4);
+            mng = (bg[8 + sub] >> 4)   | ((bg[4 + sub] >> 6) << 4);
+            scu = (bu[8 + sub] & 0x0F) | ((bu[sub] >> 6) << 4);
+            mnu = (bu[8 + sub] >> 4)   | ((bu[4 + sub] >> 6) << 4);
+        }
+        const float dsg = dg * (float)scg, dm_g = dmg * (float)mng;
+        const float dsu = du * (float)scu, dm_u = dmu * (float)mnu;
+        const uint8_t* qsg = bg + 16 + (sub >> 1) * 32;
+        const uint8_t* qsu = bu + 16 + (sub >> 1) * 32;
+        const int shift = (sub & 1) ? 4 : 0;
+        const int i0 = (sb << 8) + (sub << 5);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const float* ar = a + (size_t)r * k + i0;
+                float sqg = 0.0f, squ = 0.0f, sa = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    const float av = ar[j];
+                    sqg = fmaf((float)((qsg[j] >> shift) & 0x0F), av, sqg);
+                    squ = fmaf((float)((qsu[j] >> shift) & 0x0F), av, squ);
+                    sa += av;
+                }
+                acc_g[r] = fmaf(dsg, sqg, fmaf(-dm_g, sa, acc_g[r]));
+                acc_u[r] = fmaf(dsu, squ, fmaf(-dm_u, sa, acc_u[r]));
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc_g[r] += __shfl_down(acc_g[r], 16, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 8, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 4, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 2, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 1, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 16, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 8, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 4, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 2, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 1, 32);
+        if (lane == 0 && r < m_lim) {
+            out_gate[(size_t)r * n + col] = acc_g[r];
+            out_up[(size_t)r * n + col]   = acc_u[r];
+        }
+    }
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_CROW_HIP_SRC`].
@@ -537,6 +619,7 @@ pub const GHOST_CROW_KERNELS: &[&str] = &[
     "grim_ghost_crow_q4_1_pair_nk_row8_f32",
     "grim_ghost_crow_q5_0_pair_nk_row8_f32",
     "grim_ghost_crow_q5_1_pair_nk_row8_f32",
+    "grim_ghost_crow_q4_k_pair_nk_row8_f32",
 ];
 
 /// Runtime gate for the GhostCrow fused paired-projection W4 arm (`GRIM_GHOST_CROW=1|true|on`).
