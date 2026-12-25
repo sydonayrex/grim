@@ -2208,11 +2208,15 @@ impl SpeculativeCausalLm {
                     .as_ref()
                     .map(|a| a.block_len().saturating_sub(1))
                     .unwrap_or(0);
-                let draft_depth_k = self
-                    .depth_tuner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .choose(max_depth);
+                let draft_depth_k = if max_depth > 0 {
+                    self.depth_tuner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .choose(max_depth)
+                        .max(1)
+                } else {
+                    0
+                };
 
                 let anchor_ids: Vec<u32> = input_ids
                     .to_vec_f32()
@@ -2232,6 +2236,8 @@ impl SpeculativeCausalLm {
                     if let Some(adapter) = &self.dflash2_adapter {
                         adapter.reset();
                     }
+                    *self.depth_tuner.lock().unwrap_or_else(|e| e.into_inner()) =
+                        DepthController::from_env();
                 }
                 // Keep suffix ring synchronized with incoming tokens.
                 if !anchor_ids.is_empty() {
