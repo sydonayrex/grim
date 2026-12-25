@@ -2341,14 +2341,14 @@ impl SpeculativeCausalLm {
                         (Some(h), Some(st)) => h.snapshot_recurrent(st, base_pos as usize).ok().flatten(),
                         _ => None,
                     };
-                    let v_out = {
+                    let (v_out, served_by_graph) = {
                         let graph_served = if let Some(mtp) = &self.mtp_target {
                             if mtp.supports_m2_graph() {
                                 let mut slots = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
                                 let slot = slots.entry(m).or_insert(None);
                                 let v_ids_u32: Vec<u32> = v_ids_raw.iter().map(|&x| x as u32).collect();
                                 match mtp.forward_m2_graph(slot, session, &v_ids_u32, base_pos as u32) {
-                                    Ok(Some(t)) => Some(t),
+                                    Ok(Some(t)) => Some((t, !mtp.m2_graph_served_eager())),
                                     Ok(None) => {
                                         if std::env::var("GRIM_DFLASH2_TRACE").as_deref() == Ok("1") {
                                             eprintln!("[dflash2-graph] forward_m2_graph returned Ok(None) for m={} base_pos={}", v_ids_u32.len(), base_pos as u32);
@@ -2367,8 +2367,8 @@ impl SpeculativeCausalLm {
                             None
                         };
                         match graph_served {
-                            Some(t) => t,
-                            None => self.target.forward(session, &verify_ids, &verify_pos, adapters)?,
+                            Some((t, is_graph)) => (t, is_graph),
+                            None => (self.target.forward(session, &verify_ids, &verify_pos, adapters)?, false),
                         }
                     };
                     session.set_full_output_logits(false);
@@ -2426,10 +2426,27 @@ impl SpeculativeCausalLm {
                             .append(&emitted);
                         session.set_emitted_token_ids(emitted);
                     }
-                    // Roll back rejected draft rows so target KV/GDN/cursor match the
-                    // verified prefix `[anchor, d_1, ..., d_accepted]`.
-                    if accepted < draft_tokens.len() {
-                        let target_pos = base_pos as usize + 1 + accepted;
+                    // Commit or roll back target graph/KV/recurrent state so only
+                    // the verified prefix `[anchor, d_1, ..., d_accepted]` survives.
+                    let target_pos = base_pos as usize + 1 + accepted;
+                    if served_by_graph {
+                        if let Some(mtp) = &self.mtp_target {
+                            let mut slots = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
+                            let slot = slots.entry(m).or_insert(None);
+                            let _ = mtp.publish_m2_graph_hidden_row(slot, session, accepted);
+                            if accepted == draft_tokens.len() {
+                                let _ = mtp.commit_m2_graph_spec_state(slot);
+                            } else {
+                                let _ = mtp.rollback_m2_graph_to_accepted(slot, base_pos as u32, 1 + accepted);
+                            }
+                        }
+                        if let Some(kv) = session.kv_mut() {
+                            if accepted > 0 {
+                                let _ = kv.commit(accepted);
+                            }
+                        }
+                        session.set_pos(target_pos);
+                    } else if accepted < draft_tokens.len() {
                         let _ = session.rollback_kv_to(target_pos);
                         if let (Some(h), Some(snap)) = (session.recurrent_hooks(), rec_snap) {
                             if let Some(st) = session.model_state_mut() {
