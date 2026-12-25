@@ -239,7 +239,11 @@ impl BlockDrafter for DFlash2ModelDrafter {
         if expected > 0 {
             if let Ok(data) = taps.hidden_taps.to_vec_f32() {
                 if data.len() >= expected {
-                    return m.ingest_context_cpu(&data[..expected], rows.len());
+                    return if m.gpu.is_some() {
+                        m.ingest_context_gpu(&data[..expected], rows.len())
+                    } else {
+                        m.ingest_context_cpu(&data[..expected], rows.len())
+                    };
                 }
             }
         }

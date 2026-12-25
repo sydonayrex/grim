@@ -986,7 +986,55 @@ impl DFlash2Model {
                 );
             }
         }
-        self.forward_block_with_kv_cpu(x_block, block)
+        // Return the device output buffer directly; only fall back to
+        // `forward_block_with_kv_cpu` if the device read fails.
+        match gpu.scratch_o_out.to_cpu_vec_f32() {
+            Ok(v) if v.len() >= block * h_dim => Ok(v[..block * h_dim].to_vec()),
+            _ => self.forward_block_with_kv_cpu(x_block, block),
+        }
+    }
+
+    /// Context pass on GPU: projects `[num_rows, n_taps * hidden_size]` through `fc` + `hidden_norm`
+    /// and stages per-layer K/V into `DFlash2GpuState`'s preallocated device buffers, falling back
+    /// to `ingest_context_cpu` only if GPU state is unavailable.
+    pub fn ingest_context_gpu(&mut self, taps_rows: &[f32], num_rows: usize) -> Result<()> {
+        let Some(gpu) = self.gpu.clone() else {
+            return self.ingest_context_cpu(taps_rows, num_rows);
+        };
+        let h_dim = self.cfg.hidden_size;
+        let in_dim = self.cfg.n_taps * h_dim;
+        if num_rows == 0 || taps_rows.len() < num_rows * in_dim {
+            return Ok(());
+        }
+        let dev = gpu.device.as_ref();
+        let tap_dev = grim_tensor::CoreTensorOps::from_cpu(
+            dev,
+            &taps_rows[..num_rows * in_dim],
+            &grim_tensor::Shape::new(vec![num_rows, in_dim]),
+            grim_tensor::DType::F32,
+        )
+        .map_err(grim_core::Error::Tensor)?;
+        let c_shape = grim_tensor::Shape::new(vec![num_rows, h_dim]);
+        if let Some(h_rocm) = gpu.scratch_h.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+            let _ = dev.matmul_into(tap_dev.as_ref(), gpu.fc.as_ref(), h_rocm);
+            let _ = dev.rms_norm_into(
+                gpu.scratch_h.as_ref(),
+                gpu.hidden_norm.as_ref(),
+                self.cfg.rms_norm_eps,
+                h_rocm,
+                &c_shape,
+            );
+        }
+        for (l, lw) in gpu.layers.iter().enumerate() {
+            if let Some(sk) = gpu.staged_k[l].as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                let _ = dev.matmul_into(gpu.scratch_h.as_ref(), lw.k_proj.as_ref(), sk);
+            }
+            if let Some(sv) = gpu.staged_v[l].as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                let _ = dev.matmul_into(gpu.scratch_h.as_ref(), lw.v_proj.as_ref(), sv);
+            }
+        }
+        self.paged_kv.stage(num_rows);
+        Ok(())
     }
 
     /// Load and cache all weights into `self.weights` (single pass, no repeated file opens).
