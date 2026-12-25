@@ -35,6 +35,10 @@ pub enum GhostQuantFormat {
     Q5K,
     /// GGML Q6_K (256 elems/super-block, 210 B/super-block).
     Q6K,
+    /// GGML Q3_K (256 elems/super-block, 110 B/super-block).
+    Q3K,
+    /// GGML IQ4_NL (32 elems/block: `f16 d` + 16 B nonlinear nibbles, 18 B/block).
+    Iq4Nl,
 }
 
 /// HIP source for the GhostRaven kernel family.
@@ -618,6 +622,129 @@ extern "C" __global__ void grim_ghost_raven_q6_k_bf16dot_nk_row8_f32(
         if (lane == 0 && r < m_lim) out[(size_t)r * n + col] = acc[r];
     }
 }
+
+// Per-format super-block decoder: GGML Q3_K (110 B / 256 elems), 8 lanes per super-block
+extern "C" __global__ void grim_ghost_raven_q3_k_bf16dot_nk_row8_f32(
+    const uint16_t* __restrict__ a_bf16,
+    const uint8_t* __restrict__ blocks,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int nsb = k >> 8;
+    const int sub = lane & 7;      // 0..7 sub-blocks of 32 elements
+    const uint8_t* row = blocks + (size_t)col * nsb * 110;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int sb = lane >> 3; sb < nsb; sb += 4) {
+        const uint8_t* blk = row + sb * 110;
+        const uint8_t* hmask = blk;            // 32 B
+        const uint8_t* qs = blk + 32;          // 64 B
+        const uint8_t* scales_raw = blk + 96;  // 12 B
+        const float d_all = (float)(*reinterpret_cast<const _Float16*>(blk + 108));
+        const int half = sub >> 2;
+        const int grp = sub & 3;
+        const int shift = grp * 2;
+        const uint8_t hm_bit = (uint8_t)(1u << sub);
+        const uint8_t* qs_s = qs + half * 32;
+        const int i0 = (sb << 8) + (sub << 5);
+        // Decode 6-bit signed scale for sub-block pair (low 16 / high 16)
+        const int idx0 = sub * 2;
+        const int idx1 = sub * 2 + 1;
+        auto get_sc = [&](int idx) -> float {
+            const uint32_t low = (idx < 8) ? (scales_raw[idx] & 0x0F) : (scales_raw[idx - 8] >> 4);
+            const uint32_t hi  = (scales_raw[8 + (idx & 3)] >> ((idx >> 2) * 2)) & 0x03;
+            return d_all * (float)((int)(low | (hi << 4)) - 32);
+        };
+        const float ds0 = get_sc(idx0);
+        const float ds1 = get_sc(idx1);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const uint16_t* ar = a_bf16 + (size_t)r * k + i0;
+                float s0 = 0.0f, s1 = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const int q0 = (int)((qs_s[j] >> shift) & 3) - ((hmask[j] & hm_bit) ? 0 : 4);
+                    const int q1 = (int)((qs_s[j + 16] >> shift) & 3) - ((hmask[j + 16] & hm_bit) ? 0 : 4);
+                    s0 = fmaf((float)q0, grim_ghost_raven_bf16_to_f32(ar[j]), s0);
+                    s1 = fmaf((float)q1, grim_ghost_raven_bf16_to_f32(ar[j + 16]), s1);
+                }
+                acc[r] = fmaf(ds0, s0, fmaf(ds1, s1, acc[r]));
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc[r] += __shfl_down(acc[r], 16, 32);
+        acc[r] += __shfl_down(acc[r], 8, 32);
+        acc[r] += __shfl_down(acc[r], 4, 32);
+        acc[r] += __shfl_down(acc[r], 2, 32);
+        acc[r] += __shfl_down(acc[r], 1, 32);
+        if (lane == 0 && r < m_lim) out[(size_t)r * n + col] = acc[r];
+    }
+}
+
+// Per-format block decoder: GGML IQ4_NL (18 B / 32 elems: f16 d + 16 B nonlinear nibbles)
+__device__ __constant__ int8_t GRIM_GR_KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+extern "C" __global__ void grim_ghost_raven_iq4_nl_bf16dot_nk_row8_f32(
+    const uint16_t* __restrict__ a_bf16,
+    const uint8_t* __restrict__ blocks,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int nb = k >> 5;
+    const uint8_t* row = blocks + (size_t)col * nb * 18;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = lane; b < nb; b += 32) {
+        const uint8_t* blk = row + b * 18;
+        const float d = (float)(*reinterpret_cast<const _Float16*>(blk));
+        const uint8_t* qs = blk + 2;
+        const int i0 = b << 5;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const uint16_t* ar = a_bf16 + (size_t)r * k + i0;
+                float sum = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t byte = qs[j];
+                    const float q0 = (float)GRIM_GR_KVALUES_IQ4NL[byte & 0x0F];
+                    const float q1 = (float)GRIM_GR_KVALUES_IQ4NL[byte >> 4];
+                    sum = fmaf(q0, grim_ghost_raven_bf16_to_f32(ar[j]), sum);
+                    sum = fmaf(q1, grim_ghost_raven_bf16_to_f32(ar[j + 16]), sum);
+                }
+                acc[r] = fmaf(d, sum, acc[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc[r] += __shfl_down(acc[r], 16, 32);
+        acc[r] += __shfl_down(acc[r], 8, 32);
+        acc[r] += __shfl_down(acc[r], 4, 32);
+        acc[r] += __shfl_down(acc[r], 2, 32);
+        acc[r] += __shfl_down(acc[r], 1, 32);
+        if (lane == 0 && r < m_lim) out[(size_t)r * n + col] = acc[r];
+    }
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_RAVEN_HIP_SRC`].
@@ -632,6 +759,8 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_q4_k_bf16dot_nk_row8_f32",
     "grim_ghost_raven_q5_k_bf16dot_nk_row8_f32",
     "grim_ghost_raven_q6_k_bf16dot_nk_row8_f32",
+    "grim_ghost_raven_q3_k_bf16dot_nk_row8_f32",
+    "grim_ghost_raven_iq4_nl_bf16dot_nk_row8_f32",
 ];
 
 /// Runtime gate for the GhostRaven W4 BF16-dot arm (default ON; `GRIM_GHOST_RAVEN=0|false|off` disables).
@@ -661,9 +790,13 @@ pub fn ghost_raven_ideal_for(m: usize, k: usize, fmt: GhostQuantFormat) -> bool 
         | GhostQuantFormat::Q4_0
         | GhostQuantFormat::Q4_1
         | GhostQuantFormat::Q5_0
-        | GhostQuantFormat::Q5_1 => k % 32 == 0,
+        | GhostQuantFormat::Q5_1
+        | GhostQuantFormat::Iq4Nl => k % 32 == 0,
         GhostQuantFormat::WhiteCrowU4G128 => k % 128 == 0,
-        GhostQuantFormat::Q4K | GhostQuantFormat::Q5K | GhostQuantFormat::Q6K => k % 256 == 0,
+        GhostQuantFormat::Q4K
+        | GhostQuantFormat::Q5K
+        | GhostQuantFormat::Q6K
+        | GhostQuantFormat::Q3K => k % 256 == 0,
     }
 }
 

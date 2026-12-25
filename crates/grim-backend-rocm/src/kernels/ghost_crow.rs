@@ -673,6 +673,80 @@ extern "C" __global__ void grim_ghost_crow_q8_pair_nk_row8_f32(
         }
     }
 }
+
+// Per-format block decoder: GGML IQ4_NL (18 B / 32 elems) fused gate+up
+__device__ __constant__ int8_t GRIM_GC_KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+extern "C" __global__ void grim_ghost_crow_iq4_nl_pair_nk_row8_f32(
+    const float* __restrict__ a,
+    const uint8_t* __restrict__ blk_gate,
+    const uint8_t* __restrict__ blk_up,
+    float* __restrict__ out_gate,
+    float* __restrict__ out_up,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int nb = k >> 5;
+    const uint8_t* rg = blk_gate + (size_t)col * nb * 18;
+    const uint8_t* ru = blk_up + (size_t)col * nb * 18;
+
+    float acc_g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = lane; b < nb; b += 32) {
+        const uint8_t* bg = rg + b * 18;
+        const uint8_t* bu = ru + b * 18;
+        const float dg = (float)(*reinterpret_cast<const _Float16*>(bg));
+        const float du = (float)(*reinterpret_cast<const _Float16*>(bu));
+        const uint8_t* qsg = bg + 2;
+        const uint8_t* qsu = bu + 2;
+        const int i0 = b << 5;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const float* ar = a + (size_t)r * k + i0;
+                float sg = 0.0f, su = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float a0 = ar[j];
+                    const float a1 = ar[j + 16];
+                    const uint8_t gbyte = qsg[j];
+                    const uint8_t ubyte = qsu[j];
+                    sg = fmaf((float)GRIM_GC_KVALUES_IQ4NL[gbyte & 0x0F], a0, sg);
+                    sg = fmaf((float)GRIM_GC_KVALUES_IQ4NL[gbyte >> 4], a1, sg);
+                    su = fmaf((float)GRIM_GC_KVALUES_IQ4NL[ubyte & 0x0F], a0, su);
+                    su = fmaf((float)GRIM_GC_KVALUES_IQ4NL[ubyte >> 4], a1, su);
+                }
+                acc_g[r] = fmaf(dg, sg, acc_g[r]);
+                acc_u[r] = fmaf(du, su, acc_u[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc_g[r] += __shfl_down(acc_g[r], 16, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 8, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 4, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 2, 32);
+        acc_g[r] += __shfl_down(acc_g[r], 1, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 16, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 8, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 4, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 2, 32);
+        acc_u[r] += __shfl_down(acc_u[r], 1, 32);
+        if (lane == 0 && r < m_lim) {
+            out_gate[(size_t)r * n + col] = acc_g[r];
+            out_up[(size_t)r * n + col]   = acc_u[r];
+        }
+    }
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_CROW_HIP_SRC`].
@@ -686,6 +760,7 @@ pub const GHOST_CROW_KERNELS: &[&str] = &[
     "grim_ghost_crow_q5_1_pair_nk_row8_f32",
     "grim_ghost_crow_q4_k_pair_nk_row8_f32",
     "grim_ghost_crow_q8_pair_nk_row8_f32",
+    "grim_ghost_crow_iq4_nl_pair_nk_row8_f32",
 ];
 
 /// Runtime gate for the GhostCrow fused paired-projection arm (default ON; `GRIM_GHOST_CROW=0|false|off` disables).
@@ -720,10 +795,11 @@ pub fn ghost_crow_ideal_for(
         | GhostQuantFormat::Q4_0
         | GhostQuantFormat::Q4_1
         | GhostQuantFormat::Q5_0
-        | GhostQuantFormat::Q5_1 => k % 32 == 0,
+        | GhostQuantFormat::Q5_1
+        | GhostQuantFormat::Iq4Nl => k % 32 == 0,
         GhostQuantFormat::WhiteCrowU4G128 => k % 128 == 0,
         GhostQuantFormat::Q4K => k % 256 == 0,
-        GhostQuantFormat::Q5K | GhostQuantFormat::Q6K => false,
+        GhostQuantFormat::Q5K | GhostQuantFormat::Q6K | GhostQuantFormat::Q3K => false,
     }
 }
 
