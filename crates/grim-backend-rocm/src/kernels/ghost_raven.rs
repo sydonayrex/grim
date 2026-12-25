@@ -12,6 +12,17 @@ use grim_tensor::error::Result;
 
 use crate::{HipDim3, RocmDevice};
 
+/// Supported quantization block formats for GhostRaven / GhostCrow kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhostQuantFormat {
+    /// Packed W4 (`u4` nibbles, 8 per `u32`, `[n, k/2]`) with a single global scalar `scale`.
+    W4Global,
+    /// GGML-style Q8_0 (`i8` weights `[n, k]`, per-32 `f16` scale `[n, k/32]`).
+    Q8_0,
+    /// WhiteCrow `u4-group128` (`u4` nibbles `[n, k/2]`, per-128 `bf16` scale + `u8` zero-point).
+    WhiteCrowU4G128,
+}
+
 /// HIP source for the GhostRaven kernel family.
 pub const GHOST_RAVEN_HIP_SRC: &str = r#"
 __device__ __forceinline__ float grim_ghost_raven_bf16_to_f32(uint16_t b) {
@@ -80,10 +91,127 @@ extern "C" __global__ void grim_ghost_raven_w4_bf16dot_nk_row8_f32(
         if (lane == 0 && r < m_lim) out[(size_t)r * n + col] = fmaf(d, scale, s * minimum);
     }
 }
+
+// Per-format block decoder: Q8_0 (per-32 f16 scale) with BF16 activations
+extern "C" __global__ void grim_ghost_raven_q8_0_bf16dot_nk_row8_f32(
+    const uint16_t* __restrict__ a_bf16,
+    const int8_t* __restrict__ q8,
+    const uint16_t* __restrict__ scales_f16,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int k_words = k >> 2;
+    const int n_scales = k >> 5;
+    const int32_t* qw_col = (const int32_t*)(q8 + (size_t)col * k);
+    const uint16_t* sc_col = scales_f16 + (size_t)col * n_scales;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int w = lane; w < k_words; w += 32) {
+        const int32_t pack = qw_col[w];
+        const float d = (float)(*reinterpret_cast<const _Float16*>(&sc_col[w >> 3]));
+        const float w0 = (float)(int8_t)(pack & 0xFF) * d;
+        const float w1 = (float)(int8_t)((pack >> 8) & 0xFF) * d;
+        const float w2 = (float)(int8_t)((pack >> 16) & 0xFF) * d;
+        const float w3 = (float)(int8_t)((pack >> 24) & 0xFF) * d;
+        const int i0 = w << 2;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const uint16_t* ar = a_bf16 + (size_t)r * k + i0;
+                acc[r] = fmaf(w0, grim_ghost_raven_bf16_to_f32(ar[0]), acc[r]);
+                acc[r] = fmaf(w1, grim_ghost_raven_bf16_to_f32(ar[1]), acc[r]);
+                acc[r] = fmaf(w2, grim_ghost_raven_bf16_to_f32(ar[2]), acc[r]);
+                acc[r] = fmaf(w3, grim_ghost_raven_bf16_to_f32(ar[3]), acc[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc[r] += __shfl_down(acc[r], 16, 32);
+        acc[r] += __shfl_down(acc[r], 8, 32);
+        acc[r] += __shfl_down(acc[r], 4, 32);
+        acc[r] += __shfl_down(acc[r], 2, 32);
+        acc[r] += __shfl_down(acc[r], 1, 32);
+        if (lane == 0 && r < m_lim) out[(size_t)r * n + col] = acc[r];
+    }
+}
+
+// Per-format block decoder: WhiteCrow u4-group128 (bf16 scale + u8 zero) with BF16 activations
+extern "C" __global__ void grim_ghost_raven_wc128_bf16dot_nk_row8_f32(
+    const uint16_t* __restrict__ a_bf16,
+    const uint32_t* __restrict__ qw,
+    const uint16_t* __restrict__ scales_bf16,
+    const uint8_t* __restrict__ zeros_u8,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int n_groups = k >> 7;
+    const uint32_t* qw_col = qw + (size_t)col * (k >> 3);
+    const uint16_t* sc_col = scales_bf16 + (size_t)col * n_groups;
+    const uint8_t* zr_col = zeros_u8 + (size_t)col * n_groups;
+
+    const int g_off = lane >> 4;
+    const int wi = lane & 15;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int g0 = 0; g0 < n_groups; g0 += 2) {
+        const int g = g0 + g_off;
+        if (g < n_groups) {
+            const float d = grim_ghost_raven_bf16_to_f32(sc_col[g]);
+            const float z = (float)zr_col[g];
+            const uint32_t word = qw_col[(g << 4) + wi];
+            const int i0 = (g << 7) + (wi << 3);
+            float q[8];
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) q[t] = (float)((word >> (t * 4)) & 0x0F);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r < m_lim) {
+                    const uint16_t* ar = a_bf16 + (size_t)r * k + i0;
+                    float sq = 0.0f;
+                    float sa = 0.0f;
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const float av = grim_ghost_raven_bf16_to_f32(ar[t]);
+                        sq = fmaf(av, q[t], sq);
+                        sa += av;
+                    }
+                    acc[r] = fmaf(d, sq - z * sa, acc[r]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        acc[r] += __shfl_down(acc[r], 16, 32);
+        acc[r] += __shfl_down(acc[r], 8, 32);
+        acc[r] += __shfl_down(acc[r], 4, 32);
+        acc[r] += __shfl_down(acc[r], 2, 32);
+        acc[r] += __shfl_down(acc[r], 1, 32);
+        if (lane == 0 && r < m_lim) out[(size_t)r * n + col] = acc[r];
+    }
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_RAVEN_HIP_SRC`].
-pub const GHOST_RAVEN_KERNELS: &[&str] = &["grim_ghost_raven_w4_bf16dot_nk_row8_f32"];
+pub const GHOST_RAVEN_KERNELS: &[&str] = &[
+    "grim_ghost_raven_w4_bf16dot_nk_row8_f32",
+    "grim_ghost_raven_q8_0_bf16dot_nk_row8_f32",
+    "grim_ghost_raven_wc128_bf16dot_nk_row8_f32",
+];
 
 /// Runtime gate for the GhostRaven W4 BF16-dot arm (`GRIM_GHOST_RAVEN=1|true|on`).
 pub fn ghost_raven_enabled() -> bool {
