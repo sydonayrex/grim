@@ -64,6 +64,9 @@ pub trait M2GraphProvider {
         Ok(())
     }
 
+    /// Set real (unpadded) token count for next graph verify step.
+    fn set_graph_real_seq(&self, _real_seq: usize) {}
+
     /// Publish a specific row of the graph's head_input.
     fn publish_m2_graph_hidden_row(
         &self,

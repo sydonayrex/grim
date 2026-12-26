@@ -8,7 +8,7 @@ use grim_backend_rocm::kernels::dflash2::{DFLASH2_HIP_SRC, DFLASH2_KERNELS};
 
 #[test]
 fn dflash2_hip_source_has_all_kernels_and_explicit_params() {
-    assert_eq!(DFLASH2_KERNELS.len(), 27);
+    assert_eq!(DFLASH2_KERNELS.len(), 33);
     for sym in DFLASH2_KERNELS {
         assert!(
             DFLASH2_HIP_SRC.contains(&format!("extern \"C\" __global__ void {sym}(")),
@@ -190,6 +190,8 @@ fn dflash2_select_gpu_parity_on_rocm() {
     let d_next = CoreTensorOps::from_cpu(&dev, &next_cb, &Shape::new(vec![8]), DType::F32).unwrap();
     let d_out =
         MemoryOps::from_cpu_bytes(&dev, &out_init, &Shape::new(vec![8]), DType::U8).unwrap();
+    let d_conf =
+        CoreTensorOps::from_cpu(&dev, &[0.0f32; 2], &Shape::new(vec![2]), DType::F32).unwrap();
 
     let stream = dev
         .create_non_blocking_stream()
@@ -203,10 +205,12 @@ fn dflash2_select_gpu_parity_on_rocm() {
         d_prev.device_ptr().unwrap(),
         d_next.device_ptr().unwrap(),
         d_out.device_ptr().unwrap(),
+        d_conf.device_ptr().unwrap(),
         0,
         2,
         2,
         2,
+        30.0,
         stream,
     )
     .expect("launch grim_dflash2_select_f32");
@@ -368,6 +372,8 @@ fn dflash2_interconnect_acceptance_on_rocm() {
         CoreTensorOps::from_cpu(&dev, &[0.0f32; 8], &Shape::new(vec![8]), DType::F32).unwrap();
     let d_sel =
         MemoryOps::from_cpu_bytes(&dev, &[0u8; 4], &Shape::new(vec![4]), DType::U8).unwrap();
+    let d_sel_conf =
+        CoreTensorOps::from_cpu(&dev, &[0.0f32; 1], &Shape::new(vec![1]), DType::F32).unwrap();
     launch_dflash2_select_on_stream(
         &dev,
         d_cand.device_ptr().unwrap(),
@@ -376,10 +382,12 @@ fn dflash2_interconnect_acceptance_on_rocm() {
         d_cb.device_ptr().unwrap(),
         d_cb.device_ptr().unwrap(),
         d_sel.device_ptr().unwrap(),
+        d_sel_conf.device_ptr().unwrap(),
         0,
         1,
         2,
         2,
+        30.0,
         stream,
     )
     .expect("select");

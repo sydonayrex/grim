@@ -891,6 +891,7 @@ enum Commands {
         /// Supported: `whiteraven` (FP8 E4M3, 16x16-blocked; requires 16-aligned
         /// 2D weights, everything else falls back to the uniform pack),
         /// `raven` (dense FP8), `whitecrow` (W4A4 OSTQuant),
+        /// `ghostcrow` (W4A4 GhostRaven path), `ghostraven` (FP8 GhostRaven path),
         /// `greyraven` (FP8 2:4 magnitude-pruned; host-decode only, no
         /// production kernel yet -- 1D and K-misaligned tensors fall back),
         /// `forestraven` (per-row absmax INT8; host-decode only, no kernel

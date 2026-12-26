@@ -1017,14 +1017,14 @@ fn pack_tensors(
     // uniform target-bpw file under a different name.
     if let Some(f) = target_format {
         match f.to_ascii_lowercase().as_str() {
-            "whiteraven" | "raven" | "whitecrow" => {}
+            "whiteraven" | "raven" | "whitecrow" | "ghostcrow" | "ghostraven" => {}
             "gsq_rco_3p5" | "gsqrco" => {}
             "greyraven" => {}
             "forestraven" => {}
             other => {
                 return Err(Error::Backend(format!(
                     "--format '{other}': unknown. Supported: whiteraven (FP8-blocked), \
-                     raven (FP8), whitecrow (W4A4 OSTQuant), greyraven (FP8 2:4 HW-tiled), \
+                     raven (FP8), whitecrow (W4A4 OSTQuant), ghostcrow (W4A4 GhostRaven path), ghostraven (FP8 GhostRaven path), greyraven (FP8 2:4 HW-tiled), \
                      forestraven (per-row absmax INT8), gsq_rco_3p5 (tag 81)."
                 )));
             }
@@ -1582,7 +1582,7 @@ fn pack_tensors(
             // WhiteCrow needs group-128 along K: a 32x64 attention projection
             // cannot carry it, and silently emitting a two-segment group would
             // encode weights the reader cannot reconstruct. Shape check first.
-            if matches!(fmt.as_deref(), Some("whitecrow"))
+            if matches!(fmt.as_deref(), Some("whitecrow") | Some("ghostcrow"))
                 && meta.shape.len() == 2
                 && meta.shape[0] > 0
                 && meta.shape[1] > 0
@@ -1756,7 +1756,7 @@ fn pack_tensors(
             // shapes) falls through to the uniform path, so a mixed file
             // still loads -- the non-WhiteRaven tensors simply carry no
             // override.
-            if matches!(fmt.as_deref(), Some("whiteraven"))
+            if matches!(fmt.as_deref(), Some("whiteraven") | Some("ghostraven"))
                 && meta.shape.len() == 2
                 && meta.shape[0] > 0
                 && meta.shape[1] > 0

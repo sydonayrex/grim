@@ -29,6 +29,7 @@ pub struct Inkling2MtpGraphAdapter {
     /// window as an eager fallback and normalises the commit position
     /// absolutely instead of advancing again (position overshoot).
     last_serve_eager: std::sync::atomic::AtomicBool,
+    last_graph_real_seq: std::sync::atomic::AtomicUsize,
 }
 
 impl Inkling2MtpGraphAdapter {
@@ -38,7 +39,13 @@ impl Inkling2MtpGraphAdapter {
         Self {
             inner,
             last_serve_eager: std::sync::atomic::AtomicBool::new(false),
+            last_graph_real_seq: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    pub fn set_last_graph_real_seq(&self, real_seq: usize) {
+        self.last_graph_real_seq
+            .store(real_seq, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn inner(&self) -> &Arc<Inkling2Loop> {
@@ -80,6 +87,10 @@ impl CausalLm for Inkling2MtpGraphAdapter {
 }
 
 impl NativeMtp for Inkling2MtpGraphAdapter {
+    fn set_graph_real_seq(&self, real_seq: usize) {
+        self.last_graph_real_seq
+            .store(real_seq, std::sync::atomic::Ordering::Relaxed);
+    }
     fn as_causal_lm(&self) -> &dyn CausalLm {
         self.inner.as_ref()
     }
@@ -175,17 +186,14 @@ impl NativeMtp for Inkling2MtpGraphAdapter {
         tokens: &[u32],
         pos: u32,
     ) -> Result<Option<Tensor>> {
-        // A detach (eager multi-token forward) moved the slots back to the
-        // session: any retained graph slot is stale (its adopted arenas are
-        // gone) — drop it so run_mn re-captures against the new state.
-        if !self.inner.inkling2_adopted() {
-            if graph_slot.is_some() {
-                *graph_slot = None;
-            }
-        }
+        // Do not detach adopted graph arenas during decode; reuse the fixed graph slot.
+        let real_seq = {
+            let rs = self.last_graph_real_seq.load(std::sync::atomic::Ordering::Relaxed);
+            if rs > 0 { rs } else { tokens.len().max(1) }
+        };
         match self
             .inner
-            .inkling2_run_mn_graph_step(session, graph_slot, tokens, pos)
+            .inkling2_run_mn_graph_step(session, graph_slot, tokens, pos, real_seq)
         {
             Ok(t) => {
                 // A real graph serve: the session was NOT advanced by this

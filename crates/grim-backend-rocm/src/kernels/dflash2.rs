@@ -52,10 +52,12 @@ extern "C" __global__ void grim_dflash2_select_f32(
     const float* __restrict__ prev_cb,
     const float* __restrict__ next_cb,
     uint32_t* __restrict__ out_tokens,
+    float* __restrict__ out_conf,
     uint32_t anchor,
     int steps,
     int topk,
-    int rank)
+    int rank,
+    float softcap)
 {
     // Single-lane deterministic greedy walk per request sequence.
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
@@ -67,7 +69,8 @@ extern "C" __global__ void grim_dflash2_select_f32(
 
         uint32_t best_tok = cand[s * topk];
         float best_score = -1e30f;
-
+        float max_s = -1e30f;
+        // pass 1: scores and max
         for (int k = 0; k < topk; ++k) {
             const uint32_t tok = cand[s * topk + k];
             const float* next_row = next_cb + (size_t)tok * rank;
@@ -76,12 +79,29 @@ extern "C" __global__ void grim_dflash2_select_f32(
                 edge += prev_row[r] * next_row[r] * hp_row[r];
             }
             const float score = unary[s * topk + k] + edge;
+            if (score > max_s) max_s = score;
             if (score > best_score) {
                 best_score = score;
                 best_tok = tok;
             }
         }
+        float sum_e = 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            const uint32_t tok = cand[s * topk + k];
+            const float* next_row = next_cb + (size_t)tok * rank;
+            float edge = 0.0f;
+            for (int r = 0; r < rank; ++r) {
+                edge += prev_row[r] * next_row[r] * hp_row[r];
+            }
+            const float score = unary[s * topk + k] + edge;
+            sum_e += expf(score - max_s);
+        }
+        float lse = max_s + logf(sum_e);
+        if (softcap > 0.0f) {
+            lse = softcap * tanhf(lse / softcap);
+        }
         out_tokens[s] = best_tok;
+        out_conf[s] = lse;
         prev_tok = best_tok;
     }
 }
@@ -406,6 +426,61 @@ extern "C" __global__ void grim_dflash2_q8_gemm_nk_row8_f32(
         acc[r] += __shfl_down(acc[r], 2, 32);
         acc[r] += __shfl_down(acc[r], 1, 32);
         if (lane == 0 && row0 + r < m) out[(size_t)(row0 + r) * n + col] = acc[r] * scale;
+    }
+}
+
+// Grouped symmetric Q8 [n, k] row-major 8-row GEMM (scales [n, groups], group_size elements).
+extern "C" __global__ void grim_dflash2_q8_grouped_gemm_nk_row8_f32(
+    const float* __restrict__ a,
+    const int8_t* __restrict__ b_q8,
+    const float* __restrict__ row_scales,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n,
+    int group_size)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int col = warp % n;
+    const int row0 = (warp / n) * 8;
+    if (row0 >= m) return;
+    const int8_t* b_row = b_q8 + (size_t)col * k;
+    const int groups = (group_size > 0) ? (k / group_size) : 1;
+    float acc[8] = {0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f};
+    for (int g = 0; g < groups; ++g) {
+        const float s = row_scales[(size_t)col * groups + g];
+        const int base = g * group_size;
+        const int k4 = group_size >> 2;
+        const int32_t* b4 = (const int32_t*)(b_row + base);
+        for (int i4 = lane; i4 < k4; i4 += 32) {
+            const int32_t pack = b4[i4];
+            const float w0 = (float)(int8_t)(pack & 0xFF) * s;
+            const float w1 = (float)(int8_t)((pack >> 8) & 0xFF) * s;
+            const float w2 = (float)(int8_t)((pack >> 16) & 0xFF) * s;
+            const float w3 = (float)(int8_t)((pack >> 24) & 0xFF) * s;
+            const int i = base + (i4 << 2);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (row0 + r < m) {
+                    const float* ar = a + (size_t)(row0 + r) * k + i;
+                    acc[r] += ar[0]*w0 + ar[1]*w1 + ar[2]*w2 + ar[3]*w3;
+                }
+            }
+        }
+        for (int i = base + (k4<<2) + lane; i < base + group_size; i += 32) {
+            const float w = (float)b_row[i] * s;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (row0 + r < m) acc[r] += a[(size_t)(row0 + r) * k + i] * w;
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float v = acc[r];
+        v += __shfl_down(v, 16, 32); v += __shfl_down(v, 8, 32); v += __shfl_down(v, 4, 32); v += __shfl_down(v, 2, 32); v += __shfl_down(v, 1, 32);
+        if (lane == 0 && row0 + r < m) out[(size_t)(row0 + r) * n + col] = v;
     }
 }
 
@@ -1092,6 +1167,64 @@ extern "C" __global__ void grim_dflash2_w4_ghostcrow_nk_row8_f32(
     }
 }
 
+extern "C" __global__ void grim_dflash2_topk16_rows_f32(
+    const float* __restrict__ logits,
+    uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_vals,
+    int rows,
+    int row_stride,
+    int valid_vocab,
+    int k)
+{
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const int nt = blockDim.x;
+    const int kk = k < 16 ? k : 16;
+    if (kk <= 0) return;
+    float lv[16];
+    uint32_t li[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) { lv[i] = -3.402823466e+38f; li[i] = 0u; }
+    const float* rowp = logits + (size_t)row * row_stride;
+    for (int j = tid; j < valid_vocab; j += nt) {
+        const float v = rowp[j];
+        int minp = 0;
+        float minv = lv[0];
+        for (int i = 1; i < kk; ++i) { if (lv[i] < minv) { minv = lv[i]; minp = i; } }
+        if (v > minv) { lv[minp] = v; li[minp] = (uint32_t)j; }
+    }
+    __shared__ float sv[256 * 16];
+    __shared__ uint32_t si_[256 * 16];
+    for (int i = 0; i < kk; ++i) { sv[tid * 16 + i] = lv[i]; si_[tid * 16 + i] = li[i]; }
+    __syncthreads();
+    if (tid == 0) {
+        float bv[16];
+        uint32_t bi[16];
+        for (int i = 0; i < kk; ++i) { bv[i] = -3.402823466e+38f; bi[i] = 0u; }
+        for (int t = 0; t < nt; ++t) {
+            for (int i = 0; i < kk; ++i) {
+                const float v = sv[t * 16 + i];
+                const uint32_t id = si_[t * 16 + i];
+                int minp = 0;
+                float minv = bv[0];
+                for (int m = 1; m < kk; ++m) { if (bv[m] < minv) { minv = bv[m]; minp = m; } }
+                if (v > minv) { bv[minp] = v; bi[minp] = id; }
+            }
+        }
+        for (int i = 0; i < kk; ++i) {
+            int best = i;
+            for (int j = i + 1; j < kk; ++j) { if (bv[j] > bv[best]) best = j; }
+            const float tv = bv[i]; bv[i] = bv[best]; bv[best] = tv;
+            const uint32_t ti2 = bi[i]; bi[i] = bi[best]; bi[best] = ti2;
+        }
+        for (int i = 0; i < kk; ++i) {
+            out_ids[row * kk + i] = bi[i];
+            out_vals[row * kk + i] = bv[i];
+        }
+    }
+}
+
 extern "C" __global__ void grim_dflash2_window_attn_f32(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -1141,6 +1274,129 @@ extern "C" __global__ void grim_dflash2_window_attn_f32(
     }
 }
 
+extern "C" __global__ void grim_dflash2_window_attn_splitkv_devlen_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ k_live,
+    const float* __restrict__ v_live,
+    const float* __restrict__ k_blk,
+    const float* __restrict__ v_blk,
+    float* __restrict__ out,
+    int seq_q,
+    int win_cap,
+    const int* __restrict__ ctx_len_dev,
+    const int* __restrict__ ring_head_dev,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = seq_q * num_heads;
+    if (idx >= total) return;
+    const int ctx_len = ctx_len_dev[0];
+    const int ring_head = ring_head_dev[0];
+    const int t = idx / num_heads;
+    const int hd = idx % num_heads;
+    const int gqa = num_heads / num_kv_heads;
+    const int kvh = hd / gqa;
+    const int q_dim = num_heads * head_dim;
+    const int kv_dim = num_kv_heads * head_dim;
+    const float scale = rsqrtf((float)head_dim);
+    const float* q_row = q + (size_t)t * q_dim + hd * head_dim;
+    float* o_row = out + (size_t)t * q_dim + hd * head_dim;
+
+    float max_s = -1e30f;
+    for (int s = 0; s < ctx_len; ++s) {
+        const int slot = (ring_head + s) % win_cap;
+        const float* k_row = k_live + (size_t)slot * kv_dim + kvh * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_row[d] * k_row[d];
+        float sc = dot * scale;
+        if (sc > max_s) max_s = sc;
+    }
+    for (int s = 0; s < seq_q; ++s) {
+        const float* k_row = k_blk + (size_t)s * kv_dim + kvh * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_row[d] * k_row[d];
+        float sc = dot * scale;
+        if (sc > max_s) max_s = sc;
+    }
+    float sum_e = 0.0f;
+    for (int d = 0; d < head_dim; ++d) o_row[d] = 0.0f;
+    for (int s = 0; s < ctx_len; ++s) {
+        const int slot = (ring_head + s) % win_cap;
+        const float* k_row = k_live + (size_t)slot * kv_dim + kvh * head_dim;
+        const float* v_row = v_live + (size_t)slot * kv_dim + kvh * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_row[d] * k_row[d];
+        float wt = expf(dot * scale - max_s);
+        sum_e += wt;
+        for (int d = 0; d < head_dim; ++d) o_row[d] += wt * v_row[d];
+    }
+    for (int s = 0; s < seq_q; ++s) {
+        const float* k_row = k_blk + (size_t)s * kv_dim + kvh * head_dim;
+        const float* v_row = v_blk + (size_t)s * kv_dim + kvh * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_row[d] * k_row[d];
+        float wt = expf(dot * scale - max_s);
+        sum_e += wt;
+        for (int d = 0; d < head_dim; ++d) o_row[d] += wt * v_row[d];
+    }
+    if (sum_e > 0.0f) {
+        const float inv = 1.0f / sum_e;
+        for (int d = 0; d < head_dim; ++d) o_row[d] *= inv;
+    }
+}
+
+extern "C" __global__ void grim_dflash2_window_attn_devlen_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    int seq_q,
+    const int* __restrict__ seq_kv_dev,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = seq_q * num_heads;
+    if (idx >= total) return;
+    const int seq_kv = seq_kv_dev[0];
+    const int t = idx / num_heads;
+    const int hd = idx % num_heads;
+    const int gqa = num_heads / num_kv_heads;
+    const int kvh = hd / gqa;
+    const int q_dim = num_heads * head_dim;
+    const int kv_dim = num_kv_heads * head_dim;
+    const float scale = rsqrtf((float)head_dim);
+    const float* q_row = q + (size_t)t * q_dim + hd * head_dim;
+    float* o_row = out + (size_t)t * q_dim + hd * head_dim;
+
+    float max_s = -1e30f;
+    for (int s = 0; s < seq_kv; ++s) {
+        const float* k_row = k + (size_t)s * kv_dim + kvh * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_row[d] * k_row[d];
+        float sc = dot * scale;
+        if (sc > max_s) max_s = sc;
+    }
+    float sum_e = 0.0f;
+    for (int d = 0; d < head_dim; ++d) o_row[d] = 0.0f;
+    for (int s = 0; s < seq_kv; ++s) {
+        const float* k_row = k + (size_t)s * kv_dim + kvh * head_dim;
+        const float* v_row = v + (size_t)s * kv_dim + kvh * head_dim;
+        float dot = 0.0f;
+        for (int d = 0; d < head_dim; ++d) dot += q_row[d] * k_row[d];
+        float wt = expf(dot * scale - max_s);
+        sum_e += wt;
+        for (int d = 0; d < head_dim; ++d) o_row[d] += wt * v_row[d];
+    }
+    if (sum_e > 0.0f) {
+        const float inv = 1.0f / sum_e;
+        for (int d = 0; d < head_dim; ++d) o_row[d] *= inv;
+    }
+}
+
 extern "C" __global__ void grim_dflash2_rmsnorm_f32(
     const float* __restrict__ x,
     const float* __restrict__ w,
@@ -1149,14 +1405,39 @@ extern "C" __global__ void grim_dflash2_rmsnorm_f32(
     int dim,
     float eps)
 {
-    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int r = blockIdx.x;
     if (r >= rows) return;
     const float* xr = x + (size_t)r * dim;
     float* orow = out + (size_t)r * dim;
     float ssq = 0.0f;
-    for (int i = 0; i < dim; ++i) ssq += xr[i] * xr[i];
-    const float inv = rsqrtf(ssq / (float)dim + eps);
-    for (int i = 0; i < dim; ++i) orow[i] = xr[i] * inv * w[i];
+    for (int i = tid; i < dim; i += blockDim.x) {
+        const float v = xr[i];
+        ssq += v * v;
+    }
+    ssq += __shfl_down(ssq, 16, 32);
+    ssq += __shfl_down(ssq, 8, 32);
+    ssq += __shfl_down(ssq, 4, 32);
+    ssq += __shfl_down(ssq, 2, 32);
+    ssq += __shfl_down(ssq, 1, 32);
+    __shared__ float s_wave[8];
+    if (lane == 0) s_wave[wave] = ssq;
+    __syncthreads();
+    if (wave == 0) {
+        const int nwaves = (blockDim.x + 31) >> 5;
+        float tot = (lane < nwaves) ? s_wave[lane] : 0.0f;
+        tot += __shfl_down(tot, 4, 32);
+        tot += __shfl_down(tot, 2, 32);
+        tot += __shfl_down(tot, 1, 32);
+        if (lane == 0) s_wave[0] = rsqrtf(tot / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv = s_wave[0];
+    for (int i = tid; i < dim; i += blockDim.x) {
+        orow[i] = xr[i] * inv * w[i];
+    }
 }
 
 extern "C" __global__ void grim_dflash2_add_inplace_f32(
@@ -1329,6 +1610,89 @@ extern "C" __global__ void grim_dflash2_w4_ghostcrow_nk_row8_w64_f32(
         }
     }
 }
+
+// On-device row-wise greedy argmax for DFlash2 verify: [rows, vocab] f32 -> [rows] u32.
+// Grid: (rows, 1, 1), Block: (256, 1, 1). Avoids downloading M * 200K * 4 bytes D2H.
+extern "C" __global__ void grim_dflash2_argmax_rows_f32(
+    const float* __restrict__ logits,
+    uint32_t* __restrict__ out_ids,
+    int rows,
+    int vocab)
+{
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const float* row = logits + (size_t)r * vocab;
+
+    float best_v = -3.402823466e+38f;
+    uint32_t best_i = 0u;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        const float v = row[i];
+        if (v > best_v || (v == best_v && (uint32_t)i < best_i)) {
+            best_v = v;
+            best_i = (uint32_t)i;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down(best_v, off, 32);
+        const uint32_t oi = __shfl_down(best_i, off, 32);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float s_v[8];
+    __shared__ uint32_t s_i[8];
+    if (lane == 0) {
+        s_v[wave] = best_v;
+        s_i[wave] = best_i;
+    }
+    __syncthreads();
+    if (wave == 0) {
+        float bv = (lane < 8) ? s_v[lane] : -3.402823466e+38f;
+        uint32_t bi = (lane < 8) ? s_i[lane] : 0u;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_down(bv, off, 32);
+            const uint32_t oi = __shfl_down(bi, off, 32);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            out_ids[r] = bi;
+        }
+    }
+}
+
+// On-device 4-tap gather: packs t0..t3 [rows, hidden] into [rows, 4 * hidden] row-major on GPU.
+// Grid: (rows, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void grim_dflash2_gather_taps_f32(
+    const float* __restrict__ t0,
+    const float* __restrict__ t1,
+    const float* __restrict__ t2,
+    const float* __restrict__ t3,
+    float* __restrict__ out,
+    int rows,
+    int hidden)
+{
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* srcs[4] = {t0, t1, t2, t3};
+    float* dst = out + (size_t)r * 4 * hidden;
+    const size_t src_off = (size_t)r * hidden;
+    for (int t = 0; t < 4; ++t) {
+        const float* s = srcs[t] + src_off;
+        float* d = dst + (size_t)t * hidden;
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+            d[i] = s[i];
+        }
+    }
+}
 "#;
 
 /// Kernel symbol names compiled from [`DFLASH2_HIP_SRC`].
@@ -1345,6 +1709,7 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_q8_gemm_nk_row4_f32",
     "grim_dflash2_q8_gemm_nk_row8_f32",
     "grim_dflash2_q8_per_row_gemm_nk_row8_f32",
+    "grim_dflash2_q8_grouped_gemm_nk_row8_f32",
     "grim_dflash2_w4_gemm_nk_row8_f32",
     "grim_dflash2_q8_sdot4_nk_row4_f32",
     "grim_dflash2_w4_vec4_nk_row8_f32",
@@ -1359,8 +1724,13 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_w4_ghostraven_nk_row8_w64_f32",
     "grim_dflash2_w4_ghostcrow_nk_row8_w64_f32",
     "grim_dflash2_window_attn_f32",
+    "grim_dflash2_window_attn_devlen_f32",
+    "grim_dflash2_window_attn_splitkv_devlen_f32",
     "grim_dflash2_rmsnorm_f32",
     "grim_dflash2_add_inplace_f32",
+    "grim_dflash2_argmax_rows_f32",
+    "grim_dflash2_gather_taps_f32",
+    "grim_dflash2_topk16_rows_f32",
 ];
 
 use grim_hip_sys::hipStream_t as HipStream;
@@ -1372,6 +1742,43 @@ use crate::{HipDim3, RocmDevice};
 #[inline]
 fn arg<T>(v: &mut T) -> *mut c_void {
     (v as *mut T).cast::<c_void>()
+}
+
+/// Stream-safe launch helper: launches directly on `stream` when pre-resolved,
+/// and when warming the `(entry, grid.x, grid.y)` cache on first launch via
+/// `device.launch_compute_kernel` (which executes on `device.active_stream()`),
+/// fences `stream` before and `device` after so `stream` (`hipStreamNonBlocking`)
+/// never races the first-launch cache-warm execution.
+fn launch_on_stream_or_resolve(
+    device: &RocmDevice,
+    entry: &str,
+    grid: HipDim3,
+    block: HipDim3,
+    params: &mut [*mut c_void],
+    stream: HipStream,
+) -> Result<()> {
+    let _guard = crate::device::util::DeviceGuard::set(device.ordinal() as i32);
+    match device.launch_compute_kernel_on_stream(
+        entry,
+        grid,
+        block,
+        params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => {
+            if !stream.is_null() && stream.cast::<c_void>() != device.active_stream() {
+                sync_stream(stream)?;
+            }
+            let used_stream = device.launch_compute_kernel(entry, grid, block, params)?;
+            if used_stream != stream.cast::<c_void>() {
+                sync_stream(used_stream.cast())?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Launch `grim_dflash2_conv_f32` on an explicit stream (never the default/null stream).
@@ -1412,25 +1819,14 @@ pub fn launch_dflash2_conv_on_stream(
         arg(&mut gs),
         arg(&mut sd),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash2_conv_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash2_conv_f32",
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// Launch `grim_dflash2_select_f32` on an explicit stream (single-lane greedy walk).
@@ -1443,10 +1839,12 @@ pub fn launch_dflash2_select_on_stream(
     prev_cb_ptr: u64,
     next_cb_ptr: u64,
     out_tokens_ptr: u64,
+    out_conf_ptr: u64,
     anchor: u32,
     steps: i32,
     topk: i32,
     rank: i32,
+    softcap: f32,
     stream: HipStream,
 ) -> Result<()> {
     let mut cp = cand_ptr;
@@ -1455,10 +1853,12 @@ pub fn launch_dflash2_select_on_stream(
     let mut pp = prev_cb_ptr;
     let mut np = next_cb_ptr;
     let mut op = out_tokens_ptr;
+    let mut oc = out_conf_ptr;
     let mut anc = anchor;
     let mut st = steps;
     let mut tk = topk;
     let mut rk = rank;
+    let mut sf = softcap;
     let mut params = [
         arg(&mut cp),
         arg(&mut up),
@@ -1466,30 +1866,21 @@ pub fn launch_dflash2_select_on_stream(
         arg(&mut pp),
         arg(&mut np),
         arg(&mut op),
+        arg(&mut oc),
         arg(&mut anc),
         arg(&mut st),
         arg(&mut tk),
         arg(&mut rk),
+        arg(&mut sf),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash2_select_f32",
         HipDim3::new(1, 1, 1),
         HipDim3::new(1, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash2_select_f32",
-                HipDim3::new(1, 1, 1),
-                HipDim3::new(1, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// Launch `grim_dflash2_slot_rope_f32` on an explicit stream (HiDraft pre-RoPE rotation).
@@ -1524,25 +1915,14 @@ pub fn launch_dflash2_slot_rope_on_stream(
         arg(&mut hd),
         arg(&mut rt),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash2_slot_rope_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash2_slot_rope_f32",
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// Launch `grim_dflash2_swiglu_f32` (`silu(gate) * up`) on an explicit stream.
@@ -1562,25 +1942,40 @@ pub fn launch_dflash2_swiglu_on_stream(
     let mut op = out_ptr;
     let mut nn = n;
     let mut params = [arg(&mut gp), arg(&mut up), arg(&mut op), arg(&mut nn)];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash2_swiglu_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash2_swiglu_f32",
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
+}
+
+/// Launch grouped Q8 GEMM (scales [n, groups]) on explicit stream.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_q8_grouped_gemm_on_stream(
+    device: &RocmDevice,
+    a_ptr: u64,
+    b_q8_ptr: u64,
+    row_scales_ptr: u64,
+    out_ptr: u64,
+    m: i32,
+    k: i32,
+    n: i32,
+    group_size: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let row_blocks = (m.max(1) as u32 + 7) / 8;
+    let total_warps = row_blocks * n.max(1) as u32;
+    let block = 256u32;
+    let warps_per_blk = block / 32;
+    let grid = (total_warps + warps_per_blk - 1) / warps_per_blk;
+    let mut ap = a_ptr; let mut bp = b_q8_ptr; let mut sp = row_scales_ptr; let mut op = out_ptr;
+    let mut mm = m; let mut kk = k; let mut nn = n; let mut gs = group_size;
+    let mut params = [arg(&mut ap),arg(&mut bp),arg(&mut sp),arg(&mut op),arg(&mut mm),arg(&mut kk),arg(&mut nn),arg(&mut gs)];
+    launch_on_stream_or_resolve(device, "grim_dflash2_q8_grouped_gemm_nk_row8_f32",
+        HipDim3::new(grid,1,1), HipDim3::new(block,1,1), &mut params, stream)
 }
 
 /// Launch `grim_dflash2_q8_per_row_gemm_nk_row8_f32` (coalesced `[n, k]` 8-row W32 wavefront
@@ -1618,25 +2013,14 @@ pub fn launch_dflash2_q8_per_row_gemm_on_stream(
         arg(&mut kk),
         arg(&mut nn),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash2_q8_per_row_gemm_nk_row8_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash2_q8_per_row_gemm_nk_row8_f32",
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// Launch `grim_dflash2_q8_gemm_nk_row8_f32` (coalesced `[n, k]` 8-row W32 wavefront Q8 GEMM,
@@ -1688,25 +2072,14 @@ pub fn launch_dflash2_q8_gemm_on_stream(
         arg(&mut kk),
         arg(&mut nn),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash2_q8_gemm_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash2_q8_gemm_f32",
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// Launch `grim_dflash2_window_attn_f32` (non-causal GQA attention) on an explicit stream.
@@ -1747,25 +2120,62 @@ pub fn launch_dflash2_window_attn_on_stream(
         arg(&mut nkvh),
         arg(&mut hd),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash2_window_attn_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash2_window_attn_f32",
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
+}
+
+/// Launch `grim_dflash2_window_attn_devlen_f32` (device-side `seq_kv_dev[0]` for graph capture).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_window_attn_devlen_on_stream(
+    device: &RocmDevice,
+    q_ptr: u64,
+    k_ptr: u64,
+    v_ptr: u64,
+    out_ptr: u64,
+    seq_q: i32,
+    seq_kv_dev_ptr: u64,
+    num_heads: i32,
+    num_kv_heads: i32,
+    head_dim: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let total = (seq_q * num_heads).max(1) as u32;
+    let block = 64u32;
+    let grid = (total + block - 1) / block;
+    let mut qp = q_ptr;
+    let mut kp = k_ptr;
+    let mut vp = v_ptr;
+    let mut op = out_ptr;
+    let mut sq = seq_q;
+    let mut skv = seq_kv_dev_ptr;
+    let mut nh = num_heads;
+    let mut nkvh = num_kv_heads;
+    let mut hd = head_dim;
+    let mut params = [
+        arg(&mut qp),
+        arg(&mut kp),
+        arg(&mut vp),
+        arg(&mut op),
+        arg(&mut sq),
+        arg(&mut skv),
+        arg(&mut nh),
+        arg(&mut nkvh),
+        arg(&mut hd),
+    ];
+    launch_on_stream_or_resolve(
+        device,
+        "grim_dflash2_window_attn_devlen_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream,
+    )
 }
 
 /// Launch `grim_dflash2_rmsnorm_f32` (`x * rsqrt(mean(x^2)+eps) * w`) on an explicit stream.
@@ -1780,9 +2190,8 @@ pub fn launch_dflash2_rmsnorm_on_stream(
     eps: f32,
     stream: HipStream,
 ) -> Result<()> {
-    let total = rows.max(1) as u32;
-    let block = 64u32;
-    let grid = (total + block - 1) / block;
+    let grid = rows.max(1) as u32;
+    let block = 256u32;
     let mut xp = x_ptr;
     let mut wp = w_ptr;
     let mut op = out_ptr;
@@ -1797,25 +2206,14 @@ pub fn launch_dflash2_rmsnorm_on_stream(
         arg(&mut dd),
         arg(&mut ee),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash2_rmsnorm_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash2_rmsnorm_f32",
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// Launch `grim_dflash2_add_inplace_f32` (`x[i] += y[i]`) on an explicit stream.
@@ -1833,25 +2231,14 @@ pub fn launch_dflash2_add_inplace_on_stream(
     let mut yp = y_ptr;
     let mut nn = n;
     let mut params = [arg(&mut xp), arg(&mut yp), arg(&mut nn)];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash2_add_inplace_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash2_add_inplace_f32",
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// Launch `grim_dflash2_q8_f16mix_nk_row8_f32` (HRX packed-word Q8 + per-32 f16 scale).
@@ -1886,25 +2273,14 @@ pub fn launch_dflash2_q8_f16mix_nk_row8_on_stream(
         arg(&mut kk),
         arg(&mut nn),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash2_q8_f16mix_nk_row8_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash2_q8_f16mix_nk_row8_f32",
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// Launch `grim_dflash2_w4_ghostcrow_nk_row8_f32` (GhostCrow: fused paired-projection gate+up).
@@ -1945,25 +2321,14 @@ pub fn launch_dflash2_w4_ghostcrow_nk_row8_on_stream(
         arg(&mut kk),
         arg(&mut nn),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash2_w4_ghostcrow_nk_row8_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash2_w4_ghostcrow_nk_row8_f32",
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// Launch `grim_dflash2_w4_whitecrow_nk_row8_f32` (WhiteCrow u4-group128 with bf16 scales + u8 zeros).
@@ -2001,25 +2366,14 @@ pub fn launch_dflash2_whitecrow_nk_row8_on_stream(
         arg(&mut kk),
         arg(&mut nn),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash2_w4_whitecrow_nk_row8_f32",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash2_w4_whitecrow_nk_row8_f32",
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// Launch any row-tiled DFlash2 GEMM prototype (`rows_per_warp` in `{2, 4, 8}`) on an explicit stream.
@@ -2058,25 +2412,14 @@ pub fn launch_dflash2_gemm_proto_on_stream(
         arg(&mut kk),
         arg(&mut nn),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         kernel_name,
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                kernel_name,
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// In-place device-to-device copy on an explicit stream (zero `hipMalloc`).
@@ -2136,6 +2479,151 @@ pub fn sync_stream(stream: HipStream) -> Result<()> {
     Ok(())
 }
 
+/// Non-blocking stream-to-stream fence using a timing-disabled HIP event:
+/// ensures all work previously enqueued on `src_stream` completes before
+/// subsequent work on `dst_stream` begins, without stalling the host thread.
+pub fn fence_stream_to_stream(
+    device: &RocmDevice,
+    src_stream: *mut c_void,
+    dst_stream: *mut c_void,
+) -> Result<()> {
+    let src_stream = src_stream as HipStream;
+    let dst_stream = dst_stream as HipStream;
+    if src_stream == dst_stream {
+        return Ok(());
+    }
+    let _guard = crate::device::util::DeviceGuard::set(device.ordinal() as i32);
+    const HIP_EVENT_DISABLE_TIMING: u32 = 2;
+    let mut ev: *mut c_void = std::ptr::null_mut();
+    let rc = unsafe { crate::device::handles::hipEventCreateWithFlags(&mut ev, HIP_EVENT_DISABLE_TIMING) };
+    if rc != 0 || ev.is_null() {
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "dflash2 fence_stream_to_stream event create failed: {rc}"
+        )));
+    }
+    let rc_rec = unsafe { crate::device::handles::hipEventRecord(ev, src_stream.cast::<c_void>()) };
+    if rc_rec != 0 {
+        unsafe { let _ = crate::device::handles::hipEventDestroy(ev); }
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "dflash2 fence_stream_to_stream event record failed: {rc_rec}"
+        )));
+    }
+    let rc_wait = unsafe { crate::device::handles::hipStreamWaitEvent(dst_stream.cast::<c_void>(), ev, 0) };
+    unsafe { let _ = crate::device::handles::hipEventDestroy(ev); }
+    if rc_wait != 0 {
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "dflash2 fence_stream_to_stream stream wait failed: {rc_wait}"
+        )));
+    }
+    Ok(())
+}
+
+/// Owned `hipGraphExec_t` handle for fixed-shape DFlash2 stream captures.
+///
+/// Captures a sequence of launches on one explicit non-blocking stream using
+/// `hipStreamCaptureModeThreadLocal`, instantiates it once, replays via
+/// `hipGraphLaunch`, and destroys it cleanly on `Drop` under `DeviceGuard`.
+pub struct DFlash2GraphExec {
+    exec: *mut c_void,
+    ordinal: i32,
+}
+
+unsafe impl Send for DFlash2GraphExec {}
+unsafe impl Sync for DFlash2GraphExec {}
+
+impl DFlash2GraphExec {
+    /// Capture `record()` on `stream` (which must be an explicit non-blocking stream)
+    /// and instantiate the resulting executable graph.
+    pub fn capture_on_stream<F>(
+        device: &RocmDevice,
+        stream: HipStream,
+        record: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        if stream.is_null() {
+            return Err(grim_tensor::error::Error::Backend(
+                "DFlash2GraphExec::capture_on_stream requires a non-null stream".into(),
+            ));
+        }
+        let ordinal = device.ordinal() as i32;
+        let _guard = crate::device::util::DeviceGuard::set(ordinal);
+        const HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL: u32 = 1;
+        let rc_begin = unsafe {
+            crate::device::handles::hipStreamBeginCapture(
+                stream.cast::<c_void>(),
+                HIP_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+            )
+        };
+        if rc_begin != 0 {
+            return Err(grim_tensor::error::Error::Backend(format!(
+                "DFlash2GraphExec hipStreamBeginCapture failed: {rc_begin}"
+            )));
+        }
+        let rec_res = record();
+        let mut graph: *mut c_void = std::ptr::null_mut();
+        let rc_end = unsafe {
+            crate::device::handles::hipStreamEndCapture(stream.cast::<c_void>(), &mut graph)
+        };
+        if let Err(e) = rec_res {
+            if !graph.is_null() {
+                unsafe { let _ = crate::device::handles::hipGraphDestroy(graph); }
+            }
+            return Err(e);
+        }
+        if rc_end != 0 || graph.is_null() {
+            if !graph.is_null() {
+                unsafe { let _ = crate::device::handles::hipGraphDestroy(graph); }
+            }
+            return Err(grim_tensor::error::Error::Backend(format!(
+                "DFlash2GraphExec hipStreamEndCapture failed: {rc_end}"
+            )));
+        }
+        let mut exec: *mut c_void = std::ptr::null_mut();
+        let rc_inst = unsafe {
+            crate::device::handles::hipGraphInstantiate(
+                &mut exec,
+                graph,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        unsafe { let _ = crate::device::handles::hipGraphDestroy(graph); }
+        if rc_inst != 0 || exec.is_null() {
+            return Err(grim_tensor::error::Error::Backend(format!(
+                "DFlash2GraphExec hipGraphInstantiate failed: {rc_inst}"
+            )));
+        }
+        Ok(Self { exec, ordinal })
+    }
+
+    /// Replay the captured graph on `stream`.
+    pub fn launch_on_stream(&self, stream: HipStream) -> Result<()> {
+        let _guard = crate::device::util::DeviceGuard::set(self.ordinal);
+        let rc = unsafe { crate::device::handles::hipGraphLaunch(self.exec, stream.cast::<c_void>()) };
+        if rc != 0 {
+            return Err(grim_tensor::error::Error::Backend(format!(
+                "DFlash2GraphExec hipGraphLaunch failed: {rc}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DFlash2GraphExec {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            let _guard = crate::device::util::DeviceGuard::set(self.ordinal);
+            unsafe {
+                let _ = crate::device::handles::hipGraphExecDestroy(self.exec);
+            }
+            self.exec = std::ptr::null_mut();
+        }
+    }
+}
+
 /// In-place device-to-host copy from a preallocated device buffer pointer.
 pub fn download_bytes_from_ptr(src_ptr: u64, dst: &mut [u8]) -> Result<()> {
     if src_ptr == 0 || dst.is_empty() {
@@ -2154,6 +2642,174 @@ pub fn download_bytes_from_ptr(src_ptr: u64, dst: &mut [u8]) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Launch `grim_dflash2_argmax_rows_f32` on an explicit stream: `[rows, vocab] f32 -> `[rows] u32.
+pub fn launch_dflash2_argmax_rows_on_stream(
+    device: &RocmDevice,
+    logits_ptr: u64,
+    out_ids_ptr: u64,
+    rows: i32,
+    vocab: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let grid = rows.max(1) as u32;
+    let block = 256u32;
+    let mut lp = logits_ptr;
+    let mut op = out_ids_ptr;
+    let mut rr = rows;
+    let mut vv = vocab;
+    let mut params = [arg(&mut lp), arg(&mut op), arg(&mut rr), arg(&mut vv)];
+    launch_on_stream_or_resolve(
+        device,
+        "grim_dflash2_argmax_rows_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream,
+    )
+}
+
+/// Launch `grim_dflash2_topk16_rows_f32` on an explicit stream: top-k ids+logits per row.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_topk16_rows_on_stream(
+    device: &RocmDevice,
+    logits_ptr: u64,
+    out_ids_ptr: u64,
+    out_vals_ptr: u64,
+    rows: i32,
+    row_stride: i32,
+    valid_vocab: i32,
+    k: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let grid = rows.max(1) as u32;
+    let block = 256u32;
+    let mut lp = logits_ptr;
+    let mut ip = out_ids_ptr;
+    let mut vp = out_vals_ptr;
+    let mut rr = rows;
+    let mut rs = row_stride;
+    let mut vv = valid_vocab;
+    let mut kk = k;
+    let mut params = [
+        arg(&mut lp),
+        arg(&mut ip),
+        arg(&mut vp),
+        arg(&mut rr),
+        arg(&mut rs),
+        arg(&mut vv),
+        arg(&mut kk),
+    ];
+    launch_on_stream_or_resolve(
+        device,
+        "grim_dflash2_topk16_rows_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream,
+    )
+}
+
+/// Launch `grim_dflash2_window_attn_splitkv_devlen_f32` (split live ring + block KV).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_window_attn_splitkv_devlen_on_stream(
+    device: &RocmDevice,
+    q_ptr: u64,
+    k_live_ptr: u64,
+    v_live_ptr: u64,
+    k_blk_ptr: u64,
+    v_blk_ptr: u64,
+    out_ptr: u64,
+    seq_q: i32,
+    win_cap: i32,
+    ctx_len_dev_ptr: u64,
+    ring_head_dev_ptr: u64,
+    num_heads: i32,
+    num_kv_heads: i32,
+    head_dim: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let total = (seq_q * num_heads).max(1) as u32;
+    let block = 256u32;
+    let grid = (total + block - 1) / block;
+    let mut qp = q_ptr;
+    let mut kl = k_live_ptr;
+    let mut vl = v_live_ptr;
+    let mut kb = k_blk_ptr;
+    let mut vb = v_blk_ptr;
+    let mut op = out_ptr;
+    let mut sq = seq_q;
+    let mut wc = win_cap;
+    let mut clp = ctx_len_dev_ptr;
+    let mut rhp = ring_head_dev_ptr;
+    let mut nh = num_heads;
+    let mut nkvh = num_kv_heads;
+    let mut hd = head_dim;
+    let mut params = [
+        arg(&mut qp), arg(&mut kl), arg(&mut vl), arg(&mut kb), arg(&mut vb), arg(&mut op),
+        arg(&mut sq), arg(&mut wc), arg(&mut clp), arg(&mut rhp), arg(&mut nh), arg(&mut nkvh), arg(&mut hd),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_dflash2_window_attn_splitkv_devlen_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash2_window_attn_splitkv_devlen_f32",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_dflash2_gather_taps_f32` on an explicit stream: packs `t0..t3 [rows, hidden]` -> `[rows, 4 * hidden]`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_gather_taps_on_stream(
+    device: &RocmDevice,
+    t0_ptr: u64,
+    t1_ptr: u64,
+    t2_ptr: u64,
+    t3_ptr: u64,
+    out_ptr: u64,
+    rows: i32,
+    hidden: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let grid = rows.max(1) as u32;
+    let block = 256u32;
+    let mut p0 = t0_ptr;
+    let mut p1 = t1_ptr;
+    let mut p2 = t2_ptr;
+    let mut p3 = t3_ptr;
+    let mut op = out_ptr;
+    let mut rr = rows;
+    let mut hh = hidden;
+    let mut params = [
+        arg(&mut p0),
+        arg(&mut p1),
+        arg(&mut p2),
+        arg(&mut p3),
+        arg(&mut op),
+        arg(&mut rr),
+        arg(&mut hh),
+    ];
+    launch_on_stream_or_resolve(
+        device,
+        "grim_dflash2_gather_taps_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream,
+    )
 }
 
 #[cfg(test)]

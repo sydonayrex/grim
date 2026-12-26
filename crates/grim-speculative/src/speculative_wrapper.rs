@@ -2226,11 +2226,14 @@ impl SpeculativeCausalLm {
                 // Then verify `[anchor, d_1, ..., d_k]` in one multi-row forward pass
                 // so acceptance is bounded by `draft_tokens.len() + 1` instead of 1.
                 let step_t0 = std::time::Instant::now();
+                const GRAPH_DFLASH2_M_CAP: usize = 8;
+                let graph_m_cap: usize = GRAPH_DFLASH2_M_CAP;
                 let max_depth = self
                     .dflash2_adapter
                     .as_ref()
                     .map(|a| a.block_len().saturating_sub(1))
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    .min(graph_m_cap.saturating_sub(1));
                 let draft_depth_k = if max_depth > 0 {
                     self.depth_tuner
                         .lock()
@@ -2275,7 +2278,11 @@ impl SpeculativeCausalLm {
                 // instead of clamping to `draft_depth_k` (which may be 1 after a neural miss).
                 let mut draft_tokens: Vec<u32> = Vec::new();
                 let mut used_suffix = false;
-                if is_decode && max_depth > 0 {
+                let no_suffix = matches!(
+                    std::env::var("GRIM_DFLASH2_NO_SUFFIX").ok().as_deref(),
+                    Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON")
+                );
+                if !no_suffix && is_decode && max_depth > 0 {
                     let suffix_k = max_depth.min(4);
                     let (match_len, sblock) = self
                         .astrum_suffix_drafter
@@ -2302,8 +2309,12 @@ impl SpeculativeCausalLm {
                 }
 
                 // 2. Multi-row verify when we have draft tokens during decode.
+                if draft_tokens.len() > graph_m_cap.saturating_sub(1) {
+                    draft_tokens.truncate(graph_m_cap.saturating_sub(1));
+                }
                 let mut accepted = 0usize;
                 let proposed = draft_tokens.len();
+                let mut used_graph_verify = false;
                 let out = if is_decode && !draft_tokens.is_empty() {
                     let base_pos = positions
                         .to_vec_f32()
@@ -2332,8 +2343,8 @@ impl SpeculativeCausalLm {
                         ))
                     };
                     let v_ids_raw = v_ids.clone();
-                    let verify_ids = mk_row(v_ids)?;
-                    let verify_pos = mk_row(v_pos)?;
+                    let _verify_ids = mk_row(v_ids)?;
+                    let _verify_pos = mk_row(v_pos)?;
                     // Request all `m` output logit rows so multi-row verify can check
                     // every draft row (Inkling2Loop slices to 1 row otherwise).
                     session.set_full_output_logits(true);
@@ -2344,39 +2355,106 @@ impl SpeculativeCausalLm {
                         _ => None,
                     };
                     let (v_out, served_by_graph) = {
-                        let graph_served = if let Some(mtp) = &self.mtp_target {
-                            if mtp.supports_m2_graph() {
-                                let mut g = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
-                                let can_use_slot = g.0.is_none() || g.0.map(|cm| m <= cm).unwrap_or(false);
-                                if can_use_slot {
-                                    let mut v_ids_u32: Vec<u32> = v_ids_raw.iter().map(|&x| x as u32).collect();
-                                    if let Some(cm) = g.0 {
-                                        if v_ids_u32.len() < cm {
-                                            let pad_tok = v_ids_u32.last().copied().unwrap_or(0);
-                                            v_ids_u32.resize(cm, pad_tok);
-                                        }
-                                    }
-                                    let res = mtp.forward_m2_graph(&mut g.1, session, &v_ids_u32, base_pos as u32);
-                                    if g.0.is_none() && g.1.is_some() {
-                                        g.0 = Some(v_ids_u32.len());
-                                    }
-                                    match res {
-                                        Ok(Some(t)) => Some((t, !mtp.m2_graph_served_eager())),
-                                        Ok(None) => {
-                                            if std::env::var("GRIM_DFLASH2_TRACE").as_deref() == Ok("1") {
-                                                eprintln!("[dflash2-graph] forward_m2_graph returned Ok(None) for m={} base_pos={}", v_ids_u32.len(), base_pos as u32);
-                                            }
+                        let mtp = self.mtp_target.as_ref().ok_or_else(|| {
+                            grim_core::Error::Config("DFlash2 graph verify requires MTP target (zero eager fallback)".into())
+                        })?;
+                        if !mtp.supports_m2_graph() {
+                            return Err(grim_core::Error::Config(
+                                "DFlash2 graph verify requires graph-capable MTP target (zero eager fallback)".into(),
+                            ));
+                        }
+                        let mut g = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut v_ids_u32: Vec<u32> = v_ids_raw.iter().map(|&x| x as u32).collect();
+                        let real_seq = v_ids_u32.len();
+                        if real_seq > graph_m_cap {
+                            return Err(grim_core::Error::Config(format!(
+                                "DFlash2 verify window {real_seq} exceeds fixed M_cap {graph_m_cap}"
+                            )));
+                        }
+                        let target_m = graph_m_cap;
+                        if g.0.is_some() && g.0 != Some(target_m) {
+                            return Err(grim_core::Error::Config(format!(
+                                "DFlash2 graph slot fixed M_cap mismatch: slot={:?} target={target_m}",
+                                g.0
+                            )));
+                        }
+                        if v_ids_u32.len() < target_m {
+                            let pad_tok = v_ids_u32.last().copied().unwrap_or(0);
+                            v_ids_u32.resize(target_m, pad_tok);
+                        }
+                        // real_seq = 1 + draft_tokens.len() is passed as token window length to graph step.
+                        mtp.set_graph_real_seq(real_seq);
+                        let res = mtp.forward_m2_graph(&mut g.1, session, &v_ids_u32, base_pos as u32);
+                        if g.0.is_none() && g.1.is_some() {
+                            g.0 = Some(target_m);
+                        }
+                        match res {
+                            Ok(Some(t)) => (t, !mtp.m2_graph_served_eager()),
+                            Ok(None) => {
+                                return Err(grim_core::Error::Config(format!(
+                                    "DFlash2 graph verify returned no logits for m={real_seq} (zero eager fallback)"
+                                )));
+                            }
+                            Err(e) => {
+                                return Err(grim_core::Error::Config(format!(
+                                    "DFlash2 graph verify failed for m={real_seq} (zero eager fallback): {e}"
+                                )));
+                            }
+                        }
+                    };
+                    session.set_full_output_logits(false);
+
+                    // Greedy prefix verification across all `m` rows.
+                    // Fast path: when `v_out` lives on ROCm, run row-wise argmax on-device
+                    // and copy back only `m * u32` (e.g. 20 bytes) instead of `m * vocab * 4` bytes.
+                    let mut emitted = Vec::with_capacity(m);
+                    let dev_argmax: Option<Vec<u32>> = if let (
+                        grim_tensor::Device::Rocm(ord),
+                        Some(logits_ptr),
+                        Some(&vocab),
+                    ) = (v_out.device(), v_out.storage().device_ptr(), v_out.shape().dims().last())
+                    {
+                        if vocab > 0 {
+                            let _dev_guard = grim_backend_rocm::DeviceGuard::set(*ord as i32);
+                            let rocm = grim_backend_rocm::RocmDevice::shared(*ord as usize);
+                            let ids_buf = grim_tensor::CoreTensorOps::zeros(
+                                rocm.as_ref(),
+                                &grim_tensor::Shape::new(vec![m]),
+                                grim_tensor::DType::U32,
+                            )
+                            .ok();
+                            if let Some(buf) = ids_buf {
+                                if let Some(out_ptr) = buf.device_ptr() {
+                                    let active_stream = rocm.active_stream().cast();
+                                    let ok = grim_backend_rocm::kernels::dflash2::launch_dflash2_argmax_rows_on_stream(
+                                        rocm.as_ref(),
+                                        logits_ptr,
+                                        out_ptr,
+                                        m as i32,
+                                        vocab as i32,
+                                        active_stream,
+                                    )
+                                    .is_ok();
+                                    if ok {
+                                        // Synchronize only `active_stream` (with DeviceGuard pinned
+                                        // on `*ord`) before reading `out_ptr` or dropping `buf`.
+                                        let _ = grim_backend_rocm::kernels::dflash2::sync_stream(
+                                            active_stream,
+                                        );
+                                        let mut raw = vec![0u8; m * 4];
+                                        if grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(out_ptr, &mut raw).is_ok() {
+                                            Some(
+                                                raw.chunks_exact(4)
+                                                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                                    .collect(),
+                                            )
+                                        } else {
                                             None
                                         }
-                                        Err(e) => {
-                                            eprintln!("[dflash2-graph] forward_m2_graph Err for m={} base_pos={}: {e}", v_ids_u32.len(), base_pos as u32);
-                                            None
-                                        }
+                                    } else {
+                                        None
                                     }
                                 } else {
-                                    if std::env::var("GRIM_DFLASH2_TRACE").as_deref() == Ok("1") {
-                                        eprintln!("[dflash2-graph] skipping graph for m={} (single fixed slot captured m={:?}) base_pos={}", m, g.0, base_pos as u32);
-                                    }
                                     None
                                 }
                             } else {
@@ -2384,17 +2462,25 @@ impl SpeculativeCausalLm {
                             }
                         } else {
                             None
-                        };
-                        match graph_served {
-                            Some((t, is_graph)) => (t, is_graph),
-                            None => (self.target.forward(session, &verify_ids, &verify_pos, adapters)?, false),
                         }
+                    } else {
+                        None
                     };
-                    session.set_full_output_logits(false);
-
-                    // Greedy prefix verification across all `m` rows.
-                    let mut emitted = Vec::with_capacity(m);
-                    if let Ok(logits) = v_out.to_vec_f32() {
+                    if let Some(argmax_ids) = dev_argmax {
+                        for (i, &dt) in draft_tokens.iter().enumerate() {
+                            let target_tok = argmax_ids[i];
+                            if target_tok == dt {
+                                emitted.push(dt);
+                                accepted += 1;
+                            } else {
+                                emitted.push(target_tok);
+                                break;
+                            }
+                        }
+                        if accepted == draft_tokens.len() {
+                            emitted.push(argmax_ids[draft_tokens.len()]);
+                        }
+                    } else if let Ok(logits) = v_out.to_vec_f32() {
                         let dims = v_out.shape().dims();
                         if let Some(&vocab) = dims.last() {
                             if vocab > 0 && logits.len() >= m * vocab {
@@ -2449,6 +2535,7 @@ impl SpeculativeCausalLm {
                     // the verified prefix `[anchor, d_1, ..., d_accepted]` survives.
                     let target_pos = base_pos as usize + 1 + accepted;
                     if served_by_graph {
+                        used_graph_verify = true;
                         if let Some(mtp) = &self.mtp_target {
                             let mut g = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
                             let _ = mtp.publish_m2_graph_hidden_row(&mut g.1, session, accepted);
@@ -2484,27 +2571,52 @@ impl SpeculativeCausalLm {
                         .as_any()
                         .downcast_ref::<grim_models_transformer::Inkling2Loop>()
                     {
-                        if let Some((t_base, ctx_seq, packed)) = ink.inkling2_dflash2_taps_packed() {
-                            if ctx_seq > 0 && !packed.is_empty() {
-                                let cols = packed.len() / ctx_seq;
-                                let s = Arc::new(grim_backend_cpu::CpuStorage::new(
-                                    packed,
-                                    grim_tensor::Shape::new(vec![ctx_seq, cols]),
-                                    grim_tensor::DType::F32,
-                                )) as Arc<dyn grim_tensor::BackendStorage>;
-                                let tap_t = Tensor::new(
-                                    s,
-                                    grim_tensor::Shape::new(vec![ctx_seq, cols]),
-                                    grim_tensor::DType::F32,
-                                    grim_tensor::QuantProvenance::GrimNative,
-                                    grim_tensor::Device::Cpu,
-                                );
-                                let taps = crate::block_drafter::DeviceTaps::new(tap_t, ctx_seq);
-                                let _ = adapter.ingest_context(
-                                    session,
-                                    &taps,
-                                    t_base..t_base + ctx_seq,
-                                );
+                        let mut ingested_gpu = false;
+                        if is_decode && used_graph_verify {
+                            if let Some(drafter_ord) = adapter.gpu_device_ordinal() {
+                                let want_rows = 1 + accepted;
+                                let dst_stream = adapter.gpu_stream_ptr().unwrap_or(std::ptr::null_mut());
+                                if let Some((_t_base, ctx_seq, tap_ptrs)) =
+                                    ink.inkling2_dflash2_taps_dev_ptrs(drafter_ord, want_rows, dst_stream)
+                                {
+                                    let rows = want_rows.min(ctx_seq);
+                                    if rows > 0 {
+                                        if adapter
+                                            .ingest_context_from_device_taps(tap_ptrs, rows, 0)
+                                            .unwrap_or(false)
+                                        {
+                                            ingested_gpu = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !ingested_gpu {
+                            if let Some((t_base, ctx_seq, packed)) = ink.inkling2_dflash2_taps_packed() {
+                                let rows = if is_decode { (1 + accepted).min(ctx_seq) } else { ctx_seq };
+                                if rows > 0 && !packed.is_empty() {
+                                    let cols = packed.len() / ctx_seq;
+                                    let need = rows * cols;
+                                    let packed = if need <= packed.len() { packed[..need].to_vec() } else { packed };
+                                    let s = Arc::new(grim_backend_cpu::CpuStorage::new(
+                                        packed,
+                                        grim_tensor::Shape::new(vec![rows, cols]),
+                                        grim_tensor::DType::F32,
+                                    )) as Arc<dyn grim_tensor::BackendStorage>;
+                                    let tap_t = Tensor::new(
+                                        s,
+                                        grim_tensor::Shape::new(vec![rows, cols]),
+                                        grim_tensor::DType::F32,
+                                        grim_tensor::QuantProvenance::GrimNative,
+                                        grim_tensor::Device::Cpu,
+                                    );
+                                    let taps = crate::block_drafter::DeviceTaps::new(tap_t, rows);
+                                    let _ = adapter.ingest_context(
+                                        session,
+                                        &taps,
+                                        t_base..t_base + rows,
+                                    );
+                                }
                             }
                         }
                     }

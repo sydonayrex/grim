@@ -90,6 +90,23 @@ impl DFlash2Adapter {
         Ok(())
     }
 
+    /// Zero-copy GPU ingest: gather taps directly from device pointers.
+    pub fn ingest_context_from_device_taps(
+        &self,
+        tap_ptrs: [u64; 4],
+        rows: usize,
+        row_offset: usize,
+    ) -> Result<bool> {
+        if rows == 0 {
+            return Ok(true);
+        }
+        let used = self.drafter.ingest_context_from_device_taps(tap_ptrs, rows, row_offset)?;
+        if used {
+            self.ctx_rows_ingested.fetch_add(rows as u64, Ordering::Relaxed);
+        }
+        Ok(used)
+    }
+
     pub fn draft(
         &self,
         session: &mut dyn SessionT,
@@ -115,6 +132,14 @@ impl DFlash2Adapter {
 
     pub fn reset(&self) {
         self.drafter.reset();
+    }
+
+    pub fn gpu_device_ordinal(&self) -> Option<usize> {
+        self.drafter.gpu_device_ordinal()
+    }
+
+    pub fn gpu_stream_ptr(&self) -> Option<*mut std::ffi::c_void> {
+        self.drafter.gpu_stream_ptr()
     }
 
     pub fn counters(&self) -> DFlash2Counters {
@@ -145,8 +170,38 @@ impl DFlash2Adapter {
 pub trait TargetHeadBorrow: Send + Sync {
     /// Embed a slice of token IDs into `[tokens.len() * hidden_size]`.
     fn embed_tokens(&self, tokens: &[u32]) -> Result<Vec<f32>>;
+    /// GPU-only embed+norm into destination pointer on `dst_ord`. Returns Ok(true) if handled.
+    fn embed_token_row_gpu(
+        &self,
+        _token: u32,
+        _dst_ptr: u64,
+        _dst_ord: usize,
+        _row_index: usize,
+        _dst_stream: *mut std::ffi::c_void,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// Compute top-`k` candidate `(token_id, logit)` pairs from a final hidden state row.
     fn lm_head_topk(&self, hidden_row: &[f32], topk: usize) -> Result<Vec<(u32, f32)>>;
+
+    /// Run unembed on GPU and return `(logits_tensor [rows, row_stride], valid_vocab)` on device.
+    fn unembed_logits_gpu(
+        &self,
+        _hidden_rows: &[f32],
+        _rows: usize,
+        _dst_stream: *mut std::ffi::c_void,
+    ) -> Result<Option<(grim_tensor::Tensor, usize)>> {
+        Ok(None)
+    }
+
+    fn unembed_logits_gpu_from_ptr(
+        &self,
+        _hidden_ptr: u64,
+        _rows: usize,
+        _dst_stream: *mut std::ffi::c_void,
+    ) -> Result<Option<(grim_tensor::Tensor, usize)>> {
+        Ok(None)
+    }
     /// Batched top-`k` candidate `(token_id, logit)` pairs for `rows` hidden state rows (`[rows, hidden]`).
     fn lm_head_topk_batch(
         &self,
@@ -194,6 +249,29 @@ impl TargetHeadBorrow for Inkling2TargetHead {
         m.dflash2_embed_tokens(tokens)
     }
 
+    fn embed_token_row_gpu(&self, token: u32, dst_ptr: u64, dst_ord: usize, row_index: usize, dst_stream: *mut std::ffi::c_void) -> Result<bool> {
+        let m = self
+            .model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::inkling2_loop::Inkling2Loop>()
+            .ok_or_else(|| grim_core::Error::Config("Inkling2TargetHead: target is not Inkling2Loop".into()))?;
+        m.dflash2_embed_token_row_gpu(token, dst_ptr, dst_ord, row_index, dst_stream.cast())
+    }
+
+    fn unembed_logits_gpu(
+        &self,
+        hidden_rows: &[f32],
+        rows: usize,
+        dst_stream: *mut std::ffi::c_void,
+    ) -> Result<Option<(grim_tensor::Tensor, usize)>> {
+        let m = self
+            .model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::inkling2_loop::Inkling2Loop>()
+            .ok_or_else(|| grim_core::Error::Config("Inkling2TargetHead: target is not Inkling2Loop".into()))?;
+        Ok(Some(m.dflash2_unembed_logits_gpu(hidden_rows, rows, dst_stream.cast())?))
+    }
+
     fn lm_head_topk(&self, hidden_row: &[f32], topk: usize) -> Result<Vec<(u32, f32)>> {
         let m = self
             .model
@@ -224,6 +302,7 @@ pub struct DFlash2ModelDrafter {
     tap_layers: Vec<usize>,
     block_len: usize,
     target_head: Option<Arc<dyn TargetHeadBorrow>>,
+    draft_vocab_misses: std::sync::atomic::AtomicUsize,
 }
 
 impl DFlash2ModelDrafter {
@@ -235,20 +314,32 @@ impl DFlash2ModelDrafter {
             tap_layers,
             block_len,
             target_head: None,
+            draft_vocab_misses: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     pub fn with_target_head(
-        model: grim_models_transformer::dflash::DFlash2Model,
+        mut model: grim_models_transformer::dflash::DFlash2Model,
         target_head: Arc<dyn TargetHeadBorrow>,
     ) -> Self {
         let tap_layers = model.cfg.target_layer_ids.clone();
         let block_len = model.cfg.block_size;
+        // Precompute mask row once at load/init ONLY when `model` already has GPU state attached
+        // (avoids hardcoding ordinal 0 or attaching GPU state to CPU-only unit-test models).
+        if let Some(gpu) = model.gpu.clone() {
+            let mask_id = model.cfg.mask_token_id;
+            if let Ok(mask_embed) = target_head.embed_tokens(&[mask_id]) {
+                if model.ensure_mask_row_gpu(&gpu.device, &mask_embed).is_ok() {
+                    model.mask_row_gpu_ready = true;
+                }
+            }
+        }
         Self {
             model: std::sync::Mutex::new(model),
             tap_layers,
             block_len,
             target_head: Some(target_head),
+            draft_vocab_misses: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -284,6 +375,30 @@ impl BlockDrafter for DFlash2ModelDrafter {
         }
         m.paged_kv.stage(rows.len());
         Ok(())
+    }
+
+    fn ingest_context_from_device_taps(
+        &self,
+        tap_ptrs: [u64; 4],
+        rows: usize,
+        row_offset: usize,
+    ) -> Result<bool> {
+        let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gpu) = m.gpu.clone() else {
+            return Ok(false);
+        };
+        m.ingest_context_gpu_from_device_taps(&gpu.device, tap_ptrs, rows, row_offset)?;
+        Ok(true)
+    }
+
+    fn gpu_device_ordinal(&self) -> Option<usize> {
+        let m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        m.gpu.as_ref().map(|g| g.device.ordinal())
+    }
+
+    fn gpu_stream_ptr(&self) -> Option<*mut std::ffi::c_void> {
+        let m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        m.gpu.as_ref().map(|g| g.stream.cast())
     }
 
     fn draft(
@@ -330,64 +445,153 @@ impl BlockDrafter for DFlash2ModelDrafter {
             let m = self.model.lock().unwrap_or_else(|e| e.into_inner());
             (m.cfg.hidden_size, m.cfg.mask_token_id, m.cfg.selector_topk)
         };
-        let mut block_ids = Vec::with_capacity(1 + steps);
-        block_ids.push(anchor);
-        block_ids.resize(1 + steps, mask_id);
-        let embeds = head.embed_tokens(&block_ids)?;
-
-        let hidden = {
+        let (hidden, hidden_dev_ptr) = {
             let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(gpu) = m.gpu.clone() {
-                m.forward_block_gpu(&gpu.device, &embeds, 1 + steps)?
+                // Precompute mask_row once on GPU at load; then D2D-broadcast mask rows.
+                if !m.mask_row_gpu_ready {
+                    let mask_embed = head.embed_tokens(&[mask_id])?;
+                    m.ensure_mask_row_gpu(&gpu.device, &mask_embed)?;
+                    m.mask_row_gpu_ready = true;
+                }
+                m.broadcast_mask_rows_gpu(&gpu.device, steps)?;
+                // Anchor row: GPU embed+norm direct to scratch_x row 0 (no CPU round-trip) when available.
+                let x_ptr = gpu.scratch_x.device_ptr().ok_or_else(|| {
+                    grim_core::Error::Config("DFlash2 scratch_x missing device_ptr".into())
+                })?;
+                let gpu_anchor = head
+                    .embed_token_row_gpu(anchor, x_ptr, gpu.device.ordinal(), 0, gpu.stream.cast())
+                    .unwrap_or(false);
+                if !gpu_anchor {
+                    let anchor_embed = head.embed_tokens(&[anchor])?;
+                    m.prepare_draft_input_gpu(&gpu.device, &anchor_embed, steps)?;
+                }
+                let o_ptr = m.forward_block_gpu_device_only(&gpu.device, &[], 1 + steps)?;
+                let h_dim = m.cfg.hidden_size;
+                let hidden_dev_ptr = o_ptr + (h_dim * 4) as u64;
+                // Skip CPU download on GPU path; fallback below will download only if needed.
+                (Vec::<f32>::new(), hidden_dev_ptr)
             } else {
-                m.forward_block_with_kv_cpu(&embeds, 1 + steps)?
+                let mut block_ids = Vec::with_capacity(1 + steps);
+                block_ids.push(anchor);
+                block_ids.resize(1 + steps, mask_id);
+                let embeds = head.embed_tokens(&block_ids)?;
+                (m.forward_block_with_kv_cpu(&embeds, 1 + steps)?, 0u64)
             }
         };
         if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
-            let e_ssq: f32 = embeds.iter().map(|v| v * v).sum();
             let h_ssq: f32 = hidden.iter().map(|v| v * v).sum();
-            eprintln!("[dflash2-draft] anchor={anchor} steps={steps} mask_id={mask_id} e_ssq={e_ssq:.4e} h_ssq={h_ssq:.4e}");
+            eprintln!("[dflash2-draft] anchor={anchor} steps={steps} mask_id={mask_id} h_ssq={h_ssq:.4e}");
         }
 
-        let batch_rows = &hidden[hidden_size..(1 + steps) * hidden_size];
-        let raw_cands = head.lm_head_topk_batch(batch_rows, steps, topk)?;
-        let mut per_step_cands = Vec::with_capacity(steps);
-        for (s, cands) in raw_cands.into_iter().enumerate() {
-            if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() && s == 0 {
-                let top5: Vec<(u32, f32)> = cands.iter().take(5).copied().collect();
-                eprintln!("[dflash2-draft] s=0 top5={top5:?}");
-            }
-            if cands.is_empty() {
-                break;
-            }
-            per_step_cands.push(cands);
-        }
-        // Empirically verified on Inkling-2-Mini: unary top-1 beats the trilinear
-        // selector (+10.4% tok/s, 1.24 vs 1.16 tok/step) and avoids the per-step
-        // selector H2D/D2H round-trip. Set GRIM_DFLASH2_UNARY_ONLY=0 to re-enable.
-        let use_unary_only = !matches!(
+        let use_unary_only = matches!(
             std::env::var("GRIM_DFLASH2_UNARY_ONLY").ok().as_deref(),
-            Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+            Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON")
         );
-        let selected = if use_unary_only {
-            per_step_cands
-                .iter()
-                .filter_map(|c| c.first().copied())
-                .collect()
-        } else {
-            let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
-            let start = hidden_size.min(hidden.len());
-            if m.gpu.is_some() {
-                m.select_block_gpu(&hidden[start..], &per_step_cands, anchor)?
-            } else {
-                m.select_block_cpu(&hidden[start..], &per_step_cands, anchor)?
-            }
+        // GPU path: unembed logits on GPU + top16 kernel on GPU + select on GPU => 56-byte D2H (ids+conf).
+        let mut selected: Vec<(u32, f32)> = Vec::new();
+        let mut used_gpu_path = false;
+        let drafter_gpu_ord = {
+            let m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            m.gpu.as_ref().map(|g| g.device.ordinal())
         };
+        if !use_unary_only {
+            if let Some(gpu_ord) = drafter_gpu_ord {
+                let dst_stream = { let m = self.model.lock().unwrap_or_else(|e| e.into_inner()); m.gpu.as_ref().map(|g| g.stream.cast()).unwrap_or(std::ptr::null_mut()) };
+                let draft_vocab_limit: Option<usize> = std::env::var("GRIM_DFLASH2_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0);
+                let miss_limit: usize = std::env::var("GRIM_DFLASH2_DRAFT_VOCAB_MISS_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+                let logits_res = if hidden_dev_ptr != 0 {
+                    head.unembed_logits_gpu_from_ptr(hidden_dev_ptr, steps, dst_stream)?
+                } else {
+                    let batch_rows = &hidden[hidden_size..(1 + steps) * hidden_size];
+                    head.unembed_logits_gpu(batch_rows, steps, dst_stream)?
+                };
+                if let Some((logits, valid_vocab)) = logits_res {
+                    let same_ord = matches!(
+                        logits.device(),
+                        grim_tensor::Device::Rocm(ord) if *ord as usize == gpu_ord
+                    );
+                    if same_ord {
+                        if let Some(logits_ptr) = logits.storage().device_ptr() {
+                            let row_stride = logits.shape().dims().last().copied().unwrap_or(0);
+                            let mut vv = valid_vocab;
+                            if let Some(limit) = draft_vocab_limit {
+                                let misses = self.draft_vocab_misses.load(std::sync::atomic::Ordering::Relaxed);
+                                vv = vv.min(limit);
+                                // fallback to full vocab when anchor outside draft vocab window
+                                // or after repeated misses in accepted window.
+                                if (anchor as usize) >= vv || misses >= miss_limit {
+                                    vv = valid_vocab;
+                                    if (anchor as usize) >= limit {
+                                        self.draft_vocab_misses.store(misses.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                } else {
+                                    self.draft_vocab_misses.store(0, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                            if row_stride > 0 && vv > 0 {
+                                let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+                                let batch_rows: &[f32] = &[];
+                                selected = m.select_block_gpu_from_logits(
+                                    logits_ptr,
+                                    batch_rows,
+                                    hidden_dev_ptr,
+                                    steps,
+                                    topk,
+                                    anchor,
+                                    row_stride,
+                                    vv,
+                                )?;
+                                used_gpu_path = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !used_gpu_path {
+            let hidden_cpu = if hidden.is_empty() && hidden_dev_ptr != 0 {
+                let mut out_bytes = vec![0u8; (1 + steps) * hidden_size * 4];
+                grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(hidden_dev_ptr - (hidden_size * 4) as u64, &mut out_bytes)
+                    .map_err(grim_core::Error::Tensor)?;
+                out_bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0],b[1],b[2],b[3]])).collect::<Vec<f32>>()
+            } else { hidden };
+            let batch_rows = &hidden_cpu[hidden_size..(1 + steps) * hidden_size];
+            let raw_cands = head.lm_head_topk_batch(batch_rows, steps, topk)?;
+            let mut per_step_cands = Vec::with_capacity(steps);
+            for (s, cands) in raw_cands.into_iter().enumerate() {
+                if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() && s == 0 {
+                    let top5: Vec<(u32, f32)> = cands.iter().take(5).copied().collect();
+                    eprintln!("[dflash2-draft] s=0 top5={top5:?}");
+                }
+                if cands.is_empty() {
+                    break;
+                }
+                per_step_cands.push(cands);
+            }
+            // Rank-256 bilinear selector is the default (raw unary logits + softcapped
+            // tail-LSE confidence after bilinear scoring). Set GRIM_DFLASH2_UNARY_ONLY=1
+            // to force unary top-1 fallback for A/B debugging.
+            selected = if use_unary_only {
+                per_step_cands
+                    .iter()
+                    .filter_map(|c| c.first().copied())
+                    .collect()
+            } else {
+                let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+                if m.gpu.is_some() {
+                    m.select_block_gpu(batch_rows, &per_step_cands, anchor)?
+                } else {
+                    m.select_block_cpu(batch_rows, &per_step_cands, anchor)?
+                }
+            };
+        }
         let mut tokens = Vec::with_capacity(selected.len());
         let mut confidence = Vec::with_capacity(selected.len());
-        for (tok, logit) in selected {
+        for (tok, conf) in selected {
             tokens.push(tok);
-            confidence.push(logit.clamp(0.0, 1.0));
+            let conf = if conf.is_finite() { conf } else { 0.0 };
+            confidence.push(conf);
         }
         Ok(DraftBlock {
             tokens,
@@ -399,8 +603,7 @@ impl BlockDrafter for DFlash2ModelDrafter {
 
     fn commit(&self, _session: &mut dyn SessionT, accepted: usize) -> Result<()> {
         let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
-        m.commit_gpu(accepted);
-        Ok(())
+        m.commit_gpu(accepted)
     }
 
     fn rollback(&self, _session: &mut dyn SessionT) -> Result<()> {

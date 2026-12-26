@@ -6201,42 +6201,105 @@ impl Inkling2Loop {
                     )?;
                     Ok(())
                 };
-                for s in 0..seq {
-                    let (x_tok, ids_tok, wts_tok, out_tok): (
-                        Box<dyn grim_tensor::BackendStorage>,
-                        Box<dyn grim_tensor::BackendStorage>,
-                        Box<dyn grim_tensor::BackendStorage>,
-                        Box<dyn grim_tensor::BackendStorage>,
-                    ) = if seq == 1 {
-                        let o = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-                        let x_c = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-                        rocm0.copy_bytes_into(x_c.as_ref(), 0, x_dev, 0, hidden * 4)?;
-                        let i_c = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::U32)?;
-                        rocm0.copy_bytes_into(i_c.as_ref(), 0, ids_dev.as_ref(), 0, k_top * 4)?;
-                        let w_c = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::F32)?;
-                        rocm0.copy_bytes_into(w_c.as_ref(), 0, wts_dev.as_ref(), 0, k_top * 4)?;
-                        (x_c, i_c, w_c, o)
-                    } else {
-                        let o = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-                        let x_c = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-                        rocm0.copy_bytes_into(x_c.as_ref(), 0, x_dev, s * hidden * 4, hidden * 4)?;
-                        let i_c = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::U32)?;
-                        rocm0.copy_bytes_into(i_c.as_ref(), 0, ids_dev.as_ref(), s * k_top * 4, k_top * 4)?;
-                        let w_c = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::F32)?;
-                        rocm0.copy_bytes_into(w_c.as_ref(), 0, wts_dev.as_ref(), s * k_top * 4, k_top * 4)?;
-                        (x_c, i_c, w_c, o)
+                let banks: Vec<(usize, bool, &ContiguousIq4nlBank)> = bank
+                    .iq4nl_gpu0
+                    .iter()
+                    .map(|b| (b.ordinal, false, b))
+                    .chain(bank.iq4nl_gpu1.iter().map(|(_, b)| (b.ordinal, true, b)))
+                    .collect();
+                // Batched multi-token MoE path: launches `quantize_q8_1(seq)`,
+                // `w13(seq * k_top)`, `swiglu(seq * k_top)`, `w2(seq * k_top)` ONCE
+                // across the entire verify window instead of looping `for s in 0..seq`.
+                if seq > 1 {
+                    let total_k = seq * k_top;
+                    let gu_all = rocm0.zeros(&Shape::new(vec![total_k, 2 * inter]), grim_tensor::DType::F32)?;
+                    let rows_all = rocm0.zeros(&Shape::new(vec![total_k, hidden]), grim_tensor::DType::F32)?;
+                    let run_grouped_rows_batched = |rocm: &grim_backend_rocm::RocmDevice,
+                                                    cb: &ContiguousIq4nlBank,
+                                                    x_all: &dyn grim_tensor::BackendStorage,
+                                                    ids_all: &dyn grim_tensor::BackendStorage,
+                                                    wts_all: &dyn grim_tensor::BackendStorage,
+                                                    out_rows: &dyn grim_tensor::BackendStorage,
+                                                    gu_opt: Option<&dyn grim_tensor::BackendStorage>|
+                     -> grim_tensor::error::Result<()> {
+                        let x_q81 = rocm.inkling2_quantize_q8_1(x_all, seq, hidden)?;
+                        let gu_owned;
+                        let gu_ref: &dyn grim_tensor::BackendStorage = if let Some(g) = gu_opt {
+                            g
+                        } else {
+                            gu_owned = rocm.zeros(&Shape::new(vec![total_k, 2 * inter]), grim_tensor::DType::F32)?;
+                            gu_owned.as_ref()
+                        };
+                        rocm.inkling2_dot4_quant_q81_moe_grouped_mode(
+                            cb.w13_layout.kernel_name(),
+                            x_q81.as_ref(), cb.w13_bank.as_ref(), ids_all, wts_all,
+                            cb.expert_map.as_ref(), gu_ref, total_k, 2 * inter, hidden,
+                            k_top as i32, false, 1.0,
+                        )?;
+                        let h_q81 = rocm.inkling2_moe_swiglu_softcap_q8_1(
+                            gu_ref, total_k, inter, 1.0,
+                            self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
+                        )?;
+                        rocm.inkling2_dot4_quant_q81_moe_grouped_mode(
+                            cb.w2_layout.kernel_name(),
+                            h_q81.as_ref(), cb.w2_bank.as_ref(), ids_all, wts_all,
+                            cb.expert_map.as_ref(), out_rows, total_k, hidden, inter,
+                            1, false, 1.0,
+                        )?;
+                        Ok(())
                     };
-                    let banks: Vec<(usize, bool, &ContiguousIq4nlBank)> = bank
-                        .iq4nl_gpu0
-                        .iter()
-                        .map(|b| (b.ordinal, false, b))
-                        .chain(bank.iq4nl_gpu1.iter().map(|(_, b)| (b.ordinal, true, b)))
-                        .collect();
-                    if peer_rows {
+                    run_grouped_banks_routed(
+                        rocm0, &banks, seq * hidden, total_k * hidden, total_k,
+                        x_dev, ids_dev.as_ref(), wts_dev.as_ref(), rows_all.as_ref(),
+                        |rocm, cb, x, ids, wts, out| {
+                            let gu = if rocm.ordinal() == rocm0.ordinal() { Some(gu_all.as_ref()) } else { None };
+                            run_grouped_rows_batched(rocm, cb, x, ids, wts, out, gu)
+                        },
+                    )?;
+                    let out_tok = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                    let rows_tok = rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
+                    let wts_tok = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::F32)?;
+                    for s in 0..seq {
+                        rocm0.copy_bytes_into(rows_tok.as_ref(), 0, rows_all.as_ref(), s * k_top * hidden * 4, k_top * hidden * 4)?;
+                        rocm0.copy_bytes_into(wts_tok.as_ref(), 0, wts_dev.as_ref(), s * k_top * 4, k_top * 4)?;
+                        rocm0.launch_moe_rows_reduce_w(
+                            grim_backend_rocm::as_rocm(rows_tok.as_ref())
+                                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                            grim_backend_rocm::as_rocm(wts_tok.as_ref())
+                                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                            grim_backend_rocm::as_rocm(out_tok.as_ref())
+                                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                            hidden,
+                            k_top,
+                        )?;
+                        rocm0.copy_bytes_into(out0_dev.as_ref(), s * hidden * 4, out_tok.as_ref(), 0, hidden * 4)?;
+                    }
+                    return Ok(out0_dev);
+                }
+                // Hoist per-token scratch buffers outside `for s in 0..seq` to eliminate
+                // `4 * seq` device allocations per layer on every verify step.
+                let out_tok = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                let x_tok = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+                let ids_tok = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::U32)?;
+                let wts_tok = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::F32)?;
+                let rows_scratch = if peer_rows {
+                    Some(rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?)
+                } else {
+                    None
+                };
+                for s in 0..seq {
+                    rocm0.copy_bytes_into(x_tok.as_ref(), 0, x_dev, s * hidden * 4, hidden * 4)?;
+                    rocm0.copy_bytes_into(ids_tok.as_ref(), 0, ids_dev.as_ref(), s * k_top * 4, k_top * 4)?;
+                    rocm0.copy_bytes_into(wts_tok.as_ref(), 0, wts_dev.as_ref(), s * k_top * 4, k_top * 4)?;
+                    if let Some(rows) = rows_scratch.as_ref() {
+                        // Zero `rows` per token (`if (slot < 0) return;` in grouped MoE skips
+                        // peer-owned expert slots instead of overwriting them).
+                        let rows_rocm = grim_backend_rocm::as_rocm(rows.as_ref())
+                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                        rocm0.launch_memset_u8(rows_rocm, 0, k_top * hidden * 4)?;
                         // C4: every bank returns its raw rows; the executing
                         // device sums them and reduces ONCE in fixed k order,
                         // so the result cannot depend on the partition.
-                        let rows = rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
                         run_grouped_banks_routed(
                             rocm0, &banks, hidden, k_top * hidden, k_top,
                             x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), rows.as_ref(),
@@ -7278,14 +7341,60 @@ impl Inkling2Loop {
             if n_blocks > 0 { Some(block_states_dev.as_ref()) } else { None },
             x_dev.as_ref(), oq, n_blocks, 1, seq, hidden, eps,
         )?;
-        let (out_seq, slice_dev) = if seq > 1 && !full_logits {
+        let taps_needed = self.mtp_head.is_some()
+            || self
+                .dflash2_taps_enabled
+                .load(std::sync::atomic::Ordering::Relaxed);
+        // DFlash2/MTP taps need full-seq normed rows. Logits may only need the last row.
+        let (normed_dev, out_seq) = if seq > 1 && !full_logits && !taps_needed {
             let last = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
             rocm0.copy_bytes_into(last.as_ref(), 0, pooled_dev.as_ref(), (seq - 1) * hidden * 4, hidden * 4)?;
-            (1usize, last)
+            let (n, _) = rocm0.inkling2_rmsnorm(last.as_ref(), self.final_norm_dev.as_deref(), 1, hidden, eps)?;
+            (n, 1usize)
+        } else if seq > 1 && !full_logits && taps_needed {
+            // Capture full-seq normed rows for taps, then keep only last row for logits.
+            let (normed_all, _) = rocm0.inkling2_rmsnorm(pooled_dev.as_ref(), self.final_norm_dev.as_deref(), seq, hidden, eps)?;
+            tap_mtp(self.cfg.num_hidden_layers + self.cfg.loop_num_passes * 12, normed_all.as_ref(), &mut mtp_taps);
+            // Also directly target tap slot 48 (c_.n_visits = final normed hidden state).
+            if let Some(pos48) = mtp_targets.iter().position(|&t| t == 48) {
+                if let Some(rs) = normed_all.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                    if let Ok(v) = rs.copy_to_host() {
+                        let vals: Vec<f32> = v
+                            .chunks_exact(4)
+                            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                            .collect();
+                        if vals.len() >= seq * hidden {
+                            mtp_taps[pos48] = vals[..seq * hidden].to_vec();
+                        }
+                    }
+                }
+            }
+            let last = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+            rocm0.copy_bytes_into(last.as_ref(), 0, normed_all.as_ref(), (seq - 1) * hidden * 4, hidden * 4)?;
+            (last, 1usize)
         } else {
-            (seq, pooled_dev)
+            let (n, _) = rocm0.inkling2_rmsnorm(pooled_dev.as_ref(), self.final_norm_dev.as_deref(), seq, hidden, eps)?;
+            (n, seq)
         };
-        let (normed_dev, _) = rocm0.inkling2_rmsnorm(slice_dev.as_ref(), self.final_norm_dev.as_deref(), out_seq, hidden, eps)?;
+        if taps_needed && !(seq > 1 && !full_logits) {
+            tap_mtp(self.cfg.num_hidden_layers + self.cfg.loop_num_passes * 12, normed_dev.as_ref(), &mut mtp_taps);
+            // Also directly target tap slot 48 (c_.n_visits = final normed hidden state).
+            if let Some(pos48) = mtp_targets.iter().position(|&t| t == 48) {
+                if let Some(rs) = normed_dev.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                    if let Ok(v) = rs.copy_to_host() {
+                        let vals: Vec<f32> = v
+                            .chunks_exact(4)
+                            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                            .collect();
+                        if vals.len() >= seq * hidden {
+                            mtp_taps[pos48] = vals[..seq * hidden].to_vec();
+                        } else if vals.len() >= out_seq * hidden {
+                            mtp_taps[pos48] = vals[..out_seq * hidden].to_vec();
+                        }
+                    }
+                }
+            }
+        }
         let n_tensor = Tensor::new(
             std::sync::Arc::from(normed_dev),
             Shape::new(vec![out_seq, hidden]),
@@ -8737,6 +8846,8 @@ impl Inkling2Loop {
             )?;
             let (normed, _) =
                 rocm0.inkling2_rmsnorm(pooled.as_ref(), self.final_norm_dev.as_deref(), seq, hidden, eps)?;
+            // Tap 48 is the final normed hidden state (after output_query depth pooling + final_norm).
+            capture_mtp_tap(48, normed.as_ref(), &rocm0, &mut mtp_taps_dev);
             let n_tensor = Tensor::new(
                 std::sync::Arc::from(normed),
                 Shape::new(vec![seq, hidden]),
@@ -8858,6 +8969,12 @@ impl Inkling2Loop {
     }
 
     pub fn mtp_tap_layers(&self) -> Vec<usize> {
+        if self
+            .dflash2_taps_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return vec![5, 23, 41, 48];
+        }
         std::env::var("GRIM_INKLING2_TAP_LAYERS")
             .ok()
             .map(|v| {
@@ -8866,10 +8983,11 @@ impl Inkling2Loop {
                     .collect()
             })
             .unwrap_or_else(|| {
-                self.mtp_head
-                    .as_ref()
-                    .map(|m| m.cfg.target_layer_ids.clone())
-                    .unwrap_or_default()
+                if let Some(m) = self.mtp_head.as_ref() {
+                    m.cfg.target_layer_ids.clone()
+                } else {
+                    Vec::new()
+                }
             })
     }
 
@@ -8900,6 +9018,56 @@ impl Inkling2Loop {
         Some((base_pos, ctx_seq, packed))
     }
 
+    /// Device-resident DFlash2 taps: returns `(base_pos, ctx_seq, [tap0..tap3 ptrs])`
+    /// ONLY when all 4 graph-captured MTP tap buffers live on `target_ord` and hold at
+    /// least `min_rows` rows (prevents cross-GPU pointer faults on multi-GPU splits and
+    /// out-of-bounds reads on eager/prefill steps).
+    pub fn inkling2_dflash2_taps_dev_ptrs(
+        &self,
+        target_ord: usize,
+        min_rows: usize,
+        dst_stream: *mut std::ffi::c_void,
+    ) -> Option<(usize, usize, [u64; 4])> {
+        if min_rows == 0 {
+            return None;
+        }
+        let hidden = self.cfg.hidden_size;
+        let gs_guard = self.graph_state.lock().ok()?;
+        let gs = gs_guard.as_ref()?;
+        if gs.mtp_taps_dev.len() < 4 {
+            return None;
+        }
+        let mut ptrs = [0u64; 4];
+        for i in 0..4 {
+            let (tap_ord, b) = gs.mtp_taps_dev[i].as_ref()?;
+            if *tap_ord != target_ord || b.shape().elem_count() < min_rows * hidden {
+                return None;
+            }
+            ptrs[i] = b.device_ptr()?;
+        }
+        drop(gs_guard);
+        let (base_pos, ctx_seq, _) = self
+            .last_mtp_hiddens
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if ctx_seq < min_rows {
+            return None;
+        }
+        // Ensure graph replay writes on target active stream are complete before
+        // DFlash2's non-blocking `gpu.stream` reads tap buffers.
+        let rocm = grim_backend_rocm::RocmDevice::shared(target_ord);
+        let _dev_guard = grim_backend_rocm::DeviceGuard::set(target_ord as i32);
+        let producer = rocm.active_stream();
+        if !dst_stream.is_null() && dst_stream != producer {
+            let _ = grim_backend_rocm::kernels::dflash2::fence_stream_to_stream(&rocm, producer, dst_stream);
+        } else {
+            let _ = grim_backend_rocm::kernels::dflash2::sync_stream(producer.cast());
+        }
+        Some((base_pos, ctx_seq, ptrs))
+    }
+
     /// Borrowed target embedding lookup + `embed_norm` for a DFlash2 drafter (`[tokens.len() * hidden]`).
     pub fn dflash2_embed_tokens(&self, tokens: &[u32]) -> Result<Vec<f32>> {
         let h = self.cfg.hidden_size;
@@ -8911,6 +9079,162 @@ impl Inkling2Loop {
             out.extend_from_slice(&rms_norm(row, Some(&self.embed_norm), self.cfg.rms_norm_eps, h));
         }
         Ok(out)
+    }
+
+    /// GPU-only embed+norm for one token row, D2D-copied into `dst_ptr + row_index*hidden*4`
+    /// on `dst_ord`. Synchronizes `rocm` before returning so `normed` stays alive across the
+    /// D2D copy and `dst_ptr` is visible to DFlash2's non-blocking `gpu.stream`.
+    pub fn dflash2_embed_token_row_gpu(
+        &self,
+        token: u32,
+        dst_ptr: u64,
+        dst_ord: usize,
+        row_index: usize,
+        dst_stream: *mut std::ffi::c_void,
+    ) -> Result<bool> {
+        let Device::Rocm(ord) = self.device else {
+            return Ok(false);
+        };
+        if ord as usize != dst_ord {
+            return Ok(false);
+        }
+        let _dev_guard = grim_backend_rocm::DeviceGuard::set(ord as i32);
+        let h = self.cfg.hidden_size;
+        let emb = self.embed.forward(&[token], 1, h)?;
+        let rocm = grim_backend_rocm::RocmDevice::shared(ord as usize);
+        let (normed, _) = rocm
+            .inkling2_rmsnorm(
+                emb.storage().as_ref(),
+                self.embed_norm_dev.as_deref(),
+                1,
+                h,
+                self.cfg.rms_norm_eps,
+            )
+            .map_err(grim_core::Error::Tensor)?;
+        let src_ptr = normed.device_ptr().ok_or_else(|| {
+            grim_core::Error::Config("dflash2 embed normed missing device_ptr".into())
+        })?;
+        let bytes = h * 4;
+        let dst = dst_ptr + (row_index * bytes) as u64;
+        let producer = rocm.active_stream();
+        grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(dst, src_ptr, bytes, producer.cast())
+            .map_err(grim_core::Error::Tensor)?;
+        if !dst_stream.is_null() && dst_stream != producer {
+            grim_backend_rocm::kernels::dflash2::fence_stream_to_stream(&rocm, producer, dst_stream)
+                .map_err(grim_core::Error::Tensor)?;
+        } else {
+            grim_backend_rocm::kernels::dflash2::sync_stream(producer.cast())
+                .map_err(grim_core::Error::Tensor)?;
+        }
+        Ok(true)
+    }
+
+    /// Run unembed on GPU from a device hidden pointer (zero D2H/H2D).
+    pub fn dflash2_unembed_logits_gpu_from_ptr(
+        &self,
+        hidden_ptr: u64,
+        rows: usize,
+        dst_stream: *mut std::ffi::c_void,
+    ) -> Result<(grim_tensor::Tensor, usize)> {
+        let h = self.cfg.hidden_size;
+        if rows == 0 || hidden_ptr == 0 {
+            return Err(grim_core::Error::Config("dflash2_unembed_logits_gpu_from_ptr: empty input".into()));
+        }
+        let Device::Rocm(ord) = self.device else {
+            return Err(grim_core::Error::Config("dflash2_unembed_logits_gpu_from_ptr requires ROCm".into()));
+        };
+        let rocm = grim_backend_rocm::RocmDevice::shared(ord as usize);
+        let shape = Shape::new(vec![rows, h]);
+        let st = grim_tensor::CoreTensorOps::zeros(rocm.as_ref(), &shape, grim_tensor::DType::F32)
+            .map_err(grim_core::Error::Tensor)?;
+        let dst_ptr = st.device_ptr().ok_or_else(|| grim_core::Error::Config("dflash2_unembed tmp missing device_ptr".into()))?;
+        let bytes = rows * h * 4;
+        grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(dst_ptr, hidden_ptr, bytes, rocm.active_stream().cast())
+            .map_err(grim_core::Error::Tensor)?;
+        let t = Tensor::new(std::sync::Arc::from(st), shape, grim_tensor::DType::F32, grim_tensor::QuantProvenance::GrimNative, self.device.clone());
+        let logits = self.unembed.forward(&t).map_err(grim_core::Error::Tensor)?;
+        let producer = rocm.active_stream();
+        if !dst_stream.is_null() && dst_stream != producer {
+            let _dev_guard = grim_backend_rocm::DeviceGuard::set(rocm.ordinal() as i32);
+            grim_backend_rocm::kernels::dflash2::fence_stream_to_stream(&rocm, producer, dst_stream)
+                .map_err(grim_core::Error::Tensor)?;
+        }
+        let row_stride = logits.shape().dims().last().copied().unwrap_or(0);
+        let valid_vocab = self.cfg.unpadded_vocab_size.min(row_stride);
+        Ok((logits, valid_vocab))
+    }
+
+    /// Run unembed on GPU for hidden rows, returning `(logits_tensor, valid_vocab)` on device.
+    /// Synchronizes `rocm` before returning so `Linear::forward`'s async GEMV completes before
+    /// DFlash2's non-blocking `gpu.stream` reads `logits_tensor` (and before `logits_tensor` drops).
+    pub fn dflash2_unembed_logits_gpu(
+        &self,
+        hidden_rows: &[f32],
+        rows: usize,
+        dst_stream: *mut std::ffi::c_void,
+    ) -> Result<(grim_tensor::Tensor, usize)> {
+        let h = self.cfg.hidden_size;
+        let expected = rows * h;
+        if rows == 0 || hidden_rows.len() < expected {
+            return Err(grim_core::Error::Config(format!(
+                "dflash2_unembed_logits_gpu: hidden_rows len {} < expected {}",
+                hidden_rows.len(),
+                expected
+            )));
+        }
+        let slice = &hidden_rows[..expected];
+        let shape = Shape::new(vec![rows, h]);
+        let (t, rocm_opt) = if let Device::Rocm(ord) = self.device {
+            let rocm = grim_backend_rocm::RocmDevice::shared(ord as usize);
+            let st = grim_tensor::CoreTensorOps::from_cpu(
+                rocm.as_ref(),
+                slice,
+                &shape,
+                grim_tensor::DType::F32,
+            )
+            .map_err(grim_core::Error::Tensor)?;
+            (
+                Tensor::new(
+                    std::sync::Arc::from(st),
+                    shape,
+                    grim_tensor::DType::F32,
+                    grim_tensor::QuantProvenance::GrimNative,
+                    self.device.clone(),
+                ),
+                Some(rocm),
+            )
+        } else {
+            let storage = std::sync::Arc::new(grim_backend_cpu::CpuStorage::new(
+                slice.to_vec(),
+                shape.clone(),
+                grim_tensor::DType::F32,
+            )) as std::sync::Arc<dyn grim_tensor::BackendStorage>;
+            (
+                Tensor::new(
+                    storage,
+                    shape,
+                    grim_tensor::DType::F32,
+                    grim_tensor::QuantProvenance::GrimNative,
+                    Device::Cpu,
+                ),
+                None,
+            )
+        };
+        let logits = self.unembed.forward(&t).map_err(grim_core::Error::Tensor)?;
+        if let Some(rocm) = rocm_opt {
+            let _dev_guard = grim_backend_rocm::DeviceGuard::set(rocm.ordinal() as i32);
+            let producer = rocm.active_stream();
+            if !dst_stream.is_null() && dst_stream != producer {
+                grim_backend_rocm::kernels::dflash2::fence_stream_to_stream(&rocm, producer, dst_stream)
+                    .map_err(grim_core::Error::Tensor)?;
+            } else {
+                grim_backend_rocm::kernels::dflash2::sync_stream(producer.cast())
+                    .map_err(grim_core::Error::Tensor)?;
+            }
+        }
+        let row_stride = logits.shape().dims().last().copied().unwrap_or(0);
+        let valid_vocab = self.cfg.unpadded_vocab_size.min(row_stride);
+        Ok((logits, valid_vocab))
     }
 
     /// Borrowed target `unembed` projection returning top-`k` `(token_id, logit)` pairs.
@@ -8979,22 +9303,31 @@ impl Inkling2Loop {
             .map_err(grim_core::Error::Tensor)?;
         let vocab = logits.len() / rows;
         let valid_vocab = self.cfg.unpadded_vocab_size.min(vocab);
-        let softcap = 30.0f32;
+        let k_keep = topk.min(valid_vocab);
         let mut results = Vec::with_capacity(rows);
         for r in 0..rows {
             let row_logits = &logits[r * vocab..r * vocab + valid_vocab];
-            let mut pairs: Vec<(u32, f32)> = row_logits
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| (i as u32, softcap * (v / softcap).tanh()))
-                .collect();
-            let k = topk.min(pairs.len());
-            if k > 0 && k < pairs.len() {
-                pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-                pairs.truncate(k);
+            // Zero-allocation top-K scan (avoids allocating a 200K-element Vec per row).
+            let mut top: Vec<(u32, f32)> = Vec::with_capacity(k_keep);
+            for (i, &v) in row_logits.iter().enumerate() {
+                if top.len() < k_keep {
+                    top.push((i as u32, v));
+                    if top.len() == k_keep {
+                        top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    }
+                } else if v > top[k_keep - 1].1 {
+                    let mut pos = k_keep - 1;
+                    while pos > 0 && v > top[pos - 1].1 {
+                        top[pos] = top[pos - 1];
+                        pos -= 1;
+                    }
+                    top[pos] = (i as u32, v);
+                }
             }
-            pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-            results.push(pairs);
+            if top.len() < k_keep {
+                top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            }
+            results.push(top);
         }
         Ok(results)
     }

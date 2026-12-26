@@ -27,6 +27,9 @@ pub trait NativeMtp: grim_core::CausalLm {
         positions: &Tensor,
     ) -> Result<DraftBlock>;
 
+    /// Real unpadded seq for fixed-M graph verify (DFlash2). Default no-op.
+    fn set_graph_real_seq(&self, _real_seq: usize) {}
+
     /// Like [`predict_multi`], but the base/trunk forward for `input_ids` has already been run by
     /// the caller and its logits are supplied as `base_logits`. This must **not** run the base
     /// forward again: re-appending the same input token at the same position double-counts a token

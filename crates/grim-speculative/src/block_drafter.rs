@@ -108,6 +108,26 @@ pub trait BlockDrafter: Send + Sync {
     /// Discard all staged drafter KV rows from the current round.
     fn rollback(&self, session: &mut dyn SessionT) -> Result<()>;
 
+    /// Optional zero-copy GPU ingest path (gather taps from device pointers).
+    fn ingest_context_from_device_taps(
+        &self,
+        _tap_ptrs: [u64; 4],
+        _rows: usize,
+        _row_offset: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// ROCm device ordinal hosting this drafter's GPU state, if GPU-resident.
+    fn gpu_device_ordinal(&self) -> Option<usize> {
+        None
+    }
+
+    /// ROCm stream pointer for drafter GPU state.
+    fn gpu_stream_ptr(&self) -> Option<*mut std::ffi::c_void> {
+        None
+    }
+
     /// Clear all live and staged drafter KV (called on fresh prompt / new session).
     fn reset(&self) {}
 }
