@@ -2376,17 +2376,48 @@ impl SpeculativeCausalLm {
                         .append(&anchor_ids);
                 }
 
-                // 1. Draft: try zero-cost suffix fast path first during decode.
-                // Suffix matches cost 0 ms on GPU; allow up to `max_depth.min(4)` tokens
-                // instead of clamping to `draft_depth_k` (which may be 1 after a neural miss).
+                // 1. Draft: optional oracle bypass (env-gated, off by default) for parity diagnostics.
                 let t_draft0 = std::time::Instant::now();
                 let mut draft_tokens: Vec<u32> = Vec::new();
                 let mut used_suffix = false;
+                let mut used_oracle = false;
+                static ORACLE_CFG: std::sync::OnceLock<Option<(usize, Vec<u32>)>> = std::sync::OnceLock::new();
+                let oracle_cfg = ORACLE_CFG.get_or_init(|| {
+                    let path = std::env::var("GRIM_DFLASH2_ORACLE_TOKENS").ok()?;
+                    let start_pos: usize = std::env::var("GRIM_DFLASH2_ORACLE_START_POS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let txt = std::fs::read_to_string(&path).ok()?;
+                    let toks: Vec<u32> = txt
+                        .split_whitespace()
+                        .filter_map(|s| s.parse::<u32>().ok())
+                        .collect();
+                    eprintln!(
+                        "[dflash2-oracle] ACTIVE path={path} start_pos={start_pos} len={} (suffix+neural drafters bypassed)",
+                        toks.len()
+                    );
+                    Some((start_pos, toks))
+                });
+                if let Some((start_pos, toks)) = oracle_cfg.as_ref() {
+                    if is_decode && draft_depth_k > 0 {
+                        let cur_pos = session.current_pos();
+                        if cur_pos >= *start_pos {
+                            let base_idx = cur_pos - *start_pos;
+                            for j in 0..draft_depth_k {
+                                if let Some(&tk) = toks.get(base_idx + j) {
+                                    draft_tokens.push(tk);
+                                }
+                            }
+                            used_oracle = !draft_tokens.is_empty();
+                        }
+                    }
+                }
                 let no_suffix = matches!(
                     std::env::var("GRIM_DFLASH2_NO_SUFFIX").ok().as_deref(),
                     Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON")
                 );
-                if !no_suffix && is_decode && max_depth > 0 {
+                if !used_oracle && !no_suffix && is_decode && max_depth > 0 {
                     let suffix_k = max_depth.min(4);
                     let (match_len, sblock) = self
                         .astrum_suffix_drafter
@@ -2398,7 +2429,7 @@ impl SpeculativeCausalLm {
                         used_suffix = true;
                     }
                 }
-                if !used_suffix && is_decode && draft_depth_k > 0 {
+                if !used_oracle && !used_suffix && is_decode && draft_depth_k > 0 {
                     if let Some(adapter) = &self.dflash2_adapter {
                         let block = adapter.draft(session, anchor, draft_depth_k)?;
                         draft_tokens = block.tokens;
@@ -2494,6 +2525,26 @@ impl SpeculativeCausalLm {
                         }
                     };
                     session.set_full_output_logits(false);
+
+                    // Optional logits dump for parity diagnostics (same env var as plain/native MTP).
+                    if let Ok(prefix) = std::env::var("GRIM_MTP_LOGITS_PREFIX") {
+                        if let Ok(flat) = v_out.to_vec_f32() {
+                            if let Some(&vocab) = v_out.shape().dims().last() {
+                                for r in 0..m {
+                                    if (r + 1) * vocab <= flat.len() {
+                                        let pos = base_pos as usize + r;
+                                        let path = format!("{prefix}.p{pos:06}.r{r}.bin");
+                                        if let Ok(mut f) = std::fs::File::create(&path) {
+                                            use std::io::Write as _;
+                                            for x in &flat[r * vocab..(r + 1) * vocab] {
+                                                let _ = f.write_all(&x.to_le_bytes());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     // Greedy prefix verification across all `m` rows.
                     // Fast path: when `v_out` lives on ROCm, run row-wise argmax on-device

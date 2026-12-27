@@ -118,6 +118,17 @@ pub trait DecodeGraphModel: Send + Sync {
         None
     }
 
+    /// Debug: zero the per-application graph debug bank (`GRIM_INKLING2_GRAPH_DBG`).
+    fn dbg_clear_graph_bank(&self, _ord: usize) -> Result<()> {
+        Ok(())
+    }
+
+    /// Debug: read back the per-application graph debug bank (`GRIM_INKLING2_GRAPH_DBG`),
+    /// synchronized before D2H copy.
+    fn dbg_read_graph_bank(&self, _ord: usize) -> Option<Vec<f32>> {
+        None
+    }
+
     /// Allocate or retrieve a fixed decode buffer pool for this model.
     fn get_or_create_decode_graph(&self, max_ctx: usize, batch: usize) -> Result<DecodeGraph>;
 
@@ -12202,6 +12213,13 @@ pub(crate) fn inkling2_step_scratch_bytes() -> usize {
 }
 
 impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
+    fn dbg_clear_graph_bank(&self, ord: usize) -> Result<()> {
+        self.inkling2_clear_dbg(ord).map_err(Into::into)
+    }
+
+    fn dbg_read_graph_bank(&self, ord: usize) -> Option<Vec<f32>> {
+        self.inkling2_read_dbg(ord)
+    }
     fn get_or_create_decode_graph(&self, max_ctx: usize, batch: usize) -> Result<DecodeGraph> {
         if !decode_graph_enabled() {
             return Err(grim_core::error::Error::Backend("decode graph disabled by env".into()));

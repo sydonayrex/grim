@@ -5882,6 +5882,21 @@ impl Inkling2Loop {
         let kv_len = arena.len;
         let cache_offset = (kv_len - seq) as u32;
         let out_shape = Shape::new(vec![seq, nq, hd]);
+        // Debug-only: record L0 attention inputs into spare dbg_bank slots (12=k_conv, 13=v_normed, 14=q_dev).
+        if layer_idx == 0 && dump_pass() == 0 {
+            DBG_BANKS.with(|d| {
+                if let Some(bank) = d.borrow().as_ref().and_then(|v| v.get(base_ord)).and_then(|b| b.as_ref()) {
+                    use grim_tensor::MemoryOps;
+                    let rb = self.cfg.hidden_size * 4;
+                    let base = self.total_slots() * rb;
+                    let kb = (nkv * hd * 4).min(rb);
+                    let qb = (nq * hd * 4).min(rb);
+                    let _ = rocm0.copy_bytes_into(bank.as_ref(), base + 12 * rb, k_conv.as_ref(), 0, kb);
+                    let _ = rocm0.copy_bytes_into(bank.as_ref(), base + 13 * rb, v_normed.as_ref(), 0, kb);
+                    let _ = rocm0.copy_bytes_into(bank.as_ref(), base + 14 * rb, q_dev.storage().as_ref(), 0, qb);
+                }
+            });
+        }
         #[cfg_attr(not(test), allow(unused))]
         if std::env::var("GRIM_INKLING2_SUB_DUMP").is_ok() && !rocm0.is_capturing() {
             eprintln!("[kprobe] l{layer_idx} full={} seq={seq} nq={nq} nkv={nkv} hd={hd} window={window:?} extent={} k8v4={} kvlen={kv_len}", layer.is_full, layer.rel_extent, arena.is_k8v4);

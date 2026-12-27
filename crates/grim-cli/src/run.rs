@@ -1191,6 +1191,13 @@ fn try_graph_decode_step(
             }
         }
     }
+    // Optional per-application replay debug bank clear (requires both env vars).
+    if std::env::var_os("GRIM_INKLING2_GRAPH_DBG_DIR").is_some()
+        && std::env::var_os("GRIM_INKLING2_GRAPH_DBG").is_some()
+    {
+        let _ = graph_model.dbg_clear_graph_bank(0);
+        let _ = graph_model.dbg_clear_graph_bank(1);
+    }
     if let Err(e) = graph_model.forward_replay(g, token_id) {
         // Replay failure drops the stale graph so the next attempt (after
         // the retry interval) re-seeds + re-captures from the eager caches.
@@ -1204,6 +1211,9 @@ fn try_graph_decode_step(
         return None;
     }
     g.buffers.current_pos = g.buffers.current_pos.wrapping_add(1);
+    if std::env::var_os("GRIM_INKLING2_GRAPH_DBG_DIR").is_some() {
+        eprintln!("[g1-tok] pos={} token_id={token_id}", g.buffers.current_pos.saturating_sub(1));
+    }
     if std::env::var_os("GRIM_M1_STATE").is_some() {
         use grim_tensor::BackendStorage as _;
         let mut sc4 = [0f32; 4];
@@ -1251,6 +1261,23 @@ fn try_graph_decode_step(
                     for x in &flat[flat.len() - vocab..] {
                         let _ = f.write_all(&x.to_le_bytes());
                     }
+                }
+            }
+        }
+    }
+    // Optional per-application replay debug bank dump at pos=48 (control) and pos=49.
+    if let (Ok(dir), Some(_)) = (
+        std::env::var("GRIM_INKLING2_GRAPH_DBG_DIR"),
+        std::env::var_os("GRIM_INKLING2_GRAPH_DBG"),
+    ) {
+        let pos = g.buffers.current_pos.saturating_sub(1);
+        if pos == 48 || pos == 49 {
+            let _ = std::fs::create_dir_all(&dir);
+            for ord in 0..2 {
+                if let Some(vals) = graph_model.dbg_read_graph_bank(ord) {
+                    eprintln!("[graph-dbg-dump] pos={pos} ord={ord} elems={}", vals.len());
+                    let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let _ = std::fs::write(format!("{dir}/dbg_pos{pos}_ord{ord}.f32"), bytes);
                 }
             }
         }
@@ -4053,6 +4080,24 @@ pub async fn cmd_run(
                 let dims = logits.shape().dims();
                 let rows = if dims.len() == 2 { dims[0] } else { 1 };
                 let use_multi = !is_prefill && emitted > 1 && rows >= emitted && (logits.shape().elem_count() % vocab == 0);
+
+                // Eager M=1 logits dump (absolute-position naming matching the graph path).
+                if !is_prefill && !use_multi && std::env::var("GRIM_DECODE_GRAPH").as_deref() == Ok("0") {
+                    if let Ok(prefix) = std::env::var("GRIM_MTP_LOGITS_PREFIX") {
+                        if let Ok(flat) = logits.to_vec_f32() {
+                            if flat.len() >= vocab {
+                                let pos = session.current_pos().saturating_sub(1);
+                                let path = format!("{prefix}.p{pos:06}.r0.bin");
+                                if let Ok(mut f) = std::fs::File::create(&path) {
+                                    use std::io::Write as _;
+                                    for x in &flat[flat.len() - vocab..] {
+                                        let _ = f.write_all(&x.to_le_bytes());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if logprobs > 0 {
                     let logits_vec = logits.to_vec_f32()?;
