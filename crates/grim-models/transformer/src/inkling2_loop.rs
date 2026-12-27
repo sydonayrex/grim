@@ -5622,7 +5622,8 @@ impl Inkling2Loop {
         } else {
             None
         };
-        if seq > 1 && !rocm0.is_capturing() {
+        // Also record during capture: replays must refresh the rollback buffers.
+        if seq > 1 {
             let _ = SconvRollbackBuf::save_into(&mut slot.k_sconv_rb, rocm0, k_st, k_lin.storage().as_ref(), slot.k_sconv_len, seq, kv_dim, hist);
             let _ = SconvRollbackBuf::save_into(&mut slot.v_sconv_rb, rocm0, v_st, v_lin.storage().as_ref(), slot.v_sconv_len, seq, kv_dim, hist);
         }
@@ -6967,7 +6968,8 @@ impl Inkling2Loop {
             slot.attn_sconv_dev = Some(rocm0.zeros(&Shape::new(vec![hist, hdim]), grim_tensor::DType::F32)?);
             slot.attn_sconv_len = 0;
         }
-        if seq > 1 && !rocm0.is_capturing() {
+        // Also record during capture: replays must refresh the rollback buffers.
+        if seq > 1 {
             let _ = SconvRollbackBuf::save_into(&mut slot.attn_sconv_rb, &rocm0, slot.attn_sconv_dev.as_deref().unwrap(), h_attn.as_ref(), slot.attn_sconv_len, seq, hdim, hist);
         }
         let attn_sconv_sptr = if rocm0.is_capturing()
@@ -7115,7 +7117,8 @@ impl Inkling2Loop {
             slot.mlp_sconv_dev = Some(rocm0.zeros(&Shape::new(vec![hist, hdim]), grim_tensor::DType::F32)?);
             slot.mlp_sconv_len = 0;
         }
-        if seq > 1 && !rocm0.is_capturing() {
+        // Also record during capture: replays must refresh the rollback buffers.
+        if seq > 1 {
             let _ = SconvRollbackBuf::save_into(&mut slot.mlp_sconv_rb, &rocm0, slot.mlp_sconv_dev.as_deref().unwrap(), mlp_raw.as_ref(), slot.mlp_sconv_len, seq, hdim, hist);
         }
         let (mlp_out, _) = rocm0.inkling2_sconv_static_devseq(
