@@ -3928,6 +3928,25 @@ extern "C" __global__ void grim_moe_rows_reduce_w(
     out[h] = acc;
 }
 
+// Batched weighted fixed-order reduction of per-expert rows `[seq, k_top, hidden]`
+// into `[seq, hidden]` in a single launch with zero D2D row copies.
+// Per-token accumulation order (`r = 0..k_top` ascending) is bitwise identical
+// to `grim_moe_rows_reduce_w`.
+extern "C" __global__ void grim_moe_rows_reduce_w_batched(
+    const float* __restrict__ rows, const float* __restrict__ wts,
+    float* __restrict__ out, int hidden, int k_top, int seq)
+{
+    const int h = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tok = blockIdx.y;
+    if (h >= hidden || tok >= seq) return;
+    const float* rows_tok = rows + (long long)tok * k_top * hidden;
+    const float* wts_tok  = wts  + (long long)tok * k_top;
+    float acc = 0.0f;
+    for (int r = 0; r < k_top; ++r)
+        acc += wts_tok[r] * rows_tok[(long long)r * hidden + h];
+    out[(long long)tok * hidden + h] = acc;
+}
+
 // Row-blocked IQ forward GEMM, modeled on grim_fused_dequant_gemm_iq1s_tiled.
 // A CTA owns TILE_M activation rows x TILE_N output columns; per 256-weight
 // super-block it dequantizes the TILE_N column blocks ONCE into LDS, and every

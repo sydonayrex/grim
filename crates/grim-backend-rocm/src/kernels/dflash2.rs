@@ -1049,7 +1049,132 @@ extern "C" __global__ void grim_dflash2_w4_ghostraven_nk_row8_f32(
     }
 }
 
-// Prototype 16: HRX AMDGPU packed-word Q8 + per-32 f16 scale (v_fma_mix_f32_f16lo pattern)
+// GhostRaven W4 with per-output-row f32 scale (prevents single-matrix outliers from crushing weights).
+extern "C" __global__ void grim_dflash2_w4_ghostraven_per_row_nk_row8_f32(
+    const uint16_t* __restrict__ a_bf16,
+    const uint32_t* __restrict__ qw,
+    const float* __restrict__ row_scales,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const float scale = row_scales[col];
+    const int m_lim = m < 8 ? m : 8;
+    const int k_u32 = k >> 3; // 8 u4 nibbles per u32
+    const uint32_t* qw_col = qw + (size_t)col * k_u32;
+    const float minimum = -8.0f * scale;
+
+    float dot_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float sum_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int u = lane; u < k_u32; u += 32) {
+        const uint32_t word = qw_col[u];
+        const int i0 = u << 3;
+        float codes[8];
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            codes[t] = (float)((word >> (t * 4)) & 0x0F);
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const uint32_t* ar2 = (const uint32_t*)(a_bf16 + (size_t)r * k + i0);
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const uint32_t pair = ar2[p];
+                    const float a0 = dflash2_bf16_to_f32((uint16_t)(pair & 0xFFFF));
+                    const float a1 = dflash2_bf16_to_f32((uint16_t)(pair >> 16));
+                    dot_acc[r] = fmaf(codes[p * 2], a0, dot_acc[r]);
+                    dot_acc[r] = fmaf(codes[p * 2 + 1], a1, dot_acc[r]);
+                    sum_acc[r] += a0 + a1;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float d = dot_acc[r];
+        float s = sum_acc[r];
+        d += __shfl_down(d, 16, 32);
+        d += __shfl_down(d, 8, 32);
+        d += __shfl_down(d, 4, 32);
+        d += __shfl_down(d, 2, 32);
+        d += __shfl_down(d, 1, 32);
+        s += __shfl_down(s, 16, 32);
+        s += __shfl_down(s, 8, 32);
+        s += __shfl_down(s, 4, 32);
+        s += __shfl_down(s, 2, 32);
+        s += __shfl_down(s, 1, 32);
+        if (lane == 0 && r < m_lim) out[(size_t)r * n + col] = fmaf(d, scale, s * minimum);
+    }
+}
+
+// GhostRaven W4 with per-group-32 f32 scales (4 consecutive u32 words = 32 weights = 1 group).
+extern "C" __global__ void grim_dflash2_w4_ghostraven_g32_nk_row8_f32(
+    const uint16_t* __restrict__ a_bf16,
+    const uint32_t* __restrict__ qw,
+    const float* __restrict__ group_scales,
+    float* __restrict__ out,
+    int m,
+    int k,
+    int n)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (warp >= n) return;
+    const int col = warp;
+    const int m_lim = m < 8 ? m : 8;
+    const int k_u32 = k >> 3;
+    const int n_groups = k >> 5;
+    const uint32_t* qw_col = qw + (size_t)col * k_u32;
+    const float* gs_col = group_scales + (size_t)col * n_groups;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int u = lane; u < k_u32; u += 32) {
+        const uint32_t word = qw_col[u];
+        const float scale = gs_col[u >> 2];
+        const float minimum = -8.0f * scale;
+        const int i0 = u << 3;
+        float codes[8];
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            codes[t] = (float)((word >> (t * 4)) & 0x0F);
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < m_lim) {
+                const uint32_t* ar2 = (const uint32_t*)(a_bf16 + (size_t)r * k + i0);
+                float d = 0.0f;
+                float s = 0.0f;
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const uint32_t pair = ar2[p];
+                    const float a0 = dflash2_bf16_to_f32((uint16_t)(pair & 0xFFFF));
+                    const float a1 = dflash2_bf16_to_f32((uint16_t)(pair >> 16));
+                    d = fmaf(codes[p * 2], a0, d);
+                    d = fmaf(codes[p * 2 + 1], a1, d);
+                    s += a0 + a1;
+                }
+                acc[r] += fmaf(d, scale, s * minimum);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float v = acc[r];
+        v += __shfl_down(v, 16, 32);
+        v += __shfl_down(v, 8, 32);
+        v += __shfl_down(v, 4, 32);
+        v += __shfl_down(v, 2, 32);
+        v += __shfl_down(v, 1, 32);
+        if (lane == 0 && r < m_lim) out[(size_t)r * n + col] = v;
+    }
+}
 // Mirrors `q8_packed_word_dequant_dot4` from hrx-system-main/.../packed_q8_dequant_dot.loom-test
 extern "C" __global__ void grim_dflash2_q8_f16mix_nk_row8_f32(
     const float* __restrict__ a,
@@ -1272,6 +1397,20 @@ extern "C" __global__ void grim_dflash2_window_attn_f32(
         const float inv = 1.0f / sum_e;
         for (int d = 0; d < head_dim; ++d) o_row[d] *= inv;
     }
+}
+
+// Fast F32 -> BF16 cast for GhostRaven activation inputs (round-to-nearest-even).
+extern "C" __global__ void grim_dflash2_f32_to_bf16(
+    const float* __restrict__ src,
+    uint16_t* __restrict__ dst,
+    int n)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    uint32_t bits = __float_as_uint(src[idx]);
+    const uint32_t lsb = (bits >> 16) & 1u;
+    bits += 0x7FFFu + lsb;
+    dst[idx] = (uint16_t)(bits >> 16);
 }
 
 extern "C" __global__ void grim_dflash2_window_attn_splitkv_devlen_f32(
@@ -1719,11 +1858,14 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_w4_iceraven_nk_row8_fp8",
     "grim_dflash2_w4_whitecrow_nk_row8_f32",
     "grim_dflash2_w4_ghostraven_nk_row8_f32",
+    "grim_dflash2_w4_ghostraven_per_row_nk_row8_f32",
+    "grim_dflash2_w4_ghostraven_g32_nk_row8_f32",
     "grim_dflash2_q8_f16mix_nk_row8_f32",
     "grim_dflash2_w4_ghostcrow_nk_row8_f32",
     "grim_dflash2_w4_ghostraven_nk_row8_w64_f32",
     "grim_dflash2_w4_ghostcrow_nk_row8_w64_f32",
     "grim_dflash2_window_attn_f32",
+    "grim_dflash2_f32_to_bf16",
     "grim_dflash2_window_attn_devlen_f32",
     "grim_dflash2_window_attn_splitkv_devlen_f32",
     "grim_dflash2_rmsnorm_f32",
@@ -2123,6 +2265,119 @@ pub fn launch_dflash2_window_attn_on_stream(
     launch_on_stream_or_resolve(
         device,
         "grim_dflash2_window_attn_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream,
+    )
+}
+
+/// Launch `grim_dflash2_w4_ghostraven_g32_nk_row8_f32` (GhostRaven W4 with per-group-32 f32 scales).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_w4_ghostraven_g32_nk_row8_on_stream(
+    device: &RocmDevice,
+    a_bf16_ptr: u64,
+    qw_ptr: u64,
+    group_scales_ptr: u64,
+    out_ptr: u64,
+    m: i32,
+    k: i32,
+    n: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let row_blocks = ((m.max(1) as u32) + 7) / 8;
+    let total_warps = row_blocks * (n.max(1) as u32);
+    let block = 256u32;
+    let warps_per_blk = block / 32;
+    let grid = (total_warps + warps_per_blk - 1) / warps_per_blk;
+    let mut ap = a_bf16_ptr;
+    let mut qp = qw_ptr;
+    let mut sp = group_scales_ptr;
+    let mut op = out_ptr;
+    let mut mm = m;
+    let mut kk = k;
+    let mut nn = n;
+    let mut params = [
+        arg(&mut ap),
+        arg(&mut qp),
+        arg(&mut sp),
+        arg(&mut op),
+        arg(&mut mm),
+        arg(&mut kk),
+        arg(&mut nn),
+    ];
+    launch_on_stream_or_resolve(
+        device,
+        "grim_dflash2_w4_ghostraven_g32_nk_row8_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream,
+    )
+}
+
+/// Launch `grim_dflash2_w4_ghostraven_per_row_nk_row8_f32` (GhostRaven W4 with per-output-row f32 scales).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_w4_ghostraven_per_row_nk_row8_on_stream(
+    device: &RocmDevice,
+    a_bf16_ptr: u64,
+    qw_ptr: u64,
+    row_scales_ptr: u64,
+    out_ptr: u64,
+    m: i32,
+    k: i32,
+    n: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let row_blocks = ((m.max(1) as u32) + 7) / 8;
+    let total_warps = row_blocks * (n.max(1) as u32);
+    let block = 256u32;
+    let warps_per_blk = block / 32;
+    let grid = (total_warps + warps_per_blk - 1) / warps_per_blk;
+    let mut ap = a_bf16_ptr;
+    let mut qp = qw_ptr;
+    let mut sp = row_scales_ptr;
+    let mut op = out_ptr;
+    let mut mm = m;
+    let mut kk = k;
+    let mut nn = n;
+    let mut params = [
+        arg(&mut ap),
+        arg(&mut qp),
+        arg(&mut sp),
+        arg(&mut op),
+        arg(&mut mm),
+        arg(&mut kk),
+        arg(&mut nn),
+    ];
+    launch_on_stream_or_resolve(
+        device,
+        "grim_dflash2_w4_ghostraven_per_row_nk_row8_f32",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream,
+    )
+}
+
+/// Launch `grim_dflash2_f32_to_bf16` on an explicit stream (for GhostRaven activations).
+pub fn launch_dflash2_f32_to_bf16_on_stream(
+    device: &RocmDevice,
+    src_ptr: u64,
+    dst_ptr: u64,
+    n: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let total = n.max(1) as u32;
+    let block = 256u32;
+    let grid = (total + block - 1) / block;
+    let mut sp = src_ptr;
+    let mut dp = dst_ptr;
+    let mut nn = n;
+    let mut params = [arg(&mut sp), arg(&mut dp), arg(&mut nn)];
+    launch_on_stream_or_resolve(
+        device,
+        "grim_dflash2_f32_to_bf16",
         HipDim3::new(grid, 1, 1),
         HipDim3::new(block, 1, 1),
         &mut params,
@@ -2639,6 +2894,67 @@ pub fn download_bytes_from_ptr(src_ptr: u64, dst: &mut [u8]) -> Result<()> {
     if err != 0 {
         return Err(grim_tensor::error::Error::Backend(format!(
             "dflash2 download_bytes_from_ptr failed: {err:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Non-blocking cross-device stream-to-stream fence using a timing-disabled HIP event.
+///
+/// Strictly **non-captured only**: cross-device `hipStreamWaitEvent` inside a single-device
+/// `hipStreamBeginCapture` bracket is illegal in HIP and fails closed here.
+pub fn fence_cross_device_streams(
+    src_device: &RocmDevice,
+    src_stream: *mut c_void,
+    dst_device: &RocmDevice,
+    dst_stream: *mut c_void,
+) -> Result<()> {
+    if src_device.is_capturing() || dst_device.is_capturing() {
+        return Err(grim_tensor::error::Error::Backend(
+            "fence_cross_device_streams: cross-device HIP event fence is illegal during stream capture"
+                .into(),
+        ));
+    }
+    let src_ord = src_device.ordinal();
+    let dst_ord = dst_device.ordinal();
+    if src_ord == dst_ord {
+        return fence_stream_to_stream(src_device, src_stream, dst_stream);
+    }
+    const HIP_EVENT_DISABLE_TIMING: u32 = 2;
+    let mut ev: *mut c_void = std::ptr::null_mut();
+    {
+        let _src_guard = crate::device::util::DeviceGuard::set(src_ord as i32);
+        let rc = unsafe {
+            crate::device::handles::hipEventCreateWithFlags(&mut ev, HIP_EVENT_DISABLE_TIMING)
+        };
+        if rc != 0 || ev.is_null() {
+            return Err(grim_tensor::error::Error::Backend(format!(
+                "fence_cross_device_streams event create failed on gpu{src_ord}: {rc}"
+            )));
+        }
+        let rc_rec = unsafe { crate::device::handles::hipEventRecord(ev, src_stream) };
+        if rc_rec != 0 {
+            unsafe {
+                let _ = crate::device::handles::hipEventDestroy(ev);
+            }
+            return Err(grim_tensor::error::Error::Backend(format!(
+                "fence_cross_device_streams event record failed on gpu{src_ord}: {rc_rec}"
+            )));
+        }
+    }
+    let rc_wait = {
+        let _dst_guard = crate::device::util::DeviceGuard::set(dst_ord as i32);
+        unsafe { crate::device::handles::hipStreamWaitEvent(dst_stream, ev, 0) }
+    };
+    {
+        let _src_guard = crate::device::util::DeviceGuard::set(src_ord as i32);
+        unsafe {
+            let _ = crate::device::handles::hipEventDestroy(ev);
+        }
+    }
+    if rc_wait != 0 {
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "fence_cross_device_streams stream wait failed on gpu{dst_ord}: {rc_wait}"
         )));
     }
     Ok(())

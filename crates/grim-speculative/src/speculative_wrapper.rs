@@ -2226,19 +2226,23 @@ impl SpeculativeCausalLm {
                 // Then verify `[anchor, d_1, ..., d_k]` in one multi-row forward pass
                 // so acceptance is bounded by `draft_tokens.len() + 1` instead of 1.
                 let step_t0 = std::time::Instant::now();
-                const GRAPH_DFLASH2_M_CAP: usize = 8;
-                let graph_m_cap: usize = GRAPH_DFLASH2_M_CAP;
+                let graph_m_cap: usize = dflash2_graph_m_cap();
                 let max_depth = self
                     .dflash2_adapter
                     .as_ref()
                     .map(|a| a.block_len().saturating_sub(1))
                     .unwrap_or(0)
                     .min(graph_m_cap.saturating_sub(1));
+                let min_floor = crate::depth_tuner::spec_depth_floor(
+                    std::env::var("GRIM_SPEC_MIN_DEPTH").ok().as_deref(),
+                )
+                .unwrap_or(1)
+                .min(max_depth);
                 let draft_depth_k = if max_depth > 0 {
                     self.depth_tuner
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .choose(max_depth)
+                        .choose_with_floor(max_depth, min_floor)
                         .max(1)
                 } else {
                     0
@@ -6197,6 +6201,19 @@ impl CausalLm for SpeculativeCausalLm {
             adapters,
         )
     }
+}
+
+/// Resolve the fixed verify window cap `M_cap` for DFlash2 graph replay.
+/// Defaults to `3` (`1` anchor + `2` draft tokens) and clamps to `2..=8`.
+/// Promote to `GRIM_DFLASH2_GRAPH_M=4` or `5` once batched verify is active.
+pub fn dflash2_graph_m_cap() -> usize {
+    parse_dflash2_graph_m_cap(std::env::var("GRIM_DFLASH2_GRAPH_M").ok().as_deref())
+}
+
+fn parse_dflash2_graph_m_cap(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(3)
+        .clamp(2, 8)
 }
 
 #[cfg(test)]

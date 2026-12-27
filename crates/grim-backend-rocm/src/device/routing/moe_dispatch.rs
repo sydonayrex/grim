@@ -2721,6 +2721,47 @@ impl RocmDevice {
         Ok(())
     }
 
+    /// Batched weighted fixed-order reduction of per-expert rows `[seq, k_top, hidden]`
+    /// into `[seq, hidden]` in a single kernel launch (`grim_moe_rows_reduce_w_batched`).
+    /// Per-token accumulation order (`r = 0..k_top` ascending) is bitwise identical to
+    /// `launch_moe_rows_reduce_w`.
+    pub fn launch_moe_rows_reduce_w_batched(
+        &self,
+        rows: &RocmStorage,
+        wts: &RocmStorage,
+        out: &RocmStorage,
+        hidden: usize,
+        k_top: usize,
+        seq: usize,
+    ) -> Result<()> {
+        let mut rp = rows
+            .device_ptr
+            .ok_or_else(|| Error::Backend("moe_rows_reduce_w_batched: rows has no ptr".into()))?;
+        let mut wp = wts
+            .device_ptr
+            .ok_or_else(|| Error::Backend("moe_rows_reduce_w_batched: wts has no ptr".into()))?;
+        let mut op = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("moe_rows_reduce_w_batched: out has no ptr".into()))?;
+        let mut hi = hidden as i32;
+        let mut kt = k_top as i32;
+        let mut sq = seq as i32;
+        self.launch_compute_kernel(
+            "grim_moe_rows_reduce_w_batched",
+            HipDim3::new(hidden.div_ceil(256) as u32, seq as u32, 1),
+            HipDim3::new(256, 1, 1),
+            &mut [
+                arg(&mut rp),
+                arg(&mut wp),
+                arg(&mut op),
+                arg(&mut hi),
+                arg(&mut kt),
+                arg(&mut sq),
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Fixed-order reduction of per-expert rows `[rows, hidden]` into one
     /// token output. The deterministic half of the grouped-MoE combine: a
     /// kernel that writes each expert slot's weighted row to its own row

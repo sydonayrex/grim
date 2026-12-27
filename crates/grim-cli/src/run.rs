@@ -4404,14 +4404,22 @@ pub async fn cmd_run(
             bw_str
         );
         if mtp_mode != "off" {
-            let depth: f64 = std::env::var("GRIM_MTP_DEPTH")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1.0);
+            let depth: f64 = if std::env::var_os("GRIM_MTP_DEPTH").is_some() {
+                std::env::var("GRIM_MTP_DEPTH")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1.0)
+            } else if draft_model.is_some() {
+                grim_speculative::speculative_wrapper::dflash2_graph_m_cap()
+                    .saturating_sub(1)
+                    .max(1) as f64
+            } else {
+                1.0
+            };
             let accepted_per_step = (tok_per_step - 1.0).max(0.0);
             let accept_rate = accepted_per_step / depth;
             eprintln!(
-                "[grim] MTP accept rate: {:.1}% (accepted/step={:.2}, depth={}, tok/step={:.2})",
+                "[grim] MTP accept rate: {:.1}% (accepted/step={:.2}, max_depth={}, tok/step={:.2})",
                 accept_rate * 100.0,
                 accepted_per_step,
                 depth as usize,

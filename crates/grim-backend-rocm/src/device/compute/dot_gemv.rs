@@ -4922,15 +4922,7 @@ impl RocmDevice {
         } else {
             "grim_dot4_q3k_q81_gemv_sub_v4_vec"
         };
-        self.launch_dot4_q3k_q81_gemv_with(
-            act_q81,
-            b_storage,
-            out_storage,
-            m,
-            n,
-            k,
-            sym,
-        )
+        self.launch_dot4_q3k_q81_gemv_with(act_q81, b_storage, out_storage, m, n, k, sym)
     }
 
     /// Q3_K M=2 Variation 4: Vectorized Dual-Row Weight Reuse (`grim_dot4_q3k_q81_gemv_rows_r2_vec`).
@@ -5060,7 +5052,7 @@ impl RocmDevice {
                 Ok("0" | "false" | "off")
             )
         });
-        if (3..=4).contains(&m) && rows_r4_vec {
+        if (3..=8).contains(&m) && rows_r4_vec {
             return self.launch_dot4_q3k_q81_gemv_rows_r4_vec_for_ab(
                 act_q81,
                 b_storage,

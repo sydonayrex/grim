@@ -1143,7 +1143,7 @@ impl QuantOps for RocmDevice {
                     crate::device::util::knobs::GRIM_Q3K_DOT4.get(),
                     Ok("0" | "false" | "off")
                 ) && (is_rdna2 || is_rdna34)
-                    && m <= 4
+                    && m <= 8
                     && !dot_disabled
                     && k % 256 == 0
                     && !crate::device::quant::exact_decode_gemv()

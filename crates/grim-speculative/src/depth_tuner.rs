@@ -397,7 +397,7 @@ impl DepthController {
     pub fn choose_with_floor(&mut self, d_max: usize, floor: usize) -> usize {
         let floor = floor.min(d_max);
         match self {
-            Self::Adaptive(b) => b.choose(d_max),
+            Self::Adaptive(b) => b.choose(d_max).max(floor),
             // The PID rollback is cost-blind, so a cold streak can drive it to
             // its own min; the owner's floor binds it too.
             Self::Pid(p) => p.current_depth().min(d_max).max(floor),
