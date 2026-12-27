@@ -20,7 +20,9 @@ fn gpu_device() -> Option<RocmDevice> {
 #[test]
 #[ignore]
 fn fwht_1024_gpu_matches_host_oracle_signed_and_unsigned() -> TestResult {
-    let Some(dev) = gpu_device() else { return Ok(()); };
+    let Some(dev) = gpu_device() else {
+        return Ok(());
+    };
     let n = 1024usize;
     let mut state = 0x243F6A8885A308D3u64;
     let mut rand = move || {
@@ -64,11 +66,15 @@ fn fwht_1024_gpu_matches_host_oracle_signed_and_unsigned() -> TestResult {
                 }
             }
 
-            let src_dev = CoreTensorOps::from_cpu(&dev, &src, &Shape::new(vec![rows * n]), DType::F32)?;
+            let src_dev =
+                CoreTensorOps::from_cpu(&dev, &src, &Shape::new(vec![rows * n]), DType::F32)?;
             let dst_dev = CoreTensorOps::zeros(&dev, &Shape::new(vec![rows * n]), DType::F32)?;
             let signs_dev = grim_backend_rocm::MemoryOps::from_cpu_bytes(
                 &dev,
-                &signs_f32.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>(),
+                &signs_f32
+                    .iter()
+                    .flat_map(|f| f.to_le_bytes())
+                    .collect::<Vec<u8>>(),
                 &Shape::new(vec![n_blk * n]),
                 DType::F32,
             )?;
@@ -76,7 +82,12 @@ fn fwht_1024_gpu_matches_host_oracle_signed_and_unsigned() -> TestResult {
             let d = grim_backend_rocm::device::util::as_rocm(dst_dev.as_ref())?;
             let sg = grim_backend_rocm::device::util::as_rocm(signs_dev.as_ref())?;
             grim_backend_rocm::device::hadamard_launch::launch_fwht_signed(
-                &dev, s, d, if use_signs { Some(sg) } else { None }, n as u32, rows,
+                &dev,
+                s,
+                d,
+                if use_signs { Some(sg) } else { None },
+                n as u32,
+                rows,
             )?;
             dev.synchronize();
             let got = dst_dev.to_cpu_vec_f32()?;
@@ -84,8 +95,10 @@ fn fwht_1024_gpu_matches_host_oracle_signed_and_unsigned() -> TestResult {
             for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
                 let err = (g - w).abs();
                 worst = worst.max(err as f64 / (w.abs().max(1.0)) as f64);
-                assert!((g - w).abs() <= 1e-4 * w.abs().max(1.0),
-                    "rows={rows} signs={use_signs} idx={i}: gpu={g} oracle={w}");
+                assert!(
+                    (g - w).abs() <= 1e-4 * w.abs().max(1.0),
+                    "rows={rows} signs={use_signs} idx={i}: gpu={g} oracle={w}"
+                );
             }
             println!("rows={rows} signs={use_signs}: worst rel err {worst:.3e}");
         }

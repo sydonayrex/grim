@@ -3,7 +3,7 @@
 //! - Variant 1 (Prefetch): `grim_dot4_q5k_q81_gemv_sub_v3_prefetch`
 //! - Variant 2 (Dual Row): `grim_dot4_q5k_q81_gemv_rows_r2` (at M=2)
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
 use std::time::Instant;
 
@@ -34,9 +34,13 @@ fn bench_q5k_variants() -> TestResult {
         return Ok(());
     };
 
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
     println!("Q5_K INT8 DOT4 GEMV VARIANT BENCHMARK (60 MB WEIGHT TENSOR: N=17920, K=5120)");
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 
     // K=5120: 20 super-blocks (256 weights, 176 bytes) -> 3520 bytes/column.
     // N=17920 -> 17920 * 3520 = 63,078,400 bytes = 60.16 MB weight tensor.
@@ -206,7 +210,9 @@ fn bench_q5k_variants() -> TestResult {
                 dur_r2 / 2.0
             );
         }
-        println!("------------------------------------------------------------------------------------------");
+        println!(
+            "------------------------------------------------------------------------------------------"
+        );
     }
 
     Ok(())

@@ -11,7 +11,12 @@ use grim_backend_rocm::{BackendStorage, MemoryOps, RocmDevice, as_rocm};
 use grim_tensor::Shape;
 use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 
-fn upload(dev: &RocmDevice, bytes: &[u8], arith: ArithType, shape: Shape) -> Box<dyn BackendStorage> {
+fn upload(
+    dev: &RocmDevice,
+    bytes: &[u8],
+    arith: ArithType,
+    shape: Shape,
+) -> Box<dyn BackendStorage> {
     dev.from_cpu_bytes(
         bytes,
         &shape,
@@ -66,40 +71,119 @@ fn ice_raven_is_bitwise_equal_to_whiteraven_moe() {
         let gu_stride = (inter / 16) * (hidden / 16) * 256;
         // down blob per expert: [hidden/16][inter/16] tiles.
         let d_stride = (hidden / 16) * (inter / 16) * 256;
-        let gate = upload(&dev, &e4m3_codes(gu_stride * n_exp, 7), ArithType::U8, Shape::new(vec![gu_stride * n_exp]));
-        let up = upload(&dev, &e4m3_codes(gu_stride * n_exp, 11), ArithType::U8, Shape::new(vec![gu_stride * n_exp]));
-        let down = upload(&dev, &e4m3_codes(d_stride * n_exp, 13), ArithType::U8, Shape::new(vec![d_stride * n_exp]));
+        let gate = upload(
+            &dev,
+            &e4m3_codes(gu_stride * n_exp, 7),
+            ArithType::U8,
+            Shape::new(vec![gu_stride * n_exp]),
+        );
+        let up = upload(
+            &dev,
+            &e4m3_codes(gu_stride * n_exp, 11),
+            ArithType::U8,
+            Shape::new(vec![gu_stride * n_exp]),
+        );
+        let down = upload(
+            &dev,
+            &e4m3_codes(d_stride * n_exp, 13),
+            ArithType::U8,
+            Shape::new(vec![d_stride * n_exp]),
+        );
 
         let pairs = rows * k;
-        let act: Vec<f32> = (0..rows * hidden).map(|i| ((i % 29) as f32 - 14.0) * 0.031).collect();
-        let act = upload(&dev, &f32_bytes(&act), ArithType::F32, Shape::new(vec![rows, hidden]));
+        let act: Vec<f32> = (0..rows * hidden)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.031)
+            .collect();
+        let act = upload(
+            &dev,
+            &f32_bytes(&act),
+            ArithType::F32,
+            Shape::new(vec![rows, hidden]),
+        );
         let toks: Vec<u32> = (0..pairs).map(|i| (i % rows) as u32).collect();
         let exps: Vec<u32> = (0..pairs).map(|i| (i % n_exp) as u32).collect();
         let wts: Vec<f32> = (0..pairs).map(|i| 0.5 + 0.01 * i as f32).collect();
-        let tok = upload(&dev, &u32_bytes(&toks), ArithType::U32, Shape::new(vec![pairs]));
-        let exp = upload(&dev, &u32_bytes(&exps), ArithType::U32, Shape::new(vec![pairs]));
-        let w = upload(&dev, &f32_bytes(&wts), ArithType::F32, Shape::new(vec![pairs]));
-        let base = upload(&dev, &f32_bytes(&vec![0.0; pairs * hidden]), ArithType::F32, Shape::new(vec![pairs, hidden]));
-        let ice = upload(&dev, &f32_bytes(&vec![0.0; pairs * hidden]), ArithType::F32, Shape::new(vec![pairs, hidden]));
+        let tok = upload(
+            &dev,
+            &u32_bytes(&toks),
+            ArithType::U32,
+            Shape::new(vec![pairs]),
+        );
+        let exp = upload(
+            &dev,
+            &u32_bytes(&exps),
+            ArithType::U32,
+            Shape::new(vec![pairs]),
+        );
+        let w = upload(
+            &dev,
+            &f32_bytes(&wts),
+            ArithType::F32,
+            Shape::new(vec![pairs]),
+        );
+        let base = upload(
+            &dev,
+            &f32_bytes(&vec![0.0; pairs * hidden]),
+            ArithType::F32,
+            Shape::new(vec![pairs, hidden]),
+        );
+        let ice = upload(
+            &dev,
+            &f32_bytes(&vec![0.0; pairs * hidden]),
+            ArithType::F32,
+            Shape::new(vec![pairs, hidden]),
+        );
 
         dev.moe_fused_dispatch_whiteraven_into(
-            as_rocm(act.as_ref()).expect("rocm"), as_rocm(gate.as_ref()).expect("rocm"), as_rocm(up.as_ref()).expect("rocm"), as_rocm(down.as_ref()).expect("rocm"),
-            as_rocm(tok.as_ref()).expect("rocm"), as_rocm(exp.as_ref()).expect("rocm"), as_rocm(w.as_ref()).expect("rocm"),
-            pairs, as_rocm(base.as_ref()).expect("rocm"), hidden, inter, gu_stride as u64, d_stride as u64,
+            as_rocm(act.as_ref()).expect("rocm"),
+            as_rocm(gate.as_ref()).expect("rocm"),
+            as_rocm(up.as_ref()).expect("rocm"),
+            as_rocm(down.as_ref()).expect("rocm"),
+            as_rocm(tok.as_ref()).expect("rocm"),
+            as_rocm(exp.as_ref()).expect("rocm"),
+            as_rocm(w.as_ref()).expect("rocm"),
+            pairs,
+            as_rocm(base.as_ref()).expect("rocm"),
+            hidden,
+            inter,
+            gu_stride as u64,
+            d_stride as u64,
         )
         .expect("whiteraven moe");
         dev.launch_ice_raven_moe_dispatch(
-            as_rocm(act.as_ref()).expect("rocm"), as_rocm(gate.as_ref()).expect("rocm"), as_rocm(up.as_ref()).expect("rocm"), as_rocm(down.as_ref()).expect("rocm"),
-            as_rocm(tok.as_ref()).expect("rocm"), as_rocm(exp.as_ref()).expect("rocm"), as_rocm(w.as_ref()).expect("rocm"),
-            pairs, as_rocm(ice.as_ref()).expect("rocm"), hidden, inter, gu_stride as u64, d_stride as u64,
+            as_rocm(act.as_ref()).expect("rocm"),
+            as_rocm(gate.as_ref()).expect("rocm"),
+            as_rocm(up.as_ref()).expect("rocm"),
+            as_rocm(down.as_ref()).expect("rocm"),
+            as_rocm(tok.as_ref()).expect("rocm"),
+            as_rocm(exp.as_ref()).expect("rocm"),
+            as_rocm(w.as_ref()).expect("rocm"),
+            pairs,
+            as_rocm(ice.as_ref()).expect("rocm"),
+            hidden,
+            inter,
+            gu_stride as u64,
+            d_stride as u64,
         )
         .expect("ice raven moe");
         dev.synchronize();
 
-        let b = as_rocm(base.as_ref()).expect("rocm").copy_to_host().expect("base out");
-        let i = as_rocm(ice.as_ref()).expect("rocm").copy_to_host().expect("ice out");
-        let b: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let i: Vec<f32> = i.chunks_exact(4).map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let b = as_rocm(base.as_ref())
+            .expect("rocm")
+            .copy_to_host()
+            .expect("base out");
+        let i = as_rocm(ice.as_ref())
+            .expect("rocm")
+            .copy_to_host()
+            .expect("ice out");
+        let b: Vec<f32> = b
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let i: Vec<f32> = i
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
         assert_eq!(b.len(), pairs * hidden);
         let mut mism = 0usize;
         for (x, y) in b.iter().zip(i.iter()) {
@@ -108,8 +192,13 @@ fn ice_raven_is_bitwise_equal_to_whiteraven_moe() {
             }
         }
         let waves = grim_backend_rocm::kernels::ice_raven::ice_raven_waves(pairs);
-        eprintln!("[ice-raven] pairs={pairs} hidden={hidden} inter={inter} waves={waves} mismatches={mism}");
-        assert_eq!(mism, 0, "IceRaven must be bitwise equal to WhiteRaven MoE at {pairs} pairs, hidden={hidden} inter={inter}");
+        eprintln!(
+            "[ice-raven] pairs={pairs} hidden={hidden} inter={inter} waves={waves} mismatches={mism}"
+        );
+        assert_eq!(
+            mism, 0,
+            "IceRaven must be bitwise equal to WhiteRaven MoE at {pairs} pairs, hidden={hidden} inter={inter}"
+        );
     }
 }
 
@@ -130,37 +219,97 @@ fn ice_raven_vs_whiteraven_pair_count_bench() {
     let (hidden, inter, n_exp, k) = (2048usize, 512usize, 256usize, 8usize);
     let gu_stride = (inter / 16) * (hidden / 16) * 256;
     let d_stride = (hidden / 16) * (inter / 16) * 256;
-    let gate = upload(&dev, &e4m3_codes(gu_stride * n_exp, 7), ArithType::U8, Shape::new(vec![gu_stride * n_exp]));
-    let up = upload(&dev, &e4m3_codes(gu_stride * n_exp, 11), ArithType::U8, Shape::new(vec![gu_stride * n_exp]));
-    let down = upload(&dev, &e4m3_codes(d_stride * n_exp, 13), ArithType::U8, Shape::new(vec![d_stride * n_exp]));
+    let gate = upload(
+        &dev,
+        &e4m3_codes(gu_stride * n_exp, 7),
+        ArithType::U8,
+        Shape::new(vec![gu_stride * n_exp]),
+    );
+    let up = upload(
+        &dev,
+        &e4m3_codes(gu_stride * n_exp, 11),
+        ArithType::U8,
+        Shape::new(vec![gu_stride * n_exp]),
+    );
+    let down = upload(
+        &dev,
+        &e4m3_codes(d_stride * n_exp, 13),
+        ArithType::U8,
+        Shape::new(vec![d_stride * n_exp]),
+    );
     for &pairs in &[8usize, 64, 512, 2048, 8192] {
         let rows = pairs / k;
-        let act: Vec<f32> = (0..rows * hidden).map(|i| ((i % 29) as f32 - 14.0) * 0.031).collect();
-        let act = upload(&dev, &f32_bytes(&act), ArithType::F32, Shape::new(vec![rows, hidden]));
+        let act: Vec<f32> = (0..rows * hidden)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.031)
+            .collect();
+        let act = upload(
+            &dev,
+            &f32_bytes(&act),
+            ArithType::F32,
+            Shape::new(vec![rows, hidden]),
+        );
         let toks: Vec<u32> = (0..pairs).map(|i| (i / k) as u32).collect();
         let exps: Vec<u32> = (0..pairs).map(|i| ((i / k) * 7 % n_exp) as u32).collect();
         let wts: Vec<f32> = vec![1.0; pairs];
-        let tok = upload(&dev, &u32_bytes(&toks), ArithType::U32, Shape::new(vec![pairs]));
-        let exp = upload(&dev, &u32_bytes(&exps), ArithType::U32, Shape::new(vec![pairs]));
-        let w = upload(&dev, &f32_bytes(&wts), ArithType::F32, Shape::new(vec![pairs]));
-        let out = upload(&dev, &f32_bytes(&vec![0.0; pairs * hidden]), ArithType::F32, Shape::new(vec![pairs, hidden]));
+        let tok = upload(
+            &dev,
+            &u32_bytes(&toks),
+            ArithType::U32,
+            Shape::new(vec![pairs]),
+        );
+        let exp = upload(
+            &dev,
+            &u32_bytes(&exps),
+            ArithType::U32,
+            Shape::new(vec![pairs]),
+        );
+        let w = upload(
+            &dev,
+            &f32_bytes(&wts),
+            ArithType::F32,
+            Shape::new(vec![pairs]),
+        );
+        let out = upload(
+            &dev,
+            &f32_bytes(&vec![0.0; pairs * hidden]),
+            ArithType::F32,
+            Shape::new(vec![pairs, hidden]),
+        );
         let run_base = || {
             dev.moe_fused_dispatch_whiteraven_into(
-                as_rocm(act.as_ref()).expect("rocm"), as_rocm(gate.as_ref()).expect("rocm"),
-                as_rocm(up.as_ref()).expect("rocm"), as_rocm(down.as_ref()).expect("rocm"),
-                as_rocm(tok.as_ref()).expect("rocm"), as_rocm(exp.as_ref()).expect("rocm"),
-                as_rocm(w.as_ref()).expect("rocm"), pairs, as_rocm(out.as_ref()).expect("rocm"),
-                hidden, inter, gu_stride as u64, d_stride as u64,
-            ).expect("base");
+                as_rocm(act.as_ref()).expect("rocm"),
+                as_rocm(gate.as_ref()).expect("rocm"),
+                as_rocm(up.as_ref()).expect("rocm"),
+                as_rocm(down.as_ref()).expect("rocm"),
+                as_rocm(tok.as_ref()).expect("rocm"),
+                as_rocm(exp.as_ref()).expect("rocm"),
+                as_rocm(w.as_ref()).expect("rocm"),
+                pairs,
+                as_rocm(out.as_ref()).expect("rocm"),
+                hidden,
+                inter,
+                gu_stride as u64,
+                d_stride as u64,
+            )
+            .expect("base");
         };
         let run_ice = || {
             dev.launch_ice_raven_moe_dispatch(
-                as_rocm(act.as_ref()).expect("rocm"), as_rocm(gate.as_ref()).expect("rocm"),
-                as_rocm(up.as_ref()).expect("rocm"), as_rocm(down.as_ref()).expect("rocm"),
-                as_rocm(tok.as_ref()).expect("rocm"), as_rocm(exp.as_ref()).expect("rocm"),
-                as_rocm(w.as_ref()).expect("rocm"), pairs, as_rocm(out.as_ref()).expect("rocm"),
-                hidden, inter, gu_stride as u64, d_stride as u64,
-            ).expect("ice");
+                as_rocm(act.as_ref()).expect("rocm"),
+                as_rocm(gate.as_ref()).expect("rocm"),
+                as_rocm(up.as_ref()).expect("rocm"),
+                as_rocm(down.as_ref()).expect("rocm"),
+                as_rocm(tok.as_ref()).expect("rocm"),
+                as_rocm(exp.as_ref()).expect("rocm"),
+                as_rocm(w.as_ref()).expect("rocm"),
+                pairs,
+                as_rocm(out.as_ref()).expect("rocm"),
+                hidden,
+                inter,
+                gu_stride as u64,
+                d_stride as u64,
+            )
+            .expect("ice");
         };
         let iters = if pairs > 2048 { 5 } else { 20 };
 
@@ -226,10 +375,16 @@ fn build_u4(rows: usize, cols: usize, seed: u64) -> U4W {
     let wpc = cols / 8;
     let mut s = seed;
     let mut next = || {
-        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (s >> 33) as u32
     };
-    let mut w = U4W { qw: vec![0u32; rows * wpc], sc: vec![0u16; rows * ng], zr: vec![0u8; rows * ng] };
+    let mut w = U4W {
+        qw: vec![0u32; rows * wpc],
+        sc: vec![0u16; rows * ng],
+        zr: vec![0u8; rows * ng],
+    };
     for c in 0..rows {
         for wi in 0..wpc {
             let mut word = 0u32;
@@ -294,14 +449,7 @@ fn bf16_f64(v: u16) -> f64 {
 /// quantized exactly as the kernel does, gate/up are corrected per group, the
 /// SiLU product is rounded back to f32 (the kernel stores it in f32), then the
 /// down projection repeats the corrected group sum.
-fn oracle_iu4(
-    act: &[f32],
-    hidden: usize,
-    inter: usize,
-    gw: &U4W,
-    uw: &U4W,
-    dw: &U4W,
-) -> Vec<f64> {
+fn oracle_iu4(act: &[f32], hidden: usize, inter: usize, gw: &U4W, uw: &U4W, dw: &U4W) -> Vec<f64> {
     let hg = hidden / 128;
     let ig = inter / 128;
     let mut acodes = Vec::with_capacity(hg * 16);
@@ -394,19 +542,61 @@ fn ice_raven_iu4_matches_the_exact_expression() {
         assert_eq!(gate_blob.len(), gate_stride * n_exp);
         assert_eq!(down_blob.len(), down_stride * n_exp);
 
-        let act: Vec<f32> = (0..rows * hidden).map(|i| ((i % 37) as f32 - 18.0) * 0.027).collect();
+        let act: Vec<f32> = (0..rows * hidden)
+            .map(|i| ((i % 37) as f32 - 18.0) * 0.027)
+            .collect();
         let toks: Vec<u32> = (0..pairs).map(|i| (i % rows) as u32).collect();
         let exps: Vec<u32> = (0..pairs).map(|i| (i % n_exp) as u32).collect();
         let wts: Vec<f32> = vec![1.0; pairs];
 
-        let act_r = upload(&dev, &f32_bytes(&act), ArithType::F32, Shape::new(vec![rows, hidden]));
-        let gate = upload(&dev, &gate_blob, ArithType::U8, Shape::new(vec![gate_blob.len()]));
-        let up = upload(&dev, &up_blob, ArithType::U8, Shape::new(vec![up_blob.len()]));
-        let down = upload(&dev, &down_blob, ArithType::U8, Shape::new(vec![down_blob.len()]));
-        let tok = upload(&dev, &u32_bytes(&toks), ArithType::U32, Shape::new(vec![pairs]));
-        let exp = upload(&dev, &u32_bytes(&exps), ArithType::U32, Shape::new(vec![pairs]));
-        let w = upload(&dev, &f32_bytes(&wts), ArithType::F32, Shape::new(vec![pairs]));
-        let out = upload(&dev, &f32_bytes(&vec![0.0; pairs * hidden]), ArithType::F32, Shape::new(vec![pairs, hidden]));
+        let act_r = upload(
+            &dev,
+            &f32_bytes(&act),
+            ArithType::F32,
+            Shape::new(vec![rows, hidden]),
+        );
+        let gate = upload(
+            &dev,
+            &gate_blob,
+            ArithType::U8,
+            Shape::new(vec![gate_blob.len()]),
+        );
+        let up = upload(
+            &dev,
+            &up_blob,
+            ArithType::U8,
+            Shape::new(vec![up_blob.len()]),
+        );
+        let down = upload(
+            &dev,
+            &down_blob,
+            ArithType::U8,
+            Shape::new(vec![down_blob.len()]),
+        );
+        let tok = upload(
+            &dev,
+            &u32_bytes(&toks),
+            ArithType::U32,
+            Shape::new(vec![pairs]),
+        );
+        let exp = upload(
+            &dev,
+            &u32_bytes(&exps),
+            ArithType::U32,
+            Shape::new(vec![pairs]),
+        );
+        let w = upload(
+            &dev,
+            &f32_bytes(&wts),
+            ArithType::F32,
+            Shape::new(vec![pairs]),
+        );
+        let out = upload(
+            &dev,
+            &f32_bytes(&vec![0.0; pairs * hidden]),
+            ArithType::F32,
+            Shape::new(vec![pairs, hidden]),
+        );
 
         let run = |out_holder: &Box<dyn BackendStorage>| {
             dev.launch_ice_raven_iu4_moe_dispatch(
@@ -462,8 +652,14 @@ fn ice_raven_iu4_matches_the_exact_expression() {
         eprintln!(
             "[ice-iu4] rows={rows} k={k} hidden={hidden} inter={inter} rel_l2={rel_l2:.2e} worst_rel={worst_rel:.2e}"
         );
-        assert!(rel_l2 <= 1e-4, "IU4 rel-L2 {rel_l2:e} at hidden={hidden} inter={inter}");
-        assert!(worst_rel <= 1e-2, "IU4 worst element rel {worst_rel:e} at hidden={hidden} inter={inter}");
+        assert!(
+            rel_l2 <= 1e-4,
+            "IU4 rel-L2 {rel_l2:e} at hidden={hidden} inter={inter}"
+        );
+        assert!(
+            worst_rel <= 1e-2,
+            "IU4 worst element rel {worst_rel:e} at hidden={hidden} inter={inter}"
+        );
 
         // Mutation proof: one flipped bf16 scale exponent bit in the device
         // blob must break the gate (the oracle still sees the original). A
@@ -472,7 +668,12 @@ fn ice_raven_iu4_matches_the_exact_expression() {
         let mut mutated = gate_blob.clone();
         let qw_bytes = (inter * (hidden / 8) * 4) as usize;
         mutated[8 + qw_bytes + 8 + 1] ^= 0x40;
-        let gate_m = upload(&dev, &mutated, ArithType::U8, Shape::new(vec![mutated.len()]));
+        let gate_m = upload(
+            &dev,
+            &mutated,
+            ArithType::U8,
+            Shape::new(vec![mutated.len()]),
+        );
         dev.launch_ice_raven_iu4_moe_dispatch(
             as_rocm(act_r.as_ref()).expect("rocm"),
             as_rocm(gate_m.as_ref()).expect("rocm"),
@@ -502,6 +703,9 @@ fn ice_raven_iu4_matches_the_exact_expression() {
             max_delta = max_delta.max((a - b).abs());
         }
         eprintln!("[ice-iu4] mutation max delta {max_delta:e}");
-        assert!(max_delta > 1e-3, "one nibble flip must move the output (delta {max_delta:e})");
+        assert!(
+            max_delta > 1e-3,
+            "one nibble flip must move the output (delta {max_delta:e})"
+        );
     }
 }

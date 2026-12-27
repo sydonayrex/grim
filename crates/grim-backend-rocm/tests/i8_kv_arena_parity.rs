@@ -24,10 +24,16 @@ fn gpu_device() -> Option<RocmDevice> {
 }
 
 fn f32ty() -> DType {
-    DType { arith: ArithType::F32, storage: Storage::Native }
+    DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    }
 }
 fn u8ty() -> DType {
-    DType { arith: ArithType::U8, storage: Storage::Native }
+    DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    }
 }
 
 struct Lcg(u64);
@@ -111,7 +117,11 @@ fn i8_kv_arena_bitwise_parity_at_27b_geometry() -> TestResult {
             if scales[r * nkv + kh].to_bits() != want_scale.to_bits() {
                 scale_mismatch += 1;
             }
-            let inv = if want_scale > 1e-30 { 127.0 / want_scale } else { 0.0 };
+            let inv = if want_scale > 1e-30 {
+                127.0 / want_scale
+            } else {
+                0.0
+            };
             for d in 0..hd {
                 let x = k_f32[r * stride + kh * hd + d];
                 let q = (x * inv).round().clamp(-127.0, 127.0) as i16;
@@ -143,7 +153,13 @@ fn i8_kv_arena_bitwise_parity_at_27b_geometry() -> TestResult {
         rows * stride,
         rows * nkv
     );
-    assert_eq!(code_mismatch, 0, "codes must be bitwise equal to the host reference");
-    assert_eq!(scale_mismatch, 0, "scales must be bitwise equal to the host reference");
+    assert_eq!(
+        code_mismatch, 0,
+        "codes must be bitwise equal to the host reference"
+    );
+    assert_eq!(
+        scale_mismatch, 0,
+        "scales must be bitwise equal to the host reference"
+    );
     Ok(())
 }

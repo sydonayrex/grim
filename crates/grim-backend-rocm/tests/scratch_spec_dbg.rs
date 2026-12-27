@@ -1,13 +1,13 @@
 //! Temporary debug harness (scratch) for grim_spec_transform_probs.
 use grim_backend_rocm::device::spec_greedy::{
-    launch_spec_probs_argmax, launch_spec_verify_transform, SpecVerifyTransformParams,
+    SpecVerifyTransformParams, launch_spec_probs_argmax, launch_spec_verify_transform,
 };
 use grim_backend_rocm::device::util::{as_rocm, require_gpu_device};
 use grim_backend_rocm::{CoreTensorOps, Shape};
-use grim_core::sampler::logits_to_probs_with_params;
 use grim_core::sampler::SamplingParams;
-use grim_tensor::backend::BackendStorage;
+use grim_core::sampler::logits_to_probs_with_params;
 use grim_tensor::DType;
+use grim_tensor::backend::BackendStorage;
 
 #[test]
 fn scratch_debug_softmax() {

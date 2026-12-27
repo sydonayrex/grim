@@ -22,11 +22,19 @@ fn tsum4_wave32_host(cols: &[[f32; 32]; 4]) -> [f32; 4] {
     let mut p01 = [0.0f32; 32];
     let mut p23 = [0.0f32; 32];
     for l in 0..32 {
-        let src01 = if (l & 8) == 0 { s[0][l ^ 8] } else { s[1][l ^ 8] };
+        let src01 = if (l & 8) == 0 {
+            s[0][l ^ 8]
+        } else {
+            s[1][l ^ 8]
+        };
         let own01 = if (l & 8) == 0 { s[0][l] } else { s[1][l] };
         p01[l] = own01 + src01;
 
-        let src23 = if (l & 8) == 0 { s[2][l ^ 8] } else { s[3][l ^ 8] };
+        let src23 = if (l & 8) == 0 {
+            s[2][l ^ 8]
+        } else {
+            s[3][l ^ 8]
+        };
         let own23 = if (l & 8) == 0 { s[2][l] } else { s[3][l] };
         p23[l] = own23 + src23;
     }

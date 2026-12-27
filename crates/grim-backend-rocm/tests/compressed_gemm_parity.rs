@@ -91,7 +91,15 @@ fn check_rel(what: &str, got: &[f32], want: &[f32], tol: f32) {
     println!("{what}: worst rel error {worst:.3e} (tol {tol:.0e})");
 }
 
-fn run_qmm(dev: &RocmDevice, a: &[f32], blob: &[u8], storage: Storage, m: usize, n: usize, k: usize) -> Vec<f32> {
+fn run_qmm(
+    dev: &RocmDevice,
+    a: &[f32],
+    blob: &[u8],
+    storage: Storage,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Vec<f32> {
     let a_t = CoreTensorOps::from_cpu(dev, a, &Shape::new(vec![m, k]), DType::F32).expect("a h2d");
     let b_t = MemoryOps::from_cpu_bytes(
         dev,
@@ -126,9 +134,7 @@ fn wna16_dequant_gemm_matches_oracle() {
     let n_bit = 4u8;
     let total = n * k; // 512 -> 2 blocks
     let blocks = total.div_ceil(256);
-    let a: Vec<f32> = (0..m * k)
-        .map(|i| ((i % 9) as f32 * 0.31) - 1.24)
-        .collect();
+    let a: Vec<f32> = (0..m * k).map(|i| ((i % 9) as f32 * 0.31) - 1.24).collect();
 
     let mut seed = 0xC0FFEEu64;
     let mut rnd = move || {
@@ -143,8 +149,7 @@ fn wna16_dequant_gemm_matches_oracle() {
 
     let code_bytes_per_block = (256 * n_bit as usize).div_ceil(8);
     let mut code_seg = vec![0u8; blocks * code_bytes_per_block];
-    code_seg[..pack_msb_nbit(&codes, n_bit).len()]
-        .copy_from_slice(&pack_msb_nbit(&codes, n_bit));
+    code_seg[..pack_msb_nbit(&codes, n_bit).len()].copy_from_slice(&pack_msb_nbit(&codes, n_bit));
 
     let mut blob = Vec::new();
     blob.extend_from_slice(&(n_bit as u32).to_le_bytes());
@@ -195,15 +200,7 @@ fn w8a8_int8_dequant_gemm_matches_oracle() {
         blob.extend_from_slice(&s.to_le_bytes());
     }
 
-    let got = run_qmm(
-        &dev,
-        &a,
-        &blob,
-        Storage::CompressedTensorsW8A8Int8,
-        m,
-        n,
-        k,
-    );
+    let got = run_qmm(&dev, &a, &blob, Storage::CompressedTensorsW8A8Int8, m, n, k);
     let want = cpu_gemm(&a, &w, m, n, k);
     check_rel("w8a8_int8_dequant_gemm", &got, &want, 2e-2);
 }
@@ -213,9 +210,7 @@ fn w8a8_int8_dequant_gemm_matches_oracle() {
 fn w8a8_fp8_dequant_gemm_matches_oracle() {
     let Some(dev) = gpu_device() else { return };
     let (m, n, k) = (2usize, 6usize, 32usize);
-    let a: Vec<f32> = (0..m * k)
-        .map(|i| ((i % 7) as f32 * 0.41) - 1.23)
-        .collect();
+    let a: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32 * 0.41) - 1.23).collect();
 
     let tensor_scale = 0.117f32;
     let mut seed = 0xF8u64;
@@ -241,15 +236,7 @@ fn w8a8_fp8_dequant_gemm_matches_oracle() {
     blob.extend_from_slice(&codes);
     blob.extend_from_slice(&tensor_scale.to_le_bytes());
 
-    let got = run_qmm(
-        &dev,
-        &a,
-        &blob,
-        Storage::CompressedTensorsW8A8Fp8,
-        m,
-        n,
-        k,
-    );
+    let got = run_qmm(&dev, &a, &blob, Storage::CompressedTensorsW8A8Fp8, m, n, k);
     let want = cpu_gemm(&a, &w, m, n, k);
     // f32-accum exact-dequant GEMM; 1e-4 is the sibling gate's bar
     // (w8a8_wna16_gemm_gate). The kernel depends on fp8_e4m3_to_float_hip

@@ -43,7 +43,13 @@ struct Arena {
     head_dim: usize,
 }
 
-fn build_arena(dev: &RocmDevice, num_heads: usize, num_kv_heads: usize, head_dim: usize, rows: usize) -> Result<Arena, String> {
+fn build_arena(
+    dev: &RocmDevice,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    rows: usize,
+) -> Result<Arena, String> {
     let k_head = (head_dim / 32) * 36;
     let v_head = (head_dim / 32) * 20;
     // Well-formed blocks: finite fp16 scale, deterministic small codes.
@@ -71,14 +77,20 @@ fn build_arena(dev: &RocmDevice, num_heads: usize, num_kv_heads: usize, head_dim
             dev,
             &k_host,
             &Shape::new(vec![k_host.len()]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )
         .map_err(|e| e.to_string())?,
         v_st: MemoryOps::from_cpu_bytes(
             dev,
             &v_host,
             &Shape::new(vec![v_host.len()]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )
         .map_err(|e| e.to_string())?,
         num_heads,
@@ -104,7 +116,10 @@ impl Arena {
             dev,
             f32_bytes(q_host),
             &Shape::new(vec![out_rows, self.num_heads * self.head_dim]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )
         .map_err(|e| e.to_string())?;
         // DIAG: drain before launching - tests whether the H2D of q (or scratch
@@ -113,20 +128,29 @@ impl Arena {
         let out_st = MemoryOps::alloc_storage(
             dev,
             &Shape::new(vec![out_rows * self.num_heads * self.head_dim]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )
         .map_err(|e| e.to_string())?;
         let n_part = 64 * out_rows * self.num_heads;
         let omm_st = MemoryOps::alloc_storage(
             dev,
             &Shape::new(vec![n_part]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )
         .map_err(|e| e.to_string())?;
         let oss_st = MemoryOps::alloc_storage(
             dev,
             &Shape::new(vec![n_part]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )
         .map_err(|e| e.to_string())?;
         // The device scalar the kernel dereferences: the caller (append) has
@@ -136,7 +160,10 @@ impl Arena {
             dev,
             unsafe { std::slice::from_raw_parts(tot_host.as_ptr() as *const u8, 4) },
             &Shape::new(vec![1]),
-            DType { arith: ArithType::U32, storage: Storage::Native },
+            DType {
+                arith: ArithType::U32,
+                storage: Storage::Native,
+            },
         )
         .map_err(|e| e.to_string())?;
         let seq_len = out_rows as u32;
@@ -144,8 +171,12 @@ impl Arena {
         // any pooled-copy-stream overlap would be excluded.
         dev.synchronize();
         if compensate {
-            grim_backend_rocm::launch_bump_i32_slots_signed(dev, as_rocm(tot_st.as_ref()).unwrap(), -(seq_len as i32))
-                .map_err(|e| e.to_string())?;
+            grim_backend_rocm::launch_bump_i32_slots_signed(
+                dev,
+                as_rocm(tot_st.as_ref()).unwrap(),
+                -(seq_len as i32),
+            )
+            .map_err(|e| e.to_string())?;
         }
         let h = grim_backend_rocm::kernels::qkv_attention::launch_qkv_attention_dev_batch_k8v4(
             dev,
@@ -166,11 +197,18 @@ impl Arena {
         .map_err(|e| e.to_string())?;
         let _ = h;
         if compensate {
-            grim_backend_rocm::launch_bump_i32_slots_signed(dev, as_rocm(tot_st.as_ref()).unwrap(), seq_len as i32)
-                .map_err(|e| e.to_string())?;
+            grim_backend_rocm::launch_bump_i32_slots_signed(
+                dev,
+                as_rocm(tot_st.as_ref()).unwrap(),
+                seq_len as i32,
+            )
+            .map_err(|e| e.to_string())?;
         }
         dev.synchronize();
-        let out = as_rocm(out_st.as_ref()).unwrap().copy_to_host().map_err(|e| e.to_string())?;
+        let out = as_rocm(out_st.as_ref())
+            .unwrap()
+            .copy_to_host()
+            .map_err(|e| e.to_string())?;
         Ok(out
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -179,8 +217,8 @@ impl Arena {
 }
 
 #[test]
-fn k8v4_window_rows_are_deterministic_and_match_the_causal_oracle(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn k8v4_window_rows_are_deterministic_and_match_the_causal_oracle()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let Some(dev) = gpu_device() else {
         eprintln!("SKIP: GRIM_GPU_TEST unset");
         return Ok(());
@@ -207,7 +245,11 @@ fn k8v4_window_rows_are_deterministic_and_match_the_causal_oracle(
         // Determinism: an m-row launch must reproduce itself.
         let a1 = arena.call(&dev, &q_all, post, m, true)?;
         let a2 = arena.call(&dev, &q_all, post, m, true)?;
-        assert_eq!(max_abs(&a1, &a2), 0.0, "m={m}: m-row launch must be deterministic");
+        assert_eq!(
+            max_abs(&a1, &a2),
+            0.0,
+            "m={m}: m-row launch must be deterministic"
+        );
 
         // Ordering contract: compensation == launching with len_dev already at pre.
         let b1 = arena.call(&dev, &q_all, pre, m, false)?;
@@ -222,15 +264,18 @@ fn k8v4_window_rows_are_deterministic_and_match_the_causal_oracle(
             let orc = arena.call(&dev, &q_all[r * w..(r + 1) * w], pre + r, 1, false)?;
             let d = max_abs(&a1[r * w..(r + 1) * w], &orc);
             eprintln!("[det] m={m} row {r}: max|m-row - 1-row| = {d:.3e}");
-            assert!(d <= 1e-4, "m={m}: row {r} must match the 1-row causal oracle (got {d:.3e})");
+            assert!(
+                d <= 1e-4,
+                "m={m}: row {r} must match the 1-row causal oracle (got {d:.3e})"
+            );
         }
     }
     Ok(())
 }
 
 #[test]
-fn k8v4_row0_matches_causal_oracle_and_buggy_ordering_is_detected(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn k8v4_row0_matches_causal_oracle_and_buggy_ordering_is_detected()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let Some(dev) = gpu_device() else {
         eprintln!("SKIP: GRIM_GPU_TEST unset");
         return Ok(());
@@ -266,7 +311,10 @@ fn k8v4_row0_matches_causal_oracle_and_buggy_ordering_is_detected(
         let buggy = arena.call(&dev, &q_all, post, m, false)?;
         let d = max_abs(&buggy[0..w], &oracle0);
         eprintln!("[ordering] m={m} buggy row 0: max|buggy-oracle| = {d:.3e}");
-        assert!(d > 1e-3, "m={m}: buggy ordering must diverge from the oracle (got {d:.3e})");
+        assert!(
+            d > 1e-3,
+            "m={m}: buggy ordering must diverge from the oracle (got {d:.3e})"
+        );
     }
 
     // M=1 phantom slot: bumping len_dev before a 1-row launch reads one stale slot.
@@ -276,12 +324,16 @@ fn k8v4_row0_matches_causal_oracle_and_buggy_ordering_is_detected(
     let single_ok = arena.call(&dev, &q1, pre, 1, false)?;
     let d1 = max_abs(&single_buggy, &single_ok);
     eprintln!("[ordering] m=1 phantom slot: max|buggy-ok| = {d1:.3e}");
-    assert!(d1 > 1e-3, "m=1 without the decrement must over-attend one stale slot (got {d1:.3e})");
+    assert!(
+        d1 > 1e-3,
+        "m=1 without the decrement must over-attend one stale slot (got {d1:.3e})"
+    );
     Ok(())
 }
 
 #[test]
-fn signed_bump_round_trips_and_decrements() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn signed_bump_round_trips_and_decrements() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+{
     let Some(dev) = gpu_device() else {
         eprintln!("SKIP: GRIM_GPU_TEST unset");
         return Ok(());
@@ -292,7 +344,10 @@ fn signed_bump_round_trips_and_decrements() -> Result<(), Box<dyn std::error::Er
         &dev,
         unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, 4) },
         &Shape::new(vec![1]),
-        DType { arith: ArithType::U32, storage: Storage::Native },
+        DType {
+            arith: ArithType::U32,
+            storage: Storage::Native,
+        },
     )?;
     let r = as_rocm(st.as_ref()).unwrap();
     grim_backend_rocm::launch_bump_i32_slots_signed(&dev, r, -3)?;
@@ -300,7 +355,10 @@ fn signed_bump_round_trips_and_decrements() -> Result<(), Box<dyn std::error::Er
     dev.synchronize();
     let back = r.copy_to_host()?;
     let got = u32::from_le_bytes([back[0], back[1], back[2], back[3]]);
-    assert_eq!(got, 41, "+d then -d must be the identity on the device scalar");
+    assert_eq!(
+        got, 41,
+        "+d then -d must be the identity on the device scalar"
+    );
     grim_backend_rocm::launch_bump_i32_slots_signed(&dev, r, -3)?;
     dev.synchronize();
     let back = r.copy_to_host()?;

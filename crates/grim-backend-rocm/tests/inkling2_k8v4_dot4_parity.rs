@@ -27,10 +27,16 @@ fn gpu_device() -> Option<RocmDevice> {
 }
 
 fn f32ty() -> DType {
-    DType { arith: ArithType::F32, storage: Storage::Native }
+    DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    }
 }
 fn u8ty() -> DType {
-    DType { arith: ArithType::U8, storage: Storage::Native }
+    DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    }
 }
 
 struct Lcg(u64);
@@ -55,18 +61,17 @@ impl Lcg {
 fn f16_bits(rng: &mut Lcg, exp_lo: u16, exp_hi: u16, signed: bool) -> u16 {
     let exp = exp_lo + (rng.u16() % (exp_hi - exp_lo + 1));
     let man = rng.u16() & 0x3FF;
-    let sign = if signed && (rng.u16() & 1) == 1 { 0x8000 } else { 0 };
+    let sign = if signed && (rng.u16() & 1) == 1 {
+        0x8000
+    } else {
+        0
+    };
     sign | (exp << 10) | man
 }
 
 /// Build a K8V4 K arena (Q8_1 blocks: [f16 d][f16 0][32 int8]) and a Q4_1 V
 /// arena ([f16 d][f16 m][16 packed nibbles]) with finite scales.
-fn build_arenas(
-    rows: usize,
-    nkv: usize,
-    hd: usize,
-    rng: &mut Lcg,
-) -> (Vec<u8>, Vec<u8>) {
+fn build_arenas(rows: usize, nkv: usize, hd: usize, rng: &mut Lcg) -> (Vec<u8>, Vec<u8>) {
     let nblk = hd / 32;
     let k_row = nkv * nblk * 36;
     let v_row = nkv * nblk * 20;
@@ -126,48 +131,74 @@ fn inkling2_k8v4_dot4_arm_matches_scalar_within_eps() -> TestResult {
 
     let mut rng = Lcg(0xD07_4);
     let (k_bytes, v_bytes) = build_arenas(kv, nkv, hd, &mut rng);
-    let k = MemoryOps::from_cpu_bytes(
-        &dev,
-        &k_bytes,
-        &Shape::new(vec![k_bytes.len()]),
-        u8ty(),
-    )?;
-    let v = MemoryOps::from_cpu_bytes(
-        &dev,
-        &v_bytes,
-        &Shape::new(vec![v_bytes.len()]),
-        u8ty(),
-    )?;
+    let k = MemoryOps::from_cpu_bytes(&dev, &k_bytes, &Shape::new(vec![k_bytes.len()]), u8ty())?;
+    let v = MemoryOps::from_cpu_bytes(&dev, &v_bytes, &Shape::new(vec![v_bytes.len()]), u8ty())?;
     let q_host: Vec<f32> = (0..seq * nh * hd).map(|_| rng.f32()).collect();
     let q = CoreTensorOps::from_cpu(&dev, &q_host, &Shape::new(vec![seq, nh, hd]), f32ty())?;
     let out_shape = Shape::new(vec![seq, nh, hd]);
 
     unsafe { std::env::set_var("GRIM_INKLING2_K8V4_DOT4", "0") };
     let (out_scalar, _) = dev.qkv_attention_inkling2_k8v4(
-        q.as_ref(), k.as_ref(), v.as_ref(), None, None, None,
-        nkv, kv, cache_offset, 0, 0, &out_shape,
+        q.as_ref(),
+        k.as_ref(),
+        v.as_ref(),
+        None,
+        None,
+        None,
+        nkv,
+        kv,
+        cache_offset,
+        0,
+        0,
+        &out_shape,
     )?;
     unsafe { std::env::set_var("GRIM_INKLING2_K8V4_DOT4", "1") };
     let (out_dot4, _) = dev.qkv_attention_inkling2_k8v4(
-        q.as_ref(), k.as_ref(), v.as_ref(), None, None, None,
-        nkv, kv, cache_offset, 0, 0, &out_shape,
+        q.as_ref(),
+        k.as_ref(),
+        v.as_ref(),
+        None,
+        None,
+        None,
+        nkv,
+        kv,
+        cache_offset,
+        0,
+        0,
+        &out_shape,
     )?;
     unsafe { std::env::remove_var("GRIM_INKLING2_K8V4_DOT4") };
 
     let a = out_scalar.to_cpu_vec_f32()?;
     let b = out_dot4.to_cpu_vec_f32()?;
     assert_eq!(a.len(), b.len());
-    assert!(a.iter().all(|x| x.is_finite()), "scalar arm produced non-finite output");
-    assert!(b.iter().all(|x| x.is_finite()), "dot4 arm produced non-finite output");
+    assert!(
+        a.iter().all(|x| x.is_finite()),
+        "scalar arm produced non-finite output"
+    );
+    assert!(
+        b.iter().all(|x| x.is_finite()),
+        "dot4 arm produced non-finite output"
+    );
 
-    let max_abs = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    let max_abs = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
     let eps = rel_l2(&b, &a);
     eprintln!("[dot4] rel_L2={eps:.6e} max_abs={max_abs:.6e} eps={REL_L2_EPS}");
 
     // Non-vacuous: the arms must actually differ (dot4 quantizes Q).
-    assert!(max_abs > 0.0, "arms are identical - the dot4 path was not taken (vacuous green)");
+    assert!(
+        max_abs > 0.0,
+        "arms are identical - the dot4 path was not taken (vacuous green)"
+    );
     // Near-tie gate.
-    assert!(eps <= REL_L2_EPS, "dot4 vs scalar rel_L2 {eps:.6e} exceeds eps {REL_L2_EPS}");
+    assert!(
+        eps <= REL_L2_EPS,
+        "dot4 vs scalar rel_L2 {eps:.6e} exceeds eps {REL_L2_EPS}"
+    );
     Ok(())
 }
 
@@ -192,7 +223,18 @@ fn time_arm(
     unsafe { std::env::set_var("GRIM_INKLING2_K8V4_DOT4", flag) };
     for _ in 0..5 {
         let _ = dev.qkv_attention_inkling2_k8v4(
-            q, k, v, None, None, None, nkv, kv, cache_offset, 0, 0, out_shape,
+            q,
+            k,
+            v,
+            None,
+            None,
+            None,
+            nkv,
+            kv,
+            cache_offset,
+            0,
+            0,
+            out_shape,
         );
     }
     dev.synchronize();
@@ -200,7 +242,18 @@ fn time_arm(
     for _ in 0..iters {
         let t0 = std::time::Instant::now();
         let _ = dev.qkv_attention_inkling2_k8v4(
-            q, k, v, None, None, None, nkv, kv, cache_offset, 0, 0, out_shape,
+            q,
+            k,
+            v,
+            None,
+            None,
+            None,
+            nkv,
+            kv,
+            cache_offset,
+            0,
+            0,
+            out_shape,
         );
         dev.synchronize();
         samples.push(t0.elapsed().as_secs_f64() * 1e3);
@@ -235,8 +288,30 @@ fn inkling2_k8v4_dot4_ab() -> TestResult {
     let mut scalar = Vec::new();
     let mut dot4 = Vec::new();
     for _ in 0..3 {
-        scalar.push(time_arm(&dev, q.as_ref(), k.as_ref(), v.as_ref(), nkv, kv, cache_offset, &out_shape, "0", 20));
-        dot4.push(time_arm(&dev, q.as_ref(), k.as_ref(), v.as_ref(), nkv, kv, cache_offset, &out_shape, "1", 20));
+        scalar.push(time_arm(
+            &dev,
+            q.as_ref(),
+            k.as_ref(),
+            v.as_ref(),
+            nkv,
+            kv,
+            cache_offset,
+            &out_shape,
+            "0",
+            20,
+        ));
+        dot4.push(time_arm(
+            &dev,
+            q.as_ref(),
+            k.as_ref(),
+            v.as_ref(),
+            nkv,
+            kv,
+            cache_offset,
+            &out_shape,
+            "1",
+            20,
+        ));
     }
     unsafe { std::env::remove_var("GRIM_INKLING2_K8V4_DOT4") };
     let ts = median(scalar);

@@ -14,9 +14,11 @@
 //! RUN: GRIM_GPU_TEST=1 GRIM_RUN_GPU_TEST=1 cargo test -p grim-backend-rocm \
 //!      --test mtp_window_kernel_parity -- --nocapture
 
-use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_backend_rocm::RocmDevice;
-use grim_tensor::{ArithType, CoreTensorOps, DType, MemoryOps, QuantFormat, QuantOps, RecurrentOps, Shape, Storage};
+use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
+use grim_tensor::{
+    ArithType, CoreTensorOps, DType, MemoryOps, QuantFormat, QuantOps, RecurrentOps, Shape, Storage,
+};
 
 fn gpu_device() -> Option<RocmDevice> {
     if !grim_backend_rocm::gpu_test_enabled() {
@@ -58,7 +60,13 @@ fn run_case(
         let a_dev = CoreTensorOps::from_cpu(dev, row, &Shape::new(vec![1, k]), DType::F32)
             .expect("upload act");
         let (c, handle) = dev
-            .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![1, n]))
+            .quantized_matmul(
+                a_dev.as_ref(),
+                b_dev.as_ref(),
+                &[],
+                qfmt,
+                &Shape::new(vec![1, n]),
+            )
             .expect("m=1 matmul");
         handle.synchronize().expect("sync");
         c.to_cpu_vec_f32().expect("d2h")
@@ -85,8 +93,16 @@ fn run_case(
 
     let eq_a = bit_equal(&a0, &c_a);
     let eq_b = bit_equal(&b0, &c_b);
-    let d_a = a0.iter().zip(&c_a).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-    let d_b = b0.iter().zip(&c_b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    let d_a = a0
+        .iter()
+        .zip(&c_a)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
+    let d_b = b0
+        .iter()
+        .zip(&c_b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
     eprintln!(
         "[{label}] m=2 rows bitwise vs m=1: rowA={eq_a} (max {d_a:.3e}) rowB={eq_b} (max {d_b:.3e})"
     );
@@ -142,8 +158,8 @@ fn m_equals_two_bitwise_matches_two_single_rows() {
         let iq4 = grim_quant::quant_iq4xs(&w_f32).expect("iq4xs");
         let row_bytes = iq4.len() / nn;
         let act: Vec<f32> = (0..kk).map(|_| rand_f32(&mut seed)).collect();
-        let a_dev = CoreTensorOps::from_cpu(&dev, &act, &Shape::new(vec![1, kk]), DType::F32)
-            .expect("act");
+        let a_dev =
+            CoreTensorOps::from_cpu(&dev, &act, &Shape::new(vec![1, kk]), DType::F32).expect("act");
         let w_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &iq4,
@@ -177,8 +193,13 @@ fn m_equals_two_bitwise_matches_two_single_rows() {
                 worst_col = col;
             }
         }
-        eprintln!("[iq4xs-oracle] synthetic k={kk}: m=1 dot4-q81 worst rel vs exact-dequant oracle = {worst_exact:.3e} (col {worst_col})");
-        assert!(worst_exact < 5e-2, "IQ4XS m=1 dot4 route mis-computes vs oracle at k={kk}: {worst_exact:.3e}");
+        eprintln!(
+            "[iq4xs-oracle] synthetic k={kk}: m=1 dot4-q81 worst rel vs exact-dequant oracle = {worst_exact:.3e} (col {worst_col})"
+        );
+        assert!(
+            worst_exact < 5e-2,
+            "IQ4XS m=1 dot4 route mis-computes vs oracle at k={kk}: {worst_exact:.3e}"
+        );
     }
 }
 
@@ -206,7 +227,13 @@ fn run_case_m(
             let a_dev = CoreTensorOps::from_cpu(dev, row, &Shape::new(vec![1, k]), DType::F32)
                 .expect("upload act");
             let (c, handle) = dev
-                .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![1, n]))
+                .quantized_matmul(
+                    a_dev.as_ref(),
+                    b_dev.as_ref(),
+                    &[],
+                    qfmt,
+                    &Shape::new(vec![1, n]),
+                )
                 .expect("m=1 matmul");
             handle.synchronize().expect("sync");
             c.to_cpu_vec_f32().expect("d2h")
@@ -219,7 +246,13 @@ fn run_case_m(
     let a_dev = CoreTensorOps::from_cpu(dev, &all, &Shape::new(vec![m, k]), DType::F32)
         .expect("upload m rows");
     let (c, handle) = dev
-        .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![m, n]))
+        .quantized_matmul(
+            a_dev.as_ref(),
+            b_dev.as_ref(),
+            &[],
+            qfmt,
+            &Shape::new(vec![m, n]),
+        )
         .expect("m rows matmul");
     handle.synchronize().expect("sync");
     let c = c.to_cpu_vec_f32().expect("d2h");
@@ -258,11 +291,31 @@ fn m_equals_three_bitwise_matches_every_single_row() {
         .collect();
     let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
     let cases: Vec<(&str, QuantFormat, Vec<u8>)> = vec![
-        ("q4k", QuantFormat::Q4K, grim_quant::quant_q4k(&b_f32).expect("q4k")),
-        ("q5k", QuantFormat::Q5K, grim_quant::quant_q5k(&b_f32).expect("q5k")),
-        ("q6k", QuantFormat::Q6K, grim_quant::quant_q6k(&b_f32).expect("q6k")),
-        ("q3k", QuantFormat::Q3K, grim_quant::quant_q3k(&b_f32).expect("q3k")),
-        ("q8_0", QuantFormat::Q8_0, grim_quant::quant_q80(&b_f32).expect("q8_0")),
+        (
+            "q4k",
+            QuantFormat::Q4K,
+            grim_quant::quant_q4k(&b_f32).expect("q4k"),
+        ),
+        (
+            "q5k",
+            QuantFormat::Q5K,
+            grim_quant::quant_q5k(&b_f32).expect("q5k"),
+        ),
+        (
+            "q6k",
+            QuantFormat::Q6K,
+            grim_quant::quant_q6k(&b_f32).expect("q6k"),
+        ),
+        (
+            "q3k",
+            QuantFormat::Q3K,
+            grim_quant::quant_q3k(&b_f32).expect("q3k"),
+        ),
+        (
+            "q8_0",
+            QuantFormat::Q8_0,
+            grim_quant::quant_q80(&b_f32).expect("q8_0"),
+        ),
     ];
     for (label, qfmt, bytes) in cases {
         let (solo, batched) = run_case_m(&dev, label, qfmt, &bytes, &a_rows, n, k);
@@ -294,10 +347,26 @@ fn mtp_ssm_out_shapes_m_rows_bitwise() {
         .collect();
     let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
     let cases: Vec<(&str, QuantFormat, Vec<u8>)> = vec![
-        ("ssm_q4k", QuantFormat::Q4K, grim_quant::quant_q4k(&b_f32).expect("q4k")),
-        ("ssm_q5k", QuantFormat::Q5K, grim_quant::quant_q5k(&b_f32).expect("q5k")),
-        ("ssm_q6k", QuantFormat::Q6K, grim_quant::quant_q6k(&b_f32).expect("q6k")),
-        ("ssm_q8_0", QuantFormat::Q8_0, grim_quant::quant_q80(&b_f32).expect("q8_0")),
+        (
+            "ssm_q4k",
+            QuantFormat::Q4K,
+            grim_quant::quant_q4k(&b_f32).expect("q4k"),
+        ),
+        (
+            "ssm_q5k",
+            QuantFormat::Q5K,
+            grim_quant::quant_q5k(&b_f32).expect("q5k"),
+        ),
+        (
+            "ssm_q6k",
+            QuantFormat::Q6K,
+            grim_quant::quant_q6k(&b_f32).expect("q6k"),
+        ),
+        (
+            "ssm_q8_0",
+            QuantFormat::Q8_0,
+            grim_quant::quant_q80(&b_f32).expect("q8_0"),
+        ),
     ];
     for (label, qfmt, bytes) in cases {
         let (a0, b0, c_a, c_b) = run_case(&dev, label, qfmt, &bytes, &a_rows[0], &a_rows[1], n, k);
@@ -305,7 +374,10 @@ fn mtp_ssm_out_shapes_m_rows_bitwise() {
         assert!(bit_equal(&b0, &c_b), "{label} m=2 rowB != m=1");
         let (solo, batched) = run_case_m(&dev, label, qfmt, &bytes, &a_rows, n, k);
         for r in 0..a_rows.len() {
-            assert!(bit_equal(&solo[r], &batched[r]), "{label} m=3 row{r} != m=1");
+            assert!(
+                bit_equal(&solo[r], &batched[r]),
+                "{label} m=3 row{r} != m=1"
+            );
         }
     }
 }
@@ -389,7 +461,8 @@ fn rms_norm_batch_two_row_bitwise_matches_batch_one() {
     let w_dev = CoreTensorOps::from_cpu(&dev, &w, &Shape::new(vec![dim]), DType::F32).expect("w");
 
     let one = |row: &[f32]| -> Vec<f32> {
-        let x = CoreTensorOps::from_cpu(&dev, row, &Shape::new(vec![1, dim]), DType::F32).expect("x");
+        let x =
+            CoreTensorOps::from_cpu(&dev, row, &Shape::new(vec![1, dim]), DType::F32).expect("x");
         let (s, h) = CoreTensorOps::rms_norm(
             &dev,
             x.as_ref(),
@@ -404,7 +477,8 @@ fn rms_norm_batch_two_row_bitwise_matches_batch_one() {
     let (a0, b0) = (one(&a_row), one(&b_row));
 
     let both = [a_row.clone(), b_row.clone()].concat();
-    let x = CoreTensorOps::from_cpu(&dev, &both, &Shape::new(vec![2, dim]), DType::F32).expect("x2");
+    let x =
+        CoreTensorOps::from_cpu(&dev, &both, &Shape::new(vec![2, dim]), DType::F32).expect("x2");
     let (s, h) = CoreTensorOps::rms_norm(
         &dev,
         x.as_ref(),
@@ -419,8 +493,16 @@ fn rms_norm_batch_two_row_bitwise_matches_batch_one() {
 
     let eq_a = bit_equal(&a0, &c_a);
     let eq_b = bit_equal(&b0, &c_b);
-    let d_a = a0.iter().zip(&c_a).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-    let d_b = b0.iter().zip(&c_b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    let d_a = a0
+        .iter()
+        .zip(&c_a)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
+    let d_b = b0
+        .iter()
+        .zip(&c_b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
     eprintln!(
         "[rms] batch=2 rows bitwise vs batch=1: rowA={eq_a} (max {d_a:.3e}) rowB={eq_b} (max {d_b:.3e})"
     );
@@ -458,7 +540,10 @@ fn run_case_m_bitwise(
     n: usize,
     k: usize,
 ) -> Vec<bool> {
-    let q_dtype = DType { arith: ArithType::F32, storage: Storage::from(qfmt) };
+    let q_dtype = DType {
+        arith: ArithType::F32,
+        storage: Storage::from(qfmt),
+    };
     let b_dev = MemoryOps::from_cpu_bytes(dev, b_bytes, &Shape::new(vec![b_bytes.len()]), q_dtype)
         .expect("upload weights");
     let mut solo = Vec::new();
@@ -466,17 +551,29 @@ fn run_case_m_bitwise(
         let a_dev = CoreTensorOps::from_cpu(dev, row, &Shape::new(vec![1, k]), DType::F32)
             .expect("upload act");
         let (c, h) = dev
-            .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![1, n]))
+            .quantized_matmul(
+                a_dev.as_ref(),
+                b_dev.as_ref(),
+                &[],
+                qfmt,
+                &Shape::new(vec![1, n]),
+            )
             .expect("m=1");
         h.synchronize().expect("sync");
         solo.push(c.to_cpu_vec_f32().expect("d2h"));
     }
     let flat: Vec<f32> = acts.iter().flat_map(|r| r.iter().copied()).collect();
     let m = acts.len();
-    let a_dev = CoreTensorOps::from_cpu(dev, &flat, &Shape::new(vec![m, k]), DType::F32)
-        .expect("upload m");
+    let a_dev =
+        CoreTensorOps::from_cpu(dev, &flat, &Shape::new(vec![m, k]), DType::F32).expect("upload m");
     let (c, h) = dev
-        .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![m, n]))
+        .quantized_matmul(
+            a_dev.as_ref(),
+            b_dev.as_ref(),
+            &[],
+            qfmt,
+            &Shape::new(vec![m, n]),
+        )
         .expect("m-row");
     h.synchronize().expect("sync");
     let win = c.to_cpu_vec_f32().expect("d2h");
@@ -503,13 +600,18 @@ fn q4k_rows_r4_bitwise_matches_four_single_rows() {
     };
     let (n, k) = (256usize, 512usize);
     let mut seed = 0x4243u64;
-    let acts: Vec<Vec<f32>> = (0..4).map(|_| (0..k).map(|_| rand_f32(&mut seed)).collect()).collect();
+    let acts: Vec<Vec<f32>> = (0..4)
+        .map(|_| (0..k).map(|_| rand_f32(&mut seed)).collect())
+        .collect();
     let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
     let q4k = grim_quant::quant_q4k(&b_f32).expect("q4k");
     unsafe { std::env::set_var("GRIM_Q4K_WINDOW_ROWS", "1") };
     let eq = run_case_m_bitwise(&dev, "q4k_rows_r4", QuantFormat::Q4K, &q4k, &acts, n, k);
     unsafe { std::env::remove_var("GRIM_Q4K_WINDOW_ROWS") };
-    assert!(eq.iter().all(|&e| e), "Q4_K rows_r4 m=4 rows not bitwise: {eq:?}");
+    assert!(
+        eq.iter().all(|&e| e),
+        "Q4_K rows_r4 m=4 rows not bitwise: {eq:?}"
+    );
 }
 
 #[test]
@@ -538,7 +640,16 @@ fn q4k_m_equals_two_bitwise_matches_two_single_rows() {
     let ah: Vec<f32> = (0..kh).map(|_| rand_f32(&mut seed)).collect();
     let bh: Vec<f32> = (0..kh).map(|_| rand_f32(&mut seed)).collect();
     unsafe { std::env::set_var("GRIM_Q4K_WINDOW_ROWS", "1") };
-    let (a0h, b0h, c_ah, c_bh) = run_case(&dev, "q4k_head_rows", QuantFormat::Q4K, &q4k_h, &ah, &bh, nh, kh);
+    let (a0h, b0h, c_ah, c_bh) = run_case(
+        &dev,
+        "q4k_head_rows",
+        QuantFormat::Q4K,
+        &q4k_h,
+        &ah,
+        &bh,
+        nh,
+        kh,
+    );
     unsafe { std::env::remove_var("GRIM_Q4K_WINDOW_ROWS") };
     assert!(bit_equal(&a0h, &c_ah), "Q4K head rows_r2 m=2 rowA != m=1");
     assert!(bit_equal(&b0h, &c_bh), "Q4K head rows_r2 m=2 rowB != m=1");
@@ -548,7 +659,16 @@ fn q4k_m_equals_two_bitwise_matches_two_single_rows() {
     // old pre-associated `(d*sc)*(pos*d_a)`, so it should reproduce the m=1
     // rows bit for bit while sharing the weight read.
     unsafe { std::env::set_var("GRIM_Q4K_WINDOW_ROWS", "1") };
-    let (a0r, b0r, c_ar, c_br) = run_case(&dev, "q4k_rows", QuantFormat::Q4K, &q4k, &a_row, &b_row, n, k);
+    let (a0r, b0r, c_ar, c_br) = run_case(
+        &dev,
+        "q4k_rows",
+        QuantFormat::Q4K,
+        &q4k,
+        &a_row,
+        &b_row,
+        n,
+        k,
+    );
     unsafe { std::env::remove_var("GRIM_Q4K_WINDOW_ROWS") };
     assert!(bit_equal(&a0r, &c_ar), "Q4K rows_r2 m=2 rowA != m=1");
     assert!(bit_equal(&b0r, &c_br), "Q4K rows_r2 m=2 rowB != m=1");
@@ -574,8 +694,16 @@ fn q6k_head_m_equals_two_bitwise_matches_two_single_rows() {
     let b_row: Vec<f32> = (0..k).map(|_| rand_f32(&mut seed)).collect();
     let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
     let q6k = grim_quant::quant_q6k(&b_f32).expect("q6k");
-    let (a0, b0, c_a, c_b) =
-        run_case(&dev, "q6k_head", QuantFormat::Q6K, &q6k, &a_row, &b_row, n, k);
+    let (a0, b0, c_a, c_b) = run_case(
+        &dev,
+        "q6k_head",
+        QuantFormat::Q6K,
+        &q6k,
+        &a_row,
+        &b_row,
+        n,
+        k,
+    );
     assert!(bit_equal(&a0, &c_a), "Q6K head m=2 rowA != m=1");
     assert!(bit_equal(&b0, &c_b), "Q6K head m=2 rowB != m=1");
 }
@@ -597,7 +725,9 @@ fn f32_matmul_batch_two_bitwise_matches_batch_one() {
 
     let one = |row: &[f32]| -> Vec<f32> {
         let a = CoreTensorOps::from_cpu(&dev, row, &Shape::new(vec![1, k]), DType::F32).expect("a");
-        let (s, h) = dev.matmul(a.as_ref(), w_dev.as_ref(), &Shape::new(vec![1, n])).expect("mm1");
+        let (s, h) = dev
+            .matmul(a.as_ref(), w_dev.as_ref(), &Shape::new(vec![1, n]))
+            .expect("mm1");
         h.synchronize().expect("sync");
         s.to_cpu_vec_f32().expect("d2h")
     };
@@ -605,17 +735,21 @@ fn f32_matmul_batch_two_bitwise_matches_batch_one() {
 
     let both = [a_row.clone(), b_row.clone()].concat();
     let a = CoreTensorOps::from_cpu(&dev, &both, &Shape::new(vec![2, k]), DType::F32).expect("a2");
-    let (s, h) = dev.matmul(a.as_ref(), w_dev.as_ref(), &Shape::new(vec![2, n])).expect("mm2");
+    let (s, h) = dev
+        .matmul(a.as_ref(), w_dev.as_ref(), &Shape::new(vec![2, n]))
+        .expect("mm2");
     h.synchronize().expect("sync");
     let c = s.to_cpu_vec_f32().expect("d2h");
     let (c_a, c_b) = (c[..n].to_vec(), c[n..].to_vec());
 
     let eq_a = bit_equal(&a0, &c_a);
     let eq_b = bit_equal(&b0, &c_b);
-    let d_a = a0.iter().zip(&c_a).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-    eprintln!(
-        "[f32-mm] batch=2 rows bitwise vs batch=1: rowA={eq_a} (max {d_a:.3e}) rowB={eq_b}"
-    );
+    let d_a = a0
+        .iter()
+        .zip(&c_a)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
+    eprintln!("[f32-mm] batch=2 rows bitwise vs batch=1: rowA={eq_a} (max {d_a:.3e}) rowB={eq_b}");
     assert!(eq_a && eq_b, "f32 matmul batch=2 != batch=1");
 }
 
@@ -633,32 +767,64 @@ fn conv1d_causal_seq_two_matches_two_single_steps() {
     let a_tok: Vec<f32> = (0..conv_dim).map(|_| rand_f32(&mut seed)).collect();
     let b_tok: Vec<f32> = (0..conv_dim).map(|_| rand_f32(&mut seed)).collect();
     let w: Vec<f32> = (0..conv_dim * taps).map(|_| rand_f32(&mut seed)).collect();
-    let w_dev = CoreTensorOps::from_cpu(&dev, &w, &Shape::new(vec![conv_dim, taps]), DType::F32).expect("w");
+    let w_dev = CoreTensorOps::from_cpu(&dev, &w, &Shape::new(vec![conv_dim, taps]), DType::F32)
+        .expect("w");
 
     let state_shape = Shape::new(vec![1, taps - 1, conv_dim]);
 
     // Reference: two seq_len==1 calls with a carried ring.
-    let st0 = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; (taps - 1) * conv_dim], &state_shape, DType::F32).expect("st0");
+    let st0 = CoreTensorOps::from_cpu(
+        &dev,
+        &vec![0.0f32; (taps - 1) * conv_dim],
+        &state_shape,
+        DType::F32,
+    )
+    .expect("st0");
     let (o_a, h) = dev
-        .short_conv1d_causal_step(a_tok_dev(&dev, &a_tok).as_ref(), w_dev.as_ref(), None, st0.as_ref(), &Shape::new(vec![1, conv_dim]))
+        .short_conv1d_causal_step(
+            a_tok_dev(&dev, &a_tok).as_ref(),
+            w_dev.as_ref(),
+            None,
+            st0.as_ref(),
+            &Shape::new(vec![1, conv_dim]),
+        )
         .expect("conv a");
     h.synchronize().expect("sync");
     // Ring after step A is inside st0 (in place) — read it back for step B.
     let st1 = st0.to_cpu_vec_f32().expect("d2h ring");
     let st1_dev = CoreTensorOps::from_cpu(&dev, &st1, &state_shape, DType::F32).expect("st1");
     let (o_b, h) = dev
-        .short_conv1d_causal_step(a_tok_dev(&dev, &b_tok).as_ref(), w_dev.as_ref(), None, st1_dev.as_ref(), &Shape::new(vec![1, conv_dim]))
+        .short_conv1d_causal_step(
+            a_tok_dev(&dev, &b_tok).as_ref(),
+            w_dev.as_ref(),
+            None,
+            st1_dev.as_ref(),
+            &Shape::new(vec![1, conv_dim]),
+        )
         .expect("conv b");
     h.synchronize().expect("sync");
     let b0 = o_b.to_cpu_vec_f32().expect("d2h b");
     let a0 = o_a.to_cpu_vec_f32().expect("d2h a");
 
     // Window: one seq_len==2 call on a fresh ring.
-    let st2 = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; (taps - 1) * conv_dim], &state_shape, DType::F32).expect("st2");
+    let st2 = CoreTensorOps::from_cpu(
+        &dev,
+        &vec![0.0f32; (taps - 1) * conv_dim],
+        &state_shape,
+        DType::F32,
+    )
+    .expect("st2");
     let both = [a_tok.clone(), b_tok.clone()].concat();
-    let x2 = CoreTensorOps::from_cpu(&dev, &both, &Shape::new(vec![2, conv_dim]), DType::F32).expect("x2");
+    let x2 = CoreTensorOps::from_cpu(&dev, &both, &Shape::new(vec![2, conv_dim]), DType::F32)
+        .expect("x2");
     let (c, h) = dev
-        .short_conv1d_causal_step(x2.as_ref(), w_dev.as_ref(), None, st2.as_ref(), &Shape::new(vec![2, conv_dim]))
+        .short_conv1d_causal_step(
+            x2.as_ref(),
+            w_dev.as_ref(),
+            None,
+            st2.as_ref(),
+            &Shape::new(vec![2, conv_dim]),
+        )
         .expect("conv 2");
     h.synchronize().expect("sync");
     let c = c.to_cpu_vec_f32().expect("d2h c");
@@ -666,8 +832,16 @@ fn conv1d_causal_seq_two_matches_two_single_steps() {
 
     let eq_a = bit_equal(&a0, &c_a);
     let eq_b = bit_equal(&b0, &c_b);
-    let d_a = a0.iter().zip(&c_a).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-    let d_b = b0.iter().zip(&c_b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    let d_a = a0
+        .iter()
+        .zip(&c_a)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
+    let d_b = b0
+        .iter()
+        .zip(&c_b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
     eprintln!(
         "[conv1d] seq=2 rows bitwise vs 2x seq=1: rowA={eq_a} (max {d_a:.3e}) rowB={eq_b} (max {d_b:.3e})"
     );
@@ -712,7 +886,15 @@ fn sconv_static_seq_two_matches_two_single_steps() {
     // One 2-row call.
     let st2 = up(&state0);
     let (out2, h2) = dev
-        .inkling2_sconv_static(x_dev.as_ref(), w_dev.as_ref(), st2.as_ref(), 2, dim, k, hist)
+        .inkling2_sconv_static(
+            x_dev.as_ref(),
+            w_dev.as_ref(),
+            st2.as_ref(),
+            2,
+            dim,
+            k,
+            hist,
+        )
         .expect("sconv seq=2");
     h2.synchronize().expect("sync");
     let o2 = out2.to_cpu_vec_f32().expect("out2 d2h");
@@ -734,14 +916,28 @@ fn sconv_static_seq_two_matches_two_single_steps() {
     let b = o1b.to_cpu_vec_f32().expect("o1b d2h");
     let s1 = st1.to_cpu_vec_f32().expect("state1 d2h");
 
-    let md = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let md = |x: &[f32], y: &[f32]| {
+        x.iter()
+            .zip(y)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max)
+    };
     let d_row0 = md(&o2[..dim], &a);
     let d_row1 = md(&o2[dim..], &b);
     let d_state = md(&s2, &s1);
     eprintln!("[sconv] seq=2 vs 2x seq=1: row0={d_row0:.3e} row1={d_row1:.3e} state={d_state:.3e}");
-    assert!(bit_equal(&o2[..dim], &a), "sconv row0 not bitwise ({d_row0})");
-    assert!(bit_equal(&o2[dim..], &b), "sconv row1 not bitwise ({d_row1})");
-    assert!(bit_equal(&s2, &s1), "sconv ring state not bitwise ({d_state})");
+    assert!(
+        bit_equal(&o2[..dim], &a),
+        "sconv row0 not bitwise ({d_row0})"
+    );
+    assert!(
+        bit_equal(&o2[dim..], &b),
+        "sconv row1 not bitwise ({d_row1})"
+    );
+    assert!(
+        bit_equal(&s2, &s1),
+        "sconv ring state not bitwise ({d_state})"
+    );
 }
 
 /// Block-attention (attention-residual pooling) trunk kernel: row 0 of a
@@ -756,7 +952,9 @@ fn block_attn_seq_two_row0_matches_seq_one() {
     let (n_blocks, nq, dim) = (3usize, 2usize, 64usize);
     let eps = 1e-6f32;
     let mut seed = 0xB10Cu64;
-    let states2: Vec<f32> = (0..n_blocks * 2 * dim).map(|_| rand_f32(&mut seed)).collect();
+    let states2: Vec<f32> = (0..n_blocks * 2 * dim)
+        .map(|_| rand_f32(&mut seed))
+        .collect();
     let cur2: Vec<f32> = (0..2 * dim).map(|_| rand_f32(&mut seed)).collect();
     let queries: Vec<f32> = (0..nq * dim).map(|_| rand_f32(&mut seed)).collect();
 
@@ -773,17 +971,37 @@ fn block_attn_seq_two_row0_matches_seq_one() {
     let cu2 = up(&cur2);
     let q = up(&queries);
     let (out2, h2) = dev
-        .inkling2_block_attn(Some(st2.as_ref()), cu2.as_ref(), q.as_ref(), n_blocks, nq, 2, dim, eps)
+        .inkling2_block_attn(
+            Some(st2.as_ref()),
+            cu2.as_ref(),
+            q.as_ref(),
+            n_blocks,
+            nq,
+            2,
+            dim,
+            eps,
+        )
         .expect("block_attn seq=2");
     h2.synchronize().expect("sync");
     let o2 = out2.to_cpu_vec_f32().expect("out2 d2h");
 
     // Row-0 view of the same data, as a 1-row call.
-    let states1: Vec<f32> = (0..n_blocks).flat_map(|b| states2[b * 2 * dim..b * 2 * dim + dim].to_vec()).collect();
+    let states1: Vec<f32> = (0..n_blocks)
+        .flat_map(|b| states2[b * 2 * dim..b * 2 * dim + dim].to_vec())
+        .collect();
     let st1 = up(&states1);
     let cu1 = up(&cur2[..dim]);
     let (out1, h1) = dev
-        .inkling2_block_attn(Some(st1.as_ref()), cu1.as_ref(), q.as_ref(), n_blocks, nq, 1, dim, eps)
+        .inkling2_block_attn(
+            Some(st1.as_ref()),
+            cu1.as_ref(),
+            q.as_ref(),
+            n_blocks,
+            nq,
+            1,
+            dim,
+            eps,
+        )
         .expect("block_attn seq=1");
     h1.synchronize().expect("sync");
     let o1 = out1.to_cpu_vec_f32().expect("out1 d2h");
@@ -791,9 +1009,16 @@ fn block_attn_seq_two_row0_matches_seq_one() {
     // Output layout is [nq, seq, dim] (kernel: out + (q*seq + s)*dim), so
     // row 0 of query q lives at (q*2 + 0)*dim in the 2-row call and q*dim in
     // the 1-row call.
-    let md = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let md = |x: &[f32], y: &[f32]| {
+        x.iter()
+            .zip(y)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max)
+    };
     let row0 = |o: &[f32], seq: usize| -> Vec<f32> {
-        (0..nq).flat_map(|q| o[(q * seq) * dim..(q * seq + 1) * dim].to_vec()).collect()
+        (0..nq)
+            .flat_map(|q| o[(q * seq) * dim..(q * seq + 1) * dim].to_vec())
+            .collect()
     };
     let g0 = row0(&o2, 2);
     let e0 = row0(&o1, 1);
@@ -841,9 +1066,16 @@ fn router_seq_two_row0_matches_seq_one() {
     let i1 = ids1.to_cpu_vec_u32().expect("ids1");
     let w2 = wts2.to_cpu_vec_f32().expect("wts2");
     let w1 = wts1.to_cpu_vec_f32().expect("wts1");
-    eprintln!("[router] row0 ids seq=2 {:?} vs seq=1 {:?}", &i2[..k_top], &i1[..k_top]);
+    eprintln!(
+        "[router] row0 ids seq=2 {:?} vs seq=1 {:?}",
+        &i2[..k_top],
+        &i1[..k_top]
+    );
     assert_eq!(&i2[..k_top], &i1[..k_top], "router row0 ids differ");
-    assert!(bit_equal(&w2[..k_top], &w1), "router row0 weights not bitwise");
+    assert!(
+        bit_equal(&w2[..k_top], &w1),
+        "router row0 weights not bitwise"
+    );
 }
 
 /// f32 trunk attention: row 0 of a 2-row window must equal a 1-row call
@@ -864,8 +1096,12 @@ fn f32_attention_seq_two_row0_matches_seq_one() {
     let mut seed = 0xA77Eu64;
     let q: Vec<f32> = (0..2 * nq * hd).map(|_| rand_f32(&mut seed)).collect();
     // Row 20 = "anchor's own KV"; row 21 = outlier so a leak is unmistakable.
-    let mut k: Vec<f32> = (0..(ctx + 1) * nkv * hd).map(|_| rand_f32(&mut seed)).collect();
-    let mut v: Vec<f32> = (0..(ctx + 1) * nkv * hd).map(|_| rand_f32(&mut seed)).collect();
+    let mut k: Vec<f32> = (0..(ctx + 1) * nkv * hd)
+        .map(|_| rand_f32(&mut seed))
+        .collect();
+    let mut v: Vec<f32> = (0..(ctx + 1) * nkv * hd)
+        .map(|_| rand_f32(&mut seed))
+        .collect();
     k.extend((0..nkv * hd).map(|_| 50.0f32));
     v.extend((0..nkv * hd).map(|_| 50.0f32));
     let rel_q: Vec<f32> = (0..2 * nq * d_rel).map(|_| rand_f32(&mut seed)).collect();
@@ -890,9 +1126,18 @@ fn f32_attention_seq_two_row0_matches_seq_one() {
     // seq=2: rows 0,1 at positions ctx, ctx+1; arena holds ctx+2 rows.
     let (o2, h2) = dev
         .qkv_attention_inkling2_f32(
-            q_dev.as_ref(), k_dev.as_ref(), v_dev.as_ref(),
-            Some(rq_dev.as_ref()), Some(rp_dev.as_ref()), Some(sk_dev.as_ref()),
-            nkv, kv_len, ctx as u32, None, d_rel, extent,
+            q_dev.as_ref(),
+            k_dev.as_ref(),
+            v_dev.as_ref(),
+            Some(rq_dev.as_ref()),
+            Some(rp_dev.as_ref()),
+            Some(sk_dev.as_ref()),
+            nkv,
+            kv_len,
+            ctx as u32,
+            None,
+            d_rel,
+            extent,
             &Shape::new(vec![2, nq, hd]),
         )
         .expect("attn seq=2");
@@ -902,9 +1147,18 @@ fn f32_attention_seq_two_row0_matches_seq_one() {
     // seq=1: same row 0, arena length ctx+1 (the outlier row is simply absent).
     let (o1, h1) = dev
         .qkv_attention_inkling2_f32(
-            q_dev.as_ref(), k_dev.as_ref(), v_dev.as_ref(),
-            Some(rq_dev.as_ref()), Some(rp_dev.as_ref()), Some(sk_dev.as_ref()),
-            nkv, ctx + 1, ctx as u32, None, d_rel, extent,
+            q_dev.as_ref(),
+            k_dev.as_ref(),
+            v_dev.as_ref(),
+            Some(rq_dev.as_ref()),
+            Some(rp_dev.as_ref()),
+            Some(sk_dev.as_ref()),
+            nkv,
+            ctx + 1,
+            ctx as u32,
+            None,
+            d_rel,
+            extent,
             &Shape::new(vec![1, nq, hd]),
         )
         .expect("attn seq=1");
@@ -912,9 +1166,16 @@ fn f32_attention_seq_two_row0_matches_seq_one() {
     let o1v = o1.to_cpu_vec_f32().expect("o1");
 
     let row0 = &o2v[..nq * hd];
-    let md = row0.iter().zip(&o1v).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let md = row0
+        .iter()
+        .zip(&o1v)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
     eprintln!("[f32attn] row0 seq=2 (arena+outlier) vs seq=1: max|d| = {md:.3e}");
-    assert!(bit_equal(row0, &o1v), "f32 attention row0 not bitwise ({md})");
+    assert!(
+        bit_equal(row0, &o1v),
+        "f32 attention row0 not bitwise ({md})"
+    );
 }
 
 // ── M-window shared weight-read arm (Task 8) ─────────────────────────────────
@@ -954,10 +1215,21 @@ fn run_window_vs_solo(
 
     let mut solo = Vec::with_capacity(m);
     for r in 0..m {
-        let a = CoreTensorOps::from_cpu(dev, &acts[r * k..(r + 1) * k], &Shape::new(vec![1, k]), DType::F32)
-            .expect("upload 1-row act");
+        let a = CoreTensorOps::from_cpu(
+            dev,
+            &acts[r * k..(r + 1) * k],
+            &Shape::new(vec![1, k]),
+            DType::F32,
+        )
+        .expect("upload 1-row act");
         let (c, h) = dev
-            .quantized_matmul(a.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![1, n]))
+            .quantized_matmul(
+                a.as_ref(),
+                b_dev.as_ref(),
+                &[],
+                qfmt,
+                &Shape::new(vec![1, n]),
+            )
             .expect("m=1 matmul");
         h.synchronize().expect("sync");
         solo.push(c.to_cpu_vec_f32().expect("d2h"));
@@ -966,7 +1238,13 @@ fn run_window_vs_solo(
     let a = CoreTensorOps::from_cpu(dev, &acts, &Shape::new(vec![m, k]), DType::F32)
         .expect("upload m-row act");
     let (c, h) = dev
-        .quantized_matmul(a.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![m, n]))
+        .quantized_matmul(
+            a.as_ref(),
+            b_dev.as_ref(),
+            &[],
+            qfmt,
+            &Shape::new(vec![m, n]),
+        )
         .expect("m-row matmul");
     h.synchronize().expect("sync");
     let win = c.to_cpu_vec_f32().expect("d2h");
@@ -1035,8 +1313,14 @@ fn window_shared_head_q81_rows_bitwise_equal_m1() {
     let w_q6k = grim_quant::quant_q6k(&w).expect("q6k");
     let a: Vec<f32> = (0..m * k).map(|_| rand_f32(&mut seed)).collect();
 
-    let f32_dt = || DType { arith: ArithType::F32, storage: Storage::Native };
-    let u8_dt = || DType { arith: ArithType::U8, storage: Storage::Native };
+    let f32_dt = || DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    };
+    let u8_dt = || DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    };
     let a_t = MemoryOps::from_cpu_bytes(
         &dev,
         &a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
@@ -1053,18 +1337,25 @@ fn window_shared_head_q81_rows_bitwise_equal_m1() {
     .expect("alloc q81");
     let a_f32_st = grim_backend_rocm::as_rocm(&*a_t).unwrap();
     let a_st = grim_backend_rocm::as_rocm(&*a_q81_t).unwrap();
-    dev.launch_quantize_q8_1(a_f32_st, a_st, m, k).expect("quantize act");
+    dev.launch_quantize_q8_1(a_f32_st, a_st, m, k)
+        .expect("quantize act");
 
     let w_t = MemoryOps::from_cpu_bytes(&dev, &w_q6k, &Shape::new(vec![n, k]), u8_dt())
         .expect("upload w");
     let w_st = grim_backend_rocm::as_rocm(&*w_t).unwrap();
-    let y_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n * 4], &Shape::new(vec![m, n]), f32_dt())
-        .expect("alloc y");
+    let y_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; m * n * 4],
+        &Shape::new(vec![m, n]),
+        f32_dt(),
+    )
+    .expect("alloc y");
     let y_st = grim_backend_rocm::as_rocm(&*y_t).unwrap();
 
     let run = |path: &str, y: &grim_backend_rocm::RocmStorage| -> Vec<f32> {
         unsafe { std::env::set_var("GRIM_Q6K_HEAD_PATH", path) };
-        dev.launch_dot4_q6k_q81_gemv(a_st, w_st, y, m, n, k).expect("gemv");
+        dev.launch_dot4_q6k_q81_gemv(a_st, w_st, y, m, n, k)
+            .expect("gemv");
         dev.synchronize();
         unsafe { std::env::remove_var("GRIM_Q6K_HEAD_PATH") };
         y.copy_to_host()
@@ -1101,8 +1392,14 @@ fn head_argmax_chain_matches_host_argmax() {
     let w_q6k = grim_quant::quant_q6k(&w).expect("q6k");
     let a: Vec<f32> = (0..m * k).map(|_| rand_f32(&mut seed)).collect();
 
-    let f32_dt = || DType { arith: ArithType::F32, storage: Storage::Native };
-    let u8_dt = || DType { arith: ArithType::U8, storage: Storage::Native };
+    let f32_dt = || DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    };
+    let u8_dt = || DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    };
     let a_t = MemoryOps::from_cpu_bytes(
         &dev,
         &a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
@@ -1119,13 +1416,19 @@ fn head_argmax_chain_matches_host_argmax() {
     .expect("alloc q81");
     let a_f32_st = grim_backend_rocm::as_rocm(&*a_t).unwrap();
     let a_st = grim_backend_rocm::as_rocm(&*a_q81_t).unwrap();
-    dev.launch_quantize_q8_1(a_f32_st, a_st, m, k).expect("quantize act");
+    dev.launch_quantize_q8_1(a_f32_st, a_st, m, k)
+        .expect("quantize act");
 
     let w_t = MemoryOps::from_cpu_bytes(&dev, &w_q6k, &Shape::new(vec![n, k]), u8_dt())
         .expect("upload w");
     let w_st = grim_backend_rocm::as_rocm(&*w_t).unwrap();
-    let y_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n * 4], &Shape::new(vec![m, n]), f32_dt())
-        .expect("alloc y");
+    let y_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; m * n * 4],
+        &Shape::new(vec![m, n]),
+        f32_dt(),
+    )
+    .expect("alloc y");
     let y_st = grim_backend_rocm::as_rocm(&*y_t).unwrap();
     let n_blocks = n.div_ceil(4);
     let cand_t = MemoryOps::from_cpu_bytes(
@@ -1145,7 +1448,8 @@ fn head_argmax_chain_matches_host_argmax() {
 
     // Reference rows: the per-row form through the same Q8_1 entry.
     unsafe { std::env::set_var("GRIM_Q6K_HEAD_PATH", "rowwise") };
-    dev.launch_dot4_q6k_q81_gemv(a_st, w_st, y_st, m, n, k).expect("rowwise gemv");
+    dev.launch_dot4_q6k_q81_gemv(a_st, w_st, y_st, m, n, k)
+        .expect("rowwise gemv");
     dev.synchronize();
     unsafe { std::env::remove_var("GRIM_Q6K_HEAD_PATH") };
     let rows: Vec<f32> = y_st
@@ -1207,8 +1511,14 @@ fn head_proxy_and_exact_rerank() {
     let w: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
     let w_q6k = grim_quant::quant_q6k(&w).expect("q6k");
     let a: Vec<f32> = (0..m * k).map(|_| rand_f32(&mut seed)).collect();
-    let f32_dt = || DType { arith: ArithType::F32, storage: Storage::Native };
-    let u8_dt = || DType { arith: ArithType::U8, storage: Storage::Native };
+    let f32_dt = || DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    };
+    let u8_dt = || DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    };
     let a_t = MemoryOps::from_cpu_bytes(
         &dev,
         &a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
@@ -1216,18 +1526,34 @@ fn head_proxy_and_exact_rerank() {
         f32_dt(),
     )
     .expect("act");
-    let a_q81_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * (k / 32) * 36], &Shape::new(vec![m, k]), u8_dt())
-        .expect("q81");
+    let a_q81_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; m * (k / 32) * 36],
+        &Shape::new(vec![m, k]),
+        u8_dt(),
+    )
+    .expect("q81");
     let a_f32_st = grim_backend_rocm::as_rocm(&*a_t).unwrap();
     let a_st = grim_backend_rocm::as_rocm(&*a_q81_t).unwrap();
-    dev.launch_quantize_q8_1(a_f32_st, a_st, m, k).expect("quantize");
+    dev.launch_quantize_q8_1(a_f32_st, a_st, m, k)
+        .expect("quantize");
     let w_t = MemoryOps::from_cpu_bytes(&dev, &w_q6k, &Shape::new(vec![n, k]), u8_dt()).expect("w");
     let w_st = grim_backend_rocm::as_rocm(&*w_t).unwrap();
-    let y_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n * 4], &Shape::new(vec![m, n]), f32_dt())
-        .expect("rows");
+    let y_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; m * n * 4],
+        &Shape::new(vec![m, n]),
+        f32_dt(),
+    )
+    .expect("rows");
     let y_st = grim_backend_rocm::as_rocm(&*y_t).unwrap();
-    let px_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n * 4], &Shape::new(vec![m, n]), f32_dt())
-        .expect("rows");
+    let px_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; m * n * 4],
+        &Shape::new(vec![m, n]),
+        f32_dt(),
+    )
+    .expect("rows");
     let px_st = grim_backend_rocm::as_rocm(&*px_t).unwrap();
     let read = |st: &grim_backend_rocm::RocmStorage| -> Vec<f32> {
         st.copy_to_host()
@@ -1238,7 +1564,8 @@ fn head_proxy_and_exact_rerank() {
     };
     // Exact rows: the per-row form through the real Q8_1 entry.
     unsafe { std::env::set_var("GRIM_Q6K_HEAD_PATH", "rowwise") };
-    dev.launch_dot4_q6k_q81_gemv(a_st, w_st, y_st, m, n, k).expect("exact");
+    dev.launch_dot4_q6k_q81_gemv(a_st, w_st, y_st, m, n, k)
+        .expect("exact");
     dev.synchronize();
     unsafe { std::env::remove_var("GRIM_Q6K_HEAD_PATH") };
     let rows = read(y_st);
@@ -1280,14 +1607,22 @@ fn head_proxy_and_exact_rerank() {
     let n_cand = 3usize;
     let tok_t = MemoryOps::from_cpu_bytes(
         &dev,
-        &toks.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>(),
+        &toks
+            .iter()
+            .flat_map(|t| t.to_le_bytes())
+            .collect::<Vec<u8>>(),
         &Shape::new(vec![m, n_cand]),
         u8_dt(),
     )
     .expect("tok");
     let tok_st = grim_backend_rocm::as_rocm(&*tok_t).unwrap();
-    let val_t = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; m * n_cand * 4], &Shape::new(vec![m, n_cand]), f32_dt())
-        .expect("vals");
+    let val_t = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; m * n_cand * 4],
+        &Shape::new(vec![m, n_cand]),
+        f32_dt(),
+    )
+    .expect("vals");
     let val_st = grim_backend_rocm::as_rocm(&*val_t).unwrap();
     dev.launch_q6k_rerank_candidates_for_ab(a_st, w_st, tok_st, val_st, m, n, k, n_cand)
         .expect("rerank");
@@ -1347,42 +1682,94 @@ fn conv1d_batch_scan_bitwise_matches_single_steps() {
     let mut seed = 0xC0FFEEu64;
     let x: Vec<f32> = (0..seq * conv_dim).map(|_| rand_f32(&mut seed)).collect();
     let w: Vec<f32> = (0..conv_dim * taps).map(|_| rand_f32(&mut seed)).collect();
-    let w_dev = CoreTensorOps::from_cpu(&dev, &w, &Shape::new(vec![conv_dim, taps]), DType::F32).expect("w");
+    let w_dev = CoreTensorOps::from_cpu(&dev, &w, &Shape::new(vec![conv_dim, taps]), DType::F32)
+        .expect("w");
     let state_shape = Shape::new(vec![1, taps - 1, conv_dim]);
 
     // Reference: seq single-token calls with the carried ring.
-    let mut st = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; (taps - 1) * conv_dim], &state_shape, DType::F32).expect("st");
+    let mut st = CoreTensorOps::from_cpu(
+        &dev,
+        &vec![0.0f32; (taps - 1) * conv_dim],
+        &state_shape,
+        DType::F32,
+    )
+    .expect("st");
     let mut ref_out = Vec::with_capacity(seq * conv_dim);
     for t in 0..seq {
         let row = a_tok_dev(&dev, &x[t * conv_dim..(t + 1) * conv_dim]);
         let (o, h) = dev
-            .short_conv1d_causal_step(row.as_ref(), w_dev.as_ref(), None, st.as_ref(), &Shape::new(vec![1, conv_dim]))
+            .short_conv1d_causal_step(
+                row.as_ref(),
+                w_dev.as_ref(),
+                None,
+                st.as_ref(),
+                &Shape::new(vec![1, conv_dim]),
+            )
             .expect("conv step");
         h.synchronize().expect("sync");
         ref_out.extend_from_slice(&o.to_cpu_vec_f32().expect("d2h out"));
-        st = CoreTensorOps::from_cpu(&dev, &st.to_cpu_vec_f32().expect("d2h ring"), &state_shape, DType::F32).expect("st next");
+        st = CoreTensorOps::from_cpu(
+            &dev,
+            &st.to_cpu_vec_f32().expect("d2h ring"),
+            &state_shape,
+            DType::F32,
+        )
+        .expect("st next");
     }
     let ref_state = st.to_cpu_vec_f32().expect("d2h final ring");
 
     // One batched call (the scan kernel).
-    let st2 = CoreTensorOps::from_cpu(&dev, &vec![0.0f32; (taps - 1) * conv_dim], &state_shape, DType::F32).expect("st2");
-    let x_dev = CoreTensorOps::from_cpu(&dev, &x, &Shape::new(vec![seq, conv_dim]), DType::F32).expect("x");
+    let st2 = CoreTensorOps::from_cpu(
+        &dev,
+        &vec![0.0f32; (taps - 1) * conv_dim],
+        &state_shape,
+        DType::F32,
+    )
+    .expect("st2");
+    let x_dev =
+        CoreTensorOps::from_cpu(&dev, &x, &Shape::new(vec![seq, conv_dim]), DType::F32).expect("x");
     let (o, h) = dev
-        .short_conv1d_causal_step(x_dev.as_ref(), w_dev.as_ref(), None, st2.as_ref(), &Shape::new(vec![seq, conv_dim]))
+        .short_conv1d_causal_step(
+            x_dev.as_ref(),
+            w_dev.as_ref(),
+            None,
+            st2.as_ref(),
+            &Shape::new(vec![seq, conv_dim]),
+        )
         .expect("conv batch");
     h.synchronize().expect("sync");
     let batch_out = o.to_cpu_vec_f32().expect("d2h batch");
     let batch_state = st2.to_cpu_vec_f32().expect("d2h batch ring");
 
-    let nd = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-    let md = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    let nd = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count()
+    };
+    let md = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max)
+    };
     eprintln!(
         "[conv1d-scan] seq={seq} outputs {} diffs (max {:.3e}), ring state {} diffs (max {:.3e})",
-        nd(&batch_out, &ref_out), md(&batch_out, &ref_out),
-        nd(&batch_state, &ref_state), md(&batch_state, &ref_state)
+        nd(&batch_out, &ref_out),
+        md(&batch_out, &ref_out),
+        nd(&batch_state, &ref_state),
+        md(&batch_state, &ref_state)
     );
-    assert_eq!(nd(&batch_out, &ref_out), 0, "scan outputs != single steps (bitwise)");
-    assert_eq!(nd(&batch_state, &ref_state), 0, "scan ring state != single steps (bitwise)");
+    assert_eq!(
+        nd(&batch_out, &ref_out),
+        0,
+        "scan outputs != single steps (bitwise)"
+    );
+    assert_eq!(
+        nd(&batch_state, &ref_state),
+        0,
+        "scan ring state != single steps (bitwise)"
+    );
 }
 
 /// Depth-4 (M=5) IQ3_XXS single-pass 5-row GEMV (`rows_r5`) must be bitwise
@@ -1401,7 +1788,15 @@ fn iq3xxs_m5_rows_r5_bitwise_matches_m1() {
         .collect();
     let b_f32: Vec<f32> = (0..n * k).map(|_| rand_f32(&mut seed)).collect();
     let iq3xxs = grim_quant::quant_iq3xxs(&b_f32).expect("iq3xxs");
-    let (solo, batched) = run_case_m(&dev, "iq3xxs_r5", QuantFormat::Iq3Xxs, &iq3xxs, &a_rows, n, k);
+    let (solo, batched) = run_case_m(
+        &dev,
+        "iq3xxs_r5",
+        QuantFormat::Iq3Xxs,
+        &iq3xxs,
+        &a_rows,
+        n,
+        k,
+    );
     for r in 0..m {
         assert!(
             bit_equal(&solo[r], &batched[r]),

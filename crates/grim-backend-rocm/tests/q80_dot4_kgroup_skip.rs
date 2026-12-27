@@ -17,9 +17,9 @@
 //!
 //! Run: GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm
 //!      --test q80_dot4_kgroup_skip -- --ignored --nocapture --test-threads=1
+use grim_backend_rocm::RocmStorage;
 use grim_backend_rocm::as_rocm;
 use grim_backend_rocm::device::roc_device::RocmDevice;
-use grim_backend_rocm::RocmStorage;
 use grim_tensor::dtype::{ArithType, DType, Storage};
 use grim_tensor::{CoreTensorOps, KQuantScheme, MemoryOps, Shape};
 
@@ -137,14 +137,22 @@ fn kgroup_skip_tau0_is_bit_identical_to_dense() {
     for (n, k) in [(1024usize, 1024usize), (17408, 5120), (5120, 17408)] {
         let a = synthetic_activation(k, 0.3, 1e-3, 0xBEEF);
         let bq = weight_blob(n, k, 0xF00D ^ n as u64);
-        let a_st = CoreTensorOps::from_cpu(&dev, &a, &Shape::new(vec![m, k]), DType::F32)
-            .expect("a h2d");
+        let a_st =
+            CoreTensorOps::from_cpu(&dev, &a, &Shape::new(vec![m, k]), DType::F32).expect("a h2d");
         let a_r = as_rocm(a_st.as_ref()).unwrap();
         let b_st = upload_bytes(&dev, &bq, q80ty());
         let b_r = as_rocm(b_st.as_ref()).unwrap();
         let out_dense_st = alloc_out(&dev, m * n);
         let out_skip_st = alloc_out(&dev, m * n);
-        run_dense(&dev, a_r, b_r, as_rocm(out_dense_st.as_ref()).unwrap(), m, n, k);
+        run_dense(
+            &dev,
+            a_r,
+            b_r,
+            as_rocm(out_dense_st.as_ref()).unwrap(),
+            m,
+            n,
+            k,
+        );
         run_skip(
             &dev,
             a_r,
@@ -159,7 +167,11 @@ fn kgroup_skip_tau0_is_bit_identical_to_dense() {
         let d = out_dense_st.to_cpu_vec_f32().expect("dense d2h");
         let s = out_skip_st.to_cpu_vec_f32().expect("skip d2h");
         for (i, (x, y)) in d.iter().zip(s.iter()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(), "tau=0 mismatch at {i} n={n} k={k}");
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "tau=0 mismatch at {i} n={n} k={k}"
+            );
         }
         eprintln!("[kgroup-skip] tau=0 bit-identical n={n} k={k}");
     }
@@ -186,11 +198,19 @@ fn kgroup_skip_70pct_dead_error_bounded_and_tau_honored() {
     // the dead blocks' own magnitude.
     for (dead_scale, tau) in [(1e-2f32, 0.10), (1e-3, 0.10), (1e-4, 0.10)] {
         let a = synthetic_activation(k, 0.7, dead_scale, 0xCAFE);
-        let a_st = CoreTensorOps::from_cpu(&dev, &a, &Shape::new(vec![m, k]), DType::F32)
-            .expect("a h2d");
+        let a_st =
+            CoreTensorOps::from_cpu(&dev, &a, &Shape::new(vec![m, k]), DType::F32).expect("a h2d");
         let a_r = as_rocm(a_st.as_ref()).unwrap();
         let out_dense_st = alloc_out(&dev, m * n);
-        run_dense(&dev, a_r, b_r, as_rocm(out_dense_st.as_ref()).unwrap(), m, n, k);
+        run_dense(
+            &dev,
+            a_r,
+            b_r,
+            as_rocm(out_dense_st.as_ref()).unwrap(),
+            m,
+            n,
+            k,
+        );
         let dense = out_dense_st.to_cpu_vec_f32().expect("d2h");
         let dense_scale = dense.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
         let out_skip_st = alloc_out(&dev, m * n);
@@ -224,8 +244,8 @@ fn kgroup_skip_70pct_dead_error_bounded_and_tau_honored() {
     // kills EVERY block (row max ~1, every block amax <= row max), so the
     // output must be exactly zero.
     let a_full = synthetic_activation(k, 0.0, 1.0, 0xCAFE);
-    let a_full_st = CoreTensorOps::from_cpu(&dev, &a_full, &Shape::new(vec![m, k]), DType::F32)
-        .expect("a h2d");
+    let a_full_st =
+        CoreTensorOps::from_cpu(&dev, &a_full, &Shape::new(vec![m, k]), DType::F32).expect("a h2d");
     let a_full_r = as_rocm(a_full_st.as_ref()).unwrap();
     let out_all_dead = alloc_out(&dev, m * n);
     run_skip(
@@ -295,13 +315,13 @@ fn kgroup_skip_cold_ab_at_27b_shapes() {
             // Dense on the same (dead-heavy) activation is the fair baseline:
             // same input, same output work, no skip machinery.
             let t_dense = time(&|b_r: &RocmStorage| run_dense(&dev, a_r, b_r, o_r, m, n, k));
-            let t_skip =
-                time(&|b_r: &RocmStorage| run_skip(&dev, a_r, b_r, o_r, m, n, k, 0.10));
+            let t_skip = time(&|b_r: &RocmStorage| run_skip(&dev, a_r, b_r, o_r, m, n, k, 0.10));
             eprintln!(
                 "[kgroup-skip] n={n} k={k} dead={:.0}%: dense {t_dense:.3} ms \
                  ({:.1} GB/s)  skip {t_skip:.3} ms ({:.1} GB/s eff)  speedup {:.3}x \
                  (ideal-from-fraction {:.3}x)",
-                dead_frac * 100.0, bytes_per_blob / t_dense / 1e6,
+                dead_frac * 100.0,
+                bytes_per_blob / t_dense / 1e6,
                 bytes_per_blob / t_skip / 1e6,
                 t_dense / t_skip,
                 1.0 / (1.0 - dead_frac)

@@ -6,9 +6,9 @@
 //! if the replay differs even by one ulp, the commit plane cannot replace the
 //! scan's state update.
 
-use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
-use grim_backend_rocm::device::device_recurrent::KdaWindowRows;
 use grim_backend_rocm::RocmDevice;
+use grim_backend_rocm::device::device_recurrent::KdaWindowRows;
+use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_tensor::backend::MemoryOps as _;
 use grim_tensor::{CoreTensorOps, DType, Shape};
 
@@ -104,24 +104,30 @@ fn scan_rows_replayed_by_commit_reproduce_the_scan_state_bitwise() {
 
     // 1. The eager batched scan, emitting its per-row window rows.
     for _t in 0..2 {
-    dev.kda_gated_delta_rule_batched_into_win(
-        conv_out_t.as_ref(),
-        alpha_t.as_ref(),
-        beta_t.as_ref(),
-        dt_t.as_ref(),
-        a_t.as_ref(),
-        nw_t.as_ref(),
-        Some(z_t.as_ref()),
-        &*s_scan,
-        acc,
-        out,
-        NUM_V,
-        NUM_K,
-        HD,
-        1e-6,
-        Some(KdaWindowRows { nk: &*nk, v: &*vv, decay: &*dec, beta: &*bw, row: _t }),
-    )
-    .expect("scan with window rows");
+        dev.kda_gated_delta_rule_batched_into_win(
+            conv_out_t.as_ref(),
+            alpha_t.as_ref(),
+            beta_t.as_ref(),
+            dt_t.as_ref(),
+            a_t.as_ref(),
+            nw_t.as_ref(),
+            Some(z_t.as_ref()),
+            &*s_scan,
+            acc,
+            out,
+            NUM_V,
+            NUM_K,
+            HD,
+            1e-6,
+            Some(KdaWindowRows {
+                nk: &*nk,
+                v: &*vv,
+                decay: &*dec,
+                beta: &*bw,
+                row: _t,
+            }),
+        )
+        .expect("scan with window rows");
     }
 
     // 2. The commit kernel replaying exactly those rows on the same pre-state.
@@ -144,5 +150,8 @@ fn scan_rows_replayed_by_commit_reproduce_the_scan_state_bitwise() {
     eprintln!("[commit-parity] max|scan-commit|={max_d:.3e}  max|commit-s0|={changed:.3e}");
     // Non-vacuity: the commit must have changed the state.
     assert!(changed > 1e-6, "commit did not change the state (vacuous)");
-    assert_eq!(max_d, 0.0, "commit replay is not bitwise equal to the scan state");
+    assert_eq!(
+        max_d, 0.0,
+        "commit replay is not bitwise equal to the scan state"
+    );
 }

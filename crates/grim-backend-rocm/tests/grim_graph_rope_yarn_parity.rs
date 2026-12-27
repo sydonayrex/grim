@@ -14,7 +14,7 @@
 //! RUN: GRIM_RUN_GPU_TEST=1 cargo test -p grim-backend-rocm \
 //!        --test grim_graph_rope_yarn_parity -- --ignored --nocapture
 
-use grim_backend_rocm::{as_rocm, gpu_test_enabled, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm, gpu_test_enabled};
 use grim_tensor::{BackendStorage, CoreTensorOps, DType, MemoryOps, Shape, YaRNParams};
 
 fn gpu_device() -> Option<RocmDevice> {
@@ -66,16 +66,11 @@ fn run_pos(dev: &RocmDevice, pos: u32) -> (Vec<f32>, Vec<f32>) {
         .map(|i| (((i * 37 + 13) % 71) as f32 - 35.0) / 35.0)
         .collect();
 
-    let x_dev = CoreTensorOps::from_cpu(dev, &x, &Shape::new(vec![1, 1, d]), DType::F32)
-        .expect("upload x");
+    let x_dev =
+        CoreTensorOps::from_cpu(dev, &x, &Shape::new(vec![1, 1, d]), DType::F32).expect("upload x");
     let pos_bytes = pos.to_le_bytes();
-    let pos_dev = MemoryOps::from_cpu_bytes(
-        dev,
-        &pos_bytes,
-        &Shape::new(vec![4]),
-        DType::U8,
-    )
-    .expect("upload pos");
+    let pos_dev = MemoryOps::from_cpu_bytes(dev, &pos_bytes, &Shape::new(vec![4]), DType::U8)
+        .expect("upload pos");
     let freq_bytes: Vec<u8> = inv_freq.iter().flat_map(|f| f.to_le_bytes()).collect();
     let freq_dev = MemoryOps::from_cpu_bytes(
         dev,
@@ -84,13 +79,9 @@ fn run_pos(dev: &RocmDevice, pos: u32) -> (Vec<f32>, Vec<f32>) {
         DType::U8,
     )
     .expect("upload inv_freq");
-    let out_dev = CoreTensorOps::from_cpu(
-        dev,
-        &vec![0f32; d],
-        &Shape::new(vec![1, 1, d]),
-        DType::F32,
-    )
-    .expect("alloc out");
+    let out_dev =
+        CoreTensorOps::from_cpu(dev, &vec![0f32; d], &Shape::new(vec![1, 1, d]), DType::F32)
+            .expect("alloc out");
     let out_r = as_rocm(out_dev.as_ref()).expect("out RocmStorage");
 
     dev.rope_dev_yarn_pos0_into(

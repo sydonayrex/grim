@@ -4,7 +4,7 @@
 //! - Variant 2: `grim_grey_raven_b_prologue` + `grim_grey_raven_gemm_v3_prefetch`
 //! - Variant 1+2: `grim_grey_raven_b_prologue_v2` + `grim_grey_raven_gemm_v3_prefetch`
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
 use std::time::Instant;
 
@@ -40,9 +40,13 @@ fn bench_grey_raven_variants() -> TestResult {
         return Ok(());
     }
 
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
     println!("GREY RAVEN (2:4 SPARSITY SWMMAC) VARIANT BENCHMARK (N=4096, K=4096)");
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 
     for m in [1, 16] {
         let (n, k) = (4096, 4096);
@@ -100,25 +104,45 @@ fn bench_grey_raven_variants() -> TestResult {
         dev.launch_grey_raven_b_prologue(a_st, &b_scratch, m, k, m_tiles, n_windows)?;
         dev.launch_grey_raven_gemm_v2_for_ab(w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows)?;
         dev.synchronize();
-        let res_base = y_st.copy_to_host()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
+        let res_base = y_st
+            .copy_to_host()?
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect::<Vec<f32>>();
 
         // 2. Run prologue v2 + gemm v2
         dev.launch_grey_raven_b_prologue_v2(a_st, &b_scratch, m, k, m_tiles, n_windows)?;
         dev.launch_grey_raven_gemm_v2_for_ab(w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows)?;
         dev.synchronize();
-        let res_v1 = y_st.copy_to_host()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
+        let res_v1 = y_st
+            .copy_to_host()?
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect::<Vec<f32>>();
 
         // 3. Run prologue v1 + gemm v3_prefetch
         dev.launch_grey_raven_b_prologue(a_st, &b_scratch, m, k, m_tiles, n_windows)?;
-        dev.launch_grey_raven_gemm_v3_prefetch_for_ab(w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows)?;
+        dev.launch_grey_raven_gemm_v3_prefetch_for_ab(
+            w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows,
+        )?;
         dev.synchronize();
-        let res_v2 = y_st.copy_to_host()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
+        let res_v2 = y_st
+            .copy_to_host()?
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect::<Vec<f32>>();
 
         // 4. Run prologue v2 + gemm v3_prefetch
         dev.launch_grey_raven_b_prologue_v2(a_st, &b_scratch, m, k, m_tiles, n_windows)?;
-        dev.launch_grey_raven_gemm_v3_prefetch_for_ab(w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows)?;
+        dev.launch_grey_raven_gemm_v3_prefetch_for_ab(
+            w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows,
+        )?;
         dev.synchronize();
-        let _res_v12 = y_st.copy_to_host()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
+        let _res_v12 = y_st
+            .copy_to_host()?
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect::<Vec<f32>>();
 
         // Check difference between baseline and v2 (gemm v3_prefetch with same prologue should be bit identical)
         let mut diff_v2 = 0;
@@ -143,8 +167,12 @@ fn bench_grey_raven_variants() -> TestResult {
         }
 
         println!("\nParity Checks for M={m}:");
-        println!("  Variant 2 (v3_prefetch vs baseline v2): diff_count = {diff_v2} (max_abs={max_abs_v2:e})");
-        println!("  Variant 1 (prologue_v2 vs baseline v2): diff_count = {diff_v1} (max_abs={max_abs_v1:e})");
+        println!(
+            "  Variant 2 (v3_prefetch vs baseline v2): diff_count = {diff_v2} (max_abs={max_abs_v2:e})"
+        );
+        println!(
+            "  Variant 1 (prologue_v2 vs baseline v2): diff_count = {diff_v1} (max_abs={max_abs_v1:e})"
+        );
 
         // Warmup & timing function
         let iters = 50;
@@ -175,24 +203,32 @@ fn bench_grey_raven_variants() -> TestResult {
 
         // Measure GEMM v2 alone
         for _ in 0..10 {
-            dev.launch_grey_raven_gemm_v2_for_ab(w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows)?;
+            dev.launch_grey_raven_gemm_v2_for_ab(
+                w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows,
+            )?;
         }
         dev.synchronize();
         let t0 = Instant::now();
         for _ in 0..iters {
-            dev.launch_grey_raven_gemm_v2_for_ab(w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows)?;
+            dev.launch_grey_raven_gemm_v2_for_ab(
+                w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows,
+            )?;
         }
         dev.synchronize();
         let gemm_v2_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
         // Measure GEMM v3_prefetch alone
         for _ in 0..10 {
-            dev.launch_grey_raven_gemm_v3_prefetch_for_ab(w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows)?;
+            dev.launch_grey_raven_gemm_v3_prefetch_for_ab(
+                w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows,
+            )?;
         }
         dev.synchronize();
         let t0 = Instant::now();
         for _ in 0..iters {
-            dev.launch_grey_raven_gemm_v3_prefetch_for_ab(w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows)?;
+            dev.launch_grey_raven_gemm_v3_prefetch_for_ab(
+                w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows,
+            )?;
         }
         dev.synchronize();
         let gemm_v3_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
@@ -202,7 +238,9 @@ fn bench_grey_raven_variants() -> TestResult {
         let t0 = Instant::now();
         for _ in 0..iters {
             dev.launch_grey_raven_b_prologue(a_st, &b_scratch, m, k, m_tiles, n_windows)?;
-            dev.launch_grey_raven_gemm_v2_for_ab(w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows)?;
+            dev.launch_grey_raven_gemm_v2_for_ab(
+                w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows,
+            )?;
         }
         dev.synchronize();
         let total_base_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
@@ -211,7 +249,9 @@ fn bench_grey_raven_variants() -> TestResult {
         let t0 = Instant::now();
         for _ in 0..iters {
             dev.launch_grey_raven_b_prologue_v2(a_st, &b_scratch, m, k, m_tiles, n_windows)?;
-            dev.launch_grey_raven_gemm_v2_for_ab(w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows)?;
+            dev.launch_grey_raven_gemm_v2_for_ab(
+                w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows,
+            )?;
         }
         dev.synchronize();
         let total_v1_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
@@ -220,7 +260,9 @@ fn bench_grey_raven_variants() -> TestResult {
         let t0 = Instant::now();
         for _ in 0..iters {
             dev.launch_grey_raven_b_prologue(a_st, &b_scratch, m, k, m_tiles, n_windows)?;
-            dev.launch_grey_raven_gemm_v3_prefetch_for_ab(w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows)?;
+            dev.launch_grey_raven_gemm_v3_prefetch_for_ab(
+                w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows,
+            )?;
         }
         dev.synchronize();
         let total_v2_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
@@ -229,26 +271,75 @@ fn bench_grey_raven_variants() -> TestResult {
         let t0 = Instant::now();
         for _ in 0..iters {
             dev.launch_grey_raven_b_prologue_v2(a_st, &b_scratch, m, k, m_tiles, n_windows)?;
-            dev.launch_grey_raven_gemm_v3_prefetch_for_ab(w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows)?;
+            dev.launch_grey_raven_gemm_v3_prefetch_for_ab(
+                w_st, &b_scratch, y_st, m, n, k, n_tiles, n_windows,
+            )?;
         }
         dev.synchronize();
         let total_v12_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
         // Print table
         println!("\nLatency breakdown for M={m} (4096 x 4096):");
-        println!("------------------------------------------------------------------------------------------");
-        println!("Component / Variant                     | Latency (us) | Speedup vs Baseline | Eff. GB/s");
-        println!("------------------------------------------------------------------------------------------");
-        println!("Prologue v1 (scalar E4M3 software)      | {:>10.2} us | 1.00x (base)        | {:>8.1} GB/s", pro1_us, (m * k * 4) as f64 / 1e9 / (pro1_us * 1e-6));
-        println!("Prologue v2 (V_CVT_PK_FP8 vectorized)  | {:>10.2} us | {:>4.2}x              | {:>8.1} GB/s", pro2_us, pro1_us / pro2_us, (m * k * 4) as f64 / 1e9 / (pro2_us * 1e-6));
-        println!("GEMM v2 (dual N-tile, 2x unroll)        | {:>10.2} us | 1.00x (base)        | {:>8.1} GB/s", gemm_v2_us, (blob.len()) as f64 / 1e9 / (gemm_v2_us * 1e-6));
-        println!("GEMM v3 (dual N-tile + prefetch pipeln) | {:>10.2} us | {:>4.2}x              | {:>8.1} GB/s", gemm_v3_us, gemm_v2_us / gemm_v3_us, (blob.len()) as f64 / 1e9 / (gemm_v3_us * 1e-6));
-        println!("------------------------------------------------------------------------------------------");
-        println!("Total E2E Baseline (Pro1 + GEMM v2)     | {:>10.2} us | 1.00x (base)        | {:>8.1} GB/s", total_base_us, (blob.len()) as f64 / 1e9 / (total_base_us * 1e-6));
-        println!("Total E2E Variant 1 (Pro2 + GEMM v2)    | {:>10.2} us | {:>4.2}x              | {:>8.1} GB/s", total_v1_us, total_base_us / total_v1_us, (blob.len()) as f64 / 1e9 / (total_v1_us * 1e-6));
-        println!("Total E2E Variant 2 (Pro1 + GEMM v3)    | {:>10.2} us | {:>4.2}x              | {:>8.1} GB/s", total_v2_us, total_base_us / total_v2_us, (blob.len()) as f64 / 1e9 / (total_v2_us * 1e-6));
-        println!("Total E2E Variant 1+2 (Pro2 + GEMM v3)  | {:>10.2} us | {:>4.2}x              | {:>8.1} GB/s", total_v12_us, total_base_us / total_v12_us, (blob.len()) as f64 / 1e9 / (total_v12_us * 1e-6));
-        println!("==========================================================================================");
+        println!(
+            "------------------------------------------------------------------------------------------"
+        );
+        println!(
+            "Component / Variant                     | Latency (us) | Speedup vs Baseline | Eff. GB/s"
+        );
+        println!(
+            "------------------------------------------------------------------------------------------"
+        );
+        println!(
+            "Prologue v1 (scalar E4M3 software)      | {:>10.2} us | 1.00x (base)        | {:>8.1} GB/s",
+            pro1_us,
+            (m * k * 4) as f64 / 1e9 / (pro1_us * 1e-6)
+        );
+        println!(
+            "Prologue v2 (V_CVT_PK_FP8 vectorized)  | {:>10.2} us | {:>4.2}x              | {:>8.1} GB/s",
+            pro2_us,
+            pro1_us / pro2_us,
+            (m * k * 4) as f64 / 1e9 / (pro2_us * 1e-6)
+        );
+        println!(
+            "GEMM v2 (dual N-tile, 2x unroll)        | {:>10.2} us | 1.00x (base)        | {:>8.1} GB/s",
+            gemm_v2_us,
+            (blob.len()) as f64 / 1e9 / (gemm_v2_us * 1e-6)
+        );
+        println!(
+            "GEMM v3 (dual N-tile + prefetch pipeln) | {:>10.2} us | {:>4.2}x              | {:>8.1} GB/s",
+            gemm_v3_us,
+            gemm_v2_us / gemm_v3_us,
+            (blob.len()) as f64 / 1e9 / (gemm_v3_us * 1e-6)
+        );
+        println!(
+            "------------------------------------------------------------------------------------------"
+        );
+        println!(
+            "Total E2E Baseline (Pro1 + GEMM v2)     | {:>10.2} us | 1.00x (base)        | {:>8.1} GB/s",
+            total_base_us,
+            (blob.len()) as f64 / 1e9 / (total_base_us * 1e-6)
+        );
+        println!(
+            "Total E2E Variant 1 (Pro2 + GEMM v2)    | {:>10.2} us | {:>4.2}x              | {:>8.1} GB/s",
+            total_v1_us,
+            total_base_us / total_v1_us,
+            (blob.len()) as f64 / 1e9 / (total_v1_us * 1e-6)
+        );
+        println!(
+            "Total E2E Variant 2 (Pro1 + GEMM v3)    | {:>10.2} us | {:>4.2}x              | {:>8.1} GB/s",
+            total_v2_us,
+            total_base_us / total_v2_us,
+            (blob.len()) as f64 / 1e9 / (total_v2_us * 1e-6)
+        );
+        println!(
+            "Total E2E Variant 1+2 (Pro2 + GEMM v3)  | {:>10.2} us | {:>4.2}x              | {:>8.1} GB/s",
+            total_v12_us,
+            total_base_us / total_v12_us,
+            (blob.len()) as f64 / 1e9 / (total_v12_us * 1e-6)
+        );
+        println!(
+            "=========================================================================================="
+        );
     }
 
     Ok(())

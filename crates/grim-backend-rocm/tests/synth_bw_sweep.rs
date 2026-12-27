@@ -16,7 +16,7 @@
 
 #![allow(unnameable_test_items, dead_code, unused_variables, unused_imports)]
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{
     ArithType, BackendStorage, BlockDtype, DType, KQuantScheme, MemoryOps, QuantFormat, QuantOps,
     Shape, Storage,
@@ -150,8 +150,7 @@ fn pack_rows(
             }
             (34, out)
         }
-        "q4k" | "q5k" | "q6k" | "iq4xs" | "iq2xs" | "q2k" | "q3k" | "iq3xxs" | "iq3s"
-        | "iq4nl" => {
+        "q4k" | "q5k" | "q6k" | "iq4xs" | "iq2xs" | "q2k" | "q3k" | "iq3xxs" | "iq3s" | "iq4nl" => {
             let quant: fn(&[f32]) -> grim_tensor::Result<Vec<u8>> = match name {
                 "q4k" => grim_quant::quant_q4k,
                 "q5k" => grim_quant::quant_q5k,
@@ -197,7 +196,14 @@ fn pack_rows(
         "q4_0" => Storage::Block(BlockDtype::Q4_0),
         other => panic!("unknown fmt {other}"),
     };
-    Ok((blk, packed, DType { arith: ArithType::F32, storage }))
+    Ok((
+        blk,
+        packed,
+        DType {
+            arith: ArithType::F32,
+            storage,
+        },
+    ))
 }
 
 fn qf_for(name: &str) -> Option<QuantFormat> {
@@ -230,7 +236,12 @@ fn run_cell(
     packed: &[u8],
     wdtype: DType,
 ) -> Result<(), String> {
-    eprintln!("RUN_CELL RUNNING: {} m={} packed_len={}", name, m, packed.len());
+    eprintln!(
+        "RUN_CELL RUNNING: {} m={} packed_len={}",
+        name,
+        m,
+        packed.len()
+    );
     let _ = std::fs::write(
         "/tmp/run_cell_ran.txt",
         format!("RUN_CELL RUNNING: {} m={}\n", name, m),
@@ -347,16 +358,8 @@ fn run_cell(
                     .map(|_| ())
                     .map_err(|e| format!("synth2: {e}"))?;
                 Ok(time_ms(dev, reps_of(m), || {
-                    dev.launch_synth_g1_gemv(
-                        a_r,
-                        bw,
-                        o_r,
-                        mp,
-                        n,
-                        k,
-                        "grim_synth_g2_q4k_gemv_dpp",
-                    )
-                    .expect("synth2 launch");
+                    dev.launch_synth_g1_gemv(a_r, bw, o_r, mp, n, k, "grim_synth_g2_q4k_gemv_dpp")
+                        .expect("synth2 launch");
                 }))
             };
             match run_synth2(dev) {
@@ -391,7 +394,11 @@ macro_rules! cell {
         let Some(dev) = gpu_device() else {
             // Loud skip marker so a skipped cell is visible in the artifacts.
             let _ = std::fs::write(
-                format!("/tmp/sweep_skip_{}_{}.txt", stringify!($name), stringify!($m)),
+                format!(
+                    "/tmp/sweep_skip_{}_{}.txt",
+                    stringify!($name),
+                    stringify!($m)
+                ),
                 format!(
                     "SKIP: GRIM_GPU_TEST unset, name={} m={}\n",
                     stringify!($name),

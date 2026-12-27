@@ -3,7 +3,7 @@
 //! - M=1 Vectorized: `grim_dot4_q3k_q81_gemv_sub_v4_vec`
 //! - M=2 Vectorized Dual Row: `grim_dot4_q3k_q81_gemv_rows_r2_vec`
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
 use std::time::Instant;
 
@@ -34,9 +34,13 @@ fn bench_q3k_variants() -> TestResult {
         return Ok(());
     };
 
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
     println!("Q3_K INT8 DOT4 GEMV VARIANT BENCHMARK (60 MB WEIGHT TENSOR: N=28672, K=5120)");
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 
     // K=5120: 20 super-blocks (256 weights, 110 bytes) -> 2200 bytes/column.
     // N=28672 -> 28672 * 2200 = 63,078,400 bytes = 60.16 MB weight tensor.
@@ -206,7 +210,9 @@ fn bench_q3k_variants() -> TestResult {
                 dur_r2 / 2.0
             );
         }
-        println!("------------------------------------------------------------------------------------------");
+        println!(
+            "------------------------------------------------------------------------------------------"
+        );
     }
 
     Ok(())

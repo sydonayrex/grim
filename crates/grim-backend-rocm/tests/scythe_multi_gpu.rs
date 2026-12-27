@@ -923,7 +923,10 @@ fn tp2_stage_b_p0_probes() {
     // 1. True-cold per-card DRAM stream read BW (256 MiB buffer, 20 timed passes)
     let words = 256 * 1024 * 1024 / 4 / 16 * 16;
     let bytes = (words * 4) as f64;
-    for (ord, dev, name) in [(0usize, &dev0, "rocm:0 (RX 9070 XT)"), (1usize, &dev1, "rocm:1 (RX 9060 XT)")] {
+    for (ord, dev, name) in [
+        (0usize, &dev0, "rocm:0 (RX 9070 XT)"),
+        (1usize, &dev1, "rocm:1 (RX 9060 XT)"),
+    ] {
         let buf = grim_backend_rocm::MemoryOps::alloc_storage(
             dev.as_ref(),
             &Shape::new(vec![words]),
@@ -935,31 +938,43 @@ fn tp2_stage_b_p0_probes() {
         .expect("alloc stream buf");
         let buf_r = grim_backend_rocm::as_rocm(buf.as_ref()).expect("as_rocm");
         for _ in 0..3 {
-            dev.launch_stream_read_probe(buf_r, buf_r, words).expect("warmup stream");
+            dev.launch_stream_read_probe(buf_r, buf_r, words)
+                .expect("warmup stream");
         }
         dev.synchronize();
         let mut us_samples = Vec::with_capacity(20);
         for _ in 0..20 {
             let t0 = std::time::Instant::now();
-            dev.launch_stream_read_probe(buf_r, buf_r, words).expect("stream probe");
+            dev.launch_stream_read_probe(buf_r, buf_r, words)
+                .expect("stream probe");
             dev.synchronize();
             us_samples.push(t0.elapsed().as_secs_f64() * 1e6);
         }
         us_samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let med_us = us_samples[us_samples.len() / 2];
         let gbps = (bytes / 1e9) / (med_us / 1e6);
-        eprintln!("[P0:BW] dev{ord} {name}: 256 MiB read median = {med_us:.1} us -> {gbps:.1} GB/s");
+        eprintln!(
+            "[P0:BW] dev{ord} {name}: 256 MiB read median = {med_us:.1} us -> {gbps:.1} GB/s"
+        );
     }
 
     // 2. P2P read / copy BW (16 MiB f32 across 0 -> 1)
     {
         let p2p_elems = 4 * 1024 * 1024usize; // 16 MiB
-        let src0 = dev0.alloc_storage(&Shape::new(vec![p2p_elems]), DType::F32).unwrap();
-        let dst1 = dev1.alloc_storage(&Shape::new(vec![p2p_elems]), DType::F32).unwrap();
+        let src0 = dev0
+            .alloc_storage(&Shape::new(vec![p2p_elems]), DType::F32)
+            .unwrap();
+        let dst1 = dev1
+            .alloc_storage(&Shape::new(vec![p2p_elems]), DType::F32)
+            .unwrap();
         let s0 = grim_backend_rocm::as_rocm(src0.as_ref()).unwrap();
         let d1 = grim_backend_rocm::as_rocm(dst1.as_ref()).unwrap();
         let handoff = grim_backend_rocm::peer_access::BoundaryHandoff::prepare(
-            &dev0, &dev1, s0, d1, p2p_elems as u32,
+            &dev0,
+            &dev1,
+            s0,
+            d1,
+            p2p_elems as u32,
         )
         .expect("prepare 16MB handoff");
         for _ in 0..3 {
@@ -980,16 +995,26 @@ fn tp2_stage_b_p0_probes() {
         p2p_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let med = p2p_us[p2p_us.len() / 2];
         let gbps = ((p2p_elems * 4) as f64 / 1e9) / (med / 1e6);
-        eprintln!("[P0:P2P-BW] 16 MiB BoundaryHandoff (0->1): median = {med:.1} us -> {gbps:.2} GB/s");
+        eprintln!(
+            "[P0:P2P-BW] 16 MiB BoundaryHandoff (0->1): median = {med:.1} us -> {gbps:.2} GB/s"
+        );
     }
 
     // 3. Per-rendezvous latency at hidden = 5120 f32 (20,480 bytes), 160 rendezvous/token
     const HIDDEN: usize = 5120;
     const RENDEZVOUS_PER_TOK: usize = 160; // 16 attn x 2 + 48 KDA x 2 = 128..160
-    let a0 = dev0.from_cpu(&vec![1.0f32; HIDDEN], &Shape::new(vec![HIDDEN]), DType::F32).unwrap();
-    let b0 = dev0.alloc_storage(&Shape::new(vec![HIDDEN]), DType::F32).unwrap();
-    let a1 = dev1.from_cpu(&vec![2.0f32; HIDDEN], &Shape::new(vec![HIDDEN]), DType::F32).unwrap();
-    let b1 = dev1.alloc_storage(&Shape::new(vec![HIDDEN]), DType::F32).unwrap();
+    let a0 = dev0
+        .from_cpu(&vec![1.0f32; HIDDEN], &Shape::new(vec![HIDDEN]), DType::F32)
+        .unwrap();
+    let b0 = dev0
+        .alloc_storage(&Shape::new(vec![HIDDEN]), DType::F32)
+        .unwrap();
+    let a1 = dev1
+        .from_cpu(&vec![2.0f32; HIDDEN], &Shape::new(vec![HIDDEN]), DType::F32)
+        .unwrap();
+    let b1 = dev1
+        .alloc_storage(&Shape::new(vec![HIDDEN]), DType::F32)
+        .unwrap();
     let a0_r = grim_backend_rocm::as_rocm(a0.as_ref()).unwrap();
     let b0_r = grim_backend_rocm::as_rocm(b0.as_ref()).unwrap();
     let a1_r = grim_backend_rocm::as_rocm(a1.as_ref()).unwrap();
@@ -999,8 +1024,22 @@ fn tp2_stage_b_p0_probes() {
     // In a real TP=2 decode step, each row-parallel arm executes a GEMV, then producer copies
     // and consumer waits BEFORE the next layer's norm/GEMV can consume the reduced output:
     // i.e. copy(0->1) + copy(1->0) + wait(on 1) + wait(on 0) + add(on 0) + add(on 1).
-    let h01 = grim_backend_rocm::peer_access::BoundaryHandoff::prepare(&dev0, &dev1, a0_r, b1_r, HIDDEN as u32).unwrap();
-    let h10 = grim_backend_rocm::peer_access::BoundaryHandoff::prepare(&dev1, &dev0, a1_r, b0_r, HIDDEN as u32).unwrap();
+    let h01 = grim_backend_rocm::peer_access::BoundaryHandoff::prepare(
+        &dev0,
+        &dev1,
+        a0_r,
+        b1_r,
+        HIDDEN as u32,
+    )
+    .unwrap();
+    let h10 = grim_backend_rocm::peer_access::BoundaryHandoff::prepare(
+        &dev1,
+        &dev0,
+        a1_r,
+        b0_r,
+        HIDDEN as u32,
+    )
+    .unwrap();
     for _ in 0..5 {
         h01.launch_copy(&dev0, dev0.active_stream()).unwrap();
         h10.launch_copy(&dev1, dev1.active_stream()).unwrap();

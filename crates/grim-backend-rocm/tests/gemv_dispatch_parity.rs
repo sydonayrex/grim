@@ -1,6 +1,6 @@
 //! CPU-only tests for astrum P2 GEMV variant dispatch table.
 use grim_backend_rocm::device::compute::gemv_dispatch_table::{
-    current_variant, lookup_variant, GemvKey, GemvTable, GemvVariant,
+    GemvKey, GemvTable, GemvVariant, current_variant, lookup_variant,
 };
 
 #[test]

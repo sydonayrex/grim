@@ -11,7 +11,7 @@
 use std::time::Instant;
 
 use grim_backend_rocm::device::util::gpu_test_lock;
-use grim_backend_rocm::{gpu_test_enabled, RocmDevice, RocmStorage};
+use grim_backend_rocm::{RocmDevice, RocmStorage, gpu_test_enabled};
 use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 use grim_tensor::{BackendStorage, MemoryOps, Shape};
 
@@ -61,8 +61,12 @@ fn run_f16_opt_bench(cfg: &BenchConfig) {
         "========================================================================================="
     );
 
-    let act: Vec<f32> = (0..(m * k)).map(|i| ((i % 50) as f32 + 1.0) * 0.02).collect();
-    let weight: Vec<f32> = (0..(n * k)).map(|i| (((i % 17) as f32) - 8.0) * 0.005).collect();
+    let act: Vec<f32> = (0..(m * k))
+        .map(|i| ((i % 50) as f32 + 1.0) * 0.02)
+        .collect();
+    let weight: Vec<f32> = (0..(n * k))
+        .map(|i| (((i % 17) as f32) - 8.0) * 0.005)
+        .collect();
 
     let act_storage = upload_f16(&dev, &act, Shape::new(vec![m, k]));
     let weight_storage = upload_f16(&dev, &weight, Shape::new(vec![n, k]));
@@ -74,20 +78,43 @@ fn run_f16_opt_bench(cfg: &BenchConfig) {
     let out_wmma_storage = upload_f16(&dev, &vec![0.0f32; m * n], Shape::new(vec![m, n]));
 
     let act_s = act_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let weight_s = weight_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_norm_s = out_norm_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_v1_s = out_v1_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_v3_s = out_v3_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_v13_s = out_v13_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_wmma_s = out_wmma_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
+    let weight_s = weight_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_norm_s = out_norm_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_v1_s = out_v1_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_v3_s = out_v3_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_v13_s = out_v13_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_wmma_s = out_wmma_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
 
     // 1. Correctness & Parity check
     print!("[1/6] Parity check Normal vs V1 vs V3 vs V1+3... ");
-    dev.launch_f16_mm_tile_for_ab(act_s, weight_s, out_norm_s, m, n, k).unwrap();
-    dev.launch_f16_mm_tile_2row_for_ab(act_s, weight_s, out_v1_s, m, n, k).unwrap();
-    dev.launch_f16_mm_tile_prefetch_for_ab(act_s, weight_s, out_v3_s, m, n, k).unwrap();
-    dev.launch_f16_mm_tile_2row_prefetch_for_ab(act_s, weight_s, out_v13_s, m, n, k).unwrap();
-    dev.launch_wmma_gemm_b_transposed(act_s, weight_s, out_wmma_s, m, n, k).unwrap();
+    dev.launch_f16_mm_tile_for_ab(act_s, weight_s, out_norm_s, m, n, k)
+        .unwrap();
+    dev.launch_f16_mm_tile_2row_for_ab(act_s, weight_s, out_v1_s, m, n, k)
+        .unwrap();
+    dev.launch_f16_mm_tile_prefetch_for_ab(act_s, weight_s, out_v3_s, m, n, k)
+        .unwrap();
+    dev.launch_f16_mm_tile_2row_prefetch_for_ab(act_s, weight_s, out_v13_s, m, n, k)
+        .unwrap();
+    dev.launch_wmma_gemm_b_transposed(act_s, weight_s, out_wmma_s, m, n, k)
+        .unwrap();
     dev.synchronize();
 
     let norm_res = out_norm_s.to_cpu_vec_f32().unwrap();
@@ -100,16 +127,28 @@ fn run_f16_opt_bench(cfg: &BenchConfig) {
     let mut max_diff_v13 = 0.0f32;
     for i in 0..norm_res.len() {
         let d1 = (norm_res[i] - v1_res[i]).abs();
-        if d1 > max_diff_v1 { max_diff_v1 = d1; }
+        if d1 > max_diff_v1 {
+            max_diff_v1 = d1;
+        }
         let d3 = (norm_res[i] - v3_res[i]).abs();
-        if d3 > max_diff_v3 { max_diff_v3 = d3; }
+        if d3 > max_diff_v3 {
+            max_diff_v3 = d3;
+        }
         let d13 = (norm_res[i] - v13_res[i]).abs();
-        if d13 > max_diff_v13 { max_diff_v13 = d13; }
+        if d13 > max_diff_v13 {
+            max_diff_v13 = d13;
+        }
     }
-    println!("OK (diff V1={:.2e}, V3={:.2e}, V1+3={:.2e})", max_diff_v1, max_diff_v3, max_diff_v13);
+    println!(
+        "OK (diff V1={:.2e}, V3={:.2e}, V1+3={:.2e})",
+        max_diff_v1, max_diff_v3, max_diff_v13
+    );
     assert!(max_diff_v1 < 1e-3, "Parity failed for Variant 1 (2-Row)");
     assert!(max_diff_v3 < 1e-3, "Parity failed for Variant 3 (Prefetch)");
-    assert!(max_diff_v13 < 1e-3, "Parity failed for Variant 1+3 (2-Row Prefetch)");
+    assert!(
+        max_diff_v13 < 1e-3,
+        "Parity failed for Variant 1+3 (2-Row Prefetch)"
+    );
 
     // Helper closure to measure median latency
     let time_kernel = |label: &str, mut launch_fn: Box<dyn FnMut()>| -> f64 {
@@ -131,44 +170,108 @@ fn run_f16_opt_bench(cfg: &BenchConfig) {
         times[cfg.bench_iters / 2]
     };
 
-    let med_norm = time_kernel("Normal MM-Tile", Box::new(|| {
-        dev.launch_f16_mm_tile_for_ab(act_s, weight_s, out_norm_s, m, n, k).unwrap();
-    }));
+    let med_norm = time_kernel(
+        "Normal MM-Tile",
+        Box::new(|| {
+            dev.launch_f16_mm_tile_for_ab(act_s, weight_s, out_norm_s, m, n, k)
+                .unwrap();
+        }),
+    );
 
-    let med_v1 = time_kernel("Variant 1 (2-Row)", Box::new(|| {
-        dev.launch_f16_mm_tile_2row_for_ab(act_s, weight_s, out_v1_s, m, n, k).unwrap();
-    }));
+    let med_v1 = time_kernel(
+        "Variant 1 (2-Row)",
+        Box::new(|| {
+            dev.launch_f16_mm_tile_2row_for_ab(act_s, weight_s, out_v1_s, m, n, k)
+                .unwrap();
+        }),
+    );
 
-    let med_v3 = time_kernel("Variant 3 (Prefetch)", Box::new(|| {
-        dev.launch_f16_mm_tile_prefetch_for_ab(act_s, weight_s, out_v3_s, m, n, k).unwrap();
-    }));
+    let med_v3 = time_kernel(
+        "Variant 3 (Prefetch)",
+        Box::new(|| {
+            dev.launch_f16_mm_tile_prefetch_for_ab(act_s, weight_s, out_v3_s, m, n, k)
+                .unwrap();
+        }),
+    );
 
-    let med_v13 = time_kernel("Variant 1+3 (2-Row Prefetch)", Box::new(|| {
-        dev.launch_f16_mm_tile_2row_prefetch_for_ab(act_s, weight_s, out_v13_s, m, n, k).unwrap();
-    }));
+    let med_v13 = time_kernel(
+        "Variant 1+3 (2-Row Prefetch)",
+        Box::new(|| {
+            dev.launch_f16_mm_tile_2row_prefetch_for_ab(act_s, weight_s, out_v13_s, m, n, k)
+                .unwrap();
+        }),
+    );
 
-    let med_wmma = time_kernel("Matrix Core WMMA", Box::new(|| {
-        dev.launch_wmma_gemm_b_transposed(act_s, weight_s, out_wmma_s, m, n, k).unwrap();
-    }));
+    let med_wmma = time_kernel(
+        "Matrix Core WMMA",
+        Box::new(|| {
+            dev.launch_wmma_gemm_b_transposed(act_s, weight_s, out_wmma_s, m, n, k)
+                .unwrap();
+        }),
+    );
 
     let total_bytes = (n * k * 2 + m * k * 2 + m * n * 2) as f64;
     let bw = |t: f64| (total_bytes / (t * 1e-6)) / 1e9;
 
     println!("\nComparative Summary (Iterations = {}):", cfg.bench_iters);
-    println!("--------------------------------------------------------------------------------------------------------------------------------");
-    println!("{:<24} | {:<14} | {:<14} | {:<14} | {:<14} | {:<14}", "Kernel", "Latency (us)", "Bandwidth", "vs Normal", "vs WMMA", "Per-Token Time");
-    println!("--------------------------------------------------------------------------------------------------------------------------------");
-    println!("{:<24} | {:>11.2} us | {:>11.2} GB/s| {:>13.2}x | {:>13.2}x | {:>11.2} us",
-             "Normal (Baseline)", med_norm, bw(med_norm), 1.0, med_wmma / med_norm, med_norm / (m as f64));
-    println!("{:<24} | {:>11.2} us | {:>11.2} GB/s| {:>13.2}x | {:>13.2}x | {:>11.2} us",
-             "Variant 1 (2-Row)", med_v1, bw(med_v1), med_norm / med_v1, med_wmma / med_v1, med_v1 / (m as f64));
-    println!("{:<24} | {:>11.2} us | {:>11.2} GB/s| {:>13.2}x | {:>13.2}x | {:>11.2} us",
-             "Variant 3 (Prefetch)", med_v3, bw(med_v3), med_norm / med_v3, med_wmma / med_v3, med_v3 / (m as f64));
-    println!("{:<24} | {:>11.2} us | {:>11.2} GB/s| {:>13.2}x | {:>13.2}x | {:>11.2} us",
-             "Variant 1+3 (Combined)", med_v13, bw(med_v13), med_norm / med_v13, med_wmma / med_v13, med_v13 / (m as f64));
-    println!("{:<24} | {:>11.2} us | {:>11.2} GB/s| {:>13.2}x | {:>13.2}x | {:>11.2} us",
-             "Matrix Core WMMA", med_wmma, bw(med_wmma), med_norm / med_wmma, 1.0, med_wmma / (m as f64));
-    println!("--------------------------------------------------------------------------------------------------------------------------------\n");
+    println!(
+        "--------------------------------------------------------------------------------------------------------------------------------"
+    );
+    println!(
+        "{:<24} | {:<14} | {:<14} | {:<14} | {:<14} | {:<14}",
+        "Kernel", "Latency (us)", "Bandwidth", "vs Normal", "vs WMMA", "Per-Token Time"
+    );
+    println!(
+        "--------------------------------------------------------------------------------------------------------------------------------"
+    );
+    println!(
+        "{:<24} | {:>11.2} us | {:>11.2} GB/s| {:>13.2}x | {:>13.2}x | {:>11.2} us",
+        "Normal (Baseline)",
+        med_norm,
+        bw(med_norm),
+        1.0,
+        med_wmma / med_norm,
+        med_norm / (m as f64)
+    );
+    println!(
+        "{:<24} | {:>11.2} us | {:>11.2} GB/s| {:>13.2}x | {:>13.2}x | {:>11.2} us",
+        "Variant 1 (2-Row)",
+        med_v1,
+        bw(med_v1),
+        med_norm / med_v1,
+        med_wmma / med_v1,
+        med_v1 / (m as f64)
+    );
+    println!(
+        "{:<24} | {:>11.2} us | {:>11.2} GB/s| {:>13.2}x | {:>13.2}x | {:>11.2} us",
+        "Variant 3 (Prefetch)",
+        med_v3,
+        bw(med_v3),
+        med_norm / med_v3,
+        med_wmma / med_v3,
+        med_v3 / (m as f64)
+    );
+    println!(
+        "{:<24} | {:>11.2} us | {:>11.2} GB/s| {:>13.2}x | {:>13.2}x | {:>11.2} us",
+        "Variant 1+3 (Combined)",
+        med_v13,
+        bw(med_v13),
+        med_norm / med_v13,
+        med_wmma / med_v13,
+        med_v13 / (m as f64)
+    );
+    println!(
+        "{:<24} | {:>11.2} us | {:>11.2} GB/s| {:>13.2}x | {:>13.2}x | {:>11.2} us",
+        "Matrix Core WMMA",
+        med_wmma,
+        bw(med_wmma),
+        med_norm / med_wmma,
+        1.0,
+        med_wmma / (m as f64)
+    );
+    println!(
+        "--------------------------------------------------------------------------------------------------------------------------------\n"
+    );
 }
 
 #[test]

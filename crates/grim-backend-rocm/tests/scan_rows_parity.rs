@@ -79,7 +79,8 @@ fn scan_recorded_rows_equal_batched_core_rows() {
     let s_core = dev
         .alloc_storage(&Shape::new(vec![state_len]), DType::F32)
         .expect("alloc core state");
-    dev.copy_slice_range(&*s_core, 0, &*src, 0, state_len).expect("seed core");
+    dev.copy_slice_range(&*s_core, 0, &*src, 0, state_len)
+        .expect("seed core");
     let acc = dev
         .alloc_storage(&Shape::new(vec![NUM_V * HD]), DType::F32)
         .expect("alloc acc");
@@ -109,9 +110,21 @@ fn scan_recorded_rows_equal_batched_core_rows() {
             row: t,
         };
         dev.kda_gated_delta_rule_batched_into_win(
-            conv_t.as_ref(), alpha_t.as_ref(), beta_t.as_ref(), dt_t.as_ref(),
-            a_t.as_ref(), nw_t.as_ref(), Some(z_t.as_ref()), &*s_core, acc_r, out1_r,
-            NUM_V, NUM_K, HD, 1e-6, Some(nk_view),
+            conv_t.as_ref(),
+            alpha_t.as_ref(),
+            beta_t.as_ref(),
+            dt_t.as_ref(),
+            a_t.as_ref(),
+            nw_t.as_ref(),
+            Some(z_t.as_ref()),
+            &*s_core,
+            acc_r,
+            out1_r,
+            NUM_V,
+            NUM_K,
+            HD,
+            1e-6,
+            Some(nk_view),
         )
         .expect("core row");
     }
@@ -120,7 +133,8 @@ fn scan_recorded_rows_equal_batched_core_rows() {
     let s_scan = dev
         .alloc_storage(&Shape::new(vec![state_len]), DType::F32)
         .expect("alloc scan state");
-    dev.copy_slice_range(&*s_scan, 0, &*src, 0, state_len).expect("seed scan");
+    dev.copy_slice_range(&*s_scan, 0, &*src, 0, state_len)
+        .expect("seed scan");
     let nk_s = dev
         .alloc_storage(&Shape::new(vec![T * NUM_K * HD]), DType::F32)
         .expect("alloc nk scan");
@@ -134,27 +148,51 @@ fn scan_recorded_rows_equal_batched_core_rows() {
         .alloc_storage(&Shape::new(vec![T * NUM_V]), DType::F32)
         .expect("alloc beta scan");
     dev.kda_gated_delta_rule_scan_win(
-        conv2_t.as_ref(), alpha2_t.as_ref(), beta2_t.as_ref(), dt_t.as_ref(),
-        a_t.as_ref(), nw_t.as_ref(), Some(z_t.as_ref()), &*s_scan,
-        T, NUM_V, NUM_K, HD, 1e-6, &Shape::new(vec![T, NUM_V * HD]),
-        Some(nk_s.as_ref()), Some(v_s.as_ref()), Some(dec_s.as_ref()), Some(bet_s.as_ref()),
+        conv2_t.as_ref(),
+        alpha2_t.as_ref(),
+        beta2_t.as_ref(),
+        dt_t.as_ref(),
+        a_t.as_ref(),
+        nw_t.as_ref(),
+        Some(z_t.as_ref()),
+        &*s_scan,
+        T,
+        NUM_V,
+        NUM_K,
+        HD,
+        1e-6,
+        &Shape::new(vec![T, NUM_V * HD]),
+        Some(nk_s.as_ref()),
+        Some(v_s.as_ref()),
+        Some(dec_s.as_ref()),
+        Some(bet_s.as_ref()),
     )
     .expect("scan rows");
     dev.synchronize();
 
-    let cmp = |name: &str, a: &dyn grim_tensor::BackendStorage, b: &dyn grim_tensor::BackendStorage| {
-        let (x, y) = (read(a), read(b));
-        let max_d = x.iter().zip(&y).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
-        eprintln!("[rows-parity] {name}: max|scan-core|={max_d:.3e} ({} elems)", x.len());
-        max_d
-    };
+    let cmp =
+        |name: &str, a: &dyn grim_tensor::BackendStorage, b: &dyn grim_tensor::BackendStorage| {
+            let (x, y) = (read(a), read(b));
+            let max_d = x
+                .iter()
+                .zip(&y)
+                .map(|(p, q)| (p - q).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "[rows-parity] {name}: max|scan-core|={max_d:.3e} ({} elems)",
+                x.len()
+            );
+            max_d
+        };
     let d_nk = cmp("nk", &*nk_core, &*nk_s);
     let d_v = cmp("v", &*v_core, &*v_s);
     let d_dec = cmp("decay", &*dec_core, &*dec_s);
     let d_bet = cmp("beta", &*bet_core, &*bet_s);
     let d_state = cmp("state", &*s_core, &*s_scan);
     // nk is ulp-off (k-norm reduction order); state lands 1.5e-8 apart.
-    assert!(d_nk <= 1e-6 && d_v == 0.0 && d_dec == 0.0 && d_bet == 0.0,
-        "v2 scan rows differ from the batched core rows");
+    assert!(
+        d_nk <= 1e-6 && d_v == 0.0 && d_dec == 0.0 && d_bet == 0.0,
+        "v2 scan rows differ from the batched core rows"
+    );
     assert!(d_state <= 1e-6, "v2 scan state differs");
 }

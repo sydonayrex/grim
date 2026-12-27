@@ -67,8 +67,14 @@ fn host_dequant(scheme: KQuantScheme, bytes: &[u8], count: usize) -> Vec<f32> {
 }
 
 fn upload_f32(dev: &RocmDevice, v: &[f32], shape: Vec<usize>) -> RocmStorage {
-    RocmStorage::copy_from_host(v, &Shape::new(shape), DType::F32, &dev.allocator_handle(), 0)
-        .unwrap()
+    RocmStorage::copy_from_host(
+        v,
+        &Shape::new(shape),
+        DType::F32,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap()
 }
 
 fn upload_u32(dev: &RocmDevice, v: &[u32]) -> RocmStorage {
@@ -104,7 +110,9 @@ fn lcg_vec(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let u = ((s >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0;
         out.push(u * 0.1);
     }
@@ -146,7 +154,9 @@ fn quant_q8_1_block(a: &[f32]) -> ([i8; 32], f32) {
 /// WhiteRaven kernel vs the host oracle over the same blocked bytes.
 #[test]
 fn whiteraven_moe_kernel_matches_host_oracle() -> GrimResult<()> {
-    let Some(dev) = gpu_device() else { return Ok(()) };
+    let Some(dev) = gpu_device() else {
+        return Ok(());
+    };
     let _lock = take_gpu_test_lock_logged();
     let (hidden, inter, n_exp, rows, top_k) = (512usize, 256usize, 2usize, 3usize, 2usize);
     let pairs = rows * top_k;
@@ -190,8 +200,19 @@ fn whiteraven_moe_kernel_matches_host_oracle() -> GrimResult<()> {
         let w_r = upload_f32(&dev, &wts, vec![pairs]);
         let out_r = upload_f32(&dev, &vec![0f32; pairs * hidden], vec![pairs, hidden]);
         dev.moe_fused_dispatch_whiteraven_into(
-            &x_r, &g_r, &u_r, &d_r, &tok_r, &exp_r, &w_r, pairs, &out_r, hidden, inter,
-            gate_stride, down_stride,
+            &x_r,
+            &g_r,
+            &u_r,
+            &d_r,
+            &tok_r,
+            &exp_r,
+            &w_r,
+            pairs,
+            &out_r,
+            hidden,
+            inter,
+            gate_stride,
+            down_stride,
         )?;
         dev.synchronize();
         let got = f32s(&out_r.copy_to_host()?);
@@ -231,7 +252,10 @@ fn whiteraven_moe_kernel_matches_host_oracle() -> GrimResult<()> {
         }
         let rel = max_rel(&got, &want);
         eprintln!("[whiteraven-kernel] {scheme:?} pairs={pairs} rel={rel:.3e}");
-        assert!(rel < 1e-3, "{scheme:?}: WhiteRaven kernel vs oracle max rel {rel}");
+        assert!(
+            rel < 1e-3,
+            "{scheme:?}: WhiteRaven kernel vs oracle max rel {rel}"
+        );
     }
     Ok(())
 }
@@ -239,7 +263,9 @@ fn whiteraven_moe_kernel_matches_host_oracle() -> GrimResult<()> {
 /// ForestRaven kernel vs the host oracle over the same framed bytes.
 #[test]
 fn forest_raven_moe_kernel_matches_host_oracle() -> GrimResult<()> {
-    let Some(dev) = gpu_device() else { return Ok(()) };
+    let Some(dev) = gpu_device() else {
+        return Ok(());
+    };
     let _lock = take_gpu_test_lock_logged();
     let (hidden, inter, n_exp, rows, top_k) = (512usize, 256usize, 2usize, 3usize, 2usize);
     let pairs = rows * top_k;
@@ -253,8 +279,11 @@ fn forest_raven_moe_kernel_matches_host_oracle() -> GrimResult<()> {
         let mut g_blob = Vec::new();
         let mut u_blob = Vec::new();
         let mut d_blob = Vec::new();
-        let mut oracle_w: Vec<((Vec<i8>, Vec<f32>), (Vec<i8>, Vec<f32>), (Vec<i8>, Vec<f32>))> =
-            Vec::new();
+        let mut oracle_w: Vec<(
+            (Vec<i8>, Vec<f32>),
+            (Vec<i8>, Vec<f32>),
+            (Vec<i8>, Vec<f32>),
+        )> = Vec::new();
         for e in 0..n_exp {
             // (framed blob, int8 codes, per-row f32 scales): the oracle needs
             // the integer codes, not the decoded weights - the kernel dots codes
@@ -294,8 +323,19 @@ fn forest_raven_moe_kernel_matches_host_oracle() -> GrimResult<()> {
         let w_r = upload_f32(&dev, &wts, vec![pairs]);
         let out_r = upload_f32(&dev, &vec![0f32; pairs * hidden], vec![pairs, hidden]);
         dev.launch_moe_forest_raven_into(
-            &x_r, &g_r, &u_r, &d_r, &tok_r, &exp_r, &w_r, pairs, &out_r, hidden, inter,
-            gate_stride, down_stride,
+            &x_r,
+            &g_r,
+            &u_r,
+            &d_r,
+            &tok_r,
+            &exp_r,
+            &w_r,
+            pairs,
+            &out_r,
+            hidden,
+            inter,
+            gate_stride,
+            down_stride,
         )?;
         dev.synchronize();
         let got = f32s(&out_r.copy_to_host()?);
@@ -342,7 +382,10 @@ fn forest_raven_moe_kernel_matches_host_oracle() -> GrimResult<()> {
         }
         let rel = max_rel(&got, &want);
         eprintln!("[forest-raven-kernel] {scheme:?} pairs={pairs} rel={rel:.3e}");
-        assert!(rel < 1e-3, "{scheme:?}: ForestRaven kernel vs oracle max rel {rel}");
+        assert!(
+            rel < 1e-3,
+            "{scheme:?}: ForestRaven kernel vs oracle max rel {rel}"
+        );
     }
     Ok(())
 }
@@ -366,7 +409,9 @@ fn median_ms(mut v: Vec<f64>) -> f64 {
 #[ignore = "ROCm production-shape corvid vs grouped perf A/B (256 experts, release only)"]
 #[test]
 fn corvid_vs_grouped_layer_bench() -> GrimResult<()> {
-    let Some(dev) = gpu_device() else { return Ok(()) };
+    let Some(dev) = gpu_device() else {
+        return Ok(());
+    };
     let _lock = take_gpu_test_lock_logged();
     let (hidden, inter, n_exp, top_k) = (2048usize, 512usize, 256usize, 8usize);
 
@@ -409,35 +454,36 @@ fn corvid_vs_grouped_layer_bench() -> GrimResult<()> {
     {
         let mut s = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = || {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (s >> 33) as u32
         };
-        let frame =
-            |cols: usize, k: usize, rng: &mut dyn FnMut() -> u32, dst: &mut Vec<u8>| {
-                let ng = k / 128;
-                let wpc = k / 8;
-                let mut qw = vec![0u32; cols * wpc];
-                for w in qw.iter_mut() {
-                    let mut word = 0u32;
-                    for e in 0..8 {
-                        word |= (rng() & 0xF) << (4 * e);
-                    }
-                    *w = word;
+        let frame = |cols: usize, k: usize, rng: &mut dyn FnMut() -> u32, dst: &mut Vec<u8>| {
+            let ng = k / 128;
+            let wpc = k / 8;
+            let mut qw = vec![0u32; cols * wpc];
+            for w in qw.iter_mut() {
+                let mut word = 0u32;
+                for e in 0..8 {
+                    word |= (rng() & 0xF) << (4 * e);
                 }
-                dst.extend_from_slice(&((qw.len() * 4) as u64).to_le_bytes());
-                for w in &qw {
-                    dst.extend_from_slice(&w.to_le_bytes());
-                }
-                dst.extend_from_slice(&((cols * ng * 2) as u64).to_le_bytes());
-                for _ in 0..cols * ng {
-                    let sc = 0.01 + ((rng() >> 8) as f32 / (1u32 << 24) as f32) * 0.25;
-                    dst.extend_from_slice(&((sc.to_bits() >> 16) as u16).to_le_bytes());
-                }
-                dst.extend_from_slice(&((cols * ng) as u64).to_le_bytes());
-                for _ in 0..cols * ng {
-                    dst.push((rng() % 16) as u8);
-                }
-            };
+                *w = word;
+            }
+            dst.extend_from_slice(&((qw.len() * 4) as u64).to_le_bytes());
+            for w in &qw {
+                dst.extend_from_slice(&w.to_le_bytes());
+            }
+            dst.extend_from_slice(&((cols * ng * 2) as u64).to_le_bytes());
+            for _ in 0..cols * ng {
+                let sc = 0.01 + ((rng() >> 8) as f32 / (1u32 << 24) as f32) * 0.25;
+                dst.extend_from_slice(&((sc.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            dst.extend_from_slice(&((cols * ng) as u64).to_le_bytes());
+            for _ in 0..cols * ng {
+                dst.push((rng() % 16) as u8);
+            }
+        };
         let mut wc_g = Vec::new();
         let mut wc_u = Vec::new();
         let mut wc_d = Vec::new();
@@ -462,13 +508,22 @@ fn corvid_vs_grouped_layer_bench() -> GrimResult<()> {
     let mut fr_d = Vec::new();
     for e in 0..n_exp {
         wr_g.extend_from_slice(&grim_backend_rocm::RocmDevice::encode_whiteraven_blocked(
-            &synth_bytes(KQuantScheme::IQ3S, inter, hidden, e * 3), inter, hidden, KQuantScheme::IQ3S,
+            &synth_bytes(KQuantScheme::IQ3S, inter, hidden, e * 3),
+            inter,
+            hidden,
+            KQuantScheme::IQ3S,
         )?);
         wr_u.extend_from_slice(&grim_backend_rocm::RocmDevice::encode_whiteraven_blocked(
-            &synth_bytes(KQuantScheme::IQ3S, inter, hidden, e * 3 + 1), inter, hidden, KQuantScheme::IQ3S,
+            &synth_bytes(KQuantScheme::IQ3S, inter, hidden, e * 3 + 1),
+            inter,
+            hidden,
+            KQuantScheme::IQ3S,
         )?);
         wr_d.extend_from_slice(&grim_backend_rocm::RocmDevice::encode_whiteraven_blocked(
-            &synth_bytes(KQuantScheme::Q4K, hidden, inter, e * 3 + 2), hidden, inter, KQuantScheme::Q4K,
+            &synth_bytes(KQuantScheme::Q4K, hidden, inter, e * 3 + 2),
+            hidden,
+            inter,
+            KQuantScheme::Q4K,
         )?);
         let frame = |codes: Vec<u8>, scales: Vec<u8>, dst: &mut Vec<u8>| {
             dst.extend_from_slice(&(codes.len() as u64).to_le_bytes());
@@ -477,13 +532,25 @@ fn corvid_vs_grouped_layer_bench() -> GrimResult<()> {
             dst.extend_from_slice(&scales);
         };
         let (gc, gs) = grim_backend_rocm::RocmDevice::encode_forest_raven(
-            &synth_bytes(KQuantScheme::IQ3S, inter, hidden, e * 3), inter, hidden, KQuantScheme::IQ3S)?;
+            &synth_bytes(KQuantScheme::IQ3S, inter, hidden, e * 3),
+            inter,
+            hidden,
+            KQuantScheme::IQ3S,
+        )?;
         frame(gc, gs, &mut fr_g);
         let (uc, us) = grim_backend_rocm::RocmDevice::encode_forest_raven(
-            &synth_bytes(KQuantScheme::IQ3S, inter, hidden, e * 3 + 1), inter, hidden, KQuantScheme::IQ3S)?;
+            &synth_bytes(KQuantScheme::IQ3S, inter, hidden, e * 3 + 1),
+            inter,
+            hidden,
+            KQuantScheme::IQ3S,
+        )?;
         frame(uc, us, &mut fr_u);
         let (dc, ds) = grim_backend_rocm::RocmDevice::encode_forest_raven(
-            &synth_bytes(KQuantScheme::Q4K, hidden, inter, e * 3 + 2), hidden, inter, KQuantScheme::Q4K)?;
+            &synth_bytes(KQuantScheme::Q4K, hidden, inter, e * 3 + 2),
+            hidden,
+            inter,
+            KQuantScheme::Q4K,
+        )?;
         frame(dc, ds, &mut fr_d);
     }
     let wr_g_s = upload_u8(&dev, &wr_g);
@@ -506,8 +573,14 @@ fn corvid_vs_grouped_layer_bench() -> GrimResult<()> {
         let mut s = seed;
         let mut v = Vec::with_capacity(n);
         for i in 0..n {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let b = if i % 98 < 2 { if i % 98 == 0 { 0x00 } else { 0x2C } } else { (s >> 33) as u8 };
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let b = if i % 98 < 2 {
+                if i % 98 == 0 { 0x00 } else { 0x2C }
+            } else {
+                (s >> 33) as u8
+            };
             v.push(b);
         }
         v
@@ -544,58 +617,137 @@ fn corvid_vs_grouped_layer_bench() -> GrimResult<()> {
         let run_grouped = || -> GrimResult<()> {
             dev.launch_quantize_q8_1(&x_r, &x_q81, rows, hidden)?;
             if rows == 1 {
-                dev.launch_dot4_moe_gate_up_grouped(0, &x_q81, &g_ptrs, &u_ptrs, &exp_r, &gate_out, &up_out, top_k, inter, hidden)?;
+                dev.launch_dot4_moe_gate_up_grouped(
+                    0, &x_q81, &g_ptrs, &u_ptrs, &exp_r, &gate_out, &up_out, top_k, inter, hidden,
+                )?;
             } else {
-                dev.launch_dot4_moe_gate_up_grouped_batched(0, &x_q81, &g_ptrs, &u_ptrs, &exp_r, &gate_out, &up_out, rows, top_k, inter, hidden)?;
+                dev.launch_dot4_moe_gate_up_grouped_batched(
+                    0, &x_q81, &g_ptrs, &u_ptrs, &exp_r, &gate_out, &up_out, rows, top_k, inter,
+                    hidden,
+                )?;
             }
             dev.launch_silu_mul_quantize_q8_1(&gate_out, &up_out, &act_q81, pairs, inter)?;
             if rows == 1 {
-                dev.launch_dot4_moe_grouped(1, &act_q81, &d_ptrs, &exp_r, &part, top_k, hidden, inter, false)?;
+                dev.launch_dot4_moe_grouped(
+                    1, &act_q81, &d_ptrs, &exp_r, &part, top_k, hidden, inter, false,
+                )?;
             } else {
-                dev.launch_dot4_moe_grouped_batched(1, &act_q81, &d_ptrs, &exp_r, &part, rows, top_k, hidden, inter, false)?;
+                dev.launch_dot4_moe_grouped_batched(
+                    1, &act_q81, &d_ptrs, &exp_r, &part, rows, top_k, hidden, inter, false,
+                )?;
             }
-            dev.launch_dot4_moe_rows_reduce_w_batched(&part, &w_r, &out_r, rows, hidden, top_k, 1.0)?;
+            dev.launch_dot4_moe_rows_reduce_w_batched(
+                &part, &w_r, &out_r, rows, hidden, top_k, 1.0,
+            )?;
             Ok(())
         };
         let run_wr = || -> GrimResult<()> {
             dev.moe_fused_dispatch_whiteraven_into(
-                &x_r, &wr_g_s, &wr_u_s, &wr_d_s, &tok_r, &exp_r, &w_r, pairs, &part,
-                hidden, inter, wr_gate_stride, wr_down_stride,
+                &x_r,
+                &wr_g_s,
+                &wr_u_s,
+                &wr_d_s,
+                &tok_r,
+                &exp_r,
+                &w_r,
+                pairs,
+                &part,
+                hidden,
+                inter,
+                wr_gate_stride,
+                wr_down_stride,
             )?;
             Ok(())
         };
         let run_fr = || -> GrimResult<()> {
             dev.launch_moe_forest_raven_into(
-                &x_r, &fr_g_s, &fr_u_s, &fr_d_s, &tok_r, &exp_r, &w_r, pairs, &part,
-                hidden, inter, fr_gate_stride, fr_down_stride,
+                &x_r,
+                &fr_g_s,
+                &fr_u_s,
+                &fr_d_s,
+                &tok_r,
+                &exp_r,
+                &w_r,
+                pairs,
+                &part,
+                hidden,
+                inter,
+                fr_gate_stride,
+                fr_down_stride,
             )?;
             Ok(())
         };
         let run_ice = || -> GrimResult<()> {
             dev.launch_ice_raven_moe_dispatch(
-                &x_r, &wr_g_s, &wr_u_s, &wr_d_s, &tok_r, &exp_r, &w_r, pairs, &part,
-                hidden, inter, wr_gate_stride, wr_down_stride,
+                &x_r,
+                &wr_g_s,
+                &wr_u_s,
+                &wr_d_s,
+                &tok_r,
+                &exp_r,
+                &w_r,
+                pairs,
+                &part,
+                hidden,
+                inter,
+                wr_gate_stride,
+                wr_down_stride,
             )?;
             Ok(())
         };
         let run_gr3 = || -> GrimResult<()> {
             dev.launch_grey_rook_moe_dispatch(
-                &x_r, &gr3_g_s, &gr3_u_s, &gr3_d_s, &tok_r, &exp_r, &w_r, pairs, &part,
-                hidden, inter, gr3_gate_stride as u64, gr3_down_stride as u64, 1,
+                &x_r,
+                &gr3_g_s,
+                &gr3_u_s,
+                &gr3_d_s,
+                &tok_r,
+                &exp_r,
+                &w_r,
+                pairs,
+                &part,
+                hidden,
+                inter,
+                gr3_gate_stride as u64,
+                gr3_down_stride as u64,
+                1,
             )?;
             Ok(())
         };
         let run_gr = || -> GrimResult<()> {
             dev.launch_grey_rook_moe_dispatch(
-                &x_r, &gr_g_s, &gr_u_s, &gr_d_s, &tok_r, &exp_r, &w_r, pairs, &part,
-                hidden, inter, gr_gate_stride as u64, gr_down_stride as u64, 0,
+                &x_r,
+                &gr_g_s,
+                &gr_u_s,
+                &gr_d_s,
+                &tok_r,
+                &exp_r,
+                &w_r,
+                pairs,
+                &part,
+                hidden,
+                inter,
+                gr_gate_stride as u64,
+                gr_down_stride as u64,
+                0,
             )?;
             Ok(())
         };
         let run_ice4 = || -> GrimResult<()> {
             dev.launch_ice_raven_iu4_moe_dispatch(
-                &x_r, &wc_g_s, &wc_u_s, &wc_d_s, &tok_r, &exp_r, &w_r, pairs, &part,
-                hidden, inter, wc_gate_stride, wc_down_stride,
+                &x_r,
+                &wc_g_s,
+                &wc_u_s,
+                &wc_d_s,
+                &tok_r,
+                &exp_r,
+                &w_r,
+                pairs,
+                &part,
+                hidden,
+                inter,
+                wc_gate_stride,
+                wc_down_stride,
             )?;
             Ok(())
         };

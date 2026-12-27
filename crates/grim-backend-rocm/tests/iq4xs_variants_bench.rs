@@ -7,7 +7,7 @@
 //!   - `rows_r2`: multi-row 2-token reuse
 //!   - `rows_hv2`: hoisted-kv 2-token reuse
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
 use std::time::Instant;
 
@@ -38,9 +38,13 @@ fn bench_iq4xs_all_variants() -> TestResult {
         return Ok(());
     };
 
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
     println!("IQ4_XS COMPREHENSIVE VARIANT BENCHMARK (61.09 MB WEIGHT TENSOR: N=23552, K=5120)");
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 
     // K=5120: 20 superblocks (256 weights, 136 bytes) -> 2720 bytes/col.
     // N=23552 -> 23552 * 2720 = 64,061,440 bytes = 61.09 MB weight tensor.
@@ -221,9 +225,20 @@ fn bench_iq4xs_all_variants() -> TestResult {
         let bw = |dur: f64| (iq4xs_bytes as f64 * m as f64) / (dur * 1e-6) / 1e9;
 
         println!("\nLatency & Bandwidth for M={m}:");
-        println!("  sub_v2 (byte-wide):         {dur_v2:6.2} us | eff BW: {:6.1} GB/s", bw(dur_v2));
-        println!("  sub_v8 (word-wide, B-first):{dur_v8:6.2} us | eff BW: {:6.1} GB/s (speedup: {:4.2}x)", bw(dur_v8), dur_v2 / dur_v8);
-        println!("  sub_v5b (refill pipelined): {dur_v5b:6.2} us | eff BW: {:6.1} GB/s (speedup: {:4.2}x)", bw(dur_v5b), dur_v2 / dur_v5b);
+        println!(
+            "  sub_v2 (byte-wide):         {dur_v2:6.2} us | eff BW: {:6.1} GB/s",
+            bw(dur_v2)
+        );
+        println!(
+            "  sub_v8 (word-wide, B-first):{dur_v8:6.2} us | eff BW: {:6.1} GB/s (speedup: {:4.2}x)",
+            bw(dur_v8),
+            dur_v2 / dur_v8
+        );
+        println!(
+            "  sub_v5b (refill pipelined): {dur_v5b:6.2} us | eff BW: {:6.1} GB/s (speedup: {:4.2}x)",
+            bw(dur_v5b),
+            dur_v2 / dur_v5b
+        );
 
         if m == 2 {
             for _ in 0..5 {
@@ -261,7 +276,9 @@ fn bench_iq4xs_all_variants() -> TestResult {
                 dur_hv2 / 2.0
             );
         }
-        println!("------------------------------------------------------------------------------------------");
+        println!(
+            "------------------------------------------------------------------------------------------"
+        );
     }
 
     Ok(())

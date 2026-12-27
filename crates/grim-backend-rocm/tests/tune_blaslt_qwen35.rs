@@ -11,12 +11,12 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
+use grim_backend_rocm::RocmDevice;
 use grim_backend_rocm::device::blaslt::{
     get_heuristic_algos_f32, matmul_col_major_f32, matmul_col_major_f32_with_algo, probe_blaslt,
 };
 use grim_backend_rocm::device::gemm_tuning_measured::{MeasuredEntry, MeasuredTable};
 use grim_backend_rocm::memory::storage::RocmStorage;
-use grim_backend_rocm::RocmDevice;
 use grim_tensor::backend::BackendStorage;
 use grim_tensor::{CoreTensorOps, DType, Shape};
 
@@ -104,14 +104,32 @@ fn tune_blaslt_qwen35_dims_and_heuristics() {
                     continue;
                 }
                 let _ = matmul_col_major_f32_with_algo(
-                    stream, a_ptr, b_ptr, d_ptr, m, n, k, Some(&cand.algo), std::ptr::null_mut(), 0,
+                    stream,
+                    a_ptr,
+                    b_ptr,
+                    d_ptr,
+                    m,
+                    n,
+                    k,
+                    Some(&cand.algo),
+                    std::ptr::null_mut(),
+                    0,
                 );
                 dev.synchronize();
                 let t1 = Instant::now();
                 let mut ok = true;
                 for _ in 0..iters {
                     if let Err(e) = matmul_col_major_f32_with_algo(
-                        stream, a_ptr, b_ptr, d_ptr, m, n, k, Some(&cand.algo), std::ptr::null_mut(), 0,
+                        stream,
+                        a_ptr,
+                        b_ptr,
+                        d_ptr,
+                        m,
+                        n,
+                        k,
+                        Some(&cand.algo),
+                        std::ptr::null_mut(),
+                        0,
                     ) {
                         eprintln!("[P1] algo[{i}] failed m={m} n={n} k={k}: {e}");
                         ok = false;
@@ -129,7 +147,11 @@ fn tune_blaslt_qwen35_dims_and_heuristics() {
                 }
             }
 
-            let speedup = if best_us > 0.0 { base_us / best_us } else { 1.0 };
+            let speedup = if best_us > 0.0 {
+                base_us / best_us
+            } else {
+                1.0
+            };
             if speedup >= 1.03 {
                 any_improve = true;
             } else if speedup < 1.0 {
@@ -175,5 +197,7 @@ fn tune_blaslt_qwen35_dims_and_heuristics() {
     // PPL sanity: no HIP/kernel/model path changed by this harness run; default
     // build remains bit-identical. Full model PPL sanity is a separate gate run
     // under GRIM_ASTRUM_{BLASLT,ROCBLAS}_TABLE (not applied here).
-    eprintln!("[P1] PPL sanity: harness-only GPU timing (no model/kernel edits, no table applied) — default path unchanged.");
+    eprintln!(
+        "[P1] PPL sanity: harness-only GPU timing (no model/kernel edits, no table applied) — default path unchanged."
+    );
 }

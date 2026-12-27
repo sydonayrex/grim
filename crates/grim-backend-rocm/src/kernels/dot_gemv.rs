@@ -7808,6 +7808,71 @@ extern "C" __global__ void __launch_bounds__(128) grim_fp32_gemv_4wave_1row(
     }
 }
 
+// Bitwise MTP-window router GEMV: 4 activation rows per CTA sharing one weight
+// row load ([M, K] @ [N, K]^T, grid = (N, ceil(M/4))). Every row keeps the
+// exact per-thread fmaf chain, warp xor-reduction and 4-wave smem sum order of
+// grim_fp32_gemv_4wave_1row, so an M-row launch is bitwise equal to M separate
+// M=1 launches while streaming the router weights once instead of M times.
+#define GRIM_FP32_GEMV_4WAVE_MROWS 4
+extern "C" __global__ void __launch_bounds__(128) grim_fp32_gemv_4wave_4rows_mtp(
+    const float* __restrict__ act,
+    const float* __restrict__ weight,
+    float* __restrict__ out,
+    int M, int N, int K)
+{
+    typedef float grim_f32_v4 __attribute__((ext_vector_type(4)));
+    __shared__ float smem[GRIM_FP32_GEMV_4WAVE_MROWS][4];
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int col  = blockIdx.x;
+    const int row0 = blockIdx.y * GRIM_FP32_GEMV_4WAVE_MROWS;
+    if (row0 >= M || col >= N) return;
+
+    const int k4 = K >> 2;
+    const grim_f32_v4* w4 = reinterpret_cast<const grim_f32_v4*>(weight + (long long)col * K);
+    const grim_f32_v4* a4[GRIM_FP32_GEMV_4WAVE_MROWS];
+    #pragma unroll
+    for (int j = 0; j < GRIM_FP32_GEMV_4WAVE_MROWS; ++j) {
+        const int r = min(row0 + j, M - 1);
+        a4[j] = reinterpret_cast<const grim_f32_v4*>(act + (long long)r * K);
+    }
+
+    float sum[GRIM_FP32_GEMV_4WAVE_MROWS] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = tid; i < k4; i += 128) {
+        grim_f32_v4 wv = w4[i];
+        #pragma unroll
+        for (int j = 0; j < GRIM_FP32_GEMV_4WAVE_MROWS; ++j) {
+            grim_f32_v4 av = a4[j][i];
+            sum[j] = fmaf(av[0], wv[0], fmaf(av[1], wv[1], fmaf(av[2], wv[2], fmaf(av[3], wv[3], sum[j]))));
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        #pragma unroll
+        for (int j = 0; j < GRIM_FP32_GEMV_4WAVE_MROWS; ++j) {
+            sum[j] += __shfl_xor(sum[j], off);
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int j = 0; j < GRIM_FP32_GEMV_4WAVE_MROWS; ++j) {
+            smem[j][wave] = sum[j];
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        #pragma unroll
+        for (int j = 0; j < GRIM_FP32_GEMV_4WAVE_MROWS; ++j) {
+            if (row0 + j < M) {
+                out[(long long)(row0 + j) * N + col] =
+                    smem[j][0] + smem[j][1] + smem[j][2] + smem[j][3];
+            }
+        }
+    }
+}
+#undef GRIM_FP32_GEMV_4WAVE_MROWS
+
 // 4-wave-per-row (128 threads/CTA, 16 B LDS) cold-DRAM M=1 dot4 GEMV for Q4_K x Q8_1.
 // Each wave strides super-blocks `sb = wave; sb < n_sb; sb += 4`; 32 lanes process 8 weights/lane.
 extern "C" __global__ void __launch_bounds__(128) grim_dot4_q4k_q81_gemv_4wave_1row(
@@ -14685,7 +14750,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_iq4nl_q81_moe
 
     const int n_blocks = K / 32;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_blocks * 18;
     const long long expert_stride = (long long)N * col_stride;
@@ -14773,7 +14839,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq4nl_q81_moe_groupe
 
     const int n_blocks = K / 32;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_blocks * 18;
     const long long expert_stride = (long long)N * col_stride;
@@ -19641,7 +19708,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q80_q81_moe_grouped(
 
     const int n_blocks = K / GRIM_Q8_0_BLOCK_SIZE;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_blocks * GRIM_Q8_0_BYTES;
     const long long expert_stride = (long long)N * col_stride;
@@ -19736,7 +19804,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q3k_q81_moe_grouped(
 
     const int n_sb = K / GRIM_Q4K_SUPERBLOCK_SIZE;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 110;
     const long long expert_stride = (long long)N * col_stride;
@@ -19877,7 +19946,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_q3k_q81_moe_g
 
     const int n_sb = K / GRIM_Q4K_SUPERBLOCK_SIZE;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 110;
     const long long expert_stride = (long long)N * col_stride;
@@ -20015,7 +20085,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q4k_q81_moe_grouped(
 
     const int n_sb = K / GRIM_Q4K_SUPERBLOCK_SIZE;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * GRIM_Q4K_BYTES;
     const long long expert_stride = (long long)N * col_stride;
@@ -20109,7 +20180,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q5k_q81_moe_grouped(
 
     const int n_sb = K / GRIM_Q4K_SUPERBLOCK_SIZE;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 176;
     const long long expert_stride = (long long)N * col_stride;
@@ -20211,7 +20283,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q6k_q81_moe_grouped(
 
     const int n_sb = K / GRIM_Q4K_SUPERBLOCK_SIZE;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 210;
     const long long expert_stride = (long long)N * col_stride;
@@ -21072,7 +21145,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq3s_q81_moe_grouped
 
     const int n_sb = K / 256;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 110;
     const long long expert_stride = (long long)N * col_stride;
@@ -21823,7 +21897,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq3xxs_q81_moe_group
 
     const int n_sb = K / 256;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 98;
     const long long expert_stride = (long long)N * col_stride;
@@ -21915,7 +21990,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq2s_q81_moe_grouped
 
     const int n_sb = K / 256;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 82;
     const long long expert_stride = (long long)N * col_stride;
@@ -22012,7 +22088,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq2xs_q81_moe_groupe
 
     const int n_sb = K / 256;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 74;
     const long long expert_stride = (long long)N * col_stride;
@@ -22105,7 +22182,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq2xxs_q81_moe_group
 
     const int n_sb = K / 256;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     // Raw U8 contiguous bank holds packed GGUF IQ2_XXS 66-byte super-blocks
     // (2-byte f16 d @0, 64-byte qs @2) — not repacked 80-byte RocmStorage blocks.
@@ -22191,7 +22269,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q2_0_q81_moe_grouped
     const int n_blocks = K / GRIM_Q2_0_BLOCK_SIZE; // 64-weight blocks
     const int n_a_blocks = K / GRIM_Q8_1_BLOCK_SIZE; // 32-weight blocks
     const long long a_row_stride = (long long)n_a_blocks * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_blocks * GRIM_Q2_0_BYTES;
     const long long expert_stride = (long long)N * col_stride;
@@ -22266,7 +22345,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_q2_0_bias2_q81_moe_g
     const int n_blocks = K / GRIM_Q2_0_BLOCK_SIZE;
     const int n_a_blocks = K / GRIM_Q8_1_BLOCK_SIZE;
     const long long a_row_stride = (long long)n_a_blocks * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_blocks * GRIM_Q2_0_BYTES;
     const long long expert_stride = (long long)N * col_stride;
@@ -22347,7 +22427,8 @@ extern "C" __global__ void __launch_bounds__(128) grim_dot4_iq1s_q81_moe_grouped
 
     const int n_sb = K / 256;
     const long long a_row_stride = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
-    const unsigned char* a_row = A_q81 + (input_per_expert ? (long long)k_idx * a_row_stride : 0LL);
+    const long long a_tok_idx = (input_per_expert == 0) ? 0LL : (input_per_expert == 1 ? (long long)k_idx : (long long)(k_idx / input_per_expert));
+    const unsigned char* a_row = A_q81 + a_tok_idx * a_row_stride;
     const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
     const long long col_stride = (long long)n_sb * 50;
     const long long expert_stride = (long long)N * col_stride;

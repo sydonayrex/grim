@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use grim_backend_rocm::device::util::gpu_test_lock;
-use grim_backend_rocm::{gpu_test_enabled, RocmDevice, RocmStorage};
+use grim_backend_rocm::{RocmDevice, RocmStorage, gpu_test_enabled};
 use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 use grim_tensor::{BackendStorage, MemoryOps, Shape};
 
@@ -58,8 +58,12 @@ fn run_f16_bench(cfg: &BenchConfig) {
         "========================================================================================="
     );
 
-    let act: Vec<f32> = (0..(m * k)).map(|i| ((i % 50) as f32 + 1.0) * 0.02).collect();
-    let weight: Vec<f32> = (0..(n * k)).map(|i| (((i % 17) as f32) - 8.0) * 0.005).collect();
+    let act: Vec<f32> = (0..(m * k))
+        .map(|i| ((i % 50) as f32 + 1.0) * 0.02)
+        .collect();
+    let weight: Vec<f32> = (0..(n * k))
+        .map(|i| (((i % 17) as f32) - 8.0) * 0.005)
+        .collect();
 
     let act_storage = upload_f16(&dev, &act, Shape::new(vec![m, k]));
     let weight_storage = upload_f16(&dev, &weight, Shape::new(vec![n, k]));
@@ -69,16 +73,31 @@ fn run_f16_bench(cfg: &BenchConfig) {
     let out_wmma_storage = upload_f16(&dev, &vec![0.0f32; m * n], Shape::new(vec![m, n]));
 
     let act_s = act_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let weight_s = weight_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_base_s = out_base_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_tile_s = out_tile_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_wmma_s = out_wmma_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
+    let weight_s = weight_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_base_s = out_base_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_tile_s = out_tile_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_wmma_s = out_wmma_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
 
     // 1. Parity Check
     print!("[1/4] Parity check Baseline vs MM-Tile vs Matrix Core WMMA... ");
-    dev.launch_dot2_f16_gemv_for_ab(act_s, weight_s, out_base_s, m, n, k).unwrap();
-    dev.launch_f16_mm_tile_for_ab(act_s, weight_s, out_tile_s, m, n, k).unwrap();
-    dev.launch_wmma_gemm_b_transposed(act_s, weight_s, out_wmma_s, m, n, k).unwrap();
+    dev.launch_dot2_f16_gemv_for_ab(act_s, weight_s, out_base_s, m, n, k)
+        .unwrap();
+    dev.launch_f16_mm_tile_for_ab(act_s, weight_s, out_tile_s, m, n, k)
+        .unwrap();
+    dev.launch_wmma_gemm_b_transposed(act_s, weight_s, out_wmma_s, m, n, k)
+        .unwrap();
     dev.synchronize();
 
     let base_res = out_base_s.to_cpu_vec_f32().unwrap();
@@ -89,17 +108,25 @@ fn run_f16_bench(cfg: &BenchConfig) {
     let mut max_diff_wmma = 0.0f32;
     for i in 0..base_res.len() {
         let dt = (base_res[i] - tile_res[i]).abs();
-        if dt > max_diff_tile { max_diff_tile = dt; }
+        if dt > max_diff_tile {
+            max_diff_tile = dt;
+        }
         let dw = (base_res[i] - wmma_res[i]).abs();
-        if dw > max_diff_wmma { max_diff_wmma = dw; }
+        if dw > max_diff_wmma {
+            max_diff_wmma = dw;
+        }
     }
-    println!("OK (diff tile={:.2e}, diff wmma={:.2e})", max_diff_tile, max_diff_wmma);
+    println!(
+        "OK (diff tile={:.2e}, diff wmma={:.2e})",
+        max_diff_tile, max_diff_wmma
+    );
     assert!(max_diff_tile < 1e-3, "Parity check failed for FP16 MM-Tile");
     assert!(max_diff_wmma < 1e-2, "Parity check failed for FP16 WMMA");
 
     // 2. Timing Baseline
     for _ in 0..cfg.warmup_iters {
-        dev.launch_dot2_f16_gemv_for_ab(act_s, weight_s, out_base_s, m, n, k).unwrap();
+        dev.launch_dot2_f16_gemv_for_ab(act_s, weight_s, out_base_s, m, n, k)
+            .unwrap();
     }
     dev.synchronize();
 
@@ -107,7 +134,8 @@ fn run_f16_bench(cfg: &BenchConfig) {
     let mut times_base: Vec<f64> = Vec::with_capacity(cfg.bench_iters);
     for _ in 0..cfg.bench_iters {
         let t0 = Instant::now();
-        dev.launch_dot2_f16_gemv_for_ab(act_s, weight_s, out_base_s, m, n, k).unwrap();
+        dev.launch_dot2_f16_gemv_for_ab(act_s, weight_s, out_base_s, m, n, k)
+            .unwrap();
         dev.synchronize();
         times_base.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -115,7 +143,8 @@ fn run_f16_bench(cfg: &BenchConfig) {
 
     // 3. Timing MM-Tile
     for _ in 0..cfg.warmup_iters {
-        dev.launch_f16_mm_tile_for_ab(act_s, weight_s, out_tile_s, m, n, k).unwrap();
+        dev.launch_f16_mm_tile_for_ab(act_s, weight_s, out_tile_s, m, n, k)
+            .unwrap();
     }
     dev.synchronize();
 
@@ -123,7 +152,8 @@ fn run_f16_bench(cfg: &BenchConfig) {
     let mut times_tile: Vec<f64> = Vec::with_capacity(cfg.bench_iters);
     for _ in 0..cfg.bench_iters {
         let t0 = Instant::now();
-        dev.launch_f16_mm_tile_for_ab(act_s, weight_s, out_tile_s, m, n, k).unwrap();
+        dev.launch_f16_mm_tile_for_ab(act_s, weight_s, out_tile_s, m, n, k)
+            .unwrap();
         dev.synchronize();
         times_tile.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -131,7 +161,8 @@ fn run_f16_bench(cfg: &BenchConfig) {
 
     // 4. Timing Matrix Core WMMA
     for _ in 0..cfg.warmup_iters {
-        dev.launch_wmma_gemm_b_transposed(act_s, weight_s, out_wmma_s, m, n, k).unwrap();
+        dev.launch_wmma_gemm_b_transposed(act_s, weight_s, out_wmma_s, m, n, k)
+            .unwrap();
     }
     dev.synchronize();
 
@@ -139,7 +170,8 @@ fn run_f16_bench(cfg: &BenchConfig) {
     let mut times_wmma: Vec<f64> = Vec::with_capacity(cfg.bench_iters);
     for _ in 0..cfg.bench_iters {
         let t0 = Instant::now();
-        dev.launch_wmma_gemm_b_transposed(act_s, weight_s, out_wmma_s, m, n, k).unwrap();
+        dev.launch_wmma_gemm_b_transposed(act_s, weight_s, out_wmma_s, m, n, k)
+            .unwrap();
         dev.synchronize();
         times_wmma.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -159,14 +191,35 @@ fn run_f16_bench(cfg: &BenchConfig) {
     let bw_wmma = (total_bytes / (med_wmma * 1e-6)) / 1e9;
 
     println!("\nComparative Summary (Iterations = {}):", cfg.bench_iters);
-    println!("-------------------------------------------------------------------------------------------------------------------");
-    println!("{:<30} | {:<16} | {:<16} | {:<16} | {:<12}", "Metric", "FP16 GEMV (Base)", "FP16 MM-Tile", "Matrix Core WMMA", "Speedup WMMA");
-    println!("-------------------------------------------------------------------------------------------------------------------");
-    println!("{:<30} | {:>13.2} us | {:>13.2} us | {:>13.2} us | {:>10.2}x",
-             "Latency (Sync Median)", med_base, med_tile, med_wmma, med_base / med_wmma);
-    println!("{:<30} | {:>13.2} GB/s| {:>13.2} GB/s| {:>13.2} GB/s| {:>10.2}x",
-             "Effective Bandwidth", bw_base, bw_tile, bw_wmma, bw_wmma / bw_base);
-    println!("-------------------------------------------------------------------------------------------------------------------\n");
+    println!(
+        "-------------------------------------------------------------------------------------------------------------------"
+    );
+    println!(
+        "{:<30} | {:<16} | {:<16} | {:<16} | {:<12}",
+        "Metric", "FP16 GEMV (Base)", "FP16 MM-Tile", "Matrix Core WMMA", "Speedup WMMA"
+    );
+    println!(
+        "-------------------------------------------------------------------------------------------------------------------"
+    );
+    println!(
+        "{:<30} | {:>13.2} us | {:>13.2} us | {:>13.2} us | {:>10.2}x",
+        "Latency (Sync Median)",
+        med_base,
+        med_tile,
+        med_wmma,
+        med_base / med_wmma
+    );
+    println!(
+        "{:<30} | {:>13.2} GB/s| {:>13.2} GB/s| {:>13.2} GB/s| {:>10.2}x",
+        "Effective Bandwidth",
+        bw_base,
+        bw_tile,
+        bw_wmma,
+        bw_wmma / bw_base
+    );
+    println!(
+        "-------------------------------------------------------------------------------------------------------------------\n"
+    );
 }
 
 #[test]

@@ -221,13 +221,9 @@ fn phase5_dispatch_ab_benchmark() {
         // read packed BYTES as elements (7,208,960 B -> "expected"
         // 3,097,600). Production weights are element-shaped [n, k]; with this
         // label the guard's expectation equals the blob byte-for-byte.
-        let b_dev = MemoryOps::from_cpu_bytes(
-            &dev,
-            &b_bytes,
-            &Shape::new(vec![n_max, k_max]),
-            fmt.dtype(),
-        )
-        .expect("upload weights");
+        let b_dev =
+            MemoryOps::from_cpu_bytes(&dev, &b_bytes, &Shape::new(vec![n_max, k_max]), fmt.dtype())
+                .expect("upload weights");
 
         for &(m, k, n) in &shapes {
             let a: Vec<f32> = (0..m * k).map(|i| ((i % 11) as f32 - 5.0) * 0.08).collect();

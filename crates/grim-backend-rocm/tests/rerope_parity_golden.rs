@@ -3,7 +3,6 @@
 //! Verifies that un-rotating a key tensor from position p_old and re-rotating
 //! it to p_new on ROCm GPU yields numerical identity with computing RoPE directly at p_new.
 
-
 use grim_backend_rocm::RocmDevice;
 use grim_tensor::dtype::DType;
 use grim_tensor::shape::Shape;

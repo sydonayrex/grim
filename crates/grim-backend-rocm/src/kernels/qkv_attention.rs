@@ -17030,8 +17030,8 @@ struct K8v4QuestState {
     max_blocks: usize,
 }
 
-fn k8v4_quest_registry(
-) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, u64, u64), K8v4QuestState>> {
+fn k8v4_quest_registry()
+-> &'static std::sync::Mutex<std::collections::HashMap<(usize, u64, u64), K8v4QuestState>> {
     static REG: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<(usize, u64, u64), K8v4QuestState>>,
     > = std::sync::OnceLock::new();
@@ -17056,7 +17056,9 @@ fn get_or_alloc_k8v4_quest_ptrs(
     use grim_tensor::{DType, Shape};
     let ord = dev.ordinal();
     let max_blocks = ((max_ctx as usize) + 31) / 32;
-    let mut map = k8v4_quest_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = k8v4_quest_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // E3: key by (device, k_ptr, stream) so concurrent streams never alias Quest metadata.
     let entry = map.entry((ord, k_ptr, dev.active_stream() as u64));
     let st = match entry {
@@ -20652,7 +20654,10 @@ pub fn prewarm_splitk_scratch_ordinal(
     let map =
         SPLITK_SCRATCH_POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap();
-    let skey = (dev_idx, crate::RocmDevice::shared(dev_idx).active_stream() as u64);
+    let skey = (
+        dev_idx,
+        crate::RocmDevice::shared(dev_idx).active_stream() as u64,
+    );
     if let Some(&(_, _, _, cap)) = guard.get(&skey) {
         if cap >= need_out_bytes {
             return Ok(());

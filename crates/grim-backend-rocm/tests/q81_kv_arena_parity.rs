@@ -23,10 +23,16 @@ fn gpu_device() -> Option<RocmDevice> {
 }
 
 fn f32ty() -> DType {
-    DType { arith: ArithType::F32, storage: Storage::Native }
+    DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    }
 }
 fn u8ty() -> DType {
-    DType { arith: ArithType::U8, storage: Storage::Native }
+    DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    }
 }
 
 struct Lcg(u64);
@@ -80,7 +86,11 @@ fn q81_kv_arena_matches_f32_oracle_at_27b_geometry() -> TestResult {
                 let amax = k_f32[base..base + 32]
                     .iter()
                     .fold(0.0f32, |m, v| m.max(v.abs()));
-                let d = if amax / 127.0 > 1e-30 { amax / 127.0 } else { 1e-30 };
+                let d = if amax / 127.0 > 1e-30 {
+                    amax / 127.0
+                } else {
+                    1e-30
+                };
                 for e in 0..32 {
                     let q = (k_f32[base + e] / d).round().clamp(-127.0, 127.0);
                     k_dq[base + e] = q as f32 * d;
@@ -88,7 +98,11 @@ fn q81_kv_arena_matches_f32_oracle_at_27b_geometry() -> TestResult {
                 let amax = v_f32[base..base + 32]
                     .iter()
                     .fold(0.0f32, |m, v| m.max(v.abs()));
-                let d = if amax / 127.0 > 1e-30 { amax / 127.0 } else { 1e-30 };
+                let d = if amax / 127.0 > 1e-30 {
+                    amax / 127.0
+                } else {
+                    1e-30
+                };
                 for e in 0..32 {
                     let q = (v_f32[base + e] / d).round().clamp(-127.0, 127.0);
                     v_dq[base + e] = q as f32 * d;
@@ -276,7 +290,11 @@ fn q81_kv_arena_matches_f32_oracle_at_27b_geometry() -> TestResult {
                     let amax = (0..32)
                         .map(|e| k_f32[r * stride + kh * hd + blk * 32 + e].abs())
                         .fold(0.0f32, f32::max);
-                    let d_ideal = if amax / 127.0 > 1e-30 { amax / 127.0 } else { 1e-30 };
+                    let d_ideal = if amax / 127.0 > 1e-30 {
+                        amax / 127.0
+                    } else {
+                        1e-30
+                    };
                     // 2. scale rounding: |d16 - d_ideal| <= d_ideal * 2^-11
                     let srel = (d16 - d_ideal).abs() / d_ideal.max(1e-30);
                     if srel > scale_worst {
@@ -314,7 +332,10 @@ fn q81_kv_arena_matches_f32_oracle_at_27b_geometry() -> TestResult {
             "[q81-arena-parity] strata gate: code mismatches {code_mismatch}/{} (bitwise),              scale rounding worst {scale_worst:.3e} (bound 2^-11),              dequant worst {step_worst:.3e} at {step_worst_at} (bound 0.63*d)",
             rows * stride
         );
-        assert_eq!(code_mismatch, 0, "codes must be bitwise equal to the host reference");
+        assert_eq!(
+            code_mismatch, 0,
+            "codes must be bitwise equal to the host reference"
+        );
     }
 
     let mut worst = 0.0f32;
@@ -330,7 +351,10 @@ fn q81_kv_arena_matches_f32_oracle_at_27b_geometry() -> TestResult {
     eprintln!(
         "[q81-arena-parity] oracle scale {scale:.4}, worst |diff| {worst:.3e} at {worst_at} \
          (rel {:.3e}); oracle[{}]={:.5} got={:.5}",
-        worst / scale, worst_at, want[worst_at], got[worst_at]
+        worst / scale,
+        worst_at,
+        want[worst_at],
+        got[worst_at]
     );
     // Correct q8_1 quantization noise is ~1/127 of the per-block amax; the
     // attention output mixes ~rows scores, so a generous 5% relative bar
@@ -379,25 +403,52 @@ fn q81_arena_attention_m2_rows_bitwise_equal_m1() -> TestResult {
     let mut rng = Lcg(0xA2B3);
     let mut k_f32 = vec![0.0f32; rows * stride];
     let mut v_f32 = vec![0.0f32; rows * stride];
-    for x in k_f32.iter_mut() { *x = rng.f32(); }
-    for x in v_f32.iter_mut() { *x = rng.f32(); }
+    for x in k_f32.iter_mut() {
+        *x = rng.f32();
+    }
+    for x in v_f32.iter_mut() {
+        *x = rng.f32();
+    }
     let mut q_data = vec![0.0f32; nh * hd];
-    for v in q_data.iter_mut() { *v = rng.f32(); }
+    for v in q_data.iter_mut() {
+        *v = rng.f32();
+    }
 
     let arena_elems = rows * stride * 36 / 32;
     let k_arena = dev.zeros(&Shape::from_slice(&[arena_elems]), u8ty())?;
     let v_arena = dev.zeros(&Shape::from_slice(&[arena_elems]), u8ty())?;
     for r in 0..rows {
-        let krow = dev.from_cpu(&k_f32[r * stride..(r + 1) * stride], &Shape::from_slice(&[1, stride]), f32ty())?;
-        let vrow = dev.from_cpu(&v_f32[r * stride..(r + 1) * stride], &Shape::from_slice(&[1, stride]), f32ty())?;
-        let pos_r = dev.from_cpu(&[f32::from_bits(r as i32 as u32)], &Shape::from_slice(&[1]), f32ty())?;
+        let krow = dev.from_cpu(
+            &k_f32[r * stride..(r + 1) * stride],
+            &Shape::from_slice(&[1, stride]),
+            f32ty(),
+        )?;
+        let vrow = dev.from_cpu(
+            &v_f32[r * stride..(r + 1) * stride],
+            &Shape::from_slice(&[1, stride]),
+            f32ty(),
+        )?;
+        let pos_r = dev.from_cpu(
+            &[f32::from_bits(r as i32 as u32)],
+            &Shape::from_slice(&[1]),
+            f32ty(),
+        )?;
         for arena in [&k_arena, &v_arena] {
             grim_backend_rocm::launch_kv_append_q81(
                 &dev,
-                if std::ptr::eq(arena, &k_arena) { krow.as_ref() } else { vrow.as_ref() },
+                if std::ptr::eq(arena, &k_arena) {
+                    krow.as_ref()
+                } else {
+                    vrow.as_ref()
+                },
                 pos_r.as_ref(),
                 arena.as_ref(),
-                stride, nkv, hd, 1, 1, slot_stride,
+                stride,
+                nkv,
+                hd,
+                1,
+                1,
+                slot_stride,
                 grim_backend_rocm::KvRingPolicy::UNLIMITED,
             )?;
         }
@@ -410,22 +461,42 @@ fn q81_arena_attention_m2_rows_bitwise_equal_m1() -> TestResult {
         let q_rows: Vec<f32> = (0..steps).flat_map(|_| q_data.iter().copied()).collect();
         let q_dev = dev.from_cpu(&q_rows, &Shape::from_slice(&[steps, nh * hd]), f32ty())?;
         let out_shape = Shape::from_slice(&[steps, nh * hd]);
-        let past_t = dev.from_cpu(&[f32::from_bits(past as i32 as u32)], &Shape::from_slice(&[1]), f32ty())?;
+        let past_t = dev.from_cpu(
+            &[f32::from_bits(past as i32 as u32)],
+            &Shape::from_slice(&[1]),
+            f32ty(),
+        )?;
         let out = dev.zeros(&out_shape, f32ty())?;
         let max_q = dev.zeros(&Shape::from_slice(&[steps, nh]), f32ty())?;
         let sum_q = dev.zeros(&Shape::from_slice(&[steps, nh]), f32ty())?;
         grim_backend_rocm::launch_qkv_attention_dev_batch_q81(
-            &dev, q_dev.as_ref(), k_arena.as_ref(), v_arena.as_ref(),
+            &dev,
+            q_dev.as_ref(),
+            k_arena.as_ref(),
+            v_arena.as_ref(),
             as_rocm(out.as_ref()).unwrap(),
             as_rocm(max_q.as_ref()).unwrap(),
             as_rocm(sum_q.as_ref()).unwrap(),
-            past_t.as_ref(), nh as u32, nkv as u32, hd as u32,
+            past_t.as_ref(),
+            nh as u32,
+            nkv as u32,
+            hd as u32,
             // steps = the number of NEW rows in the window (the graph passes
             // batch here). With steps=1 the M=2 row 0 was queried at past-1,
             // so "row 0 differs from M=1" compared different positions.
-            steps as u32, steps as u32, 1.0 / (hd as f32).sqrt(), 0, 0.0,
-            q_dev.as_ref(), 0, 0, q_dev.as_ref(), 0, 1,
-            slot_stride, grim_backend_rocm::KvRingPolicy::UNLIMITED,
+            steps as u32,
+            steps as u32,
+            1.0 / (hd as f32).sqrt(),
+            0,
+            0.0,
+            q_dev.as_ref(),
+            0,
+            0,
+            q_dev.as_ref(),
+            0,
+            1,
+            slot_stride,
+            grim_backend_rocm::KvRingPolicy::UNLIMITED,
         )?;
         dev.synchronize();
         Ok(out.to_cpu_vec_f32()?)
@@ -445,7 +516,10 @@ fn q81_arena_attention_m2_rows_bitwise_equal_m1() -> TestResult {
                 worst = worst.max((a - b).abs());
             }
         }
-        eprintln!("[q81-row] row {r}: {diff}/{} elements differ, max {worst:e}", nh * hd);
+        eprintln!(
+            "[q81-row] row {r}: {diff}/{} elements differ, max {worst:e}",
+            nh * hd
+        );
         assert_eq!(
             diff, 0,
             "Q8_1 attention row {r} of an M=2 launch is not bitwise its M=1 launch ({diff} elements, max {worst:e})"
@@ -453,7 +527,6 @@ fn q81_arena_attention_m2_rows_bitwise_equal_m1() -> TestResult {
     }
     Ok(())
 }
-
 
 /// The M-row KV WRITE must be byte-identical to M single-row appends: the
 /// verify window appends its rows as ONE launch (`steps = batch`,
@@ -478,11 +551,28 @@ fn q81_kv_append_multirow_bytes_equal_single() -> TestResult {
 
     let ref_arena = dev.zeros(&Shape::from_slice(&[arena_elems]), u8ty())?;
     for r in 0..rows {
-        let past = dev.from_cpu(&[f32::from_bits(r as i32 as u32)], &Shape::from_slice(&[1]), f32ty())?;
-        let row = dev.from_cpu(&src[r * stride..(r + 1) * stride], &Shape::from_slice(&[1, stride]), f32ty())?;
+        let past = dev.from_cpu(
+            &[f32::from_bits(r as i32 as u32)],
+            &Shape::from_slice(&[1]),
+            f32ty(),
+        )?;
+        let row = dev.from_cpu(
+            &src[r * stride..(r + 1) * stride],
+            &Shape::from_slice(&[1, stride]),
+            f32ty(),
+        )?;
         let _ = grim_backend_rocm::launch_kv_append_q81(
-            &dev, row.as_ref(), past.as_ref(), ref_arena.as_ref(), stride, nkv, hd, 1, 1,
-            arena_elems, grim_backend_rocm::KvRingPolicy::UNLIMITED,
+            &dev,
+            row.as_ref(),
+            past.as_ref(),
+            ref_arena.as_ref(),
+            stride,
+            nkv,
+            hd,
+            1,
+            1,
+            arena_elems,
+            grim_backend_rocm::KvRingPolicy::UNLIMITED,
         )?;
     }
     dev.synchronize();
@@ -493,43 +583,92 @@ fn q81_kv_append_multirow_bytes_equal_single() -> TestResult {
         let past0 = dev.from_cpu(&[0.0f32], &Shape::from_slice(&[1]), f32ty())?;
         // Production form: one launch, steps = k rows, one slot.
         let _ = grim_backend_rocm::launch_kv_append_q81(
-            &dev, src_dev.as_ref(), past0.as_ref(), arena.as_ref(), stride, nkv, hd, k, 1,
-            arena_elems, grim_backend_rocm::KvRingPolicy::UNLIMITED,
+            &dev,
+            src_dev.as_ref(),
+            past0.as_ref(),
+            arena.as_ref(),
+            stride,
+            nkv,
+            hd,
+            k,
+            1,
+            arena_elems,
+            grim_backend_rocm::KvRingPolicy::UNLIMITED,
         )?;
         dev.synchronize();
         let got = as_rocm(arena.as_ref())?.copy_to_host()?;
         let n = k * row_bytes;
-        let diff = ref_bytes[..n].iter().zip(got[..n].iter()).filter(|(a, b)| a != b).count();
+        let diff = ref_bytes[..n]
+            .iter()
+            .zip(got[..n].iter())
+            .filter(|(a, b)| a != b)
+            .count();
         let nz = ref_bytes[..n].iter().filter(|b| **b != 0).count();
         eprintln!("[q81-append] steps={k}: {diff} bytes differ over {n}, {nz} nonzero");
         assert!(nz > 0, "arena is all zero - gate would be vacuous");
-        assert_eq!(diff, 0, "steps={k} KV append differs from {k} single-row appends in {diff} bytes");
+        assert_eq!(
+            diff, 0,
+            "steps={k} KV append differs from {k} single-row appends in {diff} bytes"
+        );
 
         // V side: Q4_1 arena (20 B / 32 elems), its own append kernel.
         let v_row_bytes = stride * 20 / 32;
         let v_elems = rows * v_row_bytes;
         let v_ref = dev.zeros(&Shape::from_slice(&[v_elems]), u8ty())?;
         for r in 0..rows {
-            let past = dev.from_cpu(&[f32::from_bits(r as i32 as u32)], &Shape::from_slice(&[1]), f32ty())?;
-            let row = dev.from_cpu(&src[r * stride..(r + 1) * stride], &Shape::from_slice(&[1, stride]), f32ty())?;
+            let past = dev.from_cpu(
+                &[f32::from_bits(r as i32 as u32)],
+                &Shape::from_slice(&[1]),
+                f32ty(),
+            )?;
+            let row = dev.from_cpu(
+                &src[r * stride..(r + 1) * stride],
+                &Shape::from_slice(&[1, stride]),
+                f32ty(),
+            )?;
             let _ = grim_backend_rocm::launch_kv_append_q41(
-                &dev, row.as_ref(), past.as_ref(), v_ref.as_ref(), stride, nkv, hd, 1, 1,
-                v_elems, grim_backend_rocm::KvRingPolicy::UNLIMITED,
+                &dev,
+                row.as_ref(),
+                past.as_ref(),
+                v_ref.as_ref(),
+                stride,
+                nkv,
+                hd,
+                1,
+                1,
+                v_elems,
+                grim_backend_rocm::KvRingPolicy::UNLIMITED,
             )?;
         }
         dev.synchronize();
         let v_ref_bytes = as_rocm(v_ref.as_ref())?.copy_to_host()?;
         let v_arena = dev.zeros(&Shape::from_slice(&[v_elems]), u8ty())?;
         let _ = grim_backend_rocm::launch_kv_append_q41(
-            &dev, src_dev.as_ref(), past0.as_ref(), v_arena.as_ref(), stride, nkv, hd, k, 1,
-            v_elems, grim_backend_rocm::KvRingPolicy::UNLIMITED,
+            &dev,
+            src_dev.as_ref(),
+            past0.as_ref(),
+            v_arena.as_ref(),
+            stride,
+            nkv,
+            hd,
+            k,
+            1,
+            v_elems,
+            grim_backend_rocm::KvRingPolicy::UNLIMITED,
         )?;
         dev.synchronize();
         let v_got = as_rocm(v_arena.as_ref())?.copy_to_host()?;
         let vn = k * v_row_bytes;
-        let v_diff = v_ref_bytes[..vn].iter().zip(v_got[..vn].iter()).filter(|(a, b)| a != b).count();
+        let v_diff = v_ref_bytes[..vn]
+            .iter()
+            .zip(v_got[..vn].iter())
+            .filter(|(a, b)| a != b)
+            .count();
         eprintln!("[q81-append] V steps={k}: {v_diff} bytes differ over {vn}");
-        assert_eq!(v_diff, 0, "steps={k} V append differs from {k} single-row appends in {v_diff} bytes");
+        assert_eq!(
+            v_diff, 0,
+            "steps={k} V append differs from {k} single-row appends in {v_diff} bytes"
+        );
     }
     Ok(())
 }

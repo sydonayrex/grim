@@ -50,7 +50,10 @@ fn test_speculative_sampler_parity() {
     let at_shape = Shape::new(vec![batch_size, num_draft + 1]);
     let al_shape = Shape::new(vec![batch_size]);
 
-    let dt_bytes: Vec<u8> = draft_tokens.iter().flat_map(|&t| (t as i32).to_le_bytes()).collect();
+    let dt_bytes: Vec<u8> = draft_tokens
+        .iter()
+        .flat_map(|&t| (t as i32).to_le_bytes())
+        .collect();
 
     let tp_dev = CoreTensorOps::from_cpu(&dev, &target_probs_vec, &tp_shape, DType::F32).unwrap();
     let dp_dev = CoreTensorOps::from_cpu(&dev, &draft_probs_vec, &dp_shape, DType::F32).unwrap();
@@ -71,16 +74,9 @@ fn test_speculative_sampler_parity() {
     let al_s = as_rocm(al_dev.as_ref()).unwrap();
 
     dev.speculative_rejection_sample(
-        tp_s,
-        dp_s,
-        dt_s,
-        ur_s,
-        at_s,
-        al_s,
-        batch_size,
-        num_draft,
-        vocab_size,
-    ).unwrap();
+        tp_s, dp_s, dt_s, ur_s, at_s, al_s, batch_size, num_draft, vocab_size,
+    )
+    .unwrap();
     dev.synchronize();
 
     let al_vec = al_s.to_cpu_vec_u32().unwrap();
@@ -92,7 +88,11 @@ fn test_speculative_sampler_parity() {
     // Standard Speculative Decoding (Leviathan et al.):
     // When a draft token k is rejected, the target model samples a replacement token from
     // normalized max(0, p - q). So accepted count is k accepted draft tokens + 1 target replacement token.
-    assert_eq!(gpu_accepted_count, cpu_accepted.len() + 1, "Accepted count mismatch");
+    assert_eq!(
+        gpu_accepted_count,
+        cpu_accepted.len() + 1,
+        "Accepted count mismatch"
+    );
     assert_eq!(gpu_accepted_count, 3);
     assert_eq!(&gpu_tokens[0..2], &cpu_accepted[0..2]);
 }

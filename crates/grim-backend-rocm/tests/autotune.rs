@@ -398,7 +398,7 @@ fn autotuner_lookup_returns_none_for_unknown_keys() -> TestResult {
 
 #[test]
 fn lookup_falls_back_to_flavorless_entry() -> TestResult {
-    use grim_core::small_m::{with_small_m_policy, ModelFlavor, SmallMPolicy, SmallMPolicyCell};
+    use grim_core::small_m::{ModelFlavor, SmallMPolicy, SmallMPolicyCell, with_small_m_policy};
     let mut tuner = Autotuner::for_device(0, "gfx1201");
     let key = KernelKey {
         kernel: "grim_flash_decode",
@@ -437,7 +437,7 @@ fn lookup_falls_back_to_flavorless_entry() -> TestResult {
 
 #[test]
 fn flavored_persistence_keeps_families_separate() -> TestResult {
-    use grim_core::small_m::{with_small_m_policy, ModelFlavor, SmallMPolicy, SmallMPolicyCell};
+    use grim_core::small_m::{ModelFlavor, SmallMPolicy, SmallMPolicyCell, with_small_m_policy};
     let dir = std::env::temp_dir().join(format!("grim-flavored-autotune-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
 

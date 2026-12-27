@@ -24,7 +24,9 @@ fn gpu_device() -> Option<RocmDevice> {
 /// Deterministic pseudo-ternary weight blob for one channel: ~40% zeros,
 /// +1/−1 split evenly, packed 2 bits per weight (code 1=+1, 2=−1).
 fn pack_ternary_row(seed: u64, k: usize) -> Vec<u8> {
-    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     let mut next = move || {
         state ^= state << 13;
         state ^= state >> 7;
@@ -132,15 +134,7 @@ fn run_arm(dev: &RocmDevice, m: usize, n: usize, k: usize, use_int8: bool) -> Te
     }
 
     let expected = cpu_reference(
-        &a_f32,
-        &a_int8,
-        &packed,
-        &scale_b,
-        scale_a,
-        m,
-        n,
-        k,
-        use_int8,
+        &a_f32, &a_int8, &packed, &scale_b, scale_a, m, n, k, use_int8,
     );
 
     let a_dev = if use_int8 {
@@ -149,18 +143,9 @@ fn run_arm(dev: &RocmDevice, m: usize, n: usize, k: usize, use_int8: bool) -> Te
     } else {
         CoreTensorOps::from_cpu(dev, &a_f32, &Shape::from_slice(&[m, k]), DType::F32)?
     };
-    let b_dev = MemoryOps::from_cpu_bytes(
-        dev,
-        &packed,
-        &Shape::from_slice(&[n * (k / 4)]),
-        DType::U8,
-    )?;
-    let sb_dev = CoreTensorOps::from_cpu(
-        dev,
-        &scale_b,
-        &Shape::from_slice(&[n]),
-        DType::F32,
-    )?;
+    let b_dev =
+        MemoryOps::from_cpu_bytes(dev, &packed, &Shape::from_slice(&[n * (k / 4)]), DType::U8)?;
+    let sb_dev = CoreTensorOps::from_cpu(dev, &scale_b, &Shape::from_slice(&[n]), DType::F32)?;
     let out_dev = CoreTensorOps::zeros(dev, &Shape::from_slice(&[m, n]), DType::F32)?;
 
     let a_s = grim_backend_rocm::device::util::as_rocm(a_dev.as_ref())?;
@@ -188,7 +173,10 @@ fn run_arm(dev: &RocmDevice, m: usize, n: usize, k: usize, use_int8: bool) -> Te
             arm = if use_int8 { "int8" } else { "f32" },
         );
     }
-    println!("bitnet {arm} M={m} N={n} K={k}: worst rel err {worst:.2e}", arm = if use_int8 { "int8" } else { "f32" });
+    println!(
+        "bitnet {arm} M={m} N={n} K={k}: worst rel err {worst:.2e}",
+        arm = if use_int8 { "int8" } else { "f32" }
+    );
     Ok(())
 }
 

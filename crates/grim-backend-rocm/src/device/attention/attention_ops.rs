@@ -2392,8 +2392,12 @@ impl RocmDevice {
                         self.ordinal,
                     )?;
                     let mut kp_arg = kptr;
-                    let mut kmin_p = k_min.device_ptr.ok_or_else(|| Error::Backend("attention_ops: k_min has no device ptr".into()))?;
-                    let mut kmax_p = k_max.device_ptr.ok_or_else(|| Error::Backend("attention_ops: k_max has no device ptr".into()))?;
+                    let mut kmin_p = k_min.device_ptr.ok_or_else(|| {
+                        Error::Backend("attention_ops: k_min has no device ptr".into())
+                    })?;
+                    let mut kmax_p = k_max.device_ptr.ok_or_else(|| {
+                        Error::Backend("attention_ops: k_max has no device ptr".into())
+                    })?;
                     let mut kv_i = kv_seq_len as i32;
                     let mut nkv_i = num_kv_heads as i32;
                     let mut hd_i = head_dim as i32;
@@ -2417,7 +2421,9 @@ impl RocmDevice {
                         self.ordinal,
                     )?;
                     let mut qp_arg = qptr;
-                    let mut sc_p = scores_dev.device_ptr.ok_or_else(|| Error::Backend("attention_ops: scores_dev has no device ptr".into()))?;
+                    let mut sc_p = scores_dev.device_ptr.ok_or_else(|| {
+                        Error::Backend("attention_ops: scores_dev has no device ptr".into())
+                    })?;
                     let mut seq_i = seq_len as i32;
                     let mut nh_i = num_heads as i32;
                     let mut nb_i = n_blocks as i32;
@@ -2443,7 +2449,9 @@ impl RocmDevice {
                         &self.allocator,
                         self.ordinal,
                     )?;
-                    let mut bp_arg = blk_dev.device_ptr.ok_or_else(|| Error::Backend("attention_ops: blk_dev has no device ptr".into()))?;
+                    let mut bp_arg = blk_dev.device_ptr.ok_or_else(|| {
+                        Error::Backend("attention_ops: blk_dev has no device ptr".into())
+                    })?;
                     let mut off_i = cache_offset as i32;
                     let mut kk_i = k_keep as i32;
                     self.launch_compute_kernel(
@@ -2709,8 +2717,12 @@ impl RocmDevice {
                     &self.allocator,
                     self.ordinal,
                 )?;
-                let mut kmin_p = k_min.device_ptr.ok_or_else(|| Error::Backend("attention_ops: k_min has no device ptr".into()))?;
-                let mut kmax_p = k_max.device_ptr.ok_or_else(|| Error::Backend("attention_ops: k_max has no device ptr".into()))?;
+                let mut kmin_p = k_min.device_ptr.ok_or_else(|| {
+                    Error::Backend("attention_ops: k_min has no device ptr".into())
+                })?;
+                let mut kmax_p = k_max.device_ptr.ok_or_else(|| {
+                    Error::Backend("attention_ops: k_max has no device ptr".into())
+                })?;
                 self.launch_compute_kernel(
                     "grim_q81_k_block_minmax_bc32",
                     crate::HipDim3::new(n_blocks as u32, num_kv_heads as u32, 1),
@@ -2730,7 +2742,9 @@ impl RocmDevice {
                     &self.allocator,
                     self.ordinal,
                 )?;
-                let mut sc_p = scores_dev.device_ptr.ok_or_else(|| Error::Backend("attention_ops: scores_dev has no device ptr".into()))?;
+                let mut sc_p = scores_dev.device_ptr.ok_or_else(|| {
+                    Error::Backend("attention_ops: scores_dev has no device ptr".into())
+                })?;
                 let mut nb_i = n_blocks as i32;
                 self.launch_compute_kernel(
                     "grim_q81_score_qtile_minmax_bc32",
@@ -2754,7 +2768,9 @@ impl RocmDevice {
                     &self.allocator,
                     self.ordinal,
                 )?;
-                let mut bp = blk_dev.device_ptr.ok_or_else(|| Error::Backend("attention_ops: blk_dev has no device ptr".into()))?;
+                let mut bp = blk_dev.device_ptr.ok_or_else(|| {
+                    Error::Backend("attention_ops: blk_dev has no device ptr".into())
+                })?;
                 let mut kk = k_keep as i32;
                 self.launch_compute_kernel(
                     "grim_q81_topk_blocks_bc32",
@@ -2779,8 +2795,19 @@ impl RocmDevice {
                 crate::HipDim3::new(n_q_tiles as u32, num_kv_heads as u32, 1),
                 crate::HipDim3::new((q_per_kv * 32) as u32, 1, 1),
                 &mut [
-                    arg(&mut qptr), arg(&mut kptr), arg(&mut vptr), arg(&mut bp_arg), arg(&mut optr),
-                    arg(&mut nh), arg(&mut nkv), arg(&mut hd), arg(&mut sl), arg(&mut ksl), arg(&mut co), arg(&mut isd), arg(&mut kk_i),
+                    arg(&mut qptr),
+                    arg(&mut kptr),
+                    arg(&mut vptr),
+                    arg(&mut bp_arg),
+                    arg(&mut optr),
+                    arg(&mut nh),
+                    arg(&mut nkv),
+                    arg(&mut hd),
+                    arg(&mut sl),
+                    arg(&mut ksl),
+                    arg(&mut co),
+                    arg(&mut isd),
+                    arg(&mut kk_i),
                     arg(&mut vsink0_p),
                 ],
             )?;
@@ -3464,8 +3491,12 @@ impl RocmDevice {
                     &self.allocator,
                     self.ordinal,
                 )?;
-                let mut kmin_p = k_min.device_ptr.ok_or_else(|| Error::Backend("attention_ops: k_min has no device ptr".into()))?;
-                let mut kmax_p = k_max.device_ptr.ok_or_else(|| Error::Backend("attention_ops: k_max has no device ptr".into()))?;
+                let mut kmin_p = k_min.device_ptr.ok_or_else(|| {
+                    Error::Backend("attention_ops: k_min has no device ptr".into())
+                })?;
+                let mut kmax_p = k_max.device_ptr.ok_or_else(|| {
+                    Error::Backend("attention_ops: k_max has no device ptr".into())
+                })?;
                 self.launch_compute_kernel(
                     "grim_q81_k_block_minmax_bc32",
                     crate::HipDim3::new(n_blocks as u32, num_kv_heads as u32, 1),
@@ -3485,7 +3516,9 @@ impl RocmDevice {
                     &self.allocator,
                     self.ordinal,
                 )?;
-                let mut sc_p = scores_dev.device_ptr.ok_or_else(|| Error::Backend("attention_ops: scores_dev has no device ptr".into()))?;
+                let mut sc_p = scores_dev.device_ptr.ok_or_else(|| {
+                    Error::Backend("attention_ops: scores_dev has no device ptr".into())
+                })?;
                 let mut nb_i = n_blocks as i32;
                 self.launch_compute_kernel(
                     "grim_q81_score_qtile_minmax_bc32",
@@ -3509,7 +3542,9 @@ impl RocmDevice {
                     &self.allocator,
                     self.ordinal,
                 )?;
-                let mut bp = blk_dev.device_ptr.ok_or_else(|| Error::Backend("attention_ops: blk_dev has no device ptr".into()))?;
+                let mut bp = blk_dev.device_ptr.ok_or_else(|| {
+                    Error::Backend("attention_ops: blk_dev has no device ptr".into())
+                })?;
                 let mut kk = k_keep as i32;
                 self.launch_compute_kernel(
                     "grim_q81_topk_blocks_bc32",
@@ -4486,6 +4521,40 @@ impl RocmDevice {
         scatter_add: bool,
         s2: f32,
     ) -> Result<Box<dyn ComputeHandle>> {
+        self.inkling2_dot4_quant_q81_moe_grouped_mode(
+            kernel_name,
+            a_q81,
+            b_bank,
+            expert_ids,
+            expert_weights,
+            expert_map,
+            out_buf,
+            k_top,
+            n,
+            k,
+            if input_per_expert { 1 } else { 0 },
+            scatter_add,
+            s2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_dot4_quant_q81_moe_grouped_mode(
+        &self,
+        kernel_name: &str,
+        a_q81: &dyn BackendStorage,
+        b_bank: &dyn BackendStorage,
+        expert_ids: &dyn BackendStorage,
+        expert_weights: &dyn BackendStorage,
+        expert_map: &dyn BackendStorage,
+        out_buf: &dyn BackendStorage,
+        k_top: usize,
+        n: usize,
+        k: usize,
+        input_mode: i32,
+        scatter_add: bool,
+        s2: f32,
+    ) -> Result<Box<dyn ComputeHandle>> {
         let mut aptr = asr!(self, a_q81)?
             .device_ptr
             .ok_or_else(|| Error::Backend("moe_quant: a ptr".into()))?;
@@ -4507,7 +4576,7 @@ impl RocmDevice {
         let mut kt_i = k_top as i32;
         let mut n_i = n as i32;
         let mut k_i = k as i32;
-        let mut ipe_i = if input_per_expert { 1i32 } else { 0i32 };
+        let mut ipe_i = input_mode;
         let mut sa_i = if scatter_add { 1i32 } else { 0i32 };
         let mut s2_f = s2;
         // I1 (debug-gated): measure the per-slot weight-read duplication of the
@@ -4527,7 +4596,7 @@ impl RocmDevice {
                 k_top,
                 n,
                 k,
-                input_per_expert,
+                input_mode != 0,
             );
         }
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
@@ -4687,6 +4756,68 @@ impl RocmDevice {
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
 
+    /// Fused per-row RMSNorm + Q8_1 activation quantization in one pass.
+    /// Emits both `out_f32 [rows, dim]` (for the router) and
+    /// `out_q81 [rows, dim / 32 * 36]` (for dot4 MoE banks), eliminating the
+    /// intermediate F32 HBM round-trip and one kernel launch per layer pass.
+    /// Bitwise equal to `inkling2_rmsnorm` followed by `inkling2_quantize_q8_1`.
+    pub fn inkling2_rmsnorm_quant_q8_1(
+        &self,
+        x: &dyn BackendStorage,
+        w: Option<&dyn BackendStorage>,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn BackendStorage>)> {
+        let x_s = asr!(self, x)?;
+        let mut xptr = x_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("rmsnorm_q81: x ptr".into()))?;
+        let mut wptr: u64 = match w {
+            Some(ws) => asr!(self, ws)?
+                .device_ptr
+                .ok_or_else(|| Error::Backend("rmsnorm_q81: w ptr".into()))?,
+            None => 0,
+        };
+        let f32_out = RocmStorage::alloc_gpu(
+            &Shape::new(vec![rows, dim]),
+            dtype_f32(),
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let q81_out = RocmStorage::alloc_gpu(
+            &Shape::new(vec![rows * (dim / 32) * 36]),
+            grim_tensor::DType::U8,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut fptr = f32_out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("rmsnorm_q81: f32 out ptr".into()))?;
+        let mut qptr = q81_out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("rmsnorm_q81: q81 out ptr".into()))?;
+        let mut r_i = rows as i32;
+        let mut d_i = dim as i32;
+        let mut eps_f = eps;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        self.launch_compute_kernel(
+            "grim_ghost_raven_rmsnorm_q8_1",
+            crate::HipDim3::new(rows as u32, 1, 1),
+            crate::HipDim3::new(1024, 1, 1),
+            &mut [
+                arg(&mut xptr),
+                arg(&mut wptr),
+                arg(&mut fptr),
+                arg(&mut qptr),
+                arg(&mut r_i),
+                arg(&mut d_i),
+                arg(&mut eps_f),
+            ],
+        )?;
+        Ok((Box::new(f32_out), Box::new(q81_out)))
+    }
+
     /// Grouped NVFP4 MoE GEMV (`grim_nvfp4_moe_grouped`): per-k_top-slot expert
     /// GEMV over a contiguous per-GPU bank with on-device expert dispatch.
     /// `a_f32` is F32 activations [k_top or 1, k]; `slot_scale[s]` folds the
@@ -4844,11 +4975,22 @@ impl RocmDevice {
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         let h_s = asr!(self, h)?;
         let m_s = asr!(self, m)?;
-        let mut hptr = h_s.device_ptr.ok_or_else(|| Error::Backend("rmsnorm_pair_concat: h ptr".into()))?;
-        let mut mptr = m_s.device_ptr.ok_or_else(|| Error::Backend("rmsnorm_pair_concat: m ptr".into()))?;
+        let mut hptr = h_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("rmsnorm_pair_concat: h ptr".into()))?;
+        let mut mptr = m_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("rmsnorm_pair_concat: m ptr".into()))?;
         let out_shape = Shape::new(vec![seq, 2 * dim]);
-        let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
-        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("rmsnorm_pair_concat: out ptr".into()))?;
+        let storage = RocmStorage::alloc_gpu(
+            &out_shape,
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut optr = storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("rmsnorm_pair_concat: out ptr".into()))?;
         let mut s_i = seq as i32;
         let mut d_i = dim as i32;
         let mut eps_f = eps;
@@ -4857,7 +4999,14 @@ impl RocmDevice {
             "grim_inkling2_rmsnorm_pair_concat",
             crate::HipDim3::new((seq * 2) as u32, 1, 1),
             crate::HipDim3::new(256, 1, 1),
-            &mut [arg(&mut hptr), arg(&mut mptr), arg(&mut optr), arg(&mut s_i), arg(&mut d_i), arg(&mut eps_f)],
+            &mut [
+                arg(&mut hptr),
+                arg(&mut mptr),
+                arg(&mut optr),
+                arg(&mut s_i),
+                arg(&mut d_i),
+                arg(&mut eps_f),
+            ],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
@@ -4874,15 +5023,28 @@ impl RocmDevice {
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         let a_s = asr!(self, a)?;
         let b_s = asr!(self, b)?;
-        let mut aptr = a_s.device_ptr.ok_or_else(|| Error::Backend("add_rmsnorm: a ptr".into()))?;
-        let mut bptr = b_s.device_ptr.ok_or_else(|| Error::Backend("add_rmsnorm: b ptr".into()))?;
+        let mut aptr = a_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("add_rmsnorm: a ptr".into()))?;
+        let mut bptr = b_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("add_rmsnorm: b ptr".into()))?;
         let mut wptr: u64 = match w {
-            Some(ws) => asr!(self, ws)?.device_ptr.ok_or_else(|| Error::Backend("add_rmsnorm: w ptr".into()))?,
+            Some(ws) => asr!(self, ws)?
+                .device_ptr
+                .ok_or_else(|| Error::Backend("add_rmsnorm: w ptr".into()))?,
             None => 0,
         };
         let out_shape = Shape::new(vec![rows, dim]);
-        let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
-        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("add_rmsnorm: out ptr".into()))?;
+        let storage = RocmStorage::alloc_gpu(
+            &out_shape,
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut optr = storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("add_rmsnorm: out ptr".into()))?;
         let mut r_i = rows as i32;
         let mut d_i = dim as i32;
         let mut eps_f = eps;
@@ -4891,7 +5053,15 @@ impl RocmDevice {
             "grim_inkling2_add_rmsnorm",
             crate::HipDim3::new(rows as u32, 1, 1),
             crate::HipDim3::new(256, 1, 1),
-            &mut [arg(&mut aptr), arg(&mut bptr), arg(&mut wptr), arg(&mut optr), arg(&mut r_i), arg(&mut d_i), arg(&mut eps_f)],
+            &mut [
+                arg(&mut aptr),
+                arg(&mut bptr),
+                arg(&mut wptr),
+                arg(&mut optr),
+                arg(&mut r_i),
+                arg(&mut d_i),
+                arg(&mut eps_f),
+            ],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
@@ -4914,13 +5084,26 @@ impl RocmDevice {
         let x_s = asr!(self, x)?;
         let w_s = asr!(self, w_static)?;
         let st_s = asr!(self, state)?;
-        let mut xptr = x_s.device_ptr.ok_or_else(|| Error::Backend("sconv_l2_clip: x ptr".into()))?;
-        let mut wptr = w_s.device_ptr.ok_or_else(|| Error::Backend("sconv_l2_clip: w ptr".into()))?;
-        let mut sptr = st_s.device_ptr.ok_or_else(|| Error::Backend("sconv_l2_clip: state ptr".into()))?;
+        let mut xptr = x_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("sconv_l2_clip: x ptr".into()))?;
+        let mut wptr = w_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("sconv_l2_clip: w ptr".into()))?;
+        let mut sptr = st_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("sconv_l2_clip: state ptr".into()))?;
         let dim = num_heads * head_dim;
         let out_shape = Shape::new(vec![seq, dim]);
-        let storage = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &self.allocator, self.ordinal)?;
-        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("sconv_l2_clip: out ptr".into()))?;
+        let storage = RocmStorage::alloc_gpu(
+            &out_shape,
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut optr = storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("sconv_l2_clip: out ptr".into()))?;
         let mut sl = seq as i32;
         let mut nh = num_heads as i32;
         let mut hd = head_dim as i32;
@@ -4935,9 +5118,17 @@ impl RocmDevice {
             crate::HipDim3::new(num_heads as u32, 1, 1),
             crate::HipDim3::new(block_x, 1, 1),
             &mut [
-                arg(&mut xptr), arg(&mut wptr), arg(&mut sptr), arg(&mut optr),
-                arg(&mut sl), arg(&mut nh), arg(&mut hd), arg(&mut kk), arg(&mut pl),
-                arg(&mut thr), arg(&mut scptr),
+                arg(&mut xptr),
+                arg(&mut wptr),
+                arg(&mut sptr),
+                arg(&mut optr),
+                arg(&mut sl),
+                arg(&mut nh),
+                arg(&mut hd),
+                arg(&mut kk),
+                arg(&mut pl),
+                arg(&mut thr),
+                arg(&mut scptr),
             ],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
@@ -5371,10 +5562,18 @@ impl RocmDevice {
             &self.allocator,
             self.ordinal,
         )?;
-        let mut pm_ptr = part_max.device_ptr.ok_or_else(|| Error::Backend("attention_ops: part_max has no device ptr".into()))?;
-        let mut ps_ptr = part_sum.device_ptr.ok_or_else(|| Error::Backend("attention_ops: part_sum has no device ptr".into()))?;
-        let mut pi_ptr = part_idx.device_ptr.ok_or_else(|| Error::Backend("attention_ops: part_idx has no device ptr".into()))?;
-        let mut op_ptr = out_pair.device_ptr.ok_or_else(|| Error::Backend("attention_ops: out_pair has no device ptr".into()))?;
+        let mut pm_ptr = part_max
+            .device_ptr
+            .ok_or_else(|| Error::Backend("attention_ops: part_max has no device ptr".into()))?;
+        let mut ps_ptr = part_sum
+            .device_ptr
+            .ok_or_else(|| Error::Backend("attention_ops: part_sum has no device ptr".into()))?;
+        let mut pi_ptr = part_idx
+            .device_ptr
+            .ok_or_else(|| Error::Backend("attention_ops: part_idx has no device ptr".into()))?;
+        let mut op_ptr = out_pair
+            .device_ptr
+            .ok_or_else(|| Error::Backend("attention_ops: out_pair has no device ptr".into()))?;
         let mut vocab_i = vocab as i32;
         let mut n_parts_i = n_parts as i32;
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);

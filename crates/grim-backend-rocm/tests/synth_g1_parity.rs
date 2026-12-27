@@ -10,7 +10,7 @@
 //!      --test synth_g1_parity -- --nocapture --test-threads=1
 
 use grim_backend_rocm::kernels::synth_g1::group_runs_by_expert;
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, BackendStorage, DType, MemoryOps, Shape, Storage};
 
 fn gpu_device() -> Option<RocmDevice> {
@@ -60,7 +60,13 @@ fn check(name: &str, got: &[f32], ref_: &[f32]) -> Result<(), String> {
             bad += 1;
         }
     }
-    eprintln!("[synth-g1] {}: maxabs={:.6} bad={}/{}", name, mx, bad, got.len());
+    eprintln!(
+        "[synth-g1] {}: maxabs={:.6} bad={}/{}",
+        name,
+        mx,
+        bad,
+        got.len()
+    );
     if mx > 0.5 {
         return Err(format!("{name}: maxabs {mx} exceeds 0.5 gate"));
     }
@@ -98,10 +104,7 @@ fn alloc_u8(dev: &RocmDevice, n: usize) -> Result<Box<dyn BackendStorage>, Strin
     )
     .map_err(|e| format!("alloc u8: {e}"))
 }
-fn h2d_f32(
-    dev: &RocmDevice,
-    v: &[f32],
-) -> Result<Box<dyn BackendStorage>, String> {
+fn h2d_f32(dev: &RocmDevice, v: &[f32]) -> Result<Box<dyn BackendStorage>, String> {
     MemoryOps::from_cpu_bytes(
         dev,
         f32_bytes(v),
@@ -285,14 +288,32 @@ fn synth_g3_dedup_parity() -> Result<(), String> {
     for t in 0..TOK {
         let e = tokexp[t] as usize;
         let arow = &ax[t * H..(t + 1) * H];
-        let g = gemv(&wg[e * I * (H / 256) * 144..(e + 1) * I * (H / 256) * 144], (H / 256) * 144, arow, I, H);
-        let u = gemv(&wu[e * I * (H / 256) * 144..(e + 1) * I * (H / 256) * 144], (H / 256) * 144, arow, I, H);
+        let g = gemv(
+            &wg[e * I * (H / 256) * 144..(e + 1) * I * (H / 256) * 144],
+            (H / 256) * 144,
+            arow,
+            I,
+            H,
+        );
+        let u = gemv(
+            &wu[e * I * (H / 256) * 144..(e + 1) * I * (H / 256) * 144],
+            (H / 256) * 144,
+            arow,
+            I,
+            H,
+        );
         let act: Vec<f32> = g
             .iter()
             .zip(&u)
             .map(|(gg, uu)| (gg / (1.0 + (-gg).exp())) * uu)
             .collect();
-        let d = gemv(&wd[e * H * (I / 256) * 144..(e + 1) * H * (I / 256) * 144], (I / 256) * 144, &act, H, I);
+        let d = gemv(
+            &wd[e * H * (I / 256) * 144..(e + 1) * H * (I / 256) * 144],
+            (I / 256) * 144,
+            &act,
+            H,
+            I,
+        );
         for i in 0..H {
             ref_[t * H + i] = 0.5 * d[i];
         }

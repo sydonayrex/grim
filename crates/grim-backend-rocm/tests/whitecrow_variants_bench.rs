@@ -7,7 +7,7 @@
 //! second block-row with `r1_valid = false` at odd M, and `rows_r4` skips
 //! rows via the `row >= M` guard. Parity against v5 must be exact.
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
 
 mod common;
@@ -58,9 +58,13 @@ fn bench_whitecrow_variants() -> TestResult {
         return Ok(());
     }
 
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
     println!("WHITECROW (W4A4 SUDOT8 GEMV) VARIANT BENCHMARK (N=17408, K=5120)");
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 
     let (n, k) = (17408, 5120);
     let n_groups = k / 128;
@@ -78,21 +82,30 @@ fn bench_whitecrow_variants() -> TestResult {
             &dev,
             &qw_bytes,
             &Shape::new(vec![n, words_per_col]),
-            DType { arith: ArithType::U32, storage: Storage::Native },
+            DType {
+                arith: ArithType::U32,
+                storage: Storage::Native,
+            },
         )?;
 
         let b_sc_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &sc_bytes,
             &Shape::new(vec![n, n_groups]),
-            DType { arith: ArithType::BF16, storage: Storage::Native },
+            DType {
+                arith: ArithType::BF16,
+                storage: Storage::Native,
+            },
         )?;
 
         let b_zr_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &zr_bytes,
             &Shape::new(vec![n, n_groups]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )?;
 
         // Pre-quantize A activations into W4A4 format using host quantizer (matches device)
@@ -127,28 +140,42 @@ fn bench_whitecrow_variants() -> TestResult {
             &dev,
             unsafe { std::slice::from_raw_parts(a_codes.as_ptr() as *const u8, a_codes.len() * 4) },
             &Shape::new(vec![m, n_groups * 16]),
-            DType { arith: ArithType::U32, storage: Storage::Native },
+            DType {
+                arith: ArithType::U32,
+                storage: Storage::Native,
+            },
         )?;
 
         let a_scales_dev = MemoryOps::from_cpu_bytes(
             &dev,
-            unsafe { std::slice::from_raw_parts(a_scales.as_ptr() as *const u8, a_scales.len() * 4) },
+            unsafe {
+                std::slice::from_raw_parts(a_scales.as_ptr() as *const u8, a_scales.len() * 4)
+            },
             &Shape::new(vec![m, n_groups]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )?;
 
         let a_sums_dev = MemoryOps::from_cpu_bytes(
             &dev,
             unsafe { std::slice::from_raw_parts(a_sums.as_ptr() as *const u8, a_sums.len() * 4) },
             &Shape::new(vec![m, n_groups]),
-            DType { arith: ArithType::U32, storage: Storage::Native },
+            DType {
+                arith: ArithType::U32,
+                storage: Storage::Native,
+            },
         )?;
 
         let y_dev = MemoryOps::from_cpu_bytes(
             &dev,
             &vec![0u8; m * n * 4],
             &Shape::new(vec![m, n]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )?;
 
         let a_c = as_rocm(&*a_codes_dev).unwrap();
@@ -185,8 +212,10 @@ fn bench_whitecrow_variants() -> TestResult {
         // Timing under the shared protocol (min of samples, sustained load).
         let base_us = common::time_min_us_default(
             || {
-                dev.launch_dot8_w4a4_gemv_v5_for_ab(a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k)
-                    .expect("v5 launch");
+                dev.launch_dot8_w4a4_gemv_v5_for_ab(
+                    a_c, a_s, a_sum, b_qw, b_sc, b_zr, y_st, m, n, k,
+                )
+                .expect("v5 launch");
             },
             || dev.synchronize(),
         );
@@ -227,7 +256,13 @@ fn bench_whitecrow_variants() -> TestResult {
                 },
                 || dev.synchronize(),
             );
-            variants.push((if rows == 2 { "rows_r2" } else { "rows_r4" }, rows, us, diff, max_abs));
+            variants.push((
+                if rows == 2 { "rows_r2" } else { "rows_r4" },
+                rows,
+                us,
+                diff,
+                max_abs,
+            ));
         }
 
         if !variants.is_empty() {
@@ -239,10 +274,21 @@ fn bench_whitecrow_variants() -> TestResult {
 
         let total_bytes = (qw_bytes.len() + sc_bytes.len() + zr_bytes.len()) as f64;
         println!("\nLatency breakdown for M={m}:");
-        println!("---------------------------------------------------------------------------------------------------");
-        println!("Variant                                | Latency (us) | Speedup vs Base | Eff. GB/s | Per-Token us");
-        println!("---------------------------------------------------------------------------------------------------");
-        println!("Baseline (v5 sudot8)                   | {:>10.2} us | 1.00x           | {:>8.1}  | {:>10.2} us", base_us, total_bytes / 1e9 / (base_us * 1e-6), base_us / m as f64);
+        println!(
+            "---------------------------------------------------------------------------------------------------"
+        );
+        println!(
+            "Variant                                | Latency (us) | Speedup vs Base | Eff. GB/s | Per-Token us"
+        );
+        println!(
+            "---------------------------------------------------------------------------------------------------"
+        );
+        println!(
+            "Baseline (v5 sudot8)                   | {:>10.2} us | 1.00x           | {:>8.1}  | {:>10.2} us",
+            base_us,
+            total_bytes / 1e9 / (base_us * 1e-6),
+            base_us / m as f64
+        );
         for (label, rows, us, _diff, _max_abs) in &variants {
             println!(
                 "Variant ({label} x{rows} row reuse)      | {:>10.2} us | {:>4.2}x           | {:>8.1}  | {:>10.2} us",
@@ -252,7 +298,9 @@ fn bench_whitecrow_variants() -> TestResult {
                 us / m as f64
             );
         }
-        println!("===================================================================================================");
+        println!(
+            "==================================================================================================="
+        );
     }
 
     Ok(())

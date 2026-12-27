@@ -231,8 +231,7 @@ fn conv_kernels_arbitrated_on_production_bytes() {
             for k in 0..ks - 1 {
                 // post ring: [older-1, older-2, x]; pre = [?, post0, post1]
                 // — same unknown-oldest-slot caveat as the original session.
-                sum += 0.0 * pw[c * ks + k]
-                    + pring[c * (ks - 1) + k.min(ks - 2)] * pw[c * ks + k];
+                sum += 0.0 * pw[c * ks + k] + pring[c * (ks - 1) + k.min(ks - 2)] * pw[c * ks + k];
             }
             prod_cpu[c] = silu(sum);
         }
@@ -390,8 +389,7 @@ fn embedding_gather_arbitration_real_table() {
     let row_bytes = total_bytes / (248320usize);
     let row_idx = 11751usize;
     assert_eq!(row_bytes, dim / 256 * 144, "Q4_K row byte math");
-    let file_row_bytes: Vec<u8> =
-        table[row_idx * row_bytes..(row_idx + 1) * row_bytes].to_vec();
+    let file_row_bytes: Vec<u8> = table[row_idx * row_bytes..(row_idx + 1) * row_bytes].to_vec();
     let want = grim_quant::dequant_q4k(&file_row_bytes, dim).unwrap();
 
     let d = got

@@ -35,8 +35,8 @@ fn f32_bytes(v: &[f32]) -> &[u8] {
 }
 
 #[test]
-fn kvq_pack_rows_appends_at_offsets_and_leaves_neighbours_alone(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn kvq_pack_rows_appends_at_offsets_and_leaves_neighbours_alone()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let Some(dev) = gpu_device() else {
         eprintln!("SKIP: GRIM_GPU_TEST unset");
         return Ok(());
@@ -56,23 +56,46 @@ fn kvq_pack_rows_appends_at_offsets_and_leaves_neighbours_alone(
                 &dev,
                 f32_bytes(&src_vals),
                 &Shape::new(vec![rows, stride]),
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )?;
             let arena = MemoryOps::from_cpu_bytes(
                 &dev,
                 &vec![0xFFu8; rows * nkv * bs],
                 &Shape::new(vec![rows * nkv * bs]),
-                DType { arith: ArithType::U8, storage: Storage::Native },
+                DType {
+                    arith: ArithType::U8,
+                    storage: Storage::Native,
+                },
             )?;
             let src_r = as_rocm(src.as_ref()).unwrap();
             let arena_r = as_rocm(arena.as_ref()).unwrap();
 
             // Append 1: token rows 0..2. Append 2: token rows 2..6.
             grim_backend_rocm::kernels::kv_lloyd_attention::launch_kvq_lloyd_pack_rows(
-                &dev, src_r, 0, arena_r, 0, 2, stride, nkv, head_dim, fmt.bits(),
+                &dev,
+                src_r,
+                0,
+                arena_r,
+                0,
+                2,
+                stride,
+                nkv,
+                head_dim,
+                fmt.bits(),
             )?;
             grim_backend_rocm::kernels::kv_lloyd_attention::launch_kvq_lloyd_pack_rows(
-                &dev, src_r, 2 * stride, arena_r, 2 * nkv * bs, 4, stride, nkv, head_dim,
+                &dev,
+                src_r,
+                2 * stride,
+                arena_r,
+                2 * nkv * bs,
+                4,
+                stride,
+                nkv,
+                head_dim,
                 fmt.bits(),
             )?;
             dev.synchronize();
@@ -103,7 +126,16 @@ fn kvq_pack_rows_appends_at_offsets_and_leaves_neighbours_alone(
             // Re-appending one row is a bitwise no-op and touches nothing else:
             // that is the append window guarantee speculative truncation relies on.
             grim_backend_rocm::kernels::kv_lloyd_attention::launch_kvq_lloyd_pack_rows(
-                &dev, src_r, stride, arena_r, nkv * bs, 1, stride, nkv, head_dim, fmt.bits(),
+                &dev,
+                src_r,
+                stride,
+                arena_r,
+                nkv * bs,
+                1,
+                stride,
+                nkv,
+                head_dim,
+                fmt.bits(),
             )?;
             dev.synchronize();
             let after = as_rocm(arena.as_ref()).unwrap().copy_to_host()?;

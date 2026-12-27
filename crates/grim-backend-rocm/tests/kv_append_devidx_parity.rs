@@ -11,8 +11,8 @@
 //!      --test kv_append_devidx_parity -- --nocapture --test-threads=1
 use grim_backend_rocm::device::roc_device::RocmDevice;
 use grim_backend_rocm::kernels::qkv_attention::{
-    launch_kv_quantize_rows_q41, launch_kv_quantize_rows_q41_devidx,
-    launch_kv_quantize_rows_q81, launch_kv_quantize_rows_q81_devidx,
+    launch_kv_quantize_rows_q41, launch_kv_quantize_rows_q41_devidx, launch_kv_quantize_rows_q81,
+    launch_kv_quantize_rows_q81_devidx,
 };
 use grim_tensor::dtype::{ArithType, DType, Storage};
 use grim_tensor::{CoreTensorOps, MemoryOps, Shape};
@@ -26,13 +26,22 @@ fn gpu_device() -> Option<RocmDevice> {
     grim_backend_rocm::require_gpu_device()
 }
 fn f32ty() -> DType {
-    DType { arith: ArithType::F32, storage: Storage::Native }
+    DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    }
 }
 fn u8ty() -> DType {
-    DType { arith: ArithType::U8, storage: Storage::Native }
+    DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    }
 }
 fn u32ty() -> DType {
-    DType { arith: ArithType::U32, storage: Storage::Native }
+    DType {
+        arith: ArithType::U32,
+        storage: Storage::Native,
+    }
 }
 
 struct Lcg(u64);
@@ -74,18 +83,77 @@ fn devidx_kv_append_is_bytewise_equal_to_eager() -> TestResult {
         &Shape::new(vec![2]),
         u32ty(),
     )?;
-    let scalars_ptr = grim_tensor::BackendStorage::device_ptr(scalars.as_ref()).expect("scalars ptr");
+    let scalars_ptr =
+        grim_tensor::BackendStorage::device_ptr(scalars.as_ref()).expect("scalars ptr");
 
     // Eager destination: start at dst_row so the offsets align.
-    let k_dst_e = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; (dst_row + rows) * k_row], &Shape::new(vec![(dst_row + rows) * k_row]), u8ty())?;
-    let v_dst_e = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; (dst_row + rows) * v_row], &Shape::new(vec![(dst_row + rows) * v_row]), u8ty())?;
-    let k_dst_d = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; (dst_row + rows) * k_row], &Shape::new(vec![(dst_row + rows) * k_row]), u8ty())?;
-    let v_dst_d = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; (dst_row + rows) * v_row], &Shape::new(vec![(dst_row + rows) * v_row]), u8ty())?;
+    let k_dst_e = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; (dst_row + rows) * k_row],
+        &Shape::new(vec![(dst_row + rows) * k_row]),
+        u8ty(),
+    )?;
+    let v_dst_e = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; (dst_row + rows) * v_row],
+        &Shape::new(vec![(dst_row + rows) * v_row]),
+        u8ty(),
+    )?;
+    let k_dst_d = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; (dst_row + rows) * k_row],
+        &Shape::new(vec![(dst_row + rows) * k_row]),
+        u8ty(),
+    )?;
+    let v_dst_d = MemoryOps::from_cpu_bytes(
+        &dev,
+        &vec![0u8; (dst_row + rows) * v_row],
+        &Shape::new(vec![(dst_row + rows) * v_row]),
+        u8ty(),
+    )?;
 
-    launch_kv_quantize_rows_q81(&dev, k_src.as_ref(), 0, k_dst_e.as_ref(), dst_row * k_row, rows, stride, nkv, hd)?;
-    launch_kv_quantize_rows_q41(&dev, v_src.as_ref(), 0, v_dst_e.as_ref(), dst_row * v_row, rows, stride, nkv, hd)?;
-    launch_kv_quantize_rows_q81_devidx(&dev, k_src.as_ref(), k_dst_d.as_ref(), scalars_ptr, rows, stride, nkv, hd)?;
-    launch_kv_quantize_rows_q41_devidx(&dev, v_src.as_ref(), v_dst_d.as_ref(), scalars_ptr, rows, stride, nkv, hd)?;
+    launch_kv_quantize_rows_q81(
+        &dev,
+        k_src.as_ref(),
+        0,
+        k_dst_e.as_ref(),
+        dst_row * k_row,
+        rows,
+        stride,
+        nkv,
+        hd,
+    )?;
+    launch_kv_quantize_rows_q41(
+        &dev,
+        v_src.as_ref(),
+        0,
+        v_dst_e.as_ref(),
+        dst_row * v_row,
+        rows,
+        stride,
+        nkv,
+        hd,
+    )?;
+    launch_kv_quantize_rows_q81_devidx(
+        &dev,
+        k_src.as_ref(),
+        k_dst_d.as_ref(),
+        scalars_ptr,
+        rows,
+        stride,
+        nkv,
+        hd,
+    )?;
+    launch_kv_quantize_rows_q41_devidx(
+        &dev,
+        v_src.as_ref(),
+        v_dst_d.as_ref(),
+        scalars_ptr,
+        rows,
+        stride,
+        nkv,
+        hd,
+    )?;
     dev.synchronize();
 
     let rd = |b: &dyn grim_tensor::BackendStorage| -> Vec<u8> {
@@ -103,13 +171,27 @@ fn devidx_kv_append_is_bytewise_equal_to_eager() -> TestResult {
     let mut k_diff = 0usize;
     let mut v_diff = 0usize;
     for i in 0..ke.len() {
-        if ke[i] != kd[i] { k_diff += 1; }
+        if ke[i] != kd[i] {
+            k_diff += 1;
+        }
     }
     for i in 0..ve.len() {
-        if ve[i] != vd[i] { v_diff += 1; }
+        if ve[i] != vd[i] {
+            v_diff += 1;
+        }
     }
-    eprintln!("[kv-append] K byte diffs={k_diff}/{}  V byte diffs={v_diff}/{}", ke.len(), ve.len());
-    assert_eq!(k_diff, 0, "Q8_1 K devidx append is not bytewise equal to eager");
-    assert_eq!(v_diff, 0, "Q4_1 V devidx append is not bytewise equal to eager");
+    eprintln!(
+        "[kv-append] K byte diffs={k_diff}/{}  V byte diffs={v_diff}/{}",
+        ke.len(),
+        ve.len()
+    );
+    assert_eq!(
+        k_diff, 0,
+        "Q8_1 K devidx append is not bytewise equal to eager"
+    );
+    assert_eq!(
+        v_diff, 0,
+        "Q4_1 V devidx append is not bytewise equal to eager"
+    );
     Ok(())
 }

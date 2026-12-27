@@ -45,8 +45,8 @@ use std::sync::Arc;
 use grim_backend_rocm::device::util::{gpu_test_enabled, gpu_test_lock};
 use grim_backend_rocm::memory::allocator::RocmCachingAllocator;
 use grim_backend_rocm::{
-    hipEventCreate, hipEventDestroy, hipEventElapsedTime, hipEventRecord, hipEventSynchronize,
-    hipMemset, hipSuccess, RocmDevice, RocmStorage,
+    RocmDevice, RocmStorage, hipEventCreate, hipEventDestroy, hipEventElapsedTime, hipEventRecord,
+    hipEventSynchronize, hipMemset, hipSuccess,
 };
 use grim_tensor::backend::BackendStorage;
 use grim_tensor::{

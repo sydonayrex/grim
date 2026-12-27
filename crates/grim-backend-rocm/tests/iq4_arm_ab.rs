@@ -27,8 +27,8 @@ use std::sync::Arc;
 
 use grim_backend_rocm::memory::allocator::RocmCachingAllocator;
 use grim_backend_rocm::{
-    hipEventCreate, hipEventDestroy, hipEventElapsedTime, hipEventRecord, hipEventSynchronize,
-    hipSuccess, as_rocm, RocmDevice, RocmStorage,
+    RocmDevice, RocmStorage, as_rocm, hipEventCreate, hipEventDestroy, hipEventElapsedTime,
+    hipEventRecord, hipEventSynchronize, hipSuccess,
 };
 use grim_tensor::backend::BackendStorage;
 use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
@@ -78,8 +78,7 @@ fn f32ty() -> DType {
 
 fn alloc_rocm(dev: &RocmDevice, dims: &[usize], dtype: DType) -> RocmStorage {
     let alloc: Arc<RocmCachingAllocator> = dev.allocator_handle();
-    RocmStorage::alloc_gpu(&Shape::new(dims.to_vec()), dtype, &alloc, dev.ordinal())
-        .expect("alloc")
+    RocmStorage::alloc_gpu(&Shape::new(dims.to_vec()), dtype, &alloc, dev.ordinal()).expect("alloc")
 }
 
 fn read_f32(st: &RocmStorage) -> Vec<f32> {
@@ -173,12 +172,7 @@ fn iq4_case(dev: &RocmDevice, scheme: grim_tensor::KQuantScheme, seed: u64) -> C
     iq4_case_k(dev, scheme, seed, K)
 }
 
-fn iq4_case_k(
-    dev: &RocmDevice,
-    scheme: grim_tensor::KQuantScheme,
-    seed: u64,
-    k: usize,
-) -> Case {
+fn iq4_case_k(dev: &RocmDevice, scheme: grim_tensor::KQuantScheme, seed: u64, k: usize) -> Case {
     let mut rng = Lcg(seed);
     let w_f32: Vec<f32> = (0..N * k).map(|_| rng.f32()).collect();
     let packed = match scheme {
@@ -216,7 +210,11 @@ fn nl_col8() -> TestResult {
         return Ok(());
     };
     let case = iq4_case(&dev, grim_tensor::KQuantScheme::IQ4NL, 0x4E4C);
-    let w_rs = case.w.as_any().downcast_ref::<RocmStorage>().expect("rocm weight");
+    let w_rs = case
+        .w
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .expect("rocm weight");
     let out_prod = alloc_rocm(&dev, &[N], f32ty());
     let out_fast = alloc_rocm(&dev, &[N], f32ty());
     let out_col8 = alloc_rocm(&dev, &[N], f32ty());
@@ -235,7 +233,11 @@ fn nl_col8() -> TestResult {
     dev.synchronize();
 
     let prod = read_f32(&out_prod);
-    for (name, st) in [("fast", &out_fast), ("col8", &out_col8), ("plain", &out_plain)] {
+    for (name, st) in [
+        ("fast", &out_fast),
+        ("col8", &out_col8),
+        ("plain", &out_plain),
+    ] {
         let got = read_f32(st);
         let (bitwise, maxd) = cmp_out(&prod, &got);
         eprintln!("[iq4-ab] IQ4NL m=1 {name} vs production: bitwise={bitwise} max|diff|={maxd:e}");
@@ -276,7 +278,11 @@ fn xs_v3() -> TestResult {
         return Ok(());
     };
     let case = iq4_case(&dev, grim_tensor::KQuantScheme::IQ4XS, 0x5853);
-    let w_rs = case.w.as_any().downcast_ref::<RocmStorage>().expect("rocm weight");
+    let w_rs = case
+        .w
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .expect("rocm weight");
     let out_prod = alloc_rocm(&dev, &[N], f32ty());
     let out_v3 = alloc_rocm(&dev, &[N], f32ty());
     let out_v8 = alloc_rocm(&dev, &[N], f32ty());
@@ -368,7 +374,11 @@ fn xs_rows() -> TestResult {
         return Ok(());
     };
     let case = iq4_case(&dev, grim_tensor::KQuantScheme::IQ4XS, 0x524F);
-    let w_rs = case.w.as_any().downcast_ref::<RocmStorage>().expect("rocm weight");
+    let w_rs = case
+        .w
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .expect("rocm weight");
 
     for m in 2..=8usize {
         let out_prod = alloc_rocm(&dev, &[m * N], f32ty());
@@ -415,32 +425,37 @@ fn xs_rows() -> TestResult {
         ] {
             let got = read_f32(st);
             let (bitwise, maxd) = cmp_out(&prod, &got);
-            eprintln!("[iq4-ab] IQ4XS m={m} {name} vs production: bitwise={bitwise} max|diff|={maxd:e}");
+            eprintln!(
+                "[iq4-ab] IQ4XS m={m} {name} vs production: bitwise={bitwise} max|diff|={maxd:e}"
+            );
         }
 
-        let arms = ["production", "hv2", "hv4", "hv8", "r2", "r8", "u4multi", "quant"];
+        let arms = [
+            "production",
+            "hv2",
+            "hv4",
+            "hv8",
+            "r2",
+            "r8",
+            "u4multi",
+            "quant",
+        ];
         let t = time_arms(&dev, arms.len(), |a| match a {
             0 => {
                 dev.linear_decode_into(act.as_ref(), w_rs, &out_prod, &a_q81)
                     .unwrap();
             }
             1 => {
-                dev.launch_dot4_iq4xs_q81_gemv_rows_hv2_for_ab(
-                    &a_q81, w_rs, &out_hv2, m, N, K,
-                )
-                .unwrap();
+                dev.launch_dot4_iq4xs_q81_gemv_rows_hv2_for_ab(&a_q81, w_rs, &out_hv2, m, N, K)
+                    .unwrap();
             }
             2 => {
-                dev.launch_dot4_iq4xs_q81_gemv_rows_hv4_for_ab(
-                    &a_q81, w_rs, &out_hv4, m, N, K,
-                )
-                .unwrap();
+                dev.launch_dot4_iq4xs_q81_gemv_rows_hv4_for_ab(&a_q81, w_rs, &out_hv4, m, N, K)
+                    .unwrap();
             }
             3 => {
-                dev.launch_dot4_iq4xs_q81_gemv_rows_hv8_for_ab(
-                    &a_q81, w_rs, &out_hv8, m, N, K,
-                )
-                .unwrap();
+                dev.launch_dot4_iq4xs_q81_gemv_rows_hv8_for_ab(&a_q81, w_rs, &out_hv8, m, N, K)
+                    .unwrap();
             }
             4 => {
                 dev.launch_dot4_iq4xs_q81_gemv_rows2_for_ab(&a_q81, w_rs, &out_r2, m, N, K)
@@ -484,7 +499,11 @@ fn xs_plain() -> TestResult {
         return Ok(());
     };
     let case = iq4_case(&dev, grim_tensor::KQuantScheme::IQ4XS, 0x504C);
-    let w_rs = case.w.as_any().downcast_ref::<RocmStorage>().expect("rocm weight");
+    let w_rs = case
+        .w
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .expect("rocm weight");
     let out_fast = alloc_rocm(&dev, &[N], f32ty());
     let out_plain = alloc_rocm(&dev, &[N], f32ty());
     let out_prod = alloc_rocm(&dev, &[N], f32ty());
@@ -579,7 +598,9 @@ fn area5_lds_staging() -> TestResult {
         let prod = read_f32(&out_prod);
         for (name, st) in [("v8", &out_v8), ("sub_v3", &out_v3)] {
             let (bitwise, maxd) = cmp_out(&prod, &read_f32(st));
-            eprintln!("[iq4-ab] IQ4XS k={k} m=1 {name} vs production: bitwise={bitwise} max|diff|={maxd:e}");
+            eprintln!(
+                "[iq4-ab] IQ4XS k={k} m=1 {name} vs production: bitwise={bitwise} max|diff|={maxd:e}"
+            );
         }
         let arms = ["production", "v8", "sub_v3"];
         let t = time_arms(&dev, arms.len(), |a| match a {
@@ -625,7 +646,10 @@ fn area2_mmq_gate() -> TestResult {
     if let Ok(home) = std::env::var("HOME") {
         if std::env::var_os("GRIM_JIT_CACHE_DIR").is_none() {
             unsafe {
-                std::env::set_var("GRIM_JIT_CACHE_DIR", format!("{home}/.cache/grim/rocm_code_objects"));
+                std::env::set_var(
+                    "GRIM_JIT_CACHE_DIR",
+                    format!("{home}/.cache/grim/rocm_code_objects"),
+                );
             }
         }
     }

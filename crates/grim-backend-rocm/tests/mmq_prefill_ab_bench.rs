@@ -61,14 +61,16 @@ fn bench_mmq_prefill_ab() {
         let mut best = f64::INFINITY;
         let mut route = String::new();
         for _ in 0..ROUNDS {
-            let (t, r) =
-                time_matmul(&dev, KQuantScheme::IQ4NL, 32, 18, 4096, 4096, m, REPS).expect("time_matmul");
+            let (t, r) = time_matmul(&dev, KQuantScheme::IQ4NL, 32, 18, 4096, 4096, m, REPS)
+                .expect("time_matmul");
             if t < best {
                 best = t;
             }
             route = r;
         }
-        println!("[mmq-ab] cut={cut} m={m} reps={REPS} rounds={ROUNDS} min_median_us={best:.1} route={route}");
+        println!(
+            "[mmq-ab] cut={cut} m={m} reps={REPS} rounds={ROUNDS} min_median_us={best:.1} route={route}"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

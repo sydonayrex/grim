@@ -25,9 +25,9 @@
 //! Gated: `GRIM_GPU_TEST=1` + ROCm device; the host-guard twins compile and
 //! run on CPU wire-only as well (GUARD D1 is host-reachable).
 
-use grim_backend_rocm::{KvRingPolicy, RocmDevice, as_rocm, gpu_test_enabled, launch_kv_append};
-use grim_backend_rocm::decode_graph_buffers::launch_qkv_gemv_ring;
 use grim_backend_rocm::RocmStorage;
+use grim_backend_rocm::decode_graph_buffers::launch_qkv_gemv_ring;
+use grim_backend_rocm::{KvRingPolicy, RocmDevice, as_rocm, gpu_test_enabled, launch_kv_append};
 use grim_tensor::{CoreTensorOps, DType, MemoryOps, Shape};
 
 fn gpu_device() -> Option<RocmDevice> {
@@ -153,7 +153,8 @@ fn append_full_capped_ring_evicts_by_policy_not_corrupts() {
     // Fill to capacity (tokens 0..cap-1), then overflow with tokens cap..2*cap.
     for t in 0..(cap * 2) as u32 {
         let src: Vec<f32> = vec![(t + 1) as f32; stride];
-        let rot = CoreTensorOps::from_cpu(&dev, &src, &Shape::from_slice(&[1, stride]), DType::F32).unwrap();
+        let rot = CoreTensorOps::from_cpu(&dev, &src, &Shape::from_slice(&[1, stride]), DType::F32)
+            .unwrap();
         let past = u32_past(&dev, t);
         launch_kv_append(
             &dev,

@@ -764,25 +764,29 @@ extern "C" __global__ void grim_ghost_raven_rmsnorm_q8_1(
     const float* xr = x + (size_t)r * dim;
     float* orow = out_f32 + (size_t)r * dim;
 
-    // 1. Parallel sum-of-squares across row
-    float ssq = 0.0f;
-    for (int i = tid; i < dim; i += bdim) {
-        const float v = xr[i];
-        ssq += v * v;
-    }
+    // 1. Parallel sum-of-squares across row. Use the exact 8-wave / 256-thread
+    // reduction topology of grim_inkling2_rmsnorm so inv_rms is bitwise equal
+    // to the two-pass path; the remaining 24 warps only help emit Q8_1.
     const int lane = tid & 31;
     const int wid = tid >> 5;
     const int nwarps = bdim >> 5;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) ssq += __shfl_xor(ssq, off, 32);
-    __shared__ float s_red[8];
-    if (lane == 0 && wid < 8) s_red[wid] = ssq;
-    __syncthreads();
-    if (wid == 0) {
-        float t = (lane < nwarps) ? s_red[lane] : 0.0f;
+    float ssq = 0.0f;
+    if (tid < 256) {
+        for (int i = tid; i < dim; i += 256) {
+            const float v = xr[i];
+            ssq += v * v;
+        }
         #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) t += __shfl_xor(t, off, 32);
-        if (lane == 0) s_red[0] = rsqrtf(t / (float)dim + eps);
+        for (int off = 16; off > 0; off >>= 1) ssq += __shfl_xor(ssq, off, 32);
+    }
+    __shared__ float s_red[8];
+    if (tid < 256 && lane == 0) s_red[wid] = ssq;
+    __syncthreads();
+    // Same sequential wave-sum order as grim_inkling2_rmsnorm.
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int j = 0; j < 8; ++j) tot += s_red[j];
+        s_red[0] = rsqrtf(tot / (float)dim + eps);
     }
     __syncthreads();
     const float inv_rms = s_red[0];
@@ -799,7 +803,7 @@ extern "C" __global__ void grim_ghost_raven_rmsnorm_q8_1(
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
         const float d = (amax > 1e-9f) ? (amax / 127.0f) : 0.0f;
-        float qf = (d > 0.0f) ? rintf(normed / d) : 0.0f;
+        float qf = (d > 0.0f) ? __builtin_roundf(normed / d) : 0.0f;
         if (qf > 127.0f) qf = 127.0f;
         if (qf < -127.0f) qf = -127.0f;
         const signed char qi = (signed char)qf;
@@ -927,7 +931,7 @@ pub fn launch_ghost_raven_rmsnorm_q8_1_on_stream(
     stream: HipStream,
 ) -> Result<()> {
     let grid = rows.max(1) as u32;
-    let block = 256u32; // 8 W32 wavefronts per row
+    let block = 1024u32; // 32 W32 wavefronts per row
     let mut xp = x_ptr;
     let mut wp = w_ptr;
     let mut ofp = out_f32_ptr;

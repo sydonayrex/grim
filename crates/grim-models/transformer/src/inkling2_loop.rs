@@ -5883,6 +5883,7 @@ impl Inkling2Loop {
         layer_idx: usize,
         x_dev: &dyn grim_tensor::BackendStorage,
         seq: usize,
+        pre_q81: Option<&dyn grim_tensor::BackendStorage>,
     ) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
         use grim_tensor::CoreTensorOps;
         let hidden = self.cfg.hidden_size;
@@ -5913,7 +5914,7 @@ impl Inkling2Loop {
             for s in 0..seq {
                 let row_in = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
                 rocm0.copy_bytes_into(row_in.as_ref(), 0, x_dev, s * row_bytes, row_bytes)?;
-                let row_out = self.moe_gpu(rocm0, layer_idx, row_in.as_ref(), 1)?;
+                let row_out = self.moe_gpu(rocm0, layer_idx, row_in.as_ref(), 1, None)?;
                 rocm0.copy_bytes_into(out.as_ref(), s * row_bytes, row_out.as_ref(), 0, row_bytes)?;
             }
             return Ok(out);
@@ -5927,10 +5928,32 @@ impl Inkling2Loop {
         // Router logits [seq, E] -> GPU sigmoid top-k router (zero CPU sort)
         let rw_t = self.layers[layer_idx].router_w_t_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("router_w_t_dev".into()))?;
         // The m=seq router GEMM sums in a different order than m=1 and ulp-changes
-        // row 0's router logits, hence its top-k weights and the MoE output. The
-        // expert reduction itself is already per-token and deterministic, so the
-        // router projection is served per row for the verify window.
-        let r_logits_dev = if (2..=8).contains(&seq) {
+        // row 0's router logits, hence its top-k weights and the MoE output. For
+        // verify windows (2..=8) use grim_fp32_gemv_4wave_4rows_mtp: 4 activation
+        // rows per CTA share one router weight load while preserving the exact
+        // per-row fmaf/warp/smem reduction order of the m=1 kernel (bitwise
+        // identical to M standalone calls, 1 launch per layer instead of M).
+        // GRIM_INKLING2_ROUTER_PER_ROW=1 restores the legacy per-row loop for A/B.
+        let r_logits_dev = if (2..=8).contains(&seq)
+            && std::env::var("GRIM_INKLING2_ROUTER_PER_ROW").as_deref() != Ok("1")
+        {
+            let x_r = x_dev
+                .as_any()
+                .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                .ok_or_else(|| grim_tensor::error::Error::Backend("router x_dev".into()))?;
+            let w_r = rw_t
+                .as_any()
+                .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                .ok_or_else(|| grim_tensor::error::Error::Backend("router_w_t_dev".into()))?;
+            let out = grim_backend_rocm::RocmStorage::alloc_gpu(
+                &Shape::new(vec![seq, n_exp]),
+                grim_tensor::DType::F32,
+                &rocm0.allocator_handle(),
+                rocm0.ordinal(),
+            )?;
+            rocm0.launch_fp32_gemv_4wave_4rows_mtp(x_r, w_r, &out, seq, n_exp, hidden)?;
+            Box::new(out)
+        } else if (2..=8).contains(&seq) {
             use grim_tensor::backend::ElementwiseOps as _;
             use grim_tensor::MemoryOps;
             let out = rocm0.zeros(&Shape::new(vec![seq, n_exp]), grim_tensor::DType::F32)?;
@@ -6135,6 +6158,7 @@ impl Inkling2Loop {
                 use grim_tensor::MemoryOps;
                 let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                 let gu_reuse = rocm0.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
+                let q81_row_bytes = (hidden / 32) * 36;
                 let peer_rows = peer_rows_combine_enabled();
                 // Raw per-slot rows [k_top, hidden] (zeros for non-resident
                 // slots): the unit the partition-independent combine sums.
@@ -6147,7 +6171,7 @@ impl Inkling2Loop {
                                         gu_opt: Option<&dyn grim_tensor::BackendStorage>|
                  -> grim_tensor::error::Result<()> {
                     let grouped = |layout: BankLayout,
-                                   a_q81: Box<dyn grim_tensor::BackendStorage>,
+                                   a_q81: &dyn grim_tensor::BackendStorage,
                                    bank: &dyn grim_tensor::BackendStorage,
                                    out: &dyn grim_tensor::BackendStorage,
                                    n: usize,
@@ -6157,12 +6181,15 @@ impl Inkling2Loop {
                      -> grim_tensor::error::Result<()> {
                         rocm.inkling2_dot4_quant_q81_moe_grouped(
                             layout.kernel_name(),
-                            a_q81.as_ref(), bank, ids_tok, wts_tok,
+                            a_q81, bank, ids_tok, wts_tok,
                             cb.expert_map.as_ref(), out, k_top, n, k, ipe, sa, 1.0,
                         )?;
                         Ok(())
                     };
-                    let x_q81 = rocm.inkling2_quantize_q8_1(x_tok, 1, hidden)?;
+                    // `x_tok` arrives pre-quantized as Q8_1 bytes (row-major,
+                    // `(hidden/32)*36` bytes per row) from the fused RMSNorm pass
+                    // or from the caller's one-shot quantize.
+                    let x_q81 = x_tok;
                     let gu_owned;
                     let gu_ref: &dyn grim_tensor::BackendStorage = if let Some(g) = gu_opt {
                         g
@@ -6175,7 +6202,7 @@ impl Inkling2Loop {
                         gu_ref, k_top, inter, 1.0,
                         self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, interleaved_w13,
                     )?;
-                    grouped(cb.w2_layout, h_q81, cb.w2_bank.as_ref(), out_rows, hidden, inter, true, false)?;
+                    grouped(cb.w2_layout, h_q81.as_ref(), cb.w2_bank.as_ref(), out_rows, hidden, inter, true, false)?;
                     if layer_idx == 0 && std::env::var_os("GRIM_L0_MOE_PROBE").is_some() {
                         if let (Ok(gv), Ok(ov)) = (gu_ref.to_cpu_vec_f32(), out_rows.to_cpu_vec_f32()) {
                             let gn = gv.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -6223,10 +6250,19 @@ impl Inkling2Loop {
                     .map(|b| (b.ordinal, false, b))
                     .chain(bank.iq4nl_gpu1.iter().map(|(_, b)| (b.ordinal, true, b)))
                     .collect();
-                // Batched multi-token MoE path: launches `quantize_q8_1(seq)`,
-                // `w13(seq * k_top)`, `swiglu(seq * k_top)`, `w2(seq * k_top)` ONCE
-                // across the entire verify window instead of looping `for s in 0..seq`.
+                // Batched multi-token MoE path: launches `w13(seq * k_top)`,
+                // `swiglu(seq * k_top)`, `w2(seq * k_top)` ONCE across the entire
+                // verify window instead of looping `for s in 0..seq`. The Q8_1
+                // activation comes from the fused RMSNorm+quantize pass (or one
+                // quantize call here when no prequantized buffer is supplied).
                 if seq > 1 {
+                    let x_q81_owned;
+                    let x_q81_all: &dyn grim_tensor::BackendStorage = if let Some(q) = pre_q81 {
+                        q
+                    } else {
+                        x_q81_owned = rocm0.inkling2_quantize_q8_1(x_dev, seq, hidden)?;
+                        x_q81_owned.as_ref()
+                    };
                     let total_k = seq * k_top;
                     let gu_all = rocm0.zeros(&Shape::new(vec![total_k, 2 * inter]), grim_tensor::DType::F32)?;
                     let rows_all = rocm0.zeros(&Shape::new(vec![total_k, hidden]), grim_tensor::DType::F32)?;
@@ -6238,7 +6274,7 @@ impl Inkling2Loop {
                                                     out_rows: &dyn grim_tensor::BackendStorage,
                                                     gu_opt: Option<&dyn grim_tensor::BackendStorage>|
                      -> grim_tensor::error::Result<()> {
-                        let x_q81 = rocm.inkling2_quantize_q8_1(x_all, seq, hidden)?;
+                        let x_q81 = x_all;
                         let gu_owned;
                         let gu_ref: &dyn grim_tensor::BackendStorage = if let Some(g) = gu_opt {
                             g
@@ -6248,7 +6284,7 @@ impl Inkling2Loop {
                         };
                         rocm.inkling2_dot4_quant_q81_moe_grouped_mode(
                             cb.w13_layout.kernel_name(),
-                            x_q81.as_ref(), cb.w13_bank.as_ref(), ids_all, wts_all,
+                            x_q81, cb.w13_bank.as_ref(), ids_all, wts_all,
                             cb.expert_map.as_ref(), gu_ref, total_k, 2 * inter, hidden,
                             k_top as i32, false, 1.0,
                         )?;
@@ -6265,8 +6301,8 @@ impl Inkling2Loop {
                         Ok(())
                     };
                     run_grouped_banks_routed(
-                        rocm0, &banks, seq * hidden, total_k * hidden, total_k,
-                        x_dev, ids_dev.as_ref(), wts_dev.as_ref(), rows_all.as_ref(),
+                        rocm0, &banks, (seq * q81_row_bytes) / 4, total_k * hidden, total_k,
+                        x_q81_all, ids_dev.as_ref(), wts_dev.as_ref(), rows_all.as_ref(),
                         |rocm, cb, x, ids, wts, out| {
                             let gu = if rocm.ordinal() == rocm0.ordinal() { Some(gu_all.as_ref()) } else { None };
                             run_grouped_rows_batched(rocm, cb, x, ids, wts, out, gu)
@@ -6315,6 +6351,7 @@ impl Inkling2Loop {
                 let x_tok = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
                 let ids_tok = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::U32)?;
                 let wts_tok = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::F32)?;
+                let x_q81_tok = rocm0.zeros(&Shape::new(vec![q81_row_bytes]), grim_tensor::DType::U8)?;
                 let rows_scratch = if peer_rows {
                     Some(rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?)
                 } else {
@@ -6322,6 +6359,12 @@ impl Inkling2Loop {
                 };
                 for s in 0..seq {
                     rocm0.copy_bytes_into(x_tok.as_ref(), 0, x_dev, s * hidden * 4, hidden * 4)?;
+                    if let Some(q) = pre_q81 {
+                        rocm0.copy_bytes_into(x_q81_tok.as_ref(), 0, q, s * q81_row_bytes, q81_row_bytes)?;
+                    } else {
+                        let q_tok = rocm0.inkling2_quantize_q8_1(x_tok.as_ref(), 1, hidden)?;
+                        rocm0.copy_bytes_into(x_q81_tok.as_ref(), 0, q_tok.as_ref(), 0, q81_row_bytes)?;
+                    }
                     rocm0.copy_bytes_into(ids_tok.as_ref(), 0, ids_dev.as_ref(), s * k_top * 4, k_top * 4)?;
                     rocm0.copy_bytes_into(wts_tok.as_ref(), 0, wts_dev.as_ref(), s * k_top * 4, k_top * 4)?;
                     if let Some(rows) = rows_scratch.as_ref() {
@@ -6334,8 +6377,8 @@ impl Inkling2Loop {
                         // device sums them and reduces ONCE in fixed k order,
                         // so the result cannot depend on the partition.
                         run_grouped_banks_routed(
-                            rocm0, &banks, hidden, k_top * hidden, k_top,
-                            x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), rows.as_ref(),
+                            rocm0, &banks, q81_row_bytes / 4, k_top * hidden, k_top,
+                            x_q81_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), rows.as_ref(),
                             |rocm, cb, x, ids, wts, out| {
                                 let gu = if rocm.ordinal() == rocm0.ordinal() { Some(gu_reuse.as_ref()) } else { None };
                                 run_grouped_rows(rocm, cb, x, ids, wts, out, gu)
@@ -6353,8 +6396,8 @@ impl Inkling2Loop {
                         )?;
                     } else {
                         run_grouped_banks_routed(
-                            rocm0, &banks, hidden, hidden, k_top,
-                            x_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref(),
+                            rocm0, &banks, q81_row_bytes / 4, hidden, k_top,
+                            x_q81_tok.as_ref(), ids_tok.as_ref(), wts_tok.as_ref(), out_tok.as_ref(),
                             |rocm, cb, x, ids, wts, out| {
                                 let gu = if rocm.ordinal() == rocm0.ordinal() { Some(gu_reuse.as_ref()) } else { None };
                                 run_grouped_one_tok(rocm, cb, x, ids, wts, out, gu)
@@ -6875,10 +6918,26 @@ impl Inkling2Loop {
             dump_seq(mlp_in.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_mlpin", dump_pass()), positions);
         }
 
-        let (mlp_normed, _) = rocm0.inkling2_rmsnorm(mlp_in.as_ref(), layer.mlp_norm_dev.as_deref(), seq, hdim, eps)?;
+        // Fused RMSNorm + Q8_1 activation quantization: emits both the F32
+        // normed rows (for the MoE router) and the Q8_1 rows (for the dot4
+        // expert banks) in one pass, removing the intermediate F32 HBM
+        // round-trip and one kernel launch per layer. GRIM_INKLING2_FUSED_RMSNORM_Q81=0
+        // restores the legacy two-pass path for A/B.
+        let fused_q81 = std::env::var("GRIM_INKLING2_FUSED_RMSNORM_Q81").as_deref() != Ok("0");
+        let (mlp_normed, mlp_q81) = if fused_q81 {
+            let (f32_out, q81_out) = rocm0.inkling2_rmsnorm_quant_q8_1(
+                mlp_in.as_ref(), layer.mlp_norm_dev.as_deref(), seq, hdim, eps,
+            )?;
+            (f32_out, Some(q81_out))
+        } else {
+            let (f32_out, _) = rocm0.inkling2_rmsnorm(
+                mlp_in.as_ref(), layer.mlp_norm_dev.as_deref(), seq, hdim, eps,
+            )?;
+            (f32_out, None)
+        };
 
         // 6. MoE + mlp_sconv + residual add on GPU 0
-        let mlp_raw = self.moe_gpu(&rocm0, layer_idx, mlp_normed.as_ref(), seq)?;
+        let mlp_raw = self.moe_gpu(&rocm0, layer_idx, mlp_normed.as_ref(), seq, mlp_q81.as_deref())?;
         // Sub-tap 1: MoE output of layer 0.
         if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
             if let Some(bank) = dbg_bank.as_ref() {

@@ -6,8 +6,8 @@
 //! `[oldest .. newest]`, so committing `n` rows in one launch must reproduce
 //! `n` sequential `short_conv1d_causal_step` launches bitwise.
 
-use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_backend_rocm::RocmDevice;
+use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_tensor::backend::MemoryOps as _;
 use grim_tensor::{CoreTensorOps, DType, Shape};
 
@@ -57,12 +57,18 @@ fn conv_commit_two_rows_reproduces_two_conv_steps() {
         .alloc_storage(&Shape::new(vec![channels * km1]), DType::F32)
         .expect("alloc com");
     let src = up(&dev, &state0, vec![channels * km1]);
-    dev.copy_slice_range(&*s_ref, 0, &*src, 0, channels * km1).expect("seed ref");
-    dev.copy_slice_range(&*s_com, 0, &*src, 0, channels * km1).expect("seed com");
+    dev.copy_slice_range(&*s_ref, 0, &*src, 0, channels * km1)
+        .expect("seed ref");
+    dev.copy_slice_range(&*s_com, 0, &*src, 0, channels * km1)
+        .expect("seed com");
 
     // Reference: n sequential conv steps.
     for t in 0..n {
-        let xt = up(&dev, &x[t * channels..(t + 1) * channels], vec![1, channels]);
+        let xt = up(
+            &dev,
+            &x[t * channels..(t + 1) * channels],
+            vec![1, channels],
+        );
         let out = dev
             .alloc_storage(&Shape::new(vec![1, channels]), DType::F32)
             .expect("alloc out");
@@ -90,5 +96,8 @@ fn conv_commit_two_rows_reproduces_two_conv_steps() {
         .fold(0.0f32, f32::max);
     eprintln!("[conv-commit-parity] max|steps-commit|={max_d:.3e}  max|commit-s0|={changed:.3e}");
     assert!(changed > 1e-6, "commit did not change the ring (vacuous)");
-    assert_eq!(max_d, 0.0, "conv commit is not bitwise the sequential steps");
+    assert_eq!(
+        max_d, 0.0,
+        "conv commit is not bitwise the sequential steps"
+    );
 }

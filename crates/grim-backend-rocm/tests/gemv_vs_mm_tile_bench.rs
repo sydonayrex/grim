@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use grim_backend_rocm::device::util::gpu_test_lock;
-use grim_backend_rocm::{gpu_test_enabled, RocmDevice, RocmStorage};
+use grim_backend_rocm::{RocmDevice, RocmStorage, gpu_test_enabled};
 use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 use grim_tensor::{BackendStorage, MemoryOps, Shape};
 
@@ -53,8 +53,12 @@ fn run_gemv_vs_mm_bench(cfg: &BenchConfig) {
         "========================================================================================="
     );
 
-    let act: Vec<f32> = (0..(m * k)).map(|i| ((i % 50) as f32 + 1.0) * 0.02).collect();
-    let weight: Vec<f32> = (0..(n * k)).map(|i| (((i % 17) as f32) - 8.0) * 0.005).collect();
+    let act: Vec<f32> = (0..(m * k))
+        .map(|i| ((i % 50) as f32 + 1.0) * 0.02)
+        .collect();
+    let weight: Vec<f32> = (0..(n * k))
+        .map(|i| (((i % 17) as f32) - 8.0) * 0.005)
+        .collect();
 
     let act_storage = upload_f32(&dev, &act, Shape::new(vec![m, k]));
     let weight_storage = upload_f32(&dev, &weight, Shape::new(vec![n, k]));
@@ -65,18 +69,37 @@ fn run_gemv_vs_mm_bench(cfg: &BenchConfig) {
     let out_splitk_storage = upload_f32(&dev, &vec![0.0f32; m * n], Shape::new(vec![m, n]));
 
     let act_s = act_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let weight_s = weight_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_v1_s = out_v1_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_v2_s = out_v2_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_tile_s = out_tile_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_splitk_s = out_splitk_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
+    let weight_s = weight_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_v1_s = out_v1_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_v2_s = out_v2_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_tile_s = out_tile_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_splitk_s = out_splitk_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
 
     // 1. Parity Check
     print!("[1/5] Parity check v1 vs v2 vs MM-Tile vs SplitK-LDS... ");
-    dev.launch_fp32_gemv_v1_for_ab(act_s, weight_s, out_v1_s, m, n, k).unwrap();
-    dev.launch_fp32_gemv_v2_for_ab(act_s, weight_s, out_v2_s, m, n, k).unwrap();
-    dev.launch_fp32_mm_tile_for_ab(act_s, weight_s, out_tile_s, m, n, k).unwrap();
-    dev.launch_fp32_mm_splitk_lds_for_ab(act_s, weight_s, out_splitk_s, m, n, k, 4).unwrap();
+    dev.launch_fp32_gemv_v1_for_ab(act_s, weight_s, out_v1_s, m, n, k)
+        .unwrap();
+    dev.launch_fp32_gemv_v2_for_ab(act_s, weight_s, out_v2_s, m, n, k)
+        .unwrap();
+    dev.launch_fp32_mm_tile_for_ab(act_s, weight_s, out_tile_s, m, n, k)
+        .unwrap();
+    dev.launch_fp32_mm_splitk_lds_for_ab(act_s, weight_s, out_splitk_s, m, n, k, 4)
+        .unwrap();
     dev.synchronize();
 
     let res_v1 = out_v1_s.to_cpu_vec_f32().unwrap();
@@ -89,19 +112,29 @@ fn run_gemv_vs_mm_bench(cfg: &BenchConfig) {
     let mut max_diff_splitk = 0.0f32;
     for i in 0..res_v1.len() {
         let d2 = (res_v1[i] - res_v2[i]).abs();
-        if d2 > max_diff_v2 { max_diff_v2 = d2; }
+        if d2 > max_diff_v2 {
+            max_diff_v2 = d2;
+        }
         let dt = (res_v1[i] - res_tile[i]).abs();
-        if dt > max_diff_tile { max_diff_tile = dt; }
+        if dt > max_diff_tile {
+            max_diff_tile = dt;
+        }
         let dsk = (res_v1[i] - res_splitk[i]).abs();
-        if dsk > max_diff_splitk { max_diff_splitk = dsk; }
+        if dsk > max_diff_splitk {
+            max_diff_splitk = dsk;
+        }
     }
-    println!("OK (diff v2={:.2e}, diff MM-Tile={:.2e}, diff SplitK-LDS={:.2e})", max_diff_v2, max_diff_tile, max_diff_splitk);
+    println!(
+        "OK (diff v2={:.2e}, diff MM-Tile={:.2e}, diff SplitK-LDS={:.2e})",
+        max_diff_v2, max_diff_tile, max_diff_splitk
+    );
     assert!(max_diff_tile < 1e-4, "Parity check failed for MM-Tile");
     assert!(max_diff_splitk < 1e-4, "Parity check failed for SplitK-LDS");
 
     // 2. Timing GEMV v1 (Baseline)
     for _ in 0..cfg.warmup_iters {
-        dev.launch_fp32_gemv_v1_for_ab(act_s, weight_s, out_v1_s, m, n, k).unwrap();
+        dev.launch_fp32_gemv_v1_for_ab(act_s, weight_s, out_v1_s, m, n, k)
+            .unwrap();
     }
     dev.synchronize();
 
@@ -109,7 +142,8 @@ fn run_gemv_vs_mm_bench(cfg: &BenchConfig) {
     let mut times_v1: Vec<f64> = Vec::with_capacity(cfg.bench_iters);
     for _ in 0..cfg.bench_iters {
         let t0 = Instant::now();
-        dev.launch_fp32_gemv_v1_for_ab(act_s, weight_s, out_v1_s, m, n, k).unwrap();
+        dev.launch_fp32_gemv_v1_for_ab(act_s, weight_s, out_v1_s, m, n, k)
+            .unwrap();
         dev.synchronize();
         times_v1.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -117,7 +151,8 @@ fn run_gemv_vs_mm_bench(cfg: &BenchConfig) {
 
     // 3. Timing GEMV v2 (Unrolled)
     for _ in 0..cfg.warmup_iters {
-        dev.launch_fp32_gemv_v2_for_ab(act_s, weight_s, out_v2_s, m, n, k).unwrap();
+        dev.launch_fp32_gemv_v2_for_ab(act_s, weight_s, out_v2_s, m, n, k)
+            .unwrap();
     }
     dev.synchronize();
 
@@ -125,7 +160,8 @@ fn run_gemv_vs_mm_bench(cfg: &BenchConfig) {
     let mut times_v2: Vec<f64> = Vec::with_capacity(cfg.bench_iters);
     for _ in 0..cfg.bench_iters {
         let t0 = Instant::now();
-        dev.launch_fp32_gemv_v2_for_ab(act_s, weight_s, out_v2_s, m, n, k).unwrap();
+        dev.launch_fp32_gemv_v2_for_ab(act_s, weight_s, out_v2_s, m, n, k)
+            .unwrap();
         dev.synchronize();
         times_v2.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -133,7 +169,8 @@ fn run_gemv_vs_mm_bench(cfg: &BenchConfig) {
 
     // 4. Timing New MM-Tile
     for _ in 0..cfg.warmup_iters {
-        dev.launch_fp32_mm_tile_for_ab(act_s, weight_s, out_tile_s, m, n, k).unwrap();
+        dev.launch_fp32_mm_tile_for_ab(act_s, weight_s, out_tile_s, m, n, k)
+            .unwrap();
     }
     dev.synchronize();
 
@@ -141,7 +178,8 @@ fn run_gemv_vs_mm_bench(cfg: &BenchConfig) {
     let mut times_tile: Vec<f64> = Vec::with_capacity(cfg.bench_iters);
     for _ in 0..cfg.bench_iters {
         let t0 = Instant::now();
-        dev.launch_fp32_mm_tile_for_ab(act_s, weight_s, out_tile_s, m, n, k).unwrap();
+        dev.launch_fp32_mm_tile_for_ab(act_s, weight_s, out_tile_s, m, n, k)
+            .unwrap();
         dev.synchronize();
         times_tile.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -149,7 +187,8 @@ fn run_gemv_vs_mm_bench(cfg: &BenchConfig) {
 
     // 5. Timing SplitK-LDS
     for _ in 0..cfg.warmup_iters {
-        dev.launch_fp32_mm_splitk_lds_for_ab(act_s, weight_s, out_splitk_s, m, n, k, 4).unwrap();
+        dev.launch_fp32_mm_splitk_lds_for_ab(act_s, weight_s, out_splitk_s, m, n, k, 4)
+            .unwrap();
     }
     dev.synchronize();
 
@@ -157,7 +196,8 @@ fn run_gemv_vs_mm_bench(cfg: &BenchConfig) {
     let mut times_splitk: Vec<f64> = Vec::with_capacity(cfg.bench_iters);
     for _ in 0..cfg.bench_iters {
         let t0 = Instant::now();
-        dev.launch_fp32_mm_splitk_lds_for_ab(act_s, weight_s, out_splitk_s, m, n, k, 4).unwrap();
+        dev.launch_fp32_mm_splitk_lds_for_ab(act_s, weight_s, out_splitk_s, m, n, k, 4)
+            .unwrap();
         dev.synchronize();
         times_splitk.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -174,14 +214,31 @@ fn run_gemv_vs_mm_bench(cfg: &BenchConfig) {
     let med_splitk = times_splitk[cfg.bench_iters / 2];
 
     println!("\nComparative Summary (Iterations = {}):", cfg.bench_iters);
-    println!("-------------------------------------------------------------------------------------------------------------------");
-    println!("{:<30} | {:<16} | {:<16} | {:<16} | {:<16}", "Metric", "GEMV v1 (Base)", "GEMV v2", "MM-Tile", "SplitK-LDS (x4)");
-    println!("-------------------------------------------------------------------------------------------------------------------");
-    println!("{:<30} | {:>13.2} us | {:>13.2} us | {:>13.2} us | {:>13.2} us",
-             "Latency (Sync Median)", med_v1, med_v2, med_tile, med_splitk);
-    println!("{:<30} | {:>16} | {:>13.2}x | {:>13.2}x | {:>13.2}x",
-             "Speedup vs Baseline", "1.00x", med_v1 / med_v2, med_v1 / med_tile, med_v1 / med_splitk);
-    println!("-------------------------------------------------------------------------------------------------------------------\n");
+    println!(
+        "-------------------------------------------------------------------------------------------------------------------"
+    );
+    println!(
+        "{:<30} | {:<16} | {:<16} | {:<16} | {:<16}",
+        "Metric", "GEMV v1 (Base)", "GEMV v2", "MM-Tile", "SplitK-LDS (x4)"
+    );
+    println!(
+        "-------------------------------------------------------------------------------------------------------------------"
+    );
+    println!(
+        "{:<30} | {:>13.2} us | {:>13.2} us | {:>13.2} us | {:>13.2} us",
+        "Latency (Sync Median)", med_v1, med_v2, med_tile, med_splitk
+    );
+    println!(
+        "{:<30} | {:>16} | {:>13.2}x | {:>13.2}x | {:>13.2}x",
+        "Speedup vs Baseline",
+        "1.00x",
+        med_v1 / med_v2,
+        med_v1 / med_tile,
+        med_v1 / med_splitk
+    );
+    println!(
+        "-------------------------------------------------------------------------------------------------------------------\n"
+    );
 }
 
 #[test]

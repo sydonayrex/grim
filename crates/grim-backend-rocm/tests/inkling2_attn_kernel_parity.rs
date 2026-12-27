@@ -31,9 +31,19 @@ fn f16s(v: &[f32], shape: &[usize]) -> Tensor {
 /// q [seq, nh, hd], k/v [seq, nkv, hd], rel_q [seq, nh, d_rel],
 /// rel_proj_t [extent, d_rel], sinks [seq, nh].
 fn oracle(
-    q: &[f32], k: &[f32], v: &[f32], rel_q: Option<&[f32]>, rel_proj_t: Option<&[f32]>,
-    sinks: Option<&[f32]>, nh: usize, nkv: usize, hd: usize, seq: usize,
-    window: Option<usize>, d_rel: usize, extent: usize,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    rel_q: Option<&[f32]>,
+    rel_proj_t: Option<&[f32]>,
+    sinks: Option<&[f32]>,
+    nh: usize,
+    nkv: usize,
+    hd: usize,
+    seq: usize,
+    window: Option<usize>,
+    d_rel: usize,
+    extent: usize,
 ) -> Vec<f32> {
     let groups = nh / nkv;
     let scale = (hd as f32).sqrt().recip();
@@ -79,7 +89,13 @@ fn oracle(
             let mut den = sk.map(|s| (s - best).exp()).unwrap_or(0.0);
             let exps: Vec<f32> = logits
                 .iter()
-                .map(|z| if *z == f32::NEG_INFINITY { 0.0 } else { (*z - best).exp() })
+                .map(|z| {
+                    if *z == f32::NEG_INFINITY {
+                        0.0
+                    } else {
+                        (*z - best).exp()
+                    }
+                })
                 .collect();
             for e in &exps {
                 den += e;
@@ -142,7 +158,10 @@ fn run_case(label: &str, window: Option<usize>, use_rel: bool, use_sinks: bool, 
         kb.resize(devlen_cap * nkv * hd, 0.0);
         let mut vb = v.clone();
         vb.resize(devlen_cap * nkv * hd, 0.0);
-        (f32s(&kb, &[devlen_cap, nkv * hd]), f32s(&vb, &[devlen_cap, nkv * hd]))
+        (
+            f32s(&kb, &[devlen_cap, nkv * hd]),
+            f32s(&vb, &[devlen_cap, nkv * hd]),
+        )
     } else {
         (f16s(&k, &[seq, nkv * hd]), f16s(&v, &[seq, nkv * hd]))
     };
@@ -163,12 +182,15 @@ fn run_case(label: &str, window: Option<usize>, use_rel: bool, use_sinks: bool, 
         use grim_tensor::CoreTensorOps;
         let scal_host = [f32::from_bits(seq as u32), f32::from_bits(0u32)];
         let scal = f32s(&scal_host, &[2]);
-        let scal_d = grim_nn::modules::move_to_device(&scal, &grim_tensor::Device::Rocm(0)).unwrap();
+        let scal_d =
+            grim_nn::modules::move_to_device(&scal, &grim_tensor::Device::Rocm(0)).unwrap();
         let sptr = grim_backend_rocm::as_rocm(scal_d.storage().as_ref())
             .ok()
             .and_then(|r| r.device_ptr_u64())
             .unwrap_or(0);
-        let mut out_st = dev.zeros(&Shape::new(vec![seq, nh, hd]), DType::F32).unwrap();
+        let mut out_st = dev
+            .zeros(&Shape::new(vec![seq, nh, hd]), DType::F32)
+            .unwrap();
         dev.qkv_attention_inkling2_f32_devlen(
             qd.storage().as_ref(),
             kd.storage().as_ref(),
@@ -209,11 +231,19 @@ fn run_case(label: &str, window: Option<usize>, use_rel: bool, use_sinks: bool, 
     dev.synchronize();
     let got = out.to_cpu_vec_f32().unwrap();
     let expect = oracle(
-        &q, &k, &v,
+        &q,
+        &k,
+        &v,
         use_rel.then_some(rel_q.as_slice()),
         use_rel.then_some(rel_proj_t.as_slice()),
         use_sinks.then_some(sinks.as_slice()),
-        nh, nkv, hd, seq, window, d_rel, extent,
+        nh,
+        nkv,
+        hd,
+        seq,
+        window,
+        d_rel,
+        extent,
     );
     let max = got
         .iter()
@@ -222,7 +252,10 @@ fn run_case(label: &str, window: Option<usize>, use_rel: bool, use_sinks: bool, 
         .fold(0.0f32, f32::max);
     let rms = expect.iter().map(|x| x * x).sum::<f32>().sqrt();
     eprintln!("[{label}] maxdiff={max:.3e} (expect rms {rms:.3e})");
-    assert!(max < 5e-3, "{label}: kernel diverged from CPU oracle: {max}");
+    assert!(
+        max < 5e-3,
+        "{label}: kernel diverged from CPU oracle: {max}"
+    );
 }
 
 /// Repro-from-real-data: replays the walk's own layer-0 attention inputs

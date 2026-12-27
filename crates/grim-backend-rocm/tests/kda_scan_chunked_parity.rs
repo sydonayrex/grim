@@ -25,7 +25,7 @@
 //!
 //! Gated: `GRIM_GPU_TEST=1` + a real ROCm device.
 
-use grim_backend_rocm::device::device_recurrent::{kda_scan_choice, GdnDebugFlags};
+use grim_backend_rocm::device::device_recurrent::{GdnDebugFlags, kda_scan_choice};
 use grim_backend_rocm::{RecurrentOps, RocmDevice};
 use grim_tensor::CoreTensorOps;
 use grim_tensor::{DType, Shape};
@@ -471,8 +471,14 @@ fn chunked_scan_matches_oracle_over_a_long_sequence() {
         "[kda-scan-v5] T={t}: out rel_L2 {out_l2:.3e} cos {:.8} | state rel_L2 {state_l2:.3e}",
         cosine(&got, &want)
     );
-    assert!(out_l2 <= 1e-3, "v5 drifts over 2048 tokens: out rel_L2 {out_l2:.3e}");
-    assert!(state_l2 <= 6e-4, "v5 drifts the state over 2048: {state_l2:.3e}");
+    assert!(
+        out_l2 <= 1e-3,
+        "v5 drifts over 2048 tokens: out rel_L2 {out_l2:.3e}"
+    );
+    assert!(
+        state_l2 <= 6e-4,
+        "v5 drifts the state over 2048: {state_l2:.3e}"
+    );
 }
 
 /// Diagnostic gate that pins a failure to a kernel rather than to the
@@ -502,8 +508,14 @@ fn v3_reference_kernel_matches_oracle_at_the_same_inputs() {
     let got_state: Vec<f32> = state.clone();
     let state_worst = worst_rel(&got_state, &want_state);
     eprintln!("[kda-scan-v3] T={t}: worst out rel {worst:.3e}, state {state_worst:.3e}");
-    assert!(worst < 1e-3, "v3 control diverges from the oracle: {worst:.3e}");
-    assert!(state_worst < 1e-3, "v3 control drifts the state: {state_worst:.3e}");
+    assert!(
+        worst < 1e-3,
+        "v3 control diverges from the oracle: {worst:.3e}"
+    );
+    assert!(
+        state_worst < 1e-3,
+        "v3 control drifts the state: {state_worst:.3e}"
+    );
 }
 
 /// f64 reference norms for a mixed-precision kernel.
@@ -645,10 +657,19 @@ fn wi2c_verify_window_is_bitwise_identical_to_sequential_decode() {
         // Window arm: ONE launch over t tokens, using the decode cores.
         let state_win = inp.seed.clone();
         let state_win_buf = upload(&dev, &state_win, Shape::new(vec![NV, D, D]));
-        let acc = dev.zeros(&Shape::new(vec![NV * D]), DType::F32).expect("acc scratch");
-        let out_win = dev.zeros(&Shape::new(vec![t, NV * D]), DType::F32).expect("window out");
+        let acc = dev
+            .zeros(&Shape::new(vec![NV * D]), DType::F32)
+            .expect("acc scratch");
+        let out_win = dev
+            .zeros(&Shape::new(vec![t, NV * D]), DType::F32)
+            .expect("window out");
         dev.kda_step_window_into(
-            upload(&dev, &inp.conv[..t * CONV_DIM], Shape::new(vec![t, CONV_DIM])).as_ref(),
+            upload(
+                &dev,
+                &inp.conv[..t * CONV_DIM],
+                Shape::new(vec![t, CONV_DIM]),
+            )
+            .as_ref(),
             upload(&dev, &inp.alpha[..t * NV], Shape::new(vec![t, NV])).as_ref(),
             upload(&dev, &inp.beta[..t * NV], Shape::new(vec![t, NV])).as_ref(),
             upload(&dev, &inp.dt_bias, Shape::new(vec![NV])).as_ref(),
@@ -658,8 +679,13 @@ fn wi2c_verify_window_is_bitwise_identical_to_sequential_decode() {
             state_win_buf.as_ref(),
             acc.as_ref(),
             out_win.as_ref(),
-            t, NV, NK, D, EPS,
-        ).expect("kda_step_window_into");
+            t,
+            NV,
+            NK,
+            D,
+            EPS,
+        )
+        .expect("kda_step_window_into");
         dev.synchronize();
         let win_out = out_win.to_cpu_vec_f32().expect("read window out");
 
@@ -668,20 +694,40 @@ fn wi2c_verify_window_is_bitwise_identical_to_sequential_decode() {
         let mut seq_out: Vec<f32> = Vec::with_capacity(t * NV * D);
         for tok in 0..t {
             let state_buf = upload(&dev, &state_seq, Shape::new(vec![NV, D, D]));
-            let z_row = upload(&dev, &inp.z[tok * NV * D..(tok + 1) * NV * D],
-                               Shape::new(vec![1, NV * D]));
+            let z_row = upload(
+                &dev,
+                &inp.z[tok * NV * D..(tok + 1) * NV * D],
+                Shape::new(vec![1, NV * D]),
+            );
             let (out, h) = dev
                 .kda_gated_delta_rule_batched(
-                    upload(&dev, &inp.conv[tok * CONV_DIM..(tok + 1) * CONV_DIM],
-                           Shape::new(vec![1, CONV_DIM])).as_ref(),
-                    upload(&dev, &inp.alpha[tok * NV..(tok + 1) * NV], Shape::new(vec![1, NV])).as_ref(),
-                    upload(&dev, &inp.beta[tok * NV..(tok + 1) * NV], Shape::new(vec![1, NV])).as_ref(),
+                    upload(
+                        &dev,
+                        &inp.conv[tok * CONV_DIM..(tok + 1) * CONV_DIM],
+                        Shape::new(vec![1, CONV_DIM]),
+                    )
+                    .as_ref(),
+                    upload(
+                        &dev,
+                        &inp.alpha[tok * NV..(tok + 1) * NV],
+                        Shape::new(vec![1, NV]),
+                    )
+                    .as_ref(),
+                    upload(
+                        &dev,
+                        &inp.beta[tok * NV..(tok + 1) * NV],
+                        Shape::new(vec![1, NV]),
+                    )
+                    .as_ref(),
                     upload(&dev, &inp.dt_bias, Shape::new(vec![NV])).as_ref(),
                     upload(&dev, &inp.ssm_a, Shape::new(vec![NV])).as_ref(),
                     upload(&dev, &inp.norm_w, Shape::new(vec![D])).as_ref(),
                     Some(z_row.as_ref()),
                     state_buf.as_ref(),
-                    NV, NK, D, EPS,
+                    NV,
+                    NK,
+                    D,
+                    EPS,
                     &Shape::new(vec![1, NV * D]),
                 )
                 .expect("batched step");
@@ -690,16 +736,22 @@ fn wi2c_verify_window_is_bitwise_identical_to_sequential_decode() {
             state_seq.copy_from_slice(&state_buf.to_cpu_vec_f32().expect("state"));
         }
 
-        let diff_bits = win_out.iter().zip(seq_out.iter())
-            .filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-        let max_abs = win_out.iter().zip(seq_out.iter())
+        let diff_bits = win_out
+            .iter()
+            .zip(seq_out.iter())
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let max_abs = win_out
+            .iter()
+            .zip(seq_out.iter())
             .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
         eprintln!(
             "[wi2c] T={t}: differing elements {diff_bits}/{} (max |diff| {max_abs:.3e})",
             win_out.len()
         );
         assert_eq!(
-            diff_bits, 0,
+            diff_bits,
+            0,
             "WI-2c: the verify window is not bitwise identical to sequential decode at T={t}: \
              {diff_bits}/{} elements differ (max |diff| {max_abs:.3e})",
             win_out.len()

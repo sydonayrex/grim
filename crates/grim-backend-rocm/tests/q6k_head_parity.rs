@@ -153,7 +153,11 @@ fn q6k_head_m3_rows_equal_m1() {
 
     // Three DIFFERENT rows, so a batch-position mixup cannot hide.
     let rows: Vec<Vec<f32>> = (0..3)
-        .map(|r| (0..DIM).map(|i| ((i + r * 17) as f32) * 0.01 - 25.0).collect())
+        .map(|r| {
+            (0..DIM)
+                .map(|i| ((i + r * 17) as f32) * 0.01 - 25.0)
+                .collect()
+        })
         .collect();
     let flat: Vec<f32> = rows.concat();
     let a3 = dev

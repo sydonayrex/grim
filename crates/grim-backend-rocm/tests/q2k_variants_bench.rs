@@ -3,7 +3,7 @@
 //! - M=1 Optimal: `grim_dot4_q2k_q81_gemv_sub_v6_vec_col8` (8-column wave tile)
 //! - M=2 Optimal: `grim_dot4_q2k_q81_gemv_rows_r2` (Dual-row weight reuse)
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
 use std::time::Instant;
 
@@ -34,9 +34,13 @@ fn bench_q2k_variants() -> TestResult {
         return Ok(());
     };
 
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
     println!("Q2_K PRODUCTION VARIANT BENCHMARK (60 MB WEIGHT TENSOR: N=37632, K=5120)");
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 
     let (n, k) = (37632, 5120);
 
@@ -170,8 +174,15 @@ fn bench_q2k_variants() -> TestResult {
         let bw = |dur: f64| (q2k_bytes as f64 * m as f64) / (dur * 1e-6) / 1e9;
 
         println!("\nLatency & Bandwidth for M={m}:");
-        println!("  Baseline (sub_v2):          {dur_base:6.2} us | eff BW: {:6.1} GB/s", bw(dur_base));
-        println!("  Col 8 Tile (sub_v6_vec):    {dur_col8:6.2} us | eff BW: {:6.1} GB/s (speedup: {:4.2}x)", bw(dur_col8), dur_base / dur_col8);
+        println!(
+            "  Baseline (sub_v2):          {dur_base:6.2} us | eff BW: {:6.1} GB/s",
+            bw(dur_base)
+        );
+        println!(
+            "  Col 8 Tile (sub_v6_vec):    {dur_col8:6.2} us | eff BW: {:6.1} GB/s (speedup: {:4.2}x)",
+            bw(dur_col8),
+            dur_base / dur_col8
+        );
 
         if m == 2 {
             for _ in 0..5 {
@@ -191,7 +202,9 @@ fn bench_q2k_variants() -> TestResult {
                 dur_r2 / 2.0
             );
         }
-        println!("------------------------------------------------------------------------------------------");
+        println!(
+            "------------------------------------------------------------------------------------------"
+        );
     }
 
     Ok(())

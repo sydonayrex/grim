@@ -48,8 +48,10 @@ fn fused_once(dev: &RocmDevice, x: &[f32], r: &[f32], w: &[f32]) -> (Vec<f32>, V
     let x_s = CoreTensorOps::from_cpu(dev, x, &shape, DType::F32).unwrap();
     let r_s = CoreTensorOps::from_cpu(dev, r, &shape, DType::F32).unwrap();
     let w_s = CoreTensorOps::from_cpu(dev, w, &Shape::new(vec![row_len]), DType::F32).unwrap();
-    let sum = CoreTensorOps::from_cpu(dev, &vec![0.0f32; rows * row_len], &shape, DType::F32).unwrap();
-    let norm = CoreTensorOps::from_cpu(dev, &vec![0.0f32; rows * row_len], &shape, DType::F32).unwrap();
+    let sum =
+        CoreTensorOps::from_cpu(dev, &vec![0.0f32; rows * row_len], &shape, DType::F32).unwrap();
+    let norm =
+        CoreTensorOps::from_cpu(dev, &vec![0.0f32; rows * row_len], &shape, DType::F32).unwrap();
     {
         let _guard = DeviceGuard::set(dev.ordinal() as i32);
         dev.fused_add_rms_norm_into(
@@ -84,9 +86,8 @@ fn rms_norm_bit_equal_under_wrong_device_pin_and_foreign_context() {
         eprintln!("[SKIP] requires 2 devices (no device 0)");
         return;
     };
-    let _b = RocmDevice::try_new(1).unwrap_or_else(|e| {
-        panic!("try_new(1) failed on a 2-device box: {e}")
-    });
+    let _b = RocmDevice::try_new(1)
+        .unwrap_or_else(|e| panic!("try_new(1) failed on a 2-device box: {e}"));
     assert_eq!(
         dev0.ordinal(),
         0,
@@ -96,8 +97,12 @@ fn rms_norm_bit_equal_under_wrong_device_pin_and_foreign_context() {
 
     let row_len = 1024usize;
     let n = row_len;
-    let x: Vec<f32> = (0..n).map(|i| (0.1 + i as f32 * 0.61).sin() * 0.5).collect();
-    let r: Vec<f32> = (0..n).map(|i| (2.7 + i as f32 * 0.31).sin() * 0.5).collect();
+    let x: Vec<f32> = (0..n)
+        .map(|i| (0.1 + i as f32 * 0.61).sin() * 0.5)
+        .collect();
+    let r: Vec<f32> = (0..n)
+        .map(|i| (2.7 + i as f32 * 0.31).sin() * 0.5)
+        .collect();
     let w: Vec<f32> = vec![1.0; row_len];
 
     // (a) Clean baseline: tensors uploaded and run pinned to device 0.

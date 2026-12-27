@@ -1,8 +1,8 @@
 //! CPU-only tests for the astrum measured BLASLt/rocBLAS solution table (P1).
 //! No GPU required — must not be #[ignore].
 use grim_backend_rocm::device::gemm_tuning_measured::{
-    load_measured_table, lookup_measured_solution, table_version_guard_str, MeasuredEntry,
-    MeasuredTable,
+    MeasuredEntry, MeasuredTable, load_measured_table, lookup_measured_solution,
+    table_version_guard_str,
 };
 use grim_tensor::ArithType;
 

@@ -2274,7 +2274,9 @@ fn route_topk_flash_next_512_top10_ties_and_uniform_matches_host() {
         arith: grim_tensor::ArithType::U32,
         storage: Storage::Native,
     };
-    let tok_st = dev.zeros(&Shape::new(vec![num_pairs]), u32_dt.clone()).unwrap();
+    let tok_st = dev
+        .zeros(&Shape::new(vec![num_pairs]), u32_dt.clone())
+        .unwrap();
     let exp_st = dev.zeros(&Shape::new(vec![num_pairs]), u32_dt).unwrap();
     let w_st = dev.zeros(&Shape::new(vec![num_pairs]), DType::F32).unwrap();
     let tok_rocm = tok_st
@@ -2290,10 +2292,8 @@ fn route_topk_flash_next_512_top10_ties_and_uniform_matches_host() {
         .downcast_ref::<grim_backend_rocm::RocmStorage>()
         .unwrap();
 
-    dev.moe_route_topk_on_device(
-        l_rocm, None, tok_rocm, exp_rocm, w_rocm, S, E, K, 0, false,
-    )
-    .unwrap();
+    dev.moe_route_topk_on_device(l_rocm, None, tok_rocm, exp_rocm, w_rocm, S, E, K, 0, false)
+        .unwrap();
     dev.synchronize();
 
     let exp_bytes = exp_rocm.copy_to_host().unwrap();
@@ -2315,11 +2315,18 @@ fn route_topk_flash_next_512_top10_ties_and_uniform_matches_host() {
         let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let denom: f32 = row.iter().map(|l| (l - max_l).exp()).sum::<f32>() + 1e-12;
         let host_ids: Vec<usize> = topk.iter().map(|(id, _)| *id).collect();
-        let host_w: Vec<f32> = topk.iter().map(|(_, l)| (l - max_l).exp() / denom).collect();
+        let host_w: Vec<f32> = topk
+            .iter()
+            .map(|(_, l)| (l - max_l).exp() / denom)
+            .collect();
 
         let got_ids = &dev_ids[row_idx * K..(row_idx + 1) * K];
         let got_w = &dev_w[row_idx * K..(row_idx + 1) * K];
-        assert_eq!(got_ids, host_ids.as_slice(), "row {row_idx} expert IDs mismatch");
+        assert_eq!(
+            got_ids,
+            host_ids.as_slice(),
+            "row {row_idx} expert IDs mismatch"
+        );
         for i in 0..K {
             let diff = (got_w[i] - host_w[i]).abs();
             assert!(
@@ -2433,7 +2440,10 @@ fn host_c1_mode3(row: &[f32], top_k: usize) -> (Vec<u32>, Vec<f32>) {
     }
     let sum_exp: f32 = vals.iter().map(|&v| (v - topk_max).exp()).sum();
     let inv_sum = 1.0f32 / sum_exp.max(1e-12f32);
-    let weights = vals.iter().map(|&v| (v - topk_max).exp() * inv_sum).collect();
+    let weights = vals
+        .iter()
+        .map(|&v| (v - topk_max).exp() * inv_sum)
+        .collect();
     (ids, weights)
 }
 
@@ -2468,7 +2478,9 @@ fn run_gpu_route_topk(
         arith: grim_tensor::ArithType::U32,
         storage: Storage::Native,
     };
-    let tok_st = dev.zeros(&Shape::new(vec![num_pairs]), u32_dt.clone()).unwrap();
+    let tok_st = dev
+        .zeros(&Shape::new(vec![num_pairs]), u32_dt.clone())
+        .unwrap();
     let exp_st = dev.zeros(&Shape::new(vec![num_pairs]), u32_dt).unwrap();
     let w_st = dev.zeros(&Shape::new(vec![num_pairs]), DType::F32).unwrap();
     let tok_rocm = tok_st
@@ -2642,7 +2654,10 @@ fn c1_route_topk_all_modes_ties_and_edges_match_host() {
     rows_small.push(("inf_scores", r_inf));
 
     let seq_small = rows_small.len();
-    let logits_small: Vec<f32> = rows_small.iter().flat_map(|(_, r)| r.iter().copied()).collect();
+    let logits_small: Vec<f32> = rows_small
+        .iter()
+        .flat_map(|(_, r)| r.iter().copied())
+        .collect();
     let bias_small: Vec<f32> = (0..E_SMALL)
         .map(|e| if e % 4 == 0 { 0.05 } else { 0.0 })
         .collect();
@@ -2698,9 +2713,8 @@ fn c1_route_topk_all_modes_ties_and_edges_match_host() {
         } else {
             None
         };
-        let (got_ids, got_w) = run_gpu_route_topk(
-            &dev, &r_full, bias_opt, 1, E_FULL, E_FULL, mode, norm_w,
-        );
+        let (got_ids, got_w) =
+            run_gpu_route_topk(&dev, &r_full, bias_opt, 1, E_FULL, E_FULL, mode, norm_w);
         let (want_ids, want_w) = match mode {
             0 => host_c1_mode0(&r_full, E_FULL),
             1 => host_c1_mode1(&r_full, E_FULL),
@@ -2808,7 +2822,9 @@ fn bench_c2_router_cost_gate() {
             arith: grim_tensor::ArithType::U32,
             storage: Storage::Native,
         };
-        let tok_st = dev.zeros(&Shape::new(vec![num_pairs]), u32_dt.clone()).unwrap();
+        let tok_st = dev
+            .zeros(&Shape::new(vec![num_pairs]), u32_dt.clone())
+            .unwrap();
         let exp_st = dev.zeros(&Shape::new(vec![num_pairs]), u32_dt).unwrap();
         let w_st = dev.zeros(&Shape::new(vec![num_pairs]), DType::F32).unwrap();
         let tok_rocm = tok_st
@@ -2842,17 +2858,26 @@ fn bench_c2_router_cost_gate() {
         let mut samples_ms = Vec::with_capacity(ITERS);
         for _ in 0..ITERS {
             unsafe {
-                assert_eq!(grim_hip_sys::hipEventRecord(start_ev, std::ptr::null_mut()), 0);
+                assert_eq!(
+                    grim_hip_sys::hipEventRecord(start_ev, std::ptr::null_mut()),
+                    0
+                );
             }
             dev.moe_route_topk_on_device(
                 l_rocm, None, tok_rocm, exp_rocm, w_rocm, seq, E, K, 0, false,
             )
             .unwrap();
             unsafe {
-                assert_eq!(grim_hip_sys::hipEventRecord(stop_ev, std::ptr::null_mut()), 0);
+                assert_eq!(
+                    grim_hip_sys::hipEventRecord(stop_ev, std::ptr::null_mut()),
+                    0
+                );
                 assert_eq!(grim_hip_sys::hipEventSynchronize(stop_ev), 0);
                 let mut ms = 0.0f32;
-                assert_eq!(grim_hip_sys::hipEventElapsedTime(&mut ms, start_ev, stop_ev), 0);
+                assert_eq!(
+                    grim_hip_sys::hipEventElapsedTime(&mut ms, start_ev, stop_ev),
+                    0
+                );
                 samples_ms.push(ms as f64);
             }
         }

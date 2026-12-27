@@ -153,9 +153,18 @@ fn step_window_raw_is_bitwise_two_sequential() {
             !bit_equal(&s_mid, &ref_s),
             "nv={nv}: fixture is vacuous - row 0 and row 1 left the same state"
         );
-        assert!(bit_equal(&win_acc[..val_dim], &a0), "nv={nv}: acc row 0 != sequential");
-        assert!(bit_equal(&win_acc[val_dim..], &a1), "nv={nv}: acc row 1 != sequential");
-        assert!(bit_equal(&out_s, &s_mid), "nv={nv}: S snapshot is not the ROW-0 state");
+        assert!(
+            bit_equal(&win_acc[..val_dim], &a0),
+            "nv={nv}: acc row 0 != sequential"
+        );
+        assert!(
+            bit_equal(&win_acc[val_dim..], &a1),
+            "nv={nv}: acc row 1 != sequential"
+        );
+        assert!(
+            bit_equal(&out_s, &s_mid),
+            "nv={nv}: S snapshot is not the ROW-0 state"
+        );
         assert!(bit_equal(&win_s, &ref_s), "nv={nv}: final S != sequential");
     }
 }

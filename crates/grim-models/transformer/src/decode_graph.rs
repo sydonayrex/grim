@@ -19569,8 +19569,10 @@ impl crate::inkling2_loop::Inkling2Loop {
         graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
         tokens: &[u32],
         pos: u32,
+        real_seq: usize,
     ) -> Result<grim_tensor::Tensor> {
         let seq = tokens.len().max(1);
+        let real_seq = real_seq.min(seq).max(1);
         // GRIM_INKLING2_GRAPH_DBG localization state: warmup 1's per-application
         // hidden states (eager execution of this exact walk), compared against
         // the replay's below. Empty unless the debug env is set.
@@ -19668,27 +19670,16 @@ impl crate::inkling2_loop::Inkling2Loop {
                  (recapture unsupported)"
             )));
         }
-        // MEASURED WRONG for interior rows at EVERY width >= 2 (2026-12-16):
-        // a 4-row capture's row-0 anchor disagrees with a standalone 1-row
-        // eager forward by 2.14e-1; padded replays are worse (8->7 2.77e-1 with
-        // an argmax flip, 7->6 2.1e-1). Only the block's LAST row is exact,
-        // which is all the legacy gates ever checked.
-        // Attribution (T3 A2): every divergence traces to m-dependent GEMM arms
-        // (MoE at m=2; dynamic short-conv tap projection at the full layers) and
-        // the model amplifies ulp seeds to O(1e-1) - so re-enabling needs
-        // bitwise row equality, not kernel polish. Refuse multi-row windows by
-        // default; the MTP adapter serves verify rows one at a time instead
-        // (A4 guard). Opt in only for debugging.
+        // Multi-row verify is allowed by default; set GRIM_INKLING2_PAD_REPLAY=0 to force per-row verify.
         if seq > 1 && inkling2_multi_row_verify_refused() {
             return Err(grim_core::error::Error::Backend(format!(
-                "inkling2 m=n: multi-row verify ({seq} rows) is known-wrong for interior rows; \
-                 set GRIM_INKLING2_PAD_REPLAY=1 to force"
+                "inkling2 m=n: multi-row verify ({seq} rows) disabled by GRIM_INKLING2_PAD_REPLAY=0"
             )));
         }
         let mut stage_tokens = tokens.to_vec();
         stage_tokens.resize(captured_batch, *tokens.last().unwrap_or(&0));
         g.buffers.current_pos = pos;
-        self.inkling2_write_replay_scalars_n(g, captured_batch, seq)?;
+        self.inkling2_write_replay_scalars_n(g, captured_batch, real_seq)?;
         {
             let ord = g
                 .buffers
@@ -19874,11 +19865,9 @@ impl crate::inkling2_loop::Inkling2Loop {
 
 }
 
-/// True when multi-row Inkling verify is refused (the default): the M=n graph
-/// is known-wrong for interior rows until the multi-row path is bitwise
-/// decode-equivalent to the 1-row chain. The refusal and the MTP per-row
-/// verify guard read this one predicate so they cannot drift apart;
-/// `GRIM_INKLING2_PAD_REPLAY=1` opts back into the measured-wrong path.
+/// True when multi-row Inkling verify is explicitly disabled.
+/// Multi-row verify is allowed by default; set `GRIM_INKLING2_PAD_REPLAY=0`
+/// (or `false`/`off`) to force per-row verify.
 pub fn inkling2_multi_row_verify_refused() -> bool {
     inkling2_multi_row_verify_refused_for(
         std::env::var("GRIM_INKLING2_PAD_REPLAY").ok().as_deref(),

@@ -1582,8 +1582,8 @@ fn whitecrow_append_quantize_parity_bit_exact() {
     for r in 0..n_rows {
         for kh in 0..nkv {
             let lo = r * stride + kh * head_dim;
-            let blocks = grim_quant::quant_whitecrow(&src[lo..lo + head_dim])
-                .expect("host quant_whitecrow");
+            let blocks =
+                grim_quant::quant_whitecrow(&src[lo..lo + head_dim]).expect("host quant_whitecrow");
             assert_eq!(blocks.len(), groups_per_head * block);
             let g0 = (r * nkv + kh) * groups_per_head;
             expected[g0 * block..(g0 + groups_per_head) * block].copy_from_slice(&blocks);
@@ -2109,7 +2109,10 @@ fn graph_whitecrow_split_matches_serial_dev_kernel() {
         );
     }
     eprintln!("[graph-whitecrow-split] split vs serial dev: max abs err = {worst:.3e}");
-    assert!(split.iter().all(|x| x.is_finite()), "split output non-finite");
+    assert!(
+        split.iter().all(|x| x.is_finite()),
+        "split output non-finite"
+    );
 
     // Cross-check against the quantized-Q host reference too (guards against
     // BOTH kernels agreeing on the same wrong answer).
@@ -2119,7 +2122,8 @@ fn graph_whitecrow_split_matches_serial_dev_kernel() {
             for kh in 0..nkv {
                 let s0 = r * stride + kh * hd;
                 let packed = grim_quant::quant_whitecrow(&data[s0..s0 + hd]).unwrap();
-                deq[s0..s0 + hd].copy_from_slice(&grim_quant::dequant_whitecrow(&packed, hd).unwrap());
+                deq[s0..s0 + hd]
+                    .copy_from_slice(&grim_quant::dequant_whitecrow(&packed, hd).unwrap());
             }
         }
         deq
@@ -2134,9 +2138,14 @@ fn graph_whitecrow_split_matches_serial_dev_kernel() {
         if rel > worst_ref {
             worst_ref = rel;
         }
-        assert!(rel < 0.02, "split dev diverges from host reference at {i}: rel {rel}");
+        assert!(
+            rel < 0.02,
+            "split dev diverges from host reference at {i}: rel {rel}"
+        );
     }
-    eprintln!("[graph-whitecrow-split] vs quantized-Q host reference: worst rel err = {worst_ref:.6}");
+    eprintln!(
+        "[graph-whitecrow-split] vs quantized-Q host reference: worst rel err = {worst_ref:.6}"
+    );
 }
 
 /// Phase 3 int4: kv_len=1 must broadcast V rows.
@@ -2662,7 +2671,10 @@ fn i8_arena_attention_matches_f32_at_27b_geometry() {
     let dev = RocmDevice::try_new(0).expect("try_new");
     let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
     use grim_tensor::ArithType;
-    let hd_env = std::env::var("I8_GATE_HD").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+    let hd_env = std::env::var("I8_GATE_HD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
     let (nh, nkv, hd) = (24_usize, 4, hd_env);
     let rows = 40_usize;
     let stride = nkv * hd;
@@ -2755,7 +2767,11 @@ fn i8_arena_attention_matches_f32_at_27b_geometry() {
         let pos_r = dev
             // past_dev is read as `const int*` — the f32 slot must carry the INT
             // bit pattern (r as i32), not the f32 value of r.
-            .from_cpu(&[f32::from_bits(r as i32 as u32)], &Shape::from_slice(&[1]), DType::F32)
+            .from_cpu(
+                &[f32::from_bits(r as i32 as u32)],
+                &Shape::from_slice(&[1]),
+                DType::F32,
+            )
             .unwrap();
         grim_backend_rocm::launch_kv_append_i8(
             &dev,
@@ -2794,13 +2810,21 @@ fn i8_arena_attention_matches_f32_at_27b_geometry() {
     eprintln!("[i8-27B-geo] all 80 appends done, syncing");
     {
         let kref = grim_backend_rocm::device::util::as_rocm(&k_codes).unwrap();
-        let _ = kref.copy_to_host().map(|b| eprintln!("[i8-27B-geo] k_codes synced {} B", b.len()));
+        let _ = kref
+            .copy_to_host()
+            .map(|b| eprintln!("[i8-27B-geo] k_codes synced {} B", b.len()));
         let vref = grim_backend_rocm::device::util::as_rocm(&v_codes).unwrap();
-        let _ = vref.copy_to_host().map(|b| eprintln!("[i8-27B-geo] v_codes synced {} B", b.len()));
+        let _ = vref
+            .copy_to_host()
+            .map(|b| eprintln!("[i8-27B-geo] v_codes synced {} B", b.len()));
         let ksref = grim_backend_rocm::device::util::as_rocm(&k_scales).unwrap();
-        let _ = ksref.copy_to_host().map(|b| eprintln!("[i8-27B-geo] k_scales synced {} B", b.len()));
+        let _ = ksref
+            .copy_to_host()
+            .map(|b| eprintln!("[i8-27B-geo] k_scales synced {} B", b.len()));
         let vsref = grim_backend_rocm::device::util::as_rocm(&v_scales).unwrap();
-        let _ = vsref.copy_to_host().map(|b| eprintln!("[i8-27B-geo] v_scales synced {} B", b.len()));
+        let _ = vsref
+            .copy_to_host()
+            .map(|b| eprintln!("[i8-27B-geo] v_scales synced {} B", b.len()));
         let kh: Vec<f32> = ksref
             .copy_to_host()
             .ok()
@@ -2808,11 +2832,18 @@ fn i8_arena_attention_matches_f32_at_27b_geometry() {
                 if b.len() % 4 != 0 {
                     return None;
                 }
-                Some(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+                Some(
+                    b.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect(),
+                )
             })
             .unwrap_or_default();
-        eprintln!("[i8-27B-geo] k_scales[:8]={:?} min_abs={:.4e}", &kh[..kh.len().min(8)],
-            kh.iter().map(|v| v.abs()).fold(f32::MAX, f32::min));
+        eprintln!(
+            "[i8-27B-geo] k_scales[:8]={:?} min_abs={:.4e}",
+            &kh[..kh.len().min(8)],
+            kh.iter().map(|v| v.abs()).fold(f32::MAX, f32::min)
+        );
         // dump codes for offline diff
         let kb = kref.copy_to_host().unwrap();
         let _ = std::fs::write("/tmp/i8gate_kcodes.bin", &kb);
@@ -2831,21 +2862,22 @@ fn i8_arena_attention_matches_f32_at_27b_geometry() {
         .unwrap();
     let out_shape = Shape::from_slice(&[1, nh * hd]);
     use grim_tensor::backend::AttentionOps;
-    let (out_i8, _) = dev.qkv_attention_i8(
-        q_st.as_ref(),
-        &k_codes,
-        &k_scales,
-        &v_codes,
-        &v_scales,
-        nkv,
-        rows,
-        // the decode query sits at absolute position rows-1 and causally
-        // attends to ALL `rows` cached rows (cache_offset = kv_seq_len - steps)
-        (rows - 1) as u32,
-        None,
-        &out_shape,
-    )
-    .unwrap();
+    let (out_i8, _) = dev
+        .qkv_attention_i8(
+            q_st.as_ref(),
+            &k_codes,
+            &k_scales,
+            &v_codes,
+            &v_scales,
+            nkv,
+            rows,
+            // the decode query sits at absolute position rows-1 and causally
+            // attends to ALL `rows` cached rows (cache_offset = kv_seq_len - steps)
+            (rows - 1) as u32,
+            None,
+            &out_shape,
+        )
+        .unwrap();
     let got = out_i8.to_cpu_vec_f32().unwrap();
 
     // f32 oracle attention: softmax(q.k/sqrt(hd)) over all rows, GQA mapping.
@@ -2885,7 +2917,10 @@ fn i8_arena_attention_matches_f32_at_27b_geometry() {
             at = i;
         }
     }
-    eprintln!("[i8-27B-geo] hd={hd} max_diff {max_diff:.6e} at {at} (got {} want {})", got[at], want[at]);
+    eprintln!(
+        "[i8-27B-geo] hd={hd} max_diff {max_diff:.6e} at {at} (got {} want {})",
+        got[at], want[at]
+    );
     assert!(
         max_diff < 0.05,
         "int8 arena attention diverges from the f32 oracle at 27B geometry (hd={hd}): \
@@ -3914,11 +3949,7 @@ fn fused_rope_append_whitecrow_bytes_match_two_node_path() {
     };
     let arena_bytes = rows * nkv * (hd / 128) * 67;
     let k_pre_dev = dev
-        .from_cpu(
-            &k_pre,
-            &Shape::from_slice(&[rows, stride]),
-            DType::F32,
-        )
+        .from_cpu(&k_pre, &Shape::from_slice(&[rows, stride]), DType::F32)
         .unwrap();
 
     // Rope params matching the synth Qwen35 graph (NeoX, full rotary, base
@@ -3975,7 +4006,8 @@ fn fused_rope_append_whitecrow_bytes_match_two_node_path() {
                         + (1.0f64 / (rope_base as f64).powf((2.0 * i as f64) / hd as f64));
                     let ang = (step_idx as f64) * freq;
                     host[j] = (k_pre[base + i] as f64 * ang.cos()
-                        - k_pre[base + i + rhalf] as f64 * ang.sin()) as f32;
+                        - k_pre[base + i + rhalf] as f64 * ang.sin())
+                        as f32;
                 } else if i < 2 * rhalf {
                     let pi = i - rhalf;
                     let freq = 1.0f64 / (rope_base as f64).powf((2.0 * pi as f64) / hd as f64);
@@ -3994,9 +4026,7 @@ fn fused_rope_append_whitecrow_bytes_match_two_node_path() {
                 .collect();
             eprintln!(
                 "[rope-probe] si {si}: host {:?} | device {:?} | pre[0,1,2,64,65,66] {:?}",
-                &host,
-                &dev_vals,
-                &pre
+                &host, &dev_vals, &pre
             );
         }
     }
@@ -4058,9 +4088,8 @@ fn fused_rope_append_whitecrow_bytes_match_two_node_path() {
     let deq_block = |arena: &[u8], blk: usize| -> (f32, f32, Vec<f32>) {
         let base = blk * 67;
         let d = f32::from_bits(
-            ((arena[base + 64] as u32 | ((arena[base + 65] as u32) << 8)) << 16)
-                as u32,
-        ) ;
+            ((arena[base + 64] as u32 | ((arena[base + 65] as u32) << 8)) << 16) as u32,
+        );
         let zero = arena[base + 66] as f32;
         let mut v = vec![0.0f32; 128];
         for i in 0..128 {
@@ -4075,18 +4104,20 @@ fn fused_rope_append_whitecrow_bytes_match_two_node_path() {
     };
     let (d0a, z0a, va) = deq_block(&ab, 0);
     let (d0b, z0b, vb) = deq_block(&bb, 0);
-    eprintln!(
-        "[fused-diag] block0: two-node d={d0a:.6} z={z0a:.0} | fused d={d0b:.6} z={z0b:.0}"
-    );
+    eprintln!("[fused-diag] block0: two-node d={d0a:.6} z={z0a:.0} | fused d={d0b:.6} z={z0b:.0}");
     for i in 0..128.min(va.len()) {
         let dd = (va[i] - vb[i]).abs();
         if dd > 1e-4 {
-            eprintln!("[fused-diag] elem {i}: two-node {:.5} fused {:.5} delta {dd:.5}", va[i], vb[i]);
+            eprintln!(
+                "[fused-diag] elem {i}: two-node {:.5} fused {:.5} delta {dd:.5}",
+                va[i], vb[i]
+            );
         }
     }
 
     assert_eq!(
-        diffs, 0,
+        diffs,
+        0,
         "fused rope+append arena bytes differ from the two-node path: \\
          {diffs} of {} bytes (first: {:?})",
         ab.len(),
@@ -4152,8 +4183,8 @@ fn probe_rope_dev_base_pos0_identity() {
     dev.synchronize();
     let got = out.to_cpu_vec_f32().unwrap();
     let mut moved = 0usize;
-    for (si, step, kh, i) in (0..nkv * steps)
-        .flat_map(|si| (0..hd).map(move |i| (si, si / nkv, si % nkv, i)))
+    for (si, step, kh, i) in
+        (0..nkv * steps).flat_map(|si| (0..hd).map(move |i| (si, si / nkv, si % nkv, i)))
     {
         let idx = si * hd + i;
         if k_pre[idx].to_bits() != got[idx].to_bits() {
@@ -4189,7 +4220,8 @@ fn increasing_max_softmax_matches_f64_reference() {
     // seq=8 queries over 8 KV positions, 1 head, head_dim=8. Q is the identity
     // pattern (q_i = e_i) and K_j = c_j * e_{j % 8} with c strictly increasing,
     // so query 7 sees scores [0, c1, ..., c7] — each step raises the running max.
-    let (seq_len, num_heads, num_kv_heads, head_dim, kv_seq_len) = (8usize, 1usize, 1usize, 8usize, 8usize);
+    let (seq_len, num_heads, num_kv_heads, head_dim, kv_seq_len) =
+        (8usize, 1usize, 1usize, 8usize, 8usize);
     let mut q_data = vec![0.0f32; seq_len * num_heads * head_dim];
     for i in 0..seq_len {
         q_data[(i * num_heads + 0) * head_dim + (i % head_dim)] = 1.0;
@@ -4242,7 +4274,15 @@ fn increasing_max_softmax_matches_f64_reference() {
     // max + running sum), weight V. Also keep the file's own CPU reference for
     // a coarse cross-check.
     let want_f32 = reference_attention(
-        &q_data, &k_data, &v_data, seq_len, num_heads, num_kv_heads, head_dim, kv_seq_len, 0,
+        &q_data,
+        &k_data,
+        &v_data,
+        seq_len,
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        kv_seq_len,
+        0,
     );
     let scale = 1.0f64 / (head_dim as f64).sqrt();
     let mut want_f64 = vec![0.0f64; seq_len * num_heads * head_dim];

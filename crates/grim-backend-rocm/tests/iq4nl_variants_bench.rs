@@ -5,7 +5,7 @@
 //! - Var 3:    `grim_dot4_iq4nl_q81_gemv_col8` (8-column wave tile)
 //! - Var 4:    `grim_dot4_iq4nl_q81_gemv_rows_r2` (Dual-row weight reuse at M=2)
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
 use std::time::Instant;
 
@@ -36,9 +36,13 @@ fn bench_iq4nl_all_variants() -> TestResult {
         return Ok(());
     };
 
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
     println!("IQ4_NL COMPREHENSIVE VARIANT BENCHMARK (60.48 MB WEIGHT TENSOR: N=10752, K=10240)");
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 
     let (n, k) = (10752, 10240);
 
@@ -230,10 +234,25 @@ fn bench_iq4nl_all_variants() -> TestResult {
         let bw = |dur: f64| (iq4nl_bytes as f64 * m as f64) / (dur * 1e-6) / 1e9;
 
         println!("\nLatency & Bandwidth for M={m}:");
-        println!("  Baseline (byte-wide lookup): {dur_base:6.2} us | eff BW: {:6.1} GB/s", bw(dur_base));
-        println!("  Var 1 (fast word lookup):    {dur_fast:6.2} us | eff BW: {:6.1} GB/s (speedup: {:4.2}x)", bw(dur_fast), dur_base / dur_fast);
-        println!("  Var 2 (fast + prefetch):     {dur_pref:6.2} us | eff BW: {:6.1} GB/s (speedup: {:4.2}x)", bw(dur_pref), dur_base / dur_pref);
-        println!("  Var 3 (fast + 8-col tile):   {dur_col8:6.2} us | eff BW: {:6.1} GB/s (speedup: {:4.2}x)", bw(dur_col8), dur_base / dur_col8);
+        println!(
+            "  Baseline (byte-wide lookup): {dur_base:6.2} us | eff BW: {:6.1} GB/s",
+            bw(dur_base)
+        );
+        println!(
+            "  Var 1 (fast word lookup):    {dur_fast:6.2} us | eff BW: {:6.1} GB/s (speedup: {:4.2}x)",
+            bw(dur_fast),
+            dur_base / dur_fast
+        );
+        println!(
+            "  Var 2 (fast + prefetch):     {dur_pref:6.2} us | eff BW: {:6.1} GB/s (speedup: {:4.2}x)",
+            bw(dur_pref),
+            dur_base / dur_pref
+        );
+        println!(
+            "  Var 3 (fast + 8-col tile):   {dur_col8:6.2} us | eff BW: {:6.1} GB/s (speedup: {:4.2}x)",
+            bw(dur_col8),
+            dur_base / dur_col8
+        );
 
         if m == 2 {
             for _ in 0..5 {
@@ -253,7 +272,9 @@ fn bench_iq4nl_all_variants() -> TestResult {
                 dur_r2 / 2.0
             );
         }
-        println!("------------------------------------------------------------------------------------------");
+        println!(
+            "------------------------------------------------------------------------------------------"
+        );
     }
 
     Ok(())

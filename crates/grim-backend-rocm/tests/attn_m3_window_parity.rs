@@ -29,8 +29,12 @@ impl Lcg {
 }
 
 fn h2d(dev: &RocmDevice, v: &[f32], shape: &Shape) -> Result<Box<dyn BackendStorage>, String> {
-    let bytes =
-        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * std::mem::size_of::<f32>()) };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            v.as_ptr() as *const u8,
+            v.len() * std::mem::size_of::<f32>(),
+        )
+    };
     MemoryOps::from_cpu_bytes(
         dev,
         bytes,
@@ -78,7 +82,10 @@ fn f32_to_f16(v: f32) -> u16 {
 fn h2d_f16(dev: &RocmDevice, v: &[f32], shape: &Shape) -> Result<Box<dyn BackendStorage>, String> {
     let bits: Vec<u16> = v.iter().map(|&x| f32_to_f16(x)).collect();
     let bytes = unsafe {
-        std::slice::from_raw_parts(bits.as_ptr() as *const u8, bits.len() * std::mem::size_of::<u16>())
+        std::slice::from_raw_parts(
+            bits.as_ptr() as *const u8,
+            bits.len() * std::mem::size_of::<u16>(),
+        )
     };
     MemoryOps::from_cpu_bytes(
         dev,
@@ -110,7 +117,18 @@ fn run_case(seq: usize) -> Result<(), String> {
     let v_st = h2d_f16(&dev, &v, &Shape::new(vec![kv, nkv * hd]))?;
     let out_shape = Shape::new(vec![seq, nh * hd]);
     let (o, h) = dev
-        .qkv_attention(q_st.as_ref(), k_st.as_ref(), v_st.as_ref(), nkv, kv, co, None, &out_shape, None, None)
+        .qkv_attention(
+            q_st.as_ref(),
+            k_st.as_ref(),
+            v_st.as_ref(),
+            nkv,
+            kv,
+            co,
+            None,
+            &out_shape,
+            None,
+            None,
+        )
         .map_err(|e| format!("m={seq} launch: {e}"))?;
     h.synchronize().map_err(|e| format!("sync: {e}"))?;
     let got = o.to_cpu_vec_f32().map_err(|e| format!("d2h: {e}"))?;
@@ -121,7 +139,18 @@ fn run_case(seq: usize) -> Result<(), String> {
         let qr_st = h2d(&dev, &qr, &Shape::new(vec![1, nh * hd]))?;
         let out1 = Shape::new(vec![1, nh * hd]);
         let (o1, h1) = dev
-            .qkv_attention(qr_st.as_ref(), k_st.as_ref(), v_st.as_ref(), nkv, kv, co + r as u32, None, &out1, None, None)
+            .qkv_attention(
+                qr_st.as_ref(),
+                k_st.as_ref(),
+                v_st.as_ref(),
+                nkv,
+                kv,
+                co + r as u32,
+                None,
+                &out1,
+                None,
+                None,
+            )
             .map_err(|e| format!("m=1 row {r} launch: {e}"))?;
         h1.synchronize().map_err(|e| format!("sync1: {e}"))?;
         let refr = o1.to_cpu_vec_f32().map_err(|e| format!("d2h1: {e}"))?;
@@ -132,7 +161,10 @@ fn run_case(seq: usize) -> Result<(), String> {
     }
     // Non-vacuous: the reference must not be all-zero.
     let nz = got.iter().filter(|x| x.abs() > 0.0).count();
-    assert!(nz > 0, "M={seq} output is all zero - the gate would be vacuous");
+    assert!(
+        nz > 0,
+        "M={seq} output is all zero - the gate would be vacuous"
+    );
     // This is an f16-KV accumulation-order gate, not a bitwise gate: the
     // split-K kernel sums in a different order than the M=1 kernel, and f16 KV
     // storage rounds. Measured floor: M=2 1.9e-2, M=3 3.1e-2. 5e-2 catches a

@@ -118,75 +118,79 @@ fn test_paged_attention_gpu_matches_reference() {
         let out_cpu = out_storage.to_cpu_vec_f32().unwrap();
         assert_eq!(out_cpu.len(), 16);
 
-    // Reconstruct flat K and V from pages
-    let mut k_flat = vec![0.0f32; (kv_seq_len * num_kv_heads * head_dim) as usize];
-    let mut v_flat = vec![0.0f32; (kv_seq_len * num_kv_heads * head_dim) as usize];
+        // Reconstruct flat K and V from pages
+        let mut k_flat = vec![0.0f32; (kv_seq_len * num_kv_heads * head_dim) as usize];
+        let mut v_flat = vec![0.0f32; (kv_seq_len * num_kv_heads * head_dim) as usize];
 
-    for b in 0..max_blocks {
-        let entry = table_entries[b as usize];
-        for t in 0..entry.page_size {
-            let j = (b * page_size + t) as usize;
-            if j >= kv_seq_len as usize {
-                break;
-            }
-            let physical_token = entry.block_id * page_size + t;
+        for b in 0..max_blocks {
+            let entry = table_entries[b as usize];
+            for t in 0..entry.page_size {
+                let j = (b * page_size + t) as usize;
+                if j >= kv_seq_len as usize {
+                    break;
+                }
+                let physical_token = entry.block_id * page_size + t;
 
-            for h_kv in 0..num_kv_heads as usize {
-                for d in 0..head_dim as usize {
-                    let page_offset = ((physical_token as usize * num_kv_heads as usize + h_kv)
-                        * head_dim as usize)
-                        + d;
-                    let flat_offset = ((j * num_kv_heads as usize + h_kv) * head_dim as usize) + d;
-                    k_flat[flat_offset] = k_cpu[page_offset];
-                    v_flat[flat_offset] = v_cpu[page_offset];
+                for h_kv in 0..num_kv_heads as usize {
+                    for d in 0..head_dim as usize {
+                        let page_offset = ((physical_token as usize * num_kv_heads as usize
+                            + h_kv)
+                            * head_dim as usize)
+                            + d;
+                        let flat_offset =
+                            ((j * num_kv_heads as usize + h_kv) * head_dim as usize) + d;
+                        k_flat[flat_offset] = k_cpu[page_offset];
+                        v_flat[flat_offset] = v_cpu[page_offset];
+                    }
                 }
             }
         }
-    }
 
-    // CPU reference attention logic
-    let mut want_out = [0.0f32; 16];
-    let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
+        // CPU reference attention logic
+        let mut want_out = [0.0f32; 16];
+        let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
 
-    for h in 0..num_heads as usize {
-        let kv_head = h / (num_heads as usize / num_kv_heads as usize);
+        for h in 0..num_heads as usize {
+            let kv_head = h / (num_heads as usize / num_kv_heads as usize);
 
-        let mut scores = vec![0.0f32; kv_seq_len as usize];
-        let mut max_score = -1e30f32;
+            let mut scores = vec![0.0f32; kv_seq_len as usize];
+            let mut max_score = -1e30f32;
 
-        for j in 0..kv_seq_len as usize {
-            let mut dot = 0.0f32;
-            for d in 0..head_dim as usize {
-                let q_val = q_cpu[h * head_dim as usize + d];
-                let k_val = k_flat[(j * num_kv_heads as usize + kv_head) * head_dim as usize + d];
-                dot += q_val * k_val;
-            }
-            let score = dot * inv_sqrt_d;
-            scores[j] = score;
-            if score > max_score {
-                max_score = score;
-            }
-        }
-
-        let mut sum_exp = 0.0f32;
-        let mut exp_scores = vec![0.0f32; kv_seq_len as usize];
-        for j in 0..kv_seq_len as usize {
-            let val = (scores[j] - max_score).exp();
-            exp_scores[j] = val;
-            sum_exp += val;
-        }
-
-        for d in 0..head_dim as usize {
-            let mut val_acc = 0.0f32;
             for j in 0..kv_seq_len as usize {
-                let v_val = v_flat[(j * num_kv_heads as usize + kv_head) * head_dim as usize + d];
-                val_acc += exp_scores[j] * v_val;
+                let mut dot = 0.0f32;
+                for d in 0..head_dim as usize {
+                    let q_val = q_cpu[h * head_dim as usize + d];
+                    let k_val =
+                        k_flat[(j * num_kv_heads as usize + kv_head) * head_dim as usize + d];
+                    dot += q_val * k_val;
+                }
+                let score = dot * inv_sqrt_d;
+                scores[j] = score;
+                if score > max_score {
+                    max_score = score;
+                }
             }
-            want_out[h * head_dim as usize + d] = val_acc / sum_exp;
-        }
-    }
 
-    // Assert relative error is within tolerance
+            let mut sum_exp = 0.0f32;
+            let mut exp_scores = vec![0.0f32; kv_seq_len as usize];
+            for j in 0..kv_seq_len as usize {
+                let val = (scores[j] - max_score).exp();
+                exp_scores[j] = val;
+                sum_exp += val;
+            }
+
+            for d in 0..head_dim as usize {
+                let mut val_acc = 0.0f32;
+                for j in 0..kv_seq_len as usize {
+                    let v_val =
+                        v_flat[(j * num_kv_heads as usize + kv_head) * head_dim as usize + d];
+                    val_acc += exp_scores[j] * v_val;
+                }
+                want_out[h * head_dim as usize + d] = val_acc / sum_exp;
+            }
+        }
+
+        // Assert relative error is within tolerance
         for i in 0..out_cpu.len() {
             let got = out_cpu[i];
             let want = want_out[i];

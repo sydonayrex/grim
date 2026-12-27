@@ -34,8 +34,8 @@
 
 use std::time::Instant;
 
-use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_backend_rocm::RocmDevice;
+use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_tensor::{
     ArithType, CoreTensorOps, DType, MemoryOps, QuantFormat, QuantOps, Shape, Storage,
 };
@@ -82,23 +82,113 @@ fn cases() -> Vec<Case> {
     // from the GGUF: shape = (k, n), multiplicity = layer count. Q4_K is 71% of
     // the GEMV bytes, Q6_K 28%, Q5_K (ssm_out) 6.5%.
     vec![
-        Case { label: "ffn_gate", qfmt: QuantFormat::Q4K, k: 5120, n: 17408, multiplicity: 65 },
-        Case { label: "ffn_up", qfmt: QuantFormat::Q4K, k: 5120, n: 17408, multiplicity: 65 },
-        Case { label: "ffn_down", qfmt: QuantFormat::Q6K, k: 17408, n: 5120, multiplicity: 33 },
-        Case { label: "ffn_down", qfmt: QuantFormat::Q4K, k: 17408, n: 5120, multiplicity: 32 },
-        Case { label: "lm_head", qfmt: QuantFormat::Q6K, k: 5120, n: 248320, multiplicity: 1 },
-        Case { label: "ssm_out", qfmt: QuantFormat::Q5K, k: 6144, n: 5120, multiplicity: 48 },
-        Case { label: "attn_qkv", qfmt: QuantFormat::Q6K, k: 5120, n: 10240, multiplicity: 24 },
-        Case { label: "attn_qkv", qfmt: QuantFormat::Q4K, k: 5120, n: 10240, multiplicity: 24 },
-        Case { label: "attn_gate", qfmt: QuantFormat::Q4K, k: 5120, n: 6144, multiplicity: 48 },
-        Case { label: "attn_q", qfmt: QuantFormat::Q4K, k: 5120, n: 12288, multiplicity: 17 },
-        Case { label: "attn_output", qfmt: QuantFormat::Q4K, k: 6144, n: 5120, multiplicity: 17 },
-        Case { label: "attn_k", qfmt: QuantFormat::Q4K, k: 5120, n: 1024, multiplicity: 17 },
-        Case { label: "attn_v", qfmt: QuantFormat::Q6K, k: 5120, n: 1024, multiplicity: 9 },
+        Case {
+            label: "ffn_gate",
+            qfmt: QuantFormat::Q4K,
+            k: 5120,
+            n: 17408,
+            multiplicity: 65,
+        },
+        Case {
+            label: "ffn_up",
+            qfmt: QuantFormat::Q4K,
+            k: 5120,
+            n: 17408,
+            multiplicity: 65,
+        },
+        Case {
+            label: "ffn_down",
+            qfmt: QuantFormat::Q6K,
+            k: 17408,
+            n: 5120,
+            multiplicity: 33,
+        },
+        Case {
+            label: "ffn_down",
+            qfmt: QuantFormat::Q4K,
+            k: 17408,
+            n: 5120,
+            multiplicity: 32,
+        },
+        Case {
+            label: "lm_head",
+            qfmt: QuantFormat::Q6K,
+            k: 5120,
+            n: 248320,
+            multiplicity: 1,
+        },
+        Case {
+            label: "ssm_out",
+            qfmt: QuantFormat::Q5K,
+            k: 6144,
+            n: 5120,
+            multiplicity: 48,
+        },
+        Case {
+            label: "attn_qkv",
+            qfmt: QuantFormat::Q6K,
+            k: 5120,
+            n: 10240,
+            multiplicity: 24,
+        },
+        Case {
+            label: "attn_qkv",
+            qfmt: QuantFormat::Q4K,
+            k: 5120,
+            n: 10240,
+            multiplicity: 24,
+        },
+        Case {
+            label: "attn_gate",
+            qfmt: QuantFormat::Q4K,
+            k: 5120,
+            n: 6144,
+            multiplicity: 48,
+        },
+        Case {
+            label: "attn_q",
+            qfmt: QuantFormat::Q4K,
+            k: 5120,
+            n: 12288,
+            multiplicity: 17,
+        },
+        Case {
+            label: "attn_output",
+            qfmt: QuantFormat::Q4K,
+            k: 6144,
+            n: 5120,
+            multiplicity: 17,
+        },
+        Case {
+            label: "attn_k",
+            qfmt: QuantFormat::Q4K,
+            k: 5120,
+            n: 1024,
+            multiplicity: 17,
+        },
+        Case {
+            label: "attn_v",
+            qfmt: QuantFormat::Q6K,
+            k: 5120,
+            n: 1024,
+            multiplicity: 9,
+        },
         // Synthetic body shapes (multiplicity 0, not in the coverage sum):
         // keep the shared branch observable for formats the 27B lacks.
-        Case { label: "q6k_body(synthetic)", qfmt: QuantFormat::Q6K, k: 3584, n: 3584, multiplicity: 0 },
-        Case { label: "iq4xs_body(synthetic)", qfmt: QuantFormat::Iq4Xs, k: 3584, n: 3584, multiplicity: 0 },
+        Case {
+            label: "q6k_body(synthetic)",
+            qfmt: QuantFormat::Q6K,
+            k: 3584,
+            n: 3584,
+            multiplicity: 0,
+        },
+        Case {
+            label: "iq4xs_body(synthetic)",
+            qfmt: QuantFormat::Iq4Xs,
+            k: 3584,
+            n: 3584,
+            multiplicity: 0,
+        },
     ]
 }
 
@@ -123,7 +213,11 @@ fn time_calls(
             .expect("quantized_matmul");
         keep.push((o, h));
     }
-    keep.last().expect("reps > 0").1.synchronize().expect("sync");
+    keep.last()
+        .expect("reps > 0")
+        .1
+        .synchronize()
+        .expect("sync");
     // The KQuant GEMV arms return a ReadyHandle (no-op synchronize), so the
     // handle alone would time enqueue only. hipDeviceSynchronize is the
     // honest drain; it is what the D2H copy in production forces anyway.
@@ -167,7 +261,9 @@ fn mtp_window_gemv_ratios() {
             // rows. Repeating whole rows keeps every block scale a real
             // packed value.
             let tile_rows = 64usize;
-            let w: Vec<f32> = (0..tile_rows * k).map(|_| rand_f32(&mut seed) * 0.1).collect();
+            let w: Vec<f32> = (0..tile_rows * k)
+                .map(|_| rand_f32(&mut seed) * 0.1)
+                .collect();
             let tile = pack(qfmt, &w);
             let row_bytes = tile.len() / tile_rows;
             assert_eq!(tile.len(), tile_rows * row_bytes);
@@ -185,20 +281,30 @@ fn mtp_window_gemv_ratios() {
         };
 
         let w_bytes = b_bytes.len() as u64;
-        let q_dtype = DType { arith: ArithType::F32, storage: Storage::from(qfmt) };
-        let b_dev = MemoryOps::from_cpu_bytes(&dev, &b_bytes, &Shape::new(vec![b_bytes.len()]), q_dtype)
-            .expect("upload weight");
+        let q_dtype = DType {
+            arith: ArithType::F32,
+            storage: Storage::from(qfmt),
+        };
+        let b_dev =
+            MemoryOps::from_cpu_bytes(&dev, &b_bytes, &Shape::new(vec![b_bytes.len()]), q_dtype)
+                .expect("upload weight");
 
         let rows: Vec<f32> = (0..2 * k).map(|_| rand_f32(&mut seed)).collect();
         let a1 = CoreTensorOps::from_cpu(&dev, &rows[..k], &Shape::new(vec![1, k]), DType::F32)
             .expect("a1");
-        let a2 = CoreTensorOps::from_cpu(&dev, &rows, &Shape::new(vec![2, k]), DType::F32)
-            .expect("a2");
+        let a2 =
+            CoreTensorOps::from_cpu(&dev, &rows, &Shape::new(vec![2, k]), DType::F32).expect("a2");
 
         // Warmup (also fills the Q8_1 act cache for each m).
         for (a, m) in [(&a1, 1usize), (&a2, 2)] {
             let (o, h) = dev
-                .quantized_matmul(a.as_ref(), b_dev.as_ref(), &[], qfmt, &Shape::new(vec![m, n]))
+                .quantized_matmul(
+                    a.as_ref(),
+                    b_dev.as_ref(),
+                    &[],
+                    qfmt,
+                    &Shape::new(vec![m, n]),
+                )
                 .expect("warmup");
             h.synchronize().expect("sync");
             drop(o);
@@ -208,15 +314,33 @@ fn mtp_window_gemv_ratios() {
         let t1_once = time_calls(&dev, b_dev.as_ref(), a1.as_ref(), qfmt, 1, n, 1);
         // ~30 ms of work per arm, capped so the kept outputs stay < 128 MB.
         let out_bytes = (n * 4) as f64;
-        let reps = ((0.03 / t1_once.max(1e-9)) as usize).clamp(3, 200).min((128e6 / out_bytes) as usize);
+        let reps = ((0.03 / t1_once.max(1e-9)) as usize)
+            .clamp(3, 200)
+            .min((128e6 / out_bytes) as usize);
         // Interleaved best-of-3: alternating the m=1 and m=2 batches keeps
         // DVFS drift from loading onto one arm (a sequential m=1-then-m=2
         // run swung unchanged kernels by +-20%). Min per arm is the least
         // noisy estimate; the GPU is flock-serialized.
         let (mut t1, mut t2) = (f64::INFINITY, f64::INFINITY);
         for _ in 0..3 {
-            t1 = t1.min(time_calls(&dev, b_dev.as_ref(), a1.as_ref(), qfmt, 1, n, reps));
-            t2 = t2.min(time_calls(&dev, b_dev.as_ref(), a2.as_ref(), qfmt, 2, n, reps));
+            t1 = t1.min(time_calls(
+                &dev,
+                b_dev.as_ref(),
+                a1.as_ref(),
+                qfmt,
+                1,
+                n,
+                reps,
+            ));
+            t2 = t2.min(time_calls(
+                &dev,
+                b_dev.as_ref(),
+                a2.as_ref(),
+                qfmt,
+                2,
+                n,
+                reps,
+            ));
         }
         let ratio = t2 / t1;
 
@@ -246,7 +370,10 @@ fn mtp_window_gemv_ratios() {
         weighted_num / covered_total as f64,
         100.0 * covered_le115 as f64 / covered_total as f64
     );
-    eprintln!("[summary arm={arm}] covered GEMV bytes = {covered_bytes} ({:.2} GiB)", covered_bytes as f64 / (1u64 << 30) as f64);
+    eprintln!(
+        "[summary arm={arm}] covered GEMV bytes = {covered_bytes} ({:.2} GiB)",
+        covered_bytes as f64 / (1u64 << 30) as f64
+    );
 }
 
 /// The real 27B LM head (Q6_K, n=248320, k=5120) at m=1,2,4,8: which eager
@@ -269,7 +396,9 @@ fn lm_head_27b_m_sweep() {
 
     // Weight: 64 real rows packed once, repeated to n rows.
     let tile_rows = 64usize;
-    let w: Vec<f32> = (0..tile_rows * k).map(|_| rand_f32(&mut seed) * 0.1).collect();
+    let w: Vec<f32> = (0..tile_rows * k)
+        .map(|_| rand_f32(&mut seed) * 0.1)
+        .collect();
     let tile = pack(qfmt, &w);
     let row_bytes = tile.len() / tile_rows;
     let mut b = Vec::with_capacity(row_bytes * n);
@@ -277,13 +406,22 @@ fn lm_head_27b_m_sweep() {
         b.extend_from_slice(&tile);
     }
     b.extend_from_slice(&tile[..row_bytes * (n % tile_rows)]);
-    let q_dtype = DType { arith: ArithType::F32, storage: Storage::from(qfmt) };
+    let q_dtype = DType {
+        arith: ArithType::F32,
+        storage: Storage::from(qfmt),
+    };
     let b_dev = MemoryOps::from_cpu_bytes(&dev, &b, &Shape::new(vec![b.len()]), q_dtype)
         .expect("upload head");
 
     let a_rows: Vec<f32> = (0..8 * k).map(|_| rand_f32(&mut seed)).collect();
-    let f32_dt = || DType { arith: ArithType::F32, storage: Storage::Native };
-    let u8_dt = || DType { arith: ArithType::U8, storage: Storage::Native };
+    let f32_dt = || DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    };
+    let u8_dt = || DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    };
     let b_st = grim_backend_rocm::as_rocm(b_dev.as_ref()).expect("head weights on rocm");
     let mut t1 = f64::INFINITY;
     let mut results = Vec::new();
@@ -294,7 +432,10 @@ fn lm_head_27b_m_sweep() {
         // kernel instead (and never the multi-row forms under test).
         let a_f32 = MemoryOps::from_cpu_bytes(
             &dev,
-            &a_rows[..m * k].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+            &a_rows[..m * k]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
             &Shape::new(vec![m, k]),
             f32_dt(),
         )
@@ -308,7 +449,8 @@ fn lm_head_27b_m_sweep() {
         .expect("a81");
         let a_f32_st = grim_backend_rocm::as_rocm(&*a_f32).expect("a rocm");
         let a_st = grim_backend_rocm::as_rocm(&*a_q81).expect("a81 rocm");
-        dev.launch_quantize_q8_1(a_f32_st, a_st, m, k).expect("quantize act");
+        dev.launch_quantize_q8_1(a_f32_st, a_st, m, k)
+            .expect("quantize act");
         let y = MemoryOps::from_cpu_bytes(
             &dev,
             &vec![0u8; m * n * 4],
@@ -318,13 +460,15 @@ fn lm_head_27b_m_sweep() {
         .expect("y");
         let y_st = grim_backend_rocm::as_rocm(&*y).expect("y rocm");
         // Warmup (JIT + act caches for this m).
-        dev.launch_dot4_q6k_q81_gemv(a_st, b_st, y_st, m, n, k).expect("warm");
+        dev.launch_dot4_q6k_q81_gemv(a_st, b_st, y_st, m, n, k)
+            .expect("warm");
         dev.synchronize();
         let time = |reps: usize| -> f64 {
             dev.synchronize();
             let t0 = Instant::now();
             for _ in 0..reps {
-                dev.launch_dot4_q6k_q81_gemv(a_st, b_st, y_st, m, n, k).expect("gemv");
+                dev.launch_dot4_q6k_q81_gemv(a_st, b_st, y_st, m, n, k)
+                    .expect("gemv");
             }
             dev.synchronize();
             t0.elapsed().as_secs_f64() / reps as f64

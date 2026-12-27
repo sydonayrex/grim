@@ -62,10 +62,10 @@
 
 use std::time::Instant;
 
-use grim_backend_rocm::{as_rocm, require_gpu_device, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm, require_gpu_device};
 use grim_tensor::{
-    ArithType, BackendStorage, CoreTensorOps, DType, KQuantScheme, MemoryOps, QuantFormat, QuantOps,
-    Shape, Storage,
+    ArithType, BackendStorage, CoreTensorOps, DType, KQuantScheme, MemoryOps, QuantFormat,
+    QuantOps, Shape, Storage,
 };
 
 const ITERS: usize = 25;
@@ -206,7 +206,15 @@ fn read_f32(s: &dyn BackendStorage) -> Vec<f32> {
     s.to_cpu_vec_f32().expect("read back f32 output")
 }
 
-fn report(shape: (usize, usize), m: usize, arm: &str, us: f64, bytes: f64, got: &[f32], want: &[f32]) {
+fn report(
+    shape: (usize, usize),
+    m: usize,
+    arm: &str,
+    us: f64,
+    bytes: f64,
+    got: &[f32],
+    want: &[f32],
+) {
     let acc = accuracy(got, want);
     let gbs = bytes / (us * 1e-6) / 1e9;
     eprintln!(
@@ -286,9 +294,14 @@ fn run_shape(dev: &RocmDevice, n: usize, k: usize) {
             handle.synchronize().expect("dispatch sync");
             last = Some(out_s);
         });
-        let got = last.expect("dispatch produced an output").to_cpu_vec_f32().expect("readback");
+        let got = last
+            .expect("dispatch produced an output")
+            .to_cpu_vec_f32()
+            .expect("readback");
         let routes = routes_observed();
-        let took_rocblas = routes.iter().any(|r| r.starts_with("grim_dequant_q4k_f16="));
+        let took_rocblas = routes
+            .iter()
+            .any(|r| r.starts_with("grim_dequant_q4k_f16="));
         if took_rocblas {
             report(shape, m, "rocBLAS f16", roc_us, q4k_bytes, &got, &want);
         } else {
@@ -305,7 +318,11 @@ fn run_shape(dev: &RocmDevice, n: usize, k: usize) {
             "{:>10} {m:>3} {:<16} routes observed: {}",
             format!("{}x{}", n, k),
             "dispatch route",
-            if routes.is_empty() { "(none recorded)".to_string() } else { routes.join(", ") }
+            if routes.is_empty() {
+                "(none recorded)".to_string()
+            } else {
+                routes.join(", ")
+            }
         );
 
         // (b) 64x128 big-tile Q4_K WMMA, production a16 shape.
@@ -315,7 +332,15 @@ fn run_shape(dev: &RocmDevice, n: usize, k: usize) {
             dev.launch_wmma_big64x128_q4k_a16_for_ab(a, b, ob, m, n, k)
                 .expect("big64x128");
         });
-        report(shape, m, "big64x128", big_us, q4k_bytes, &read_f32(out_big.as_ref()), &want);
+        report(
+            shape,
+            m,
+            "big64x128",
+            big_us,
+            q4k_bytes,
+            &read_f32(out_big.as_ref()),
+            &want,
+        );
 
         // (c) dot4 Q4_K x Q8_1 path.
         let q81_bytes = (k / 32) * 36 * m;
@@ -325,11 +350,20 @@ fn run_shape(dev: &RocmDevice, n: usize, k: usize) {
         let out_dot4 = MemoryOps::alloc_storage(dev, &out_shape, f32ty.clone()).expect("alloc out");
         let o4 = as_rocm(out_dot4.as_ref()).expect("out rocm");
         let dot4_us = time_median_us(dev, || {
-            dev.launch_quantize_q8_1(a, act_r, m, k).expect("q81 quantize");
+            dev.launch_quantize_q8_1(a, act_r, m, k)
+                .expect("q81 quantize");
             dev.launch_dot4_q4k_q81_gemv_for_ab(act_r, b, o4, m, n, k)
                 .expect("dot4 q81");
         });
-        report(shape, m, "dot4 q81", dot4_us, q4k_bytes, &read_f32(out_dot4.as_ref()), &want);
+        report(
+            shape,
+            m,
+            "dot4 q81",
+            dot4_us,
+            q4k_bytes,
+            &read_f32(out_dot4.as_ref()),
+            &want,
+        );
     }
 }
 

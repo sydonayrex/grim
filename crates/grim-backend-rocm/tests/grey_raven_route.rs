@@ -21,9 +21,7 @@ fn dispatch_routes_to_the_grey_kernel() -> TestResult {
     let Some(dev) = gpu_device() else {
         return Ok(());
     };
-    if let Some(reason) =
-        grim_backend_rocm::device::util::skip_unless_arch("gfx12")
-    {
+    if let Some(reason) = grim_backend_rocm::device::util::skip_unless_arch("gfx12") {
         eprintln!("{reason}");
         return Ok(());
     }

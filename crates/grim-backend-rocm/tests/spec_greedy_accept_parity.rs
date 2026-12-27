@@ -52,15 +52,7 @@ impl SimpleRng {
 
 /// Tie-heavy candidate values. +inf and -inf included so the ordering around
 /// the extremes is exercised too.
-const TIE_VALUES: [f32; 7] = [
-    -2.0,
-    -1.0,
-    0.0,
-    1.0,
-    2.0,
-    f32::INFINITY,
-    f32::NEG_INFINITY,
-];
+const TIE_VALUES: [f32; 7] = [-2.0, -1.0, 0.0, 1.0, 2.0, f32::INFINITY, f32::NEG_INFINITY];
 
 /// Mirrors the host scan exactly: strict `>` from index 0 with best = -inf.
 fn host_argmax(row: &[f32]) -> usize {
@@ -230,9 +222,18 @@ fn device_greedy_accept_matches_host_oracle() {
             accepted_any += 1;
         }
     }
-    assert!(accepted_any > 500, "generator too reject-heavy: {accepted_any}");
-    assert!(accepted_all > 50, "generator never accepts a full window: {accepted_all}");
-    assert!(mid_reject > 100, "generator never rejects mid-window: {mid_reject}");
+    assert!(
+        accepted_any > 500,
+        "generator too reject-heavy: {accepted_any}"
+    );
+    assert!(
+        accepted_all > 50,
+        "generator never accepts a full window: {accepted_all}"
+    );
+    assert!(
+        mid_reject > 100,
+        "generator never rejects mid-window: {mid_reject}"
+    );
 }
 
 /// Deterministic pin of the three row rules (ties, NaN, all-NaN) plus the

@@ -7,7 +7,7 @@
 //! folded tail never fires there. These tests use non-multiple shapes where
 //! the upper lanes of a wave exercise the predicated steps, and gate on
 //! bit-identity (GEMVs) / one-grid-step tolerance (the i8 norm).
-use grim_backend_rocm::{as_rocm, CoreTensorOps as _, RocmDevice};
+use grim_backend_rocm::{CoreTensorOps as _, RocmDevice, as_rocm};
 use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
 
 fn gpu_device() -> Option<RocmDevice> {
@@ -46,14 +46,21 @@ fn fp32_gemv_v2_tail_parity() -> Result<(), String> {
         arith: ArithType::F32,
         storage: Storage::Native,
     };
-    for &(n, k, m) in &[(67usize, 130usize, 1usize), (68, 400, 4), (5, 5000, 1), (1, 1, 1)] {
+    for &(n, k, m) in &[
+        (67usize, 130usize, 1usize),
+        (68, 400, 4),
+        (5, 5000, 1),
+        (1, 1, 1),
+    ] {
         let mut rng = Lcg(0xA11CE7A1 ^ (n * 31 + k) as u64);
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
         let b: Vec<f32> = (0..n * k).map(|_| rng.next_f32()).collect();
-        let a_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
-            .map_err(|e| e.to_string())?;
-        let b_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&b), &Shape::new(vec![n * k]), f32ty.clone())
-            .map_err(|e| e.to_string())?;
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
+                .map_err(|e| e.to_string())?;
+        let b_st =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&b), &Shape::new(vec![n * k]), f32ty.clone())
+                .map_err(|e| e.to_string())?;
         let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone())
             .map_err(|e| e.to_string())?;
         let o2 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone())
@@ -66,8 +73,12 @@ fn fp32_gemv_v2_tail_parity() -> Result<(), String> {
         dev.launch_fp32_gemv_v2_for_ab(a_r, b_r, o2_r, m, n, k)
             .map_err(|e| e.to_string())?;
         dev.synchronize();
-        let bytes1 = o1_r.copy_to_host().map_err(|e| format!("copy_to_host: {e}"))?;
-        let bytes2 = o2_r.copy_to_host().map_err(|e| format!("copy_to_host: {e}"))?;
+        let bytes1 = o1_r
+            .copy_to_host()
+            .map_err(|e| format!("copy_to_host: {e}"))?;
+        let bytes2 = o2_r
+            .copy_to_host()
+            .map_err(|e| format!("copy_to_host: {e}"))?;
         let out1: Vec<f32> = bytes1
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -81,7 +92,10 @@ fn fp32_gemv_v2_tail_parity() -> Result<(), String> {
             .zip(&out2)
             .filter(|(x, y)| x.to_bits() != y.to_bits())
             .count();
-        assert_eq!(diffs, 0, "fp32_gemv_v2 not bit-identical at n={n} k={k} m={m}");
+        assert_eq!(
+            diffs, 0,
+            "fp32_gemv_v2 not bit-identical at n={n} k={k} m={m}"
+        );
         println!("fp32       tail parity n={n:<5} k={k:<5} m={m}: bit-identical to v1 (0 diffs)");
     }
     Ok(())
@@ -126,9 +140,16 @@ fn bf16_gemv_v2_tail_parity() -> Result<(), String> {
         dev.launch_dot2_bf16_gemv_v2_for_ab(a_r, b_r, o2_r, m, n, k)
             .map_err(|e| e.to_string())?;
         dev.synchronize();
-        let out1: Vec<u8> = o1_r.copy_to_host().map_err(|e| format!("copy_to_host: {e}"))?;
-        let out2: Vec<u8> = o2_r.copy_to_host().map_err(|e| format!("copy_to_host: {e}"))?;
-        assert_eq!(out1, out2, "bf16_gemv_v2 not bit-identical at n={n} k={k} m={m}");
+        let out1: Vec<u8> = o1_r
+            .copy_to_host()
+            .map_err(|e| format!("copy_to_host: {e}"))?;
+        let out2: Vec<u8> = o2_r
+            .copy_to_host()
+            .map_err(|e| format!("copy_to_host: {e}"))?;
+        assert_eq!(
+            out1, out2,
+            "bf16_gemv_v2 not bit-identical at n={n} k={k} m={m}"
+        );
         println!("bf16       tail parity n={n:<5} k={k:<5} m={m}: bit-identical to v1 (0 diffs)");
     }
     Ok(())
@@ -152,18 +173,18 @@ fn rms_norm_tail_parity() -> Result<(), String> {
         let x: Vec<f32> = (0..rows * dim).map(|_| rng.next_f32()).collect();
         let w: Vec<f32> = (0..dim).map(|_| 0.5 + rng.next_f32().abs()).collect();
         let eps = 1e-5f32;
-        let x_dev = MemoryOps::from_cpu_bytes(
-            &dev,
-            f32_bytes(&x),
-            &SH::new(vec![rows, dim]),
-            DT::F32,
-        )
-        .map_err(|e| e.to_string())?;
-        let w_dev =
-            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&w), &SH::new(vec![dim]), DT::F32)
+        let x_dev =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&x), &SH::new(vec![rows, dim]), DT::F32)
                 .map_err(|e| e.to_string())?;
+        let w_dev = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&w), &SH::new(vec![dim]), DT::F32)
+            .map_err(|e| e.to_string())?;
         let (s, h) = dev
-            .rms_norm(x_dev.as_ref(), w_dev.as_ref(), eps, &SH::new(vec![rows, dim]))
+            .rms_norm(
+                x_dev.as_ref(),
+                w_dev.as_ref(),
+                eps,
+                &SH::new(vec![rows, dim]),
+            )
             .map_err(|e| e.to_string())?;
         h.synchronize().map_err(|e| e.to_string())?;
         let out = s.to_cpu_vec_f32().map_err(|e| e.to_string())?;

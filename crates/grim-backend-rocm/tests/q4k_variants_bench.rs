@@ -3,7 +3,7 @@
 //! - Variant 1 (Prefetch): `grim_dot4_q4k_q81_gemv_sub_v3_prefetch`
 //! - Variant 2 (Dual Row): `grim_dot4_q4k_q81_gemv_rows_r2` (at M=2)
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
 use std::time::Instant;
 
@@ -34,9 +34,13 @@ fn bench_q4k_variants() -> TestResult {
         return Ok(());
     };
 
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
     println!("Q4_K INT8 DOT4 GEMV VARIANT BENCHMARK (60 MB WEIGHT TENSOR: N=22016, K=5120)");
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 
     // K=5120: 20 super-blocks (256 weights, 144 bytes) -> 2880 bytes/column.
     // N=22016 -> 22016 * 2880 = 63,406,080 bytes = 60.47 MB weight tensor.
@@ -101,7 +105,11 @@ fn bench_q4k_variants() -> TestResult {
         // 1. Run Baseline sub_v2
         dev.launch_dot4_q4k_q81_gemv_sub_v2_for_ab(a_st, w_st, y_st, m, n, k)?;
         dev.synchronize();
-        let res_base = y_st.copy_to_host()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
+        let res_base = y_st
+            .copy_to_host()?
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect::<Vec<f32>>();
 
         // 2. Run Variant 1 (v3_prefetch). The kernel is m==1-only by contract,
         // so it is skipped at larger m rather than failing the bench.
@@ -110,7 +118,11 @@ fn bench_q4k_variants() -> TestResult {
         if m == 1 {
             dev.launch_dot4_q4k_q81_gemv_sub_v3_prefetch_for_ab(a_st, w_st, y_st, m, n, k)?;
             dev.synchronize();
-            let res_v3 = y_st.copy_to_host()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
+            let res_v3 = y_st
+                .copy_to_host()?
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<f32>>();
 
             // Parity check v3 vs baseline
             for (g, x) in res_v3.iter().zip(&res_base) {
@@ -131,7 +143,11 @@ fn bench_q4k_variants() -> TestResult {
         if m == 2 {
             dev.launch_dot4_q4k_q81_gemv_rows_r2_for_ab(a_st, w_st, y_st, m, n, k)?;
             dev.synchronize();
-            let res_r2 = y_st.copy_to_host()?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<f32>>();
+            let res_r2 = y_st
+                .copy_to_host()?
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<f32>>();
             for (g, x) in res_r2.iter().zip(&res_base) {
                 let d = (g - x).abs();
                 if d > 0.0 {
@@ -187,17 +203,42 @@ fn bench_q4k_variants() -> TestResult {
 
         let total_bytes = w_q4k.len() as f64;
         println!("\nLatency breakdown for M={m}:");
-        println!("---------------------------------------------------------------------------------------------------");
-        println!("Variant                                | Latency (us) | Speedup vs Base | Eff. GB/s | Per-Token us");
-        println!("---------------------------------------------------------------------------------------------------");
-        println!("Baseline (sub_v2)                      | {:>10.2} us | 1.00x           | {:>8.1}  | {:>10.2} us", base_us, total_bytes / 1e9 / (base_us * 1e-6), base_us / m as f64);
+        println!(
+            "---------------------------------------------------------------------------------------------------"
+        );
+        println!(
+            "Variant                                | Latency (us) | Speedup vs Base | Eff. GB/s | Per-Token us"
+        );
+        println!(
+            "---------------------------------------------------------------------------------------------------"
+        );
+        println!(
+            "Baseline (sub_v2)                      | {:>10.2} us | 1.00x           | {:>8.1}  | {:>10.2} us",
+            base_us,
+            total_bytes / 1e9 / (base_us * 1e-6),
+            base_us / m as f64
+        );
         if m == 1 {
-            println!("Variant 1 (v3_prefetch)                | {:>10.2} us | {:>4.2}x           | {:>8.1}  | {:>10.2} us", v3_us, base_us / v3_us, total_bytes / 1e9 / (v3_us * 1e-6), v3_us / m as f64);
+            println!(
+                "Variant 1 (v3_prefetch)                | {:>10.2} us | {:>4.2}x           | {:>8.1}  | {:>10.2} us",
+                v3_us,
+                base_us / v3_us,
+                total_bytes / 1e9 / (v3_us * 1e-6),
+                v3_us / m as f64
+            );
         }
         if m == 2 {
-            println!("Variant 2 (rows_r2 dual row reuse)     | {:>10.2} us | {:>4.2}x           | {:>8.1}  | {:>10.2} us", r2_us, base_us / r2_us, total_bytes / 1e9 / (r2_us * 1e-6), r2_us / m as f64);
+            println!(
+                "Variant 2 (rows_r2 dual row reuse)     | {:>10.2} us | {:>4.2}x           | {:>8.1}  | {:>10.2} us",
+                r2_us,
+                base_us / r2_us,
+                total_bytes / 1e9 / (r2_us * 1e-6),
+                r2_us / m as f64
+            );
         }
-        println!("===================================================================================================");
+        println!(
+            "==================================================================================================="
+        );
     }
 
     Ok(())

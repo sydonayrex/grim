@@ -10,7 +10,7 @@
 
 #![allow(unnameable_test_items, dead_code, unused_variables, unused_imports)]
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{
     ArithType, AttentionOps, BackendStorage, CoreTensorOps, DType, MemoryOps, QuantOps, Shape,
     Storage,
@@ -226,7 +226,11 @@ macro_rules! fam_cell {
         #[test]
         fn $name() -> Result<(), String> {
             let Some(dev) = gpu_device() else {
-                eprintln!("SWEEP SKIP {} m={}: GRIM_GPU_TEST unset", stringify!($name), $m);
+                eprintln!(
+                    "SWEEP SKIP {} m={}: GRIM_GPU_TEST unset",
+                    stringify!($name),
+                    $m
+                );
                 return Ok(());
             };
             $fun(&dev, $m)

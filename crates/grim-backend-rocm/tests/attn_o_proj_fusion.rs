@@ -58,7 +58,11 @@ fn fused_attn_output_proj_matches_unfused() {
                 fill(hidden * hidden, -0.2),
             )
         };
-        let label = if pass == 0 { "positive" } else { "signed(-seed)" };
+        let label = if pass == 0 {
+            "positive"
+        } else {
+            "signed(-seed)"
+        };
 
         let q = dev
             .from_cpu(
@@ -136,7 +140,11 @@ fn fused_attn_output_proj_matches_unfused() {
         h.synchronize().unwrap();
         let got = fused.to_cpu_vec_f32().unwrap();
 
-        assert_eq!(got.len(), want.len(), "fused output length mismatch ({label})");
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "fused output length mismatch ({label})"
+        );
         let tol = 2e-3f32;
         let mut worst = 0.0f32;
         for i in 0..want.len() {

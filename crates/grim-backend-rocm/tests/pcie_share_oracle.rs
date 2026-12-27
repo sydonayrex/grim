@@ -5,7 +5,10 @@ use grim_backend_rocm::device::moe_hybrid_exec::{
 #[test]
 fn oracle_compute_pcie_share_never_idles_cpu_pool() {
     let share = compute_pcie_share(28.0, 25.0);
-    assert!((share - (28.0 / 59.25)).abs() < 1e-5, "unexpected share {share}");
+    assert!(
+        (share - (28.0 / 59.25)).abs() < 1e-5,
+        "unexpected share {share}"
+    );
     assert!(share >= 0.10 && share <= 0.95);
 
     let share_low = compute_pcie_share(28.0, 10.0);

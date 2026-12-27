@@ -126,7 +126,11 @@ fn host_reference_round_trips_the_blocks() {
     // A block with a non-zero scale must have at least one non-zero code.
     let ordinary = 3 * Q81_BYTES;
     assert_ne!(&q[ordinary..ordinary + 2], &0u16.to_le_bytes());
-    assert!(q[ordinary + 4..ordinary + Q81_BYTES].iter().any(|&c| c != 0));
+    assert!(
+        q[ordinary + 4..ordinary + Q81_BYTES]
+            .iter()
+            .any(|&c| c != 0)
+    );
 
     // Every code is inside the int8 range the dot4 consumers assume.
     for chunk in q.chunks_exact(Q81_BYTES) {
@@ -175,7 +179,9 @@ fn zero_bytes(dev: &RocmDevice, n: usize, arith: ArithType) -> Box<dyn BackendSt
 }
 
 fn rocm(t: &dyn BackendStorage) -> &RocmStorage {
-    t.as_any().downcast_ref::<RocmStorage>().expect("RocmStorage")
+    t.as_any()
+        .downcast_ref::<RocmStorage>()
+        .expect("RocmStorage")
 }
 
 /// Recorded from the PRE-change `grim_quantize_q8_1` on the fixture above.

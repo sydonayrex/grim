@@ -29,8 +29,14 @@ fn rmsnorm_quant_q81_dual_parity() {
         eprintln!("[SKIP] requires GRIM_RUN_GPU_TEST=1 + GPU");
         return;
     };
-    let f32ty = DType { arith: ArithType::F32, storage: grim_tensor::Storage::Native };
-    let u8ty = DType { arith: ArithType::U8, storage: grim_tensor::Storage::Native };
+    let f32ty = DType {
+        arith: ArithType::F32,
+        storage: grim_tensor::Storage::Native,
+    };
+    let u8ty = DType {
+        arith: ArithType::U8,
+        storage: grim_tensor::Storage::Native,
+    };
 
     struct Lcg(u64);
     impl Lcg {
@@ -42,9 +48,8 @@ fn rmsnorm_quant_q81_dual_parity() {
             ((self.0 >> 33) as f32 / u32::MAX as f32 - 0.5) * 4.0
         }
     }
-    let f16_to_f32 = |bits: u16| -> f32 {
-        half::f16::from_le_bytes([bits as u8, (bits >> 8) as u8]).to_f32()
-    };
+    let f16_to_f32 =
+        |bits: u16| -> f32 { half::f16::from_le_bytes([bits as u8, (bits >> 8) as u8]).to_f32() };
 
     let eps = 1e-5_f32;
     for k in [2048usize, 3584, 4096, 5120] {
@@ -54,8 +59,7 @@ fn rmsnorm_quant_q81_dual_parity() {
         let w: Vec<f32> = (0..k).map(|_| 0.5 + rng.next_f32().abs() * 0.5).collect();
 
         let mk_f32 = |data: &[f32]| -> Box<dyn grim_tensor::BackendStorage> {
-            CoreTensorOps::from_cpu(&dev, data, &Shape::new(vec![k]), DType::F32)
-                .expect("from_cpu")
+            CoreTensorOps::from_cpu(&dev, data, &Shape::new(vec![k]), DType::F32).expect("from_cpu")
         };
         let x_st = mk_f32(&x);
         let res_st = mk_f32(&res);
@@ -65,7 +69,8 @@ fn rmsnorm_quant_q81_dual_parity() {
         let norm_ref = MemoryOps::alloc_storage(&dev, &Shape::new(vec![k]), f32ty.clone()).unwrap();
         let out_dual = MemoryOps::alloc_storage(&dev, &Shape::new(vec![k]), f32ty.clone()).unwrap();
         let sum_dual = MemoryOps::alloc_storage(&dev, &Shape::new(vec![k]), f32ty.clone()).unwrap();
-        let norm_dual = MemoryOps::alloc_storage(&dev, &Shape::new(vec![k]), f32ty.clone()).unwrap();
+        let norm_dual =
+            MemoryOps::alloc_storage(&dev, &Shape::new(vec![k]), f32ty.clone()).unwrap();
 
         let q81_bytes = (k / 32) * 36;
         let mk_u8 = || {
@@ -83,29 +88,46 @@ fn rmsnorm_quant_q81_dual_parity() {
         // ── RMSNorm site ────────────────────────────────────────────────
         // Standalone (routes to grim_rms_norm_decode at rows==1, k>=1024).
         dev.rms_norm_into(
-            x_st.as_ref(), w_st.as_ref(), eps,
-            as_rocm(out_ref.as_ref()).unwrap(), &Shape::new(vec![k]),
-        ).expect("rms_norm_into");
+            x_st.as_ref(),
+            w_st.as_ref(),
+            eps,
+            as_rocm(out_ref.as_ref()).unwrap(),
+            &Shape::new(vec![k]),
+        )
+        .expect("rms_norm_into");
         dev.launch_rms_norm_quant_q81_dual(
             as_rocm(x_st.as_ref()).unwrap(),
             as_rocm(w_st.as_ref()).unwrap(),
             as_rocm(out_dual.as_ref()).unwrap(),
             as_rocm(q81_dual.as_ref()).unwrap(),
-            k, eps,
-        ).expect("rms dual");
+            k,
+            eps,
+        )
+        .expect("rms dual");
         // Reference q81 from the STANDALONE norm's own output.
         dev.launch_quantize_q8_1(
             as_rocm(out_ref.as_ref()).unwrap(),
             as_rocm(q81_ref.as_ref()).unwrap(),
-            1, k,
-        ).expect("quantize_q8_1");
+            1,
+            k,
+        )
+        .expect("quantize_q8_1");
         dev.synchronize();
 
         let bits = |s: &Box<dyn grim_tensor::BackendStorage>| -> Vec<u32> {
-            as_rocm(s.as_ref()).unwrap().to_cpu_vec_f32().unwrap()
-                .iter().map(|v| v.to_bits()).collect()
+            as_rocm(s.as_ref())
+                .unwrap()
+                .to_cpu_vec_f32()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
         };
-        for (i, (&r, &d)) in bits(&out_ref).iter().zip(bits(&out_dual).iter()).enumerate() {
+        for (i, (&r, &d)) in bits(&out_ref)
+            .iter()
+            .zip(bits(&out_dual).iter())
+            .enumerate()
+        {
             assert_eq!(r, d, "rms dual out_f32 diverged at [{i}] (k={k})");
         }
         let rq = as_rocm(q81_ref.as_ref()).unwrap().copy_to_host().unwrap();
@@ -119,19 +141,25 @@ fn rmsnorm_quant_q81_dual_parity() {
             );
             for i in 0..32 {
                 let diff = (db[4 + i] as i8 as i16 - rb[4 + i] as i8 as i16).abs();
-                assert!(diff <= 1,
-                    "rms dual q81 code diverged >1 at block {b} elem {i} (k={k})");
+                assert!(
+                    diff <= 1,
+                    "rms dual q81 code diverged >1 at block {b} elem {i} (k={k})"
+                );
             }
         }
         eprintln!("[dual-parity] rms site k={k}: out_f32 byte-identical, q81 within ±1 code");
 
         // ── Add+RMSNorm site ────────────────────────────────────────────
         dev.fused_add_rms_norm_into(
-            x_st.as_ref(), res_st.as_ref(), w_st.as_ref(), eps,
+            x_st.as_ref(),
+            res_st.as_ref(),
+            w_st.as_ref(),
+            eps,
             as_rocm(sum_ref.as_ref()).unwrap(),
             as_rocm(norm_ref.as_ref()).unwrap(),
             &Shape::new(vec![k]),
-        ).expect("fused_add_rms_norm_into");
+        )
+        .expect("fused_add_rms_norm_into");
         dev.launch_add_rms_norm_quant_q81_dual(
             as_rocm(x_st.as_ref()).unwrap(),
             as_rocm(res_st.as_ref()).unwrap(),
@@ -139,19 +167,31 @@ fn rmsnorm_quant_q81_dual_parity() {
             as_rocm(sum_dual.as_ref()).unwrap(),
             as_rocm(norm_dual.as_ref()).unwrap(),
             as_rocm(q81_dual.as_ref()).unwrap(),
-            k, eps,
-        ).expect("add dual");
+            k,
+            eps,
+        )
+        .expect("add dual");
         dev.launch_quantize_q8_1(
             as_rocm(norm_ref.as_ref()).unwrap(),
             as_rocm(q81_ref.as_ref()).unwrap(),
-            1, k,
-        ).expect("quantize_q8_1 (add)");
+            1,
+            k,
+        )
+        .expect("quantize_q8_1 (add)");
         dev.synchronize();
 
-        for (i, (&r, &d)) in bits(&norm_ref).iter().zip(bits(&norm_dual).iter()).enumerate() {
+        for (i, (&r, &d)) in bits(&norm_ref)
+            .iter()
+            .zip(bits(&norm_dual).iter())
+            .enumerate()
+        {
             assert_eq!(r, d, "add dual norm_out diverged at [{i}] (k={k})");
         }
-        for (i, (&r, &d)) in bits(&sum_ref).iter().zip(bits(&sum_dual).iter()).enumerate() {
+        for (i, (&r, &d)) in bits(&sum_ref)
+            .iter()
+            .zip(bits(&sum_dual).iter())
+            .enumerate()
+        {
             assert_eq!(r, d, "add dual y_out diverged at [{i}] (k={k})");
         }
         let rq = as_rocm(q81_ref.as_ref()).unwrap().copy_to_host().unwrap();
@@ -165,10 +205,14 @@ fn rmsnorm_quant_q81_dual_parity() {
             );
             for i in 0..32 {
                 let diff = (db[4 + i] as i8 as i16 - rb[4 + i] as i8 as i16).abs();
-                assert!(diff <= 1,
-                    "add dual q81 code diverged >1 at block {b} elem {i} (k={k})");
+                assert!(
+                    diff <= 1,
+                    "add dual q81 code diverged >1 at block {b} elem {i} (k={k})"
+                );
             }
         }
-        eprintln!("[dual-parity] add site k={k}: norm_out + y_out byte-identical, q81 within ±1 code");
+        eprintln!(
+            "[dual-parity] add site k={k}: norm_out + y_out byte-identical, q81 within ±1 code"
+        );
     }
 }

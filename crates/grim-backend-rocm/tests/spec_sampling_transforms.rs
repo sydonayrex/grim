@@ -28,14 +28,14 @@
 
 use grim_backend_rocm::device::device_serve::PackedAccept;
 use grim_backend_rocm::device::spec_greedy::{
-    dedup_first_occurrence, launch_spec_greedy_accept_penalized, launch_spec_probs_argmax,
-    launch_spec_verify_transform, spec_f32_sortable_key, SpecVerifyTransformParams,
+    SpecVerifyTransformParams, dedup_first_occurrence, launch_spec_greedy_accept_penalized,
+    launch_spec_probs_argmax, launch_spec_verify_transform, spec_f32_sortable_key,
 };
 use grim_backend_rocm::device::util::{as_rocm, require_gpu_device};
 use grim_backend_rocm::{CoreTensorOps, RocmDevice, Shape};
-use grim_core::sampler::{logits_to_probs_with_params, SamplingParams};
-use grim_tensor::backend::BackendStorage;
+use grim_core::sampler::{SamplingParams, logits_to_probs_with_params};
 use grim_tensor::DType;
+use grim_tensor::backend::BackendStorage;
 
 // ── CPU: pure geometry helpers (mutation-proof) ────────────────────────────
 
@@ -150,10 +150,10 @@ fn tie_rank_rule_matches_stable_descending_order() {
     // Mutation probe: derive the top-k keep set from ranks and compare with a
     // reference stable sort for tie-heavy rows.
     let rows: Vec<Vec<f32>> = vec![
-        vec![0.0, 9.0, 0.0, 9.0, 1.0],     // tie at the top
-        vec![1.0; 8],                      // all tie
-        vec![-1.0, -1.0, 3.0, -1.0, 3.0],  // ties below the max
-        vec![5.0, -0.0, 0.0, 5.0],         // zeros tie
+        vec![0.0, 9.0, 0.0, 9.0, 1.0],    // tie at the top
+        vec![1.0; 8],                     // all tie
+        vec![-1.0, -1.0, 3.0, -1.0, 3.0], // ties below the max
+        vec![5.0, -0.0, 0.0, 5.0],        // zeros tie
     ];
     for row in &rows {
         let n = row.len();
@@ -162,9 +162,8 @@ fn tie_rank_rule_matches_stable_descending_order() {
             order.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap());
             let ref_keep: std::collections::HashSet<usize> =
                 order.iter().take(k).copied().collect();
-            let rank_keep: std::collections::HashSet<usize> = (0..n)
-                .filter(|&i| stable_rank(row, i) < k)
-                .collect();
+            let rank_keep: std::collections::HashSet<usize> =
+                (0..n).filter(|&i| stable_rank(row, i) < k).collect();
             assert_eq!(ref_keep, rank_keep, "k={k} row={row:?}");
         }
     }
@@ -198,7 +197,9 @@ impl Rng {
 /// Logits on a 0.25-spaced grid in [-2, 2]: exact ties are frequent, distinct
 /// values are ~28% apart after exp, far above the documented ulp tolerance.
 fn grid_row(rng: &mut Rng, vocab: usize) -> Vec<f32> {
-    (0..vocab).map(|_| ((rng.below(17)) as f32) * 0.25 - 2.0).collect()
+    (0..vocab)
+        .map(|_| ((rng.below(17)) as f32) * 0.25 - 2.0)
+        .collect()
 }
 
 fn host_params(t: f32, top_k: u32, top_p: f32, rp: f32, min_p: f32) -> SamplingParams {
@@ -229,7 +230,7 @@ fn host_argmax(row: &[f32]) -> usize {
 /// rejection sampler body (uniform compare, residual max(0,p-q), bonus from
 /// the last row).
 fn host_rejection_oracle(
-    target: &[Vec<f32>], // [ndt + 1][vocab]
+    target: &[Vec<f32>],  // [ndt + 1][vocab]
     draft_q: &[Vec<f32>], // [ndt][vocab]
     draft_tokens: &[u32],
     uniforms: &[f32],
@@ -285,19 +286,13 @@ fn gpu_device() -> Option<RocmDevice> {
 
 /// Upload f32 data; keep the returned Box alive as long as the downcast
 /// `&RocmStorage` (via `as_rocm(box.as_ref())`) is used.
-fn upload_f32(
-    dev: &RocmDevice,
-    data: &[f32],
-) -> Box<dyn grim_tensor::backend::BackendStorage> {
+fn upload_f32(dev: &RocmDevice, data: &[f32]) -> Box<dyn grim_tensor::backend::BackendStorage> {
     dev.from_cpu(data, &Shape::new(vec![data.len().max(1)]), DType::F32)
         .expect("upload f32")
 }
 
 /// Upload u32 words (bit-packed through f32, the repo's storage convention).
-fn upload_u32(
-    dev: &RocmDevice,
-    data: &[u32],
-) -> Box<dyn grim_tensor::backend::BackendStorage> {
+fn upload_u32(dev: &RocmDevice, data: &[u32]) -> Box<dyn grim_tensor::backend::BackendStorage> {
     let as_f32: Vec<f32> = data.iter().map(|&w| f32::from_bits(w)).collect();
     dev.from_cpu(&as_f32, &Shape::new(vec![data.len().max(1)]), DType::F32)
         .expect("upload u32")
@@ -342,10 +337,9 @@ fn device_transform_matches_host_over_matrix() {
                                 let base_tok = rng.below(vocab) as u32;
                                 let target_logits: Vec<Vec<f32>> =
                                     (0..rows).map(|_| grid_row(&mut rng, vocab)).collect();
-                                let draft_logits: Vec<Vec<f32>> =
-                                    (0..width.saturating_sub(1))
-                                        .map(|_| grid_row(&mut rng, vocab))
-                                        .collect();
+                                let draft_logits: Vec<Vec<f32>> = (0..width.saturating_sub(1))
+                                    .map(|_| grid_row(&mut rng, vocab))
+                                    .collect();
                                 let mut drafts = Vec::new();
                                 for d in draft_logits.iter() {
                                     let am = host_argmax(d) as u32;
@@ -385,7 +379,12 @@ fn device_transform_matches_host_over_matrix() {
                                 let logits_dev = upload_f32(&dev, &flat);
                                 let lst = as_rocm(logits_dev.as_ref()).expect("rocm");
                                 let probs_dev = launch_spec_verify_transform(
-                                    &dev, lst, row_off, rows, vocab, &hist_refs, 
+                                    &dev,
+                                    lst,
+                                    row_off,
+                                    rows,
+                                    vocab,
+                                    &hist_refs,
                                     &SpecVerifyTransformParams {
                                         temperature: t,
                                         top_k: k,
@@ -395,15 +394,17 @@ fn device_transform_matches_host_over_matrix() {
                                     },
                                 )
                                 .expect("transform");
-                                let device_probs = probs_dev
-                                    .to_cpu_vec_f32()
-                                    .expect("readback")[..rows * vocab].to_vec();
+                                let device_probs = probs_dev.to_cpu_vec_f32().expect("readback")
+                                    [..rows * vocab]
+                                    .to_vec();
 
                                 // Host reference: the exact chain verify runs.
                                 let mut host_probs = Vec::with_capacity(rows * vocab);
                                 for i in 0..rows {
                                     host_probs.extend(logits_to_probs_with_params(
-                                        &target_logits[i], &params, &row_hist[i],
+                                        &target_logits[i],
+                                        &params,
+                                        &row_hist[i],
                                     ));
                                 }
                                 cases += 1;
@@ -425,10 +426,9 @@ fn device_transform_matches_host_over_matrix() {
 
                                 // Greedy: argmax over transformed probs, lowest
                                 // index on ties, exact on both sides.
-                                let dev_am = launch_spec_probs_argmax(
-                                    &dev, &probs_dev, rows, vocab,
-                                )
-                                .expect("argmax");
+                                let dev_am =
+                                    launch_spec_probs_argmax(&dev, &probs_dev, rows, vocab)
+                                        .expect("argmax");
                                 for i in 0..rows {
                                     let host_row = &host_probs[i * vocab..(i + 1) * vocab];
                                     assert_eq!(
@@ -461,8 +461,8 @@ fn device_transform_matches_host_over_matrix() {
                                     let pk_dev = as_rocm(pk_box.as_ref()).expect("rocm");
                                     let out = dev
                                         .launch_speculative_rejection_sample_packed(
-                                            &probs_dev, &q_dev, &dt_dev, &ur_dev, &pk_dev,
-                                            1, ndt, vocab,
+                                            &probs_dev, &q_dev, &dt_dev, &ur_dev, &pk_dev, 1, ndt,
+                                            vocab,
                                         )
                                         .expect("rejection");
                                     let host_out = host_rejection_oracle(
@@ -551,7 +551,12 @@ fn device_transform_handles_wide_vocab_and_tie_extremes() {
     ] {
         let params = host_params(t, k, p, 1.0, mp);
         let probs_dev = launch_spec_verify_transform(
-            &dev, lst, 0, rows, vocab, &hist_refs,
+            &dev,
+            lst,
+            0,
+            rows,
+            vocab,
+            &hist_refs,
             &SpecVerifyTransformParams {
                 temperature: t,
                 top_k: k,
@@ -659,7 +664,11 @@ fn device_penalized_accept_matches_host_rule() {
         for i in 0..k {
             let row = &window[i * vocab..(i + 1) * vocab];
             let am = host_argmax(row) as u32;
-            drafts.push(if rng.below(10) < 6 { am } else { rng.below(vocab) as u32 });
+            drafts.push(if rng.below(10) < 6 {
+                am
+            } else {
+                rng.below(vocab) as u32
+            });
         }
         let mut hist: Vec<Vec<u32>> = Vec::new();
         for i in 0..k {
@@ -680,10 +689,9 @@ fn device_penalized_accept_matches_host_rule() {
         let host = host_penalized_accept(&window, k, vocab, &drafts, rp, &hist);
         let logits_dev = upload_f32(&dev, &flat);
         let lst = as_rocm(logits_dev.as_ref()).expect("rocm");
-        let device = launch_spec_greedy_accept_penalized(
-            &dev, lst, row_off, vocab, &drafts, rp, &hist_refs,
-        )
-        .expect("penalized accept");
+        let device =
+            launch_spec_greedy_accept_penalized(&dev, lst, row_off, vocab, &drafts, rp, &hist_refs)
+                .expect("penalized accept");
         assert_eq!(
             host, device,
             "case {case} (k={k}, rp={rp}, row_off={row_off})"
@@ -695,7 +703,10 @@ fn device_penalized_accept_matches_host_rule() {
             mid_reject += 1;
         }
     }
-    assert!(accepted_any > 200, "generator too reject-heavy: {accepted_any}");
+    assert!(
+        accepted_any > 200,
+        "generator too reject-heavy: {accepted_any}"
+    );
     assert!(mid_reject > 50, "never rejects mid-window: {mid_reject}");
 }
 
@@ -729,10 +740,8 @@ fn device_penalized_accept_penalty_engages() {
     assert_eq!(host, (0usize, vec![1]), "host oracle pin");
     let logits_dev = upload_f32(&dev, &rows);
     let lst = as_rocm(logits_dev.as_ref()).expect("rocm");
-    let device = launch_spec_greedy_accept_penalized(
-        &dev, lst, 0, vocab, &draft, 2.0, &hist_refs,
-    )
-    .expect("penalized accept");
+    let device = launch_spec_greedy_accept_penalized(&dev, lst, 0, vocab, &draft, 2.0, &hist_refs)
+        .expect("penalized accept");
     assert_eq!(host, device);
     // And the same window at rp = 1.0 accepts row 0 (raw argmax 3 == draft).
     let host_raw = host_penalized_accept(&rows, 2, vocab, &draft, 1.0, &hist);

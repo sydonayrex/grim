@@ -15,7 +15,12 @@ use grim_backend_rocm::{BackendStorage, MemoryOps, RocmDevice, as_rocm};
 use grim_tensor::Shape;
 use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 
-fn upload(dev: &RocmDevice, bytes: &[u8], arith: ArithType, shape: Shape) -> Box<dyn BackendStorage> {
+fn upload(
+    dev: &RocmDevice,
+    bytes: &[u8],
+    arith: ArithType,
+    shape: Shape,
+) -> Box<dyn BackendStorage> {
     dev.from_cpu_bytes(
         bytes,
         &shape,
@@ -35,14 +40,20 @@ fn lcg(n: usize, seed: u64) -> Vec<u8> {
     let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ seed;
     (0..n)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (s >> 33) as u8
         })
         .collect()
 }
 
 fn bank(fmt: &str, n_cols: usize, k: usize, seed: u64) -> Vec<u8> {
-    let (blk, bb) = if fmt == "iq2xs" { (256usize, 74usize) } else { (256usize, 80usize) };
+    let (blk, bb) = if fmt == "iq2xs" {
+        (256usize, 74usize)
+    } else {
+        (256usize, 80usize)
+    };
     let blocks = k / blk;
     let mut b = lcg(n_cols * blocks * bb, seed);
     for blkk in b.chunks_exact_mut(bb) {
@@ -54,7 +65,15 @@ fn bank(fmt: &str, n_cols: usize, k: usize, seed: u64) -> Vec<u8> {
 fn variants(fmt: &str) -> Vec<String> {
     let base = format!("grim_fused_dequant_gemm_{fmt}_ldstile");
     let mut v = vec![base.clone()];
-    for suffix in ["_t128x16", "_t64x32", "_t64x64", "_kouter_t64x32", "_kouter_t64x64", "_rc2x2", "_rc4x4"] {
+    for suffix in [
+        "_t128x16",
+        "_t64x32",
+        "_t64x64",
+        "_kouter_t64x32",
+        "_kouter_t64x64",
+        "_rc2x2",
+        "_rc4x4",
+    ] {
         v.push(format!("{base}{suffix}"));
     }
     v
@@ -70,19 +89,38 @@ fn iq2_tile_shape_bakeoff() {
     let dev = RocmDevice::try_new(0).expect("device 0");
     let (k, n) = (4096usize, 16384usize);
     for fmt in ["iq2xs", "iq2xxs"] {
-        let b_st = upload(&dev, &bank(fmt, n, k, 11), ArithType::U8, Shape::new(vec![n * k]));
+        let b_st = upload(
+            &dev,
+            &bank(fmt, n, k, 11),
+            ArithType::U8,
+            Shape::new(vec![n * k]),
+        );
         let b_r = as_rocm(b_st.as_ref()).expect("rocm");
         for &m in &[8usize, 16, 64, 128, 256] {
-            let a: Vec<f32> = (0..m * k).map(|i| ((i % 37) as f32 - 18.0) * 0.017).collect();
+            let a: Vec<f32> = (0..m * k)
+                .map(|i| ((i % 37) as f32 - 18.0) * 0.017)
+                .collect();
             let a_st = upload(&dev, &f32_bytes(&a), ArithType::F32, Shape::new(vec![m, k]));
             let a_r = as_rocm(a_st.as_ref()).expect("rocm");
-            let out_ref = upload(&dev, &vec![0u8; m * n * 4], ArithType::F32, Shape::new(vec![m * n]));
-            let out_var = upload(&dev, &vec![0u8; m * n * 4], ArithType::F32, Shape::new(vec![m * n]));
+            let out_ref = upload(
+                &dev,
+                &vec![0u8; m * n * 4],
+                ArithType::F32,
+                Shape::new(vec![m * n]),
+            );
+            let out_var = upload(
+                &dev,
+                &vec![0u8; m * n * 4],
+                ArithType::F32,
+                Shape::new(vec![m * n]),
+            );
             let o_ref = as_rocm(out_ref.as_ref()).expect("rocm");
             let o_var = as_rocm(out_var.as_ref()).expect("rocm");
             let names = variants(fmt);
-            dev.launch_fused_dequant_gemm_iq_ldstile_for_ab(&names[0], a_r, b_r, None, o_ref, m, n, k)
-                .expect("base tile");
+            dev.launch_fused_dequant_gemm_iq_ldstile_for_ab(
+                &names[0], a_r, b_r, None, o_ref, m, n, k,
+            )
+            .expect("base tile");
             dev.synchronize();
             let ref_out = o_ref.copy_to_host().expect("read ref");
             let flops = 2.0 * m as f64 * n as f64 * k as f64;
@@ -90,8 +128,10 @@ fn iq2_tile_shape_bakeoff() {
                 let mut best = f64::MAX;
                 for _ in 0..5 {
                     let t = std::time::Instant::now();
-                    dev.launch_fused_dequant_gemm_iq_ldstile_for_ab(name, a_r, b_r, None, o_var, m, n, k)
-                        .expect("variant tile");
+                    dev.launch_fused_dequant_gemm_iq_ldstile_for_ab(
+                        name, a_r, b_r, None, o_var, m, n, k,
+                    )
+                    .expect("variant tile");
                     dev.synchronize();
                     best = best.min(t.elapsed().as_secs_f64() * 1e6);
                 }

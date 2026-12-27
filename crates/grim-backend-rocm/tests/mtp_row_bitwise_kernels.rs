@@ -18,8 +18,8 @@
 //! RUN: GRIM_GPU_TEST=1 cargo test -p grim-backend-rocm \
 //!      --test mtp_row_bitwise_kernels -- --nocapture
 
-use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_backend_rocm::RocmDevice;
+use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_tensor::{CoreTensorOps, DType, MemoryOps, QuantFormat, QuantOps, Shape, Storage};
 
 fn gpu_device() -> Option<RocmDevice> {
@@ -35,7 +35,10 @@ fn bit_equal(a: &[f32], b: &[f32]) -> bool {
 }
 
 fn ndiff(a: &[f32], b: &[f32]) -> usize {
-    a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count()
+    a.iter()
+        .zip(b)
+        .filter(|(x, y)| x.to_bits() != y.to_bits())
+        .count()
 }
 
 fn max_abs(a: &[f32], b: &[f32]) -> f32 {
@@ -82,9 +85,8 @@ fn q80_mrow_shared_gemv_bitwise_matches_m1() {
     .expect("upload Q8_0 weights");
 
     let run = |act: &[f32], rows: usize| -> Vec<f32> {
-        let a_dev =
-            CoreTensorOps::from_cpu(&dev, act, &Shape::new(vec![rows, k]), DType::F32)
-                .expect("upload act");
+        let a_dev = CoreTensorOps::from_cpu(&dev, act, &Shape::new(vec![rows, k]), DType::F32)
+            .expect("upload act");
         let (c, h) = dev
             .quantized_matmul(
                 a_dev.as_ref(),
@@ -130,8 +132,8 @@ fn q80_mrow_shared_gemv_bitwise_matches_m1() {
         // of any dispatch decision.
         let a_dev = CoreTensorOps::from_cpu(&dev, &acts, &Shape::new(vec![m, k]), DType::F32)
             .expect("upload m-row act");
-        let o_dev = CoreTensorOps::zeros(&dev, &Shape::new(vec![m, n]), DType::F32)
-            .expect("out zeros");
+        let o_dev =
+            CoreTensorOps::zeros(&dev, &Shape::new(vec![m, n]), DType::F32).expect("out zeros");
         let a_s = grim_backend_rocm::device::util::as_rocm(a_dev.as_ref()).expect("a rocm");
         let w_s = grim_backend_rocm::device::util::as_rocm(w_dev.as_ref()).expect("w rocm");
         let o_s = grim_backend_rocm::device::util::as_rocm(o_dev.as_ref()).expect("o rocm");
@@ -173,9 +175,15 @@ fn flash_decode_mrows_per_row_kvlen_bitwise_matches_m1() {
     let kv_seq_len = 768usize;
 
     let mut seed = 0xD2_D2_D2u64;
-    let q_data: Vec<f32> = (0..rows * num_heads * head_dim).map(|_| rand_f32(&mut seed)).collect();
-    let k_data: Vec<f32> = (0..kv_seq_len * num_kv_heads * head_dim).map(|_| rand_f32(&mut seed)).collect();
-    let v_data: Vec<f32> = (0..kv_seq_len * num_kv_heads * head_dim).map(|_| rand_f32(&mut seed)).collect();
+    let q_data: Vec<f32> = (0..rows * num_heads * head_dim)
+        .map(|_| rand_f32(&mut seed))
+        .collect();
+    let k_data: Vec<f32> = (0..kv_seq_len * num_kv_heads * head_dim)
+        .map(|_| rand_f32(&mut seed))
+        .collect();
+    let v_data: Vec<f32> = (0..kv_seq_len * num_kv_heads * head_dim)
+        .map(|_| rand_f32(&mut seed))
+        .collect();
 
     let k_dev = CoreTensorOps::from_cpu(
         &dev,
@@ -210,12 +218,9 @@ fn flash_decode_mrows_per_row_kvlen_bitwise_matches_m1() {
             DType::F32,
         )
         .expect("upload q row");
-        let out_dev = CoreTensorOps::zeros(
-            &dev,
-            &Shape::new(vec![1, num_heads, head_dim]),
-            DType::F32,
-        )
-        .expect("out zeros");
+        let out_dev =
+            CoreTensorOps::zeros(&dev, &Shape::new(vec![1, num_heads, head_dim]), DType::F32)
+                .expect("out zeros");
         let q_s = grim_backend_rocm::device::util::as_rocm(q_dev.as_ref()).expect("q rocm");
         let o_s = grim_backend_rocm::device::util::as_rocm(out_dev.as_ref()).expect("o rocm");
         dev.launch_flash_decode(
@@ -253,7 +258,15 @@ fn flash_decode_mrows_per_row_kvlen_bitwise_matches_m1() {
         match per_row {
             Some(per_row) => dev
                 .launch_flash_decode_mrows_for_ab(
-                    q_s, k_s, v_s, o_s, num_heads, num_kv_heads, head_dim, kv_seq_len, rows,
+                    q_s,
+                    k_s,
+                    v_s,
+                    o_s,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    kv_seq_len,
+                    rows,
                     per_row,
                 )
                 .expect("m-row flash decode"),
@@ -262,7 +275,15 @@ fn flash_decode_mrows_per_row_kvlen_bitwise_matches_m1() {
                 // the launch and removed immediately after.
                 unsafe { std::env::set_var("GRIM_MTP_MROW_ATTN_KVLEN", "1") };
                 let res = dev.launch_flash_decode_mrows(
-                    q_s, k_s, v_s, o_s, num_heads, num_kv_heads, head_dim, kv_seq_len, rows,
+                    q_s,
+                    k_s,
+                    v_s,
+                    o_s,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    kv_seq_len,
+                    rows,
                 );
                 unsafe { std::env::remove_var("GRIM_MTP_MROW_ATTN_KVLEN") };
                 res.expect("m-row flash decode (env arm)")

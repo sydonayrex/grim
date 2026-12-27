@@ -29,7 +29,6 @@
 //! otherwise the tests no-op (the codebase convention, see
 //! `decode_gemm.rs`, `golden_q4k_gpu_mutation.rs`).
 
-
 use grim_backend_cpu::cpu_tensor;
 use grim_backend_rocm::RocmDevice;
 use grim_nn::Linear;
@@ -1913,7 +1912,10 @@ fn charon_fused_dispatch_mutation_is_detected() {
     // match the negated oracle AND must NOT match the true oracle.
     let passes_unmutated = verdict(&gpu_true, &cpu_true);
     let passes_mutated = verdict(&gpu_mut, &cpu_true);
-    assert!(passes_unmutated, "unmutated GPU run must match the true oracle within 1e-3");
+    assert!(
+        passes_unmutated,
+        "unmutated GPU run must match the true oracle within 1e-3"
+    );
     assert!(
         verdict(&gpu_mut, &cpu_mut),
         "mutated GPU run should track the mutated oracle (faithful kernel)"

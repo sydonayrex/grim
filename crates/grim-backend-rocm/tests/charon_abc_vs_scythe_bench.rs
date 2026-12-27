@@ -8,8 +8,8 @@
 use std::time::Instant;
 
 use grim_backend_rocm::device::util::gpu_test_lock;
-use grim_backend_rocm::kernels::charon::{moe_align_block_size, RoutingAssignment};
-use grim_backend_rocm::{dev_ptr, gpu_test_enabled, RocmDevice, RocmStorage};
+use grim_backend_rocm::kernels::charon::{RoutingAssignment, moe_align_block_size};
+use grim_backend_rocm::{RocmDevice, RocmStorage, dev_ptr, gpu_test_enabled};
 use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 use grim_tensor::{BackendStorage, MemoryOps, Shape};
 
@@ -115,8 +115,16 @@ fn run_charon_abc_vs_scythe_bench(cfg: &BenchConfig) {
     let ei_storage = upload_u32(&dev, &expert_ids, Shape::new(vec![num_pairs]));
     let w_storage = upload_f32(&dev, &weights, Shape::new(vec![num_pairs]));
 
-    let out_charon_storage = upload_f32(&dev, &vec![0.0f32; batch * hidden], Shape::new(vec![batch, hidden]));
-    let out_scythe_storage = upload_f32(&dev, &vec![0.0f32; batch * hidden], Shape::new(vec![batch, hidden]));
+    let out_charon_storage = upload_f32(
+        &dev,
+        &vec![0.0f32; batch * hidden],
+        Shape::new(vec![batch, hidden]),
+    );
+    let out_scythe_storage = upload_f32(
+        &dev,
+        &vec![0.0f32; batch * hidden],
+        Shape::new(vec![batch, hidden]),
+    );
 
     let act_s = act_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
     let gw_s = gw_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
@@ -125,8 +133,14 @@ fn run_charon_abc_vs_scythe_bench(cfg: &BenchConfig) {
     let ti_s = ti_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
     let ei_s = ei_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
     let w_s = w_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_charon_s = out_charon_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_scythe_s = out_scythe_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
+    let out_charon_s = out_charon_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_scythe_s = out_scythe_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
 
     let gw_ptr = dev_ptr(gw_s).expect("gw_ptr");
     let uw_ptr = dev_ptr(uw_s).expect("uw_ptr");
@@ -233,22 +247,23 @@ fn run_charon_abc_vs_scythe_bench(cfg: &BenchConfig) {
 
     // 3. Warmup & Benchmark Scythe WMMA GEMM
     for _ in 0..cfg.warmup_iters {
-        let _ = dev.launch_charon_grouped_dispatch_entry(
-            act_s,
-            gw_ptr,
-            uw_ptr,
-            dw_ptr,
-            &sorted,
-            out_scythe_s,
-            hidden,
-            inter,
-            1.0,
-            num_experts,
-            "grim_moe_fused_grouped_wmma",
-            None,
-            None,
-        )
-        .unwrap();
+        let _ = dev
+            .launch_charon_grouped_dispatch_entry(
+                act_s,
+                gw_ptr,
+                uw_ptr,
+                dw_ptr,
+                &sorted,
+                out_scythe_s,
+                hidden,
+                inter,
+                1.0,
+                num_experts,
+                "grim_moe_fused_grouped_wmma",
+                None,
+                None,
+            )
+            .unwrap();
     }
     dev.synchronize();
 
@@ -256,22 +271,23 @@ fn run_charon_abc_vs_scythe_bench(cfg: &BenchConfig) {
     let mut scythe_sync_times_us: Vec<f64> = Vec::with_capacity(cfg.bench_iters);
     for _ in 0..cfg.bench_iters {
         let t0 = Instant::now();
-        let _ = dev.launch_charon_grouped_dispatch_entry(
-            act_s,
-            gw_ptr,
-            uw_ptr,
-            dw_ptr,
-            &sorted,
-            out_scythe_s,
-            hidden,
-            inter,
-            1.0,
-            num_experts,
-            "grim_moe_fused_grouped_wmma",
-            None,
-            None,
-        )
-        .unwrap();
+        let _ = dev
+            .launch_charon_grouped_dispatch_entry(
+                act_s,
+                gw_ptr,
+                uw_ptr,
+                dw_ptr,
+                &sorted,
+                out_scythe_s,
+                hidden,
+                inter,
+                1.0,
+                num_experts,
+                "grim_moe_fused_grouped_wmma",
+                None,
+                None,
+            )
+            .unwrap();
         dev.synchronize();
         scythe_sync_times_us.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -292,13 +308,20 @@ fn run_charon_abc_vs_scythe_bench(cfg: &BenchConfig) {
     let charon_tokens_per_sec = (batch as f64) / (charon_median_us * 1e-6);
     let scythe_tokens_per_sec = (batch as f64) / (scythe_median_us * 1e-6);
 
-    println!("[4/4] Comparative Summary (Iterations = {}):", cfg.bench_iters);
-    println!("-----------------------------------------------------------------------------------------");
+    println!(
+        "[4/4] Comparative Summary (Iterations = {}):",
+        cfg.bench_iters
+    );
+    println!(
+        "-----------------------------------------------------------------------------------------"
+    );
     println!(
         "{:<36} | {:<20} | {:<16} | {:<14}",
         "Metric", "Charon (Var A+B+C)", "Scythe WMMA GEMM", "Speedup"
     );
-    println!("-----------------------------------------------------------------------------------------");
+    println!(
+        "-----------------------------------------------------------------------------------------"
+    );
     println!(
         "{:<36} | {:>17.2} us | {:>13.2} us | {:>12.2}x ({})",
         "Kernel Latency (Sync Median)",
@@ -325,7 +348,9 @@ fn run_charon_abc_vs_scythe_bench(cfg: &BenchConfig) {
         scythe_tokens_per_sec,
         scythe_tokens_per_sec / charon_tokens_per_sec
     );
-    println!("-----------------------------------------------------------------------------------------\n");
+    println!(
+        "-----------------------------------------------------------------------------------------\n"
+    );
 }
 
 #[test]

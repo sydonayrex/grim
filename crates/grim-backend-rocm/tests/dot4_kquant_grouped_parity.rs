@@ -270,7 +270,8 @@ fn grouped_parity(scheme_name: &str, k: usize, n: usize, m: usize) -> Result<(),
             .fold(0f32, f32::max);
         println!(
             "q5k grouped k={k:<5} n={n:<5} m={m:<3}: {differing}/{} differ from the retained oracle, worst rel {worst_rel:.3e} (recorded bound 1e-6), first {:?}",
-            got_new.len(), first_diff
+            got_new.len(),
+            first_diff
         );
         assert!(
             worst_rel <= 1e-6,
@@ -1554,7 +1555,10 @@ fn non_kquant_gemv_v2_parity_then_ab() -> Result<(), String> {
         dev.synchronize();
         let skip_out = f32_vec(&o1)?;
         assert!(
-            skip_out.iter().zip(&v2_f32_out).all(|(x, y)| x.to_bits() == y.to_bits()),
+            skip_out
+                .iter()
+                .zip(&v2_f32_out)
+                .all(|(x, y)| x.to_bits() == y.to_bits()),
             "q80_f32act skip(tau=0) is not bit-identical to v2 at n={n} k={k} m={m}"
         );
         println!("q80_f32act v2 parity n={n:<5} k={k:<5} m={m}: skip(tau=0) bit-identical to v2");
@@ -1715,10 +1719,7 @@ fn corvid_gemv_v2_parity_then_ab() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         let o3 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone())
             .map_err(|e| e.to_string())?;
-        let (o1_r, o3_r) = (
-            as_rocm(o1.as_ref()).unwrap(),
-            as_rocm(o3.as_ref()).unwrap(),
-        );
+        let (o1_r, o3_r) = (as_rocm(o1.as_ref()).unwrap(), as_rocm(o3.as_ref()).unwrap());
 
         dev.launch_dot8_w4a4_gemv_v1_for_ab(
             ac_r,
@@ -2245,7 +2246,9 @@ fn corvid_gemv_v2_parity_then_ab() -> Result<(), String> {
             diffs, 0,
             "white_raven_blocked_v2 not bit-identical at n={n} k={k} m={m}"
         );
-        println!("white_raven    v2 parity n={n:<5} k={k:<5} m={m}: bit-identical to default (0 diffs)");
+        println!(
+            "white_raven    v2 parity n={n:<5} k={k:<5} m={m}: bit-identical to default (0 diffs)"
+        );
 
         if timed {
             let bytes = (n * k + m_pad * k + m * n * 4) as f64;
@@ -2322,15 +2325,27 @@ fn corvid_w4a4_v4_bit_exact_and_ab() -> Result<(), String> {
         eprintln!("[SKIP] dot8_w4a4_gemv_v5 requires RDNA4 (gfx1200/gfx1201)");
         return Ok(());
     }
-    let f32ty = DType { arith: ArithType::F32, storage: Storage::Native };
-    let bf16ty = DType { arith: ArithType::BF16, storage: Storage::Native };
-    let u32ty = DType { arith: ArithType::U32, storage: Storage::Native };
-    let u8ty = DType { arith: ArithType::U8, storage: Storage::Native };
+    let f32ty = DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    };
+    let bf16ty = DType {
+        arith: ArithType::BF16,
+        storage: Storage::Native,
+    };
+    let u32ty = DType {
+        arith: ArithType::U32,
+        storage: Storage::Native,
+    };
+    let u8ty = DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    };
 
     for &(n, k, m) in &[
         (48usize, 2048usize, 1usize),
         (67, 512, 1),
-        (64, 17408, 1),   // NG=136: predicated tail path
+        (64, 17408, 1), // NG=136: predicated tail path
         (17408, 5120, 1),
         (5120, 17408, 1),
     ] {
@@ -2363,33 +2378,57 @@ fn corvid_w4a4_v4_bit_exact_and_ab() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
 
         let b_qw_st = MemoryOps::from_cpu_bytes(
-            &dev, &qw_bytes, &Shape::new(vec![n * words_per_col]), u32ty.clone(),
-        ).map_err(|e| e.to_string())?;
+            &dev,
+            &qw_bytes,
+            &Shape::new(vec![n * words_per_col]),
+            u32ty.clone(),
+        )
+        .map_err(|e| e.to_string())?;
         let b_sc_st = MemoryOps::from_cpu_bytes(
-            &dev, &sc_bytes, &Shape::new(vec![n * n_groups]), bf16ty.clone(),
-        ).map_err(|e| e.to_string())?;
+            &dev,
+            &sc_bytes,
+            &Shape::new(vec![n * n_groups]),
+            bf16ty.clone(),
+        )
+        .map_err(|e| e.to_string())?;
         let b_zr_st = MemoryOps::from_cpu_bytes(
-            &dev, &zr_bytes, &Shape::new(vec![n * n_groups]), u8ty.clone(),
-        ).map_err(|e| e.to_string())?;
+            &dev,
+            &zr_bytes,
+            &Shape::new(vec![n * n_groups]),
+            u8ty.clone(),
+        )
+        .map_err(|e| e.to_string())?;
 
         let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone())
             .map_err(|e| e.to_string())?;
         let o5 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone())
             .map_err(|e| e.to_string())?;
         dev.launch_dot8_w4a4_gemv_v1_for_ab(
-            ac_r, as_r, asum_r,
+            ac_r,
+            as_r,
+            asum_r,
             as_rocm(b_qw_st.as_ref()).unwrap(),
             as_rocm(b_sc_st.as_ref()).unwrap(),
             as_rocm(b_zr_st.as_ref()).unwrap(),
-            as_rocm(o1.as_ref()).unwrap(), m, n, k,
-        ).map_err(|e| e.to_string())?;
+            as_rocm(o1.as_ref()).unwrap(),
+            m,
+            n,
+            k,
+        )
+        .map_err(|e| e.to_string())?;
         dev.launch_dot8_w4a4_gemv_v5_for_ab(
-            ac_r, as_r, asum_r,
+            ac_r,
+            as_r,
+            asum_r,
             as_rocm(b_qw_st.as_ref()).unwrap(),
             as_rocm(b_sc_st.as_ref()).unwrap(),
             as_rocm(b_zr_st.as_ref()).unwrap(),
-            as_rocm(o5.as_ref()).unwrap(), m, n, k,
-        ).map_err(|e| e.to_string())?;
+            as_rocm(o5.as_ref()).unwrap(),
+            m,
+            n,
+            k,
+        )
+        .map_err(|e| e.to_string())?;
         dev.synchronize();
         let v1_out = f32_vec(&o1)?;
         let v5_out = f32_vec(&o5)?;
@@ -2398,7 +2437,10 @@ fn corvid_w4a4_v4_bit_exact_and_ab() -> Result<(), String> {
             .zip(&v5_out)
             .filter(|(x, y)| x.to_bits() != y.to_bits())
             .count();
-        assert_eq!(diffs, 0, "whitecrow_v5 not bit-identical to v1 at n={n} k={k} m={m}");
+        assert_eq!(
+            diffs, 0,
+            "whitecrow_v5 not bit-identical to v1 at n={n} k={k} m={m}"
+        );
         println!("whitecrow      v5 parity n={n:<5} k={k:<5} m={m}: bit-identical to v1 (0 diffs)");
     }
     Ok(())
@@ -2422,10 +2464,22 @@ fn corvid_w4a4_true_cold_ab() -> Result<(), String> {
         eprintln!("[SKIP] requires RDNA4");
         return Ok(());
     }
-    let f32ty = DType { arith: ArithType::F32, storage: Storage::Native };
-    let bf16ty = DType { arith: ArithType::BF16, storage: Storage::Native };
-    let u32ty = DType { arith: ArithType::U32, storage: Storage::Native };
-    let u8ty = DType { arith: ArithType::U8, storage: Storage::Native };
+    let f32ty = DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    };
+    let bf16ty = DType {
+        arith: ArithType::BF16,
+        storage: Storage::Native,
+    };
+    let u32ty = DType {
+        arith: ArithType::U32,
+        storage: Storage::Native,
+    };
+    let u8ty = DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    };
 
     const COPIES: usize = 4;
     const WARMUP: usize = 8;
@@ -2444,14 +2498,18 @@ fn corvid_w4a4_true_cold_ab() -> Result<(), String> {
         let (qw, sc, zr) =
             grim_quant::quant_ostquant_w4_group128(&w, n, k).map_err(|e| e.to_string())?;
 
-        let a_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
-            .map_err(|e| e.to_string())?;
-        let act_codes = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n_groups * 16]), u32ty.clone())
-            .map_err(|e| e.to_string())?;
-        let act_scales = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n_groups]), f32ty.clone())
-            .map_err(|e| e.to_string())?;
-        let act_sums = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n_groups]), u32ty.clone())
-            .map_err(|e| e.to_string())?;
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
+                .map_err(|e| e.to_string())?;
+        let act_codes =
+            MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n_groups * 16]), u32ty.clone())
+                .map_err(|e| e.to_string())?;
+        let act_scales =
+            MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n_groups]), f32ty.clone())
+                .map_err(|e| e.to_string())?;
+        let act_sums =
+            MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n_groups]), u32ty.clone())
+                .map_err(|e| e.to_string())?;
         let (ac_r, as_r, asum_r) = (
             as_rocm(act_codes.as_ref()).unwrap(),
             as_rocm(act_scales.as_ref()).unwrap(),
@@ -2466,30 +2524,81 @@ fn corvid_w4a4_true_cold_ab() -> Result<(), String> {
         let mut sc_c: Vec<Box<dyn BackendStorage>> = Vec::new();
         let mut zr_c: Vec<Box<dyn BackendStorage>> = Vec::new();
         for _ in 0..COPIES {
-            qw_c.push(MemoryOps::from_cpu_bytes(&dev, &qw, &Shape::new(vec![n * words_per_col]), u32ty.clone()).map_err(|e| e.to_string())?);
-            sc_c.push(MemoryOps::from_cpu_bytes(&dev, &sc, &Shape::new(vec![n * n_groups]), bf16ty.clone()).map_err(|e| e.to_string())?);
-            zr_c.push(MemoryOps::from_cpu_bytes(&dev, &zr, &Shape::new(vec![n * n_groups]), u8ty.clone()).map_err(|e| e.to_string())?);
+            qw_c.push(
+                MemoryOps::from_cpu_bytes(
+                    &dev,
+                    &qw,
+                    &Shape::new(vec![n * words_per_col]),
+                    u32ty.clone(),
+                )
+                .map_err(|e| e.to_string())?,
+            );
+            sc_c.push(
+                MemoryOps::from_cpu_bytes(
+                    &dev,
+                    &sc,
+                    &Shape::new(vec![n * n_groups]),
+                    bf16ty.clone(),
+                )
+                .map_err(|e| e.to_string())?,
+            );
+            zr_c.push(
+                MemoryOps::from_cpu_bytes(&dev, &zr, &Shape::new(vec![n * n_groups]), u8ty.clone())
+                    .map_err(|e| e.to_string())?,
+            );
         }
         let mut outs = Vec::new();
         for _ in 0..2 {
-            outs.push(MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).map_err(|e| e.to_string())?);
+            outs.push(
+                MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone())
+                    .map_err(|e| e.to_string())?,
+            );
         }
-        let (o1, o2) = (as_rocm(outs[0].as_ref()).unwrap(), as_rocm(outs[1].as_ref()).unwrap());
+        let (o1, o2) = (
+            as_rocm(outs[0].as_ref()).unwrap(),
+            as_rocm(outs[1].as_ref()).unwrap(),
+        );
 
         type Launch<'a> = dyn Fn(usize) -> Result<(), String> + 'a;
         let kernels: Vec<(&str, Box<Launch<'_>>)> = vec![
-            ("v1", Box::new(|i: usize| {
-                dev.launch_dot8_w4a4_gemv_v1_for_ab(ac_r, as_r, asum_r,
-                    as_rocm(qw_c[i].as_ref()).unwrap(), as_rocm(sc_c[i].as_ref()).unwrap(),
-                    as_rocm(zr_c[i].as_ref()).unwrap(), o1, m, n, k).map_err(|e| e.to_string())?;
-                Ok(())
-            })),
-            ("v5", Box::new(|i: usize| {
-                dev.launch_dot8_w4a4_gemv_v5_for_ab(ac_r, as_r, asum_r,
-                    as_rocm(qw_c[i].as_ref()).unwrap(), as_rocm(sc_c[i].as_ref()).unwrap(),
-                    as_rocm(zr_c[i].as_ref()).unwrap(), o2, m, n, k).map_err(|e| e.to_string())?;
-                Ok(())
-            })),
+            (
+                "v1",
+                Box::new(|i: usize| {
+                    dev.launch_dot8_w4a4_gemv_v1_for_ab(
+                        ac_r,
+                        as_r,
+                        asum_r,
+                        as_rocm(qw_c[i].as_ref()).unwrap(),
+                        as_rocm(sc_c[i].as_ref()).unwrap(),
+                        as_rocm(zr_c[i].as_ref()).unwrap(),
+                        o1,
+                        m,
+                        n,
+                        k,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(())
+                }),
+            ),
+            (
+                "v5",
+                Box::new(|i: usize| {
+                    dev.launch_dot8_w4a4_gemv_v5_for_ab(
+                        ac_r,
+                        as_r,
+                        asum_r,
+                        as_rocm(qw_c[i].as_ref()).unwrap(),
+                        as_rocm(sc_c[i].as_ref()).unwrap(),
+                        as_rocm(zr_c[i].as_ref()).unwrap(),
+                        o2,
+                        m,
+                        n,
+                        k,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(())
+                }),
+            ),
         ];
 
         // Warmup every kernel on the rotation too.
@@ -2593,7 +2702,10 @@ fn corvid_w4a4_true_cold_ab() -> Result<(), String> {
             );
         }
 
-        println!("\n=== true-cold W4A4 GEMV  n={n} k={k}  ({:.1} MB/weight x {COPIES} copies, median of {ITERS} iters x {SWEEPS} sweeps) ===", bytes / 1e6);
+        println!(
+            "\n=== true-cold W4A4 GEMV  n={n} k={k}  ({:.1} MB/weight x {COPIES} copies, median of {ITERS} iters x {SWEEPS} sweeps) ===",
+            bytes / 1e6
+        );
         for (name, f) in &kernels {
             let mut medians = Vec::new();
             for _ in 0..SWEEPS {
@@ -2610,7 +2722,8 @@ fn corvid_w4a4_true_cold_ab() -> Result<(), String> {
             medians.sort_by(|x, y| x.partial_cmp(y).unwrap());
             println!(
                 "  {name}: median-of-medians {:>7.1} GB/s   (sweeps: {:?})",
-                medians[SWEEPS / 2], medians
+                medians[SWEEPS / 2],
+                medians
             );
         }
     }
@@ -2637,8 +2750,14 @@ fn stream_read_dependent_chain_vs_batched() -> Result<(), String> {
         eprintln!("[SKIP] requires RDNA4");
         return Ok(());
     }
-    let f32ty = DType { arith: ArithType::F32, storage: Storage::Native };
-    let u32ty = DType { arith: ArithType::U32, storage: Storage::Native };
+    let f32ty = DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    };
+    let u32ty = DType {
+        arith: ArithType::U32,
+        storage: Storage::Native,
+    };
 
     // Same 4x rotating buffers as the true-cold bench: DRAM-resident reads.
     let words: usize = 17_408usize * 5120 / 8;
@@ -2654,12 +2773,20 @@ fn stream_read_dependent_chain_vs_batched() -> Result<(), String> {
     let chunk_words = words / chunks;
     let mut srcs = Vec::new();
     for c in 0..copies {
-        let v: Vec<u32> = (0..words).map(|i| (i as u32) ^ (c as u32).wrapping_mul(0x9E37_79B9)).collect();
+        let v: Vec<u32> = (0..words)
+            .map(|i| (i as u32) ^ (c as u32).wrapping_mul(0x9E37_79B9))
+            .collect();
         let mut bytes = Vec::with_capacity(v.len() * 4);
-        for x in &v { bytes.extend_from_slice(&x.to_le_bytes()); }
-        srcs.push(MemoryOps::from_cpu_bytes(&dev, &bytes, &Shape::new(vec![words]), u32ty.clone()).map_err(|e| e.to_string())?);
+        for x in &v {
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+        srcs.push(
+            MemoryOps::from_cpu_bytes(&dev, &bytes, &Shape::new(vec![words]), u32ty.clone())
+                .map_err(|e| e.to_string())?,
+        );
     }
-    let out = MemoryOps::alloc_storage(&dev, &Shape::new(vec![chunk_words]), f32ty.clone()).map_err(|e| e.to_string())?;
+    let out = MemoryOps::alloc_storage(&dev, &Shape::new(vec![chunk_words]), f32ty.clone())
+        .map_err(|e| e.to_string())?;
 
     // Chained variant of the probe: reads src chunk, XORs a mask, folds.
     // Implemented via the existing probe + a tiny dependent flag: to keep
@@ -2677,7 +2804,8 @@ fn stream_read_dependent_chain_vs_batched() -> Result<(), String> {
     for _ in 0..10 {
         let t = std::time::Instant::now();
         for c in 0..chunks {
-            dev.launch_stream_read_probe(src_r[c % copies], out_r, chunk_words).map_err(|e| e.to_string())?;
+            dev.launch_stream_read_probe(src_r[c % copies], out_r, chunk_words)
+                .map_err(|e| e.to_string())?;
         }
         dev.synchronize();
         batched_runs.push(t.elapsed().as_secs_f64() * 1e6);
@@ -2688,7 +2816,8 @@ fn stream_read_dependent_chain_vs_batched() -> Result<(), String> {
     // (b) 26 back-to-back WITH a sync after each (serialized by the host).
     let t = std::time::Instant::now();
     for c in 0..chunks {
-        dev.launch_stream_read_probe(src_r[c % copies], out_r, chunk_words).map_err(|e| e.to_string())?;
+        dev.launch_stream_read_probe(src_r[c % copies], out_r, chunk_words)
+            .map_err(|e| e.to_string())?;
         dev.synchronize();
     }
     let serialized_us = t.elapsed().as_secs_f64() * 1e6;
@@ -2698,24 +2827,31 @@ fn stream_read_dependent_chain_vs_batched() -> Result<(), String> {
     //     launch structure with a trivial kernel.
     // Warm the kernels first (JIT resolve outside capture).
     for c in 0..chunks {
-        dev.launch_stream_read_probe(src_r[c % copies], out_r, chunk_words).map_err(|e| e.to_string())?;
+        dev.launch_stream_read_probe(src_r[c % copies], out_r, chunk_words)
+            .map_err(|e| e.to_string())?;
     }
     dev.synchronize();
     let stream = dev.get_stream_from_pool(0).ok_or("no stream")?;
     unsafe {
-        use grim_backend_rocm::{hipStreamBeginCapture, hipStreamEndCapture, hipGraphInstantiate};
+        use grim_backend_rocm::{hipGraphInstantiate, hipStreamBeginCapture, hipStreamEndCapture};
         use std::ffi::c_void;
         assert_eq!(hipStreamBeginCapture(stream, 2) as u32, 0); // Global mode
         for c in 0..chunks {
-            dev.launch_stream_read_probe(src_r[c % copies], out_r, chunk_words).map_err(|e| e.to_string())?;
+            dev.launch_stream_read_probe(src_r[c % copies], out_r, chunk_words)
+                .map_err(|e| e.to_string())?;
         }
         let mut g: *mut c_void = std::ptr::null_mut();
         assert_eq!(hipStreamEndCapture(stream, &mut g) as u32, 0);
         let mut exec: *mut c_void = std::ptr::null_mut();
-        assert_eq!(hipGraphInstantiate(&mut exec, g, std::ptr::null_mut(), std::ptr::null_mut(), 0) as u32, 0);
+        assert_eq!(
+            hipGraphInstantiate(&mut exec, g, std::ptr::null_mut(), std::ptr::null_mut(), 0) as u32,
+            0
+        );
         // Timed replays.
         let (e0, e1) = make_events();
-        for _ in 0..10 { launch_graph(exec, stream)?; }
+        for _ in 0..10 {
+            launch_graph(exec, stream)?;
+        }
         dev.synchronize();
         let mut samples = Vec::new();
         for _ in 0..30 {
@@ -2730,28 +2866,52 @@ fn stream_read_dependent_chain_vs_batched() -> Result<(), String> {
         samples.sort_by(|x, y| x.partial_cmp(y).unwrap());
         let chain_us = samples[15];
         println!("stream-read chain control (26 nodes, 1.7 MB chunk each, 44.6 MB total):");
-        println!("  (a) batched/overlapping:        {:>7.1} us total  = {:>5.2} us/node effective",
-                 batched_us, batched_us / chunks as f64);
-        println!("  (b) launch+sync each:           {:>7.1} us total  = {:>5.2} us/kernel (floor-bound)",
-                 serialized_us, serialized_us / chunks as f64);
-        println!("  (c) CAPTURED dependent chain:   {:>7.1} us total  = {:>5.2} us/node  <- decode-graph structure",
-                 chain_us, chain_us / chunks as f64);
-        println!("  chain-vs-serialized saving:     {:>7.1} us  ({:.1}x)  = what capture removes",
-                 serialized_us - chain_us, serialized_us / chain_us);
-        println!("  chain vs overlapped-batched:    {:>7.1} us  = the dependent-chain cost the decode graph pays",
-                 chain_us - batched_us);
+        println!(
+            "  (a) batched/overlapping:        {:>7.1} us total  = {:>5.2} us/node effective",
+            batched_us,
+            batched_us / chunks as f64
+        );
+        println!(
+            "  (b) launch+sync each:           {:>7.1} us total  = {:>5.2} us/kernel (floor-bound)",
+            serialized_us,
+            serialized_us / chunks as f64
+        );
+        println!(
+            "  (c) CAPTURED dependent chain:   {:>7.1} us total  = {:>5.2} us/node  <- decode-graph structure",
+            chain_us,
+            chain_us / chunks as f64
+        );
+        println!(
+            "  chain-vs-serialized saving:     {:>7.1} us  ({:.1}x)  = what capture removes",
+            serialized_us - chain_us,
+            serialized_us / chain_us
+        );
+        println!(
+            "  chain vs overlapped-batched:    {:>7.1} us  = the dependent-chain cost the decode graph pays",
+            chain_us - batched_us
+        );
     }
     Ok(())
 }
 
 // Small helpers local to this test file's control experiment.
-unsafe fn launch_graph(exec: *mut std::ffi::c_void, stream: *mut std::ffi::c_void) -> Result<(), String> {
+unsafe fn launch_graph(
+    exec: *mut std::ffi::c_void,
+    stream: *mut std::ffi::c_void,
+) -> Result<(), String> {
     use grim_backend_rocm::hipGraphLaunch;
-    assert_eq!(unsafe { hipGraphLaunch(exec, stream) } as u32, 0, "graph launch");
+    assert_eq!(
+        unsafe { hipGraphLaunch(exec, stream) } as u32,
+        0,
+        "graph launch"
+    );
     Ok(())
 }
 fn record(ev: *mut std::ffi::c_void, stream: *mut std::ffi::c_void) {
-    assert_eq!(unsafe { grim_backend_rocm::hipEventRecord(ev, stream) } as u32, 0);
+    assert_eq!(
+        unsafe { grim_backend_rocm::hipEventRecord(ev, stream) } as u32,
+        0
+    );
 }
 fn make_events() -> (*mut std::ffi::c_void, *mut std::ffi::c_void) {
     unsafe {
@@ -2778,36 +2938,73 @@ fn iq4xs_gemv_sub_v3_parity_and_speed() {
     };
     // Parity at decode shapes incl. an n not divisible by 32 (tail wave) and
     // the down-proj K (largest LDS row, 17920 B).
-    for (k, n, m) in [(5120usize, 4096usize, 1usize), (5120, 4094, 1), (5120, 5120, 1), (17408, 4096, 1), (17408, 5120, 1)] {
+    for (k, n, m) in [
+        (5120usize, 4096usize, 1usize),
+        (5120, 4094, 1),
+        (5120, 5120, 1),
+        (17408, 4096, 1),
+        (17408, 5120, 1),
+    ] {
         let (blk_bytes, quant, dequant) = scheme("iq4xs");
         let row_bytes = (k / 256) * blk_bytes;
         let mut rng = Lcg(0x14C45C05u64 ^ (k as u64) ^ ((n as u64) << 32));
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
         let b: Vec<f32> = (0..n * k).map(|_| rng.next_f32()).collect();
 
-        let f32ty = DType { arith: ArithType::F32, storage: Storage::Native };
-        let u8ty = DType { arith: ArithType::U8, storage: Storage::Native };
+        let f32ty = DType {
+            arith: ArithType::F32,
+            storage: Storage::Native,
+        };
+        let u8ty = DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        };
         let a_st = MemoryOps::from_cpu_bytes(&dev, &f32_bytes(&a), &Shape::new(vec![m * k]), f32ty)
-            .map_err(|e| format!("a h2d: {e}")).unwrap();
+            .map_err(|e| format!("a h2d: {e}"))
+            .unwrap();
         let q81_len = m * (k / 32) * 36;
-        let q81_st = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; q81_len], &Shape::new(vec![q81_len]), u8ty.clone())
-            .map_err(|e| format!("q81 alloc: {e}")).unwrap();
-        dev.launch_quantize_q8_1(as_rocm(a_st.as_ref()).unwrap(), as_rocm(q81_st.as_ref()).unwrap(), m, k)
-            .map_err(|e| format!("quantize: {e}")).unwrap();
+        let q81_st = MemoryOps::from_cpu_bytes(
+            &dev,
+            &vec![0u8; q81_len],
+            &Shape::new(vec![q81_len]),
+            u8ty.clone(),
+        )
+        .map_err(|e| format!("q81 alloc: {e}"))
+        .unwrap();
+        dev.launch_quantize_q8_1(
+            as_rocm(a_st.as_ref()).unwrap(),
+            as_rocm(q81_st.as_ref()).unwrap(),
+            m,
+            k,
+        )
+        .map_err(|e| format!("quantize: {e}"))
+        .unwrap();
         dev.synchronize();
 
         let mut bq = vec![0u8; n * row_bytes];
         for col in 0..n {
-            let packed = quant(&b[col * k..(col + 1) * k]).map_err(|e| format!("quant: {e}")).unwrap();
+            let packed = quant(&b[col * k..(col + 1) * k])
+                .map_err(|e| format!("quant: {e}"))
+                .unwrap();
             assert_eq!(packed.len(), row_bytes, "iq4xs row length");
             bq[col * row_bytes..(col + 1) * row_bytes].copy_from_slice(&packed);
         }
         let b_st = MemoryOps::from_cpu_bytes(&dev, &bq, &Shape::new(vec![bq.len()]), u8ty)
-            .map_err(|e| format!("b h2d: {e}")).unwrap();
+            .map_err(|e| format!("b h2d: {e}"))
+            .unwrap();
 
-        let mk_out = || MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
-        ).map_err(|e| format!("out alloc: {e}")).unwrap();
+        let mk_out = || {
+            MemoryOps::alloc_storage(
+                &dev,
+                &Shape::new(vec![m * n]),
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
+            )
+            .map_err(|e| format!("out alloc: {e}"))
+            .unwrap()
+        };
         let out_v2 = mk_out();
         let out_v3 = mk_out();
         let out_v4 = mk_out();
@@ -2829,19 +3026,33 @@ fn iq4xs_gemv_sub_v3_parity_and_speed() {
         // v2 = the production dispatch (sub_v2 default).
         // v2 = the production sub_v2 arm, driven through the A/B entry that
         // names its kernel directly (production dispatch is private).
-        dev.launch_dot4_iq4xs_q81_gemv_sub_v2_for_ab(a_r, b_r, o_v2, m, n, k).map_err(|e| format!("v2: {e}")).unwrap();
+        dev.launch_dot4_iq4xs_q81_gemv_sub_v2_for_ab(a_r, b_r, o_v2, m, n, k)
+            .map_err(|e| format!("v2: {e}"))
+            .unwrap();
         // v3 driven directly through its A/B entry.
-        dev.launch_dot4_iq4xs_q81_gemv_v3_for_ab(a_r, b_r, o_v3, m, n, k).map_err(|e| format!("v3: {e}")).unwrap();
+        dev.launch_dot4_iq4xs_q81_gemv_v3_for_ab(a_r, b_r, o_v3, m, n, k)
+            .map_err(|e| format!("v3: {e}"))
+            .unwrap();
         // v4 driven directly through its A/B entry.
-        dev.launch_dot4_iq4xs_q81_gemv_v4_for_ab(a_r, b_r, o_v4, m, n, k).map_err(|e| format!("v4: {e}")).unwrap();
+        dev.launch_dot4_iq4xs_q81_gemv_v4_for_ab(a_r, b_r, o_v4, m, n, k)
+            .map_err(|e| format!("v4: {e}"))
+            .unwrap();
         // v5 (software-pipelined v2) driven directly through its A/B entry.
-        dev.launch_dot4_iq4xs_q81_gemv_v5_for_ab(a_r, b_r, o_v5, m, n, k).map_err(|e| format!("v5: {e}")).unwrap();
+        dev.launch_dot4_iq4xs_q81_gemv_v5_for_ab(a_r, b_r, o_v5, m, n, k)
+            .map_err(|e| format!("v5: {e}"))
+            .unwrap();
         // v5b (register-reuse pipelined v2).
-        dev.launch_dot4_iq4xs_q81_gemv_v5b_for_ab(a_r, b_r, o_v5b, m, n, k).map_err(|e| format!("v5b: {e}")).unwrap();
+        dev.launch_dot4_iq4xs_q81_gemv_v5b_for_ab(a_r, b_r, o_v5b, m, n, k)
+            .map_err(|e| format!("v5b: {e}"))
+            .unwrap();
         // v7 (v2 with word-wide IQ4_XS nibble decode).
-        dev.launch_dot4_iq4xs_q81_gemv_v7_for_ab(a_r, b_r, o_v7, m, n, k).map_err(|e| format!("v7: {e}")).unwrap();
+        dev.launch_dot4_iq4xs_q81_gemv_v7_for_ab(a_r, b_r, o_v7, m, n, k)
+            .map_err(|e| format!("v7: {e}"))
+            .unwrap();
         // v8 (v7 with B loads issued before the A row; load-ordering only).
-        dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(a_r, b_r, o_v8, m, n, k).map_err(|e| format!("v8: {e}")).unwrap();
+        dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(a_r, b_r, o_v8, m, n, k)
+            .map_err(|e| format!("v8: {e}"))
+            .unwrap();
         dev.synchronize();
 
         let got_v2 = f32_vec(&out_v2).unwrap();
@@ -2852,39 +3063,65 @@ fn iq4xs_gemv_sub_v3_parity_and_speed() {
         let got_v7 = f32_vec(&out_v7).unwrap();
         let got_v8 = f32_vec(&out_v8).unwrap();
         for (i, (x, y)) in got_v2.iter().zip(got_v3.iter()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(),
-                "k={k} n={n}: v3 diverged from v2 at [{i}]: {x} vs {y}");
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "k={k} n={n}: v3 diverged from v2 at [{i}]: {x} vs {y}"
+            );
         }
         for (i, (x, y)) in got_v2.iter().zip(got_v4.iter()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(),
-                "k={k} n={n}: v4 diverged from v2 at [{i}]: {x} vs {y}");
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "k={k} n={n}: v4 diverged from v2 at [{i}]: {x} vs {y}"
+            );
         }
         for (i, (x, y)) in got_v2.iter().zip(got_v5.iter()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(),
-                "k={k} n={n}: v5 diverged from v2 at [{i}]: {x} vs {y}");
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "k={k} n={n}: v5 diverged from v2 at [{i}]: {x} vs {y}"
+            );
         }
         for (i, (x, y)) in got_v2.iter().zip(got_v5b.iter()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(),
-                "k={k} n={n}: v5b diverged from v2 at [{i}]: {x} vs {y}");
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "k={k} n={n}: v5b diverged from v2 at [{i}]: {x} vs {y}"
+            );
         }
         for (i, (x, y)) in got_v2.iter().zip(got_v7.iter()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(),
-                "k={k} n={n}: v7 diverged from v2 at [{i}]: {x} vs {y}");
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "k={k} n={n}: v7 diverged from v2 at [{i}]: {x} vs {y}"
+            );
         }
         for (i, (x, y)) in got_v2.iter().zip(got_v8.iter()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(),
-                "k={k} n={n}: v8 diverged from v2 at [{i}]: {x} vs {y}");
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "k={k} n={n}: v8 diverged from v2 at [{i}]: {x} vs {y}"
+            );
         }
 
         // f16 envelope vs the host dequant oracle (row 0, m=1).
         if m == 1 {
-            let scale = got_v2.iter().fold(0.0f32, |mx, v| mx.max(v.abs())).max(1e-6);
+            let scale = got_v2
+                .iter()
+                .fold(0.0f32, |mx, v| mx.max(v.abs()))
+                .max(1e-6);
             for col in 0..n {
-                let want: f32 = a.iter().zip(dequant(&bq[col * row_bytes..(col + 1) * row_bytes], k).unwrap())
+                let want: f32 = a
+                    .iter()
+                    .zip(dequant(&bq[col * row_bytes..(col + 1) * row_bytes], k).unwrap())
                     .map(|(x, y)| x * y)
                     .sum();
                 let rel = (got_v4[col] - want).abs() / scale;
-                assert!(rel <= 5e-3, "k={k} n={n} col {col}: rel {rel} > 5e-3 envelope");
+                assert!(
+                    rel <= 5e-3,
+                    "k={k} n={n} col {col}: rel {rel} > 5e-3 envelope"
+                );
             }
         }
         eprintln!("[iq4xs-v4] k={k} n={n}: parity green (bit-exact vs v2, envelope vs host)");
@@ -2918,36 +3155,127 @@ fn iq4xs_gemv_sub_v3_parity_and_speed() {
             }
             weight_blobs.push(packed);
         }
-        let f32ty = DType { arith: ArithType::F32, storage: Storage::Native };
-        let u8ty = DType { arith: ArithType::U8, storage: Storage::Native };
+        let f32ty = DType {
+            arith: ArithType::F32,
+            storage: Storage::Native,
+        };
+        let u8ty = DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        };
         let m = 1usize;
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
-        let a_st = MemoryOps::from_cpu_bytes(&dev, &f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone()).unwrap();
-        let q81_st = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; q81_len], &Shape::new(vec![q81_len]), u8ty.clone()).unwrap();
-        dev.launch_quantize_q8_1(as_rocm(a_st.as_ref()).unwrap(), as_rocm(q81_st.as_ref()).unwrap(), m, k).unwrap();
+        let a_st = MemoryOps::from_cpu_bytes(
+            &dev,
+            &f32_bytes(&a),
+            &Shape::new(vec![m * k]),
+            f32ty.clone(),
+        )
+        .unwrap();
+        let q81_st = MemoryOps::from_cpu_bytes(
+            &dev,
+            &vec![0u8; q81_len],
+            &Shape::new(vec![q81_len]),
+            u8ty.clone(),
+        )
+        .unwrap();
+        dev.launch_quantize_q8_1(
+            as_rocm(a_st.as_ref()).unwrap(),
+            as_rocm(q81_st.as_ref()).unwrap(),
+            m,
+            k,
+        )
+        .unwrap();
         dev.synchronize();
         let a_r = as_rocm(q81_st.as_ref()).unwrap();
-        let b_sts: Vec<_> = weight_blobs.iter().map(|wb| {
-            MemoryOps::from_cpu_bytes(&dev, wb, &Shape::new(vec![wb.len()]), u8ty.clone()).unwrap()
-        }).collect();
-        let out_a = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native }).unwrap();
-        let out_b = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native }).unwrap();
-        let out_c = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native }).unwrap();
-        let out_d = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native }).unwrap();
-        let out_e = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native }).unwrap();
-        let out_f = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native }).unwrap();
-        let out_g = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native }).unwrap();
-        let out_h = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native }).unwrap();
-        let out_i = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native }).unwrap();
+        let b_sts: Vec<_> = weight_blobs
+            .iter()
+            .map(|wb| {
+                MemoryOps::from_cpu_bytes(&dev, wb, &Shape::new(vec![wb.len()]), u8ty.clone())
+                    .unwrap()
+            })
+            .collect();
+        let out_a = MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
+        )
+        .unwrap();
+        let out_b = MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
+        )
+        .unwrap();
+        let out_c = MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
+        )
+        .unwrap();
+        let out_d = MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
+        )
+        .unwrap();
+        let out_e = MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
+        )
+        .unwrap();
+        let out_f = MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
+        )
+        .unwrap();
+        let out_g = MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
+        )
+        .unwrap();
+        let out_h = MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
+        )
+        .unwrap();
+        let out_i = MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
+        )
+        .unwrap();
         let o_a = as_rocm(out_a.as_ref()).unwrap();
         let o_b = as_rocm(out_b.as_ref()).unwrap();
         let o_c = as_rocm(out_c.as_ref()).unwrap();
@@ -2962,17 +3290,22 @@ fn iq4xs_gemv_sub_v3_parity_and_speed() {
         let bytes_moved = (n * row_bytes + q81_len + m * n * 4) as f64;
         let time = |f: &dyn Fn(usize)| {
             // warmup
-            for i in 0..20 { f(i % n_copies); }
+            for i in 0..20 {
+                f(i % n_copies);
+            }
             dev.synchronize();
             let t0 = std::time::Instant::now();
-            for i in 0..iters { f(i % n_copies); }
+            for i in 0..iters {
+                f(i % n_copies);
+            }
             dev.synchronize();
             t0.elapsed().as_secs_f64() / iters as f64
         };
 
         // Measure hardware stream ceiling over the same weight blob
         let qw_words = (n * row_bytes) / 4;
-        let probe_out = MemoryOps::alloc_storage(&dev, &Shape::new(vec![4]), f32ty.clone()).unwrap();
+        let probe_out =
+            MemoryOps::alloc_storage(&dev, &Shape::new(vec![4]), f32ty.clone()).unwrap();
         let t_probe = time(&|i| {
             let _ = dev.launch_stream_read_probe(
                 as_rocm(b_sts[i].as_ref()).unwrap(),
@@ -2983,40 +3316,94 @@ fn iq4xs_gemv_sub_v3_parity_and_speed() {
         let g_ceil = (qw_words * 4) as f64 / t_probe / 1e9;
         let t_v2 = time(&|i| {
             let _ = dev.launch_dot4_iq4xs_q81_gemv_sub_v2_for_ab(
-                a_r, as_rocm(b_sts[i].as_ref()).unwrap(), o_a, m, n, k);
+                a_r,
+                as_rocm(b_sts[i].as_ref()).unwrap(),
+                o_a,
+                m,
+                n,
+                k,
+            );
         });
         let t_v3 = time(&|i| {
             let _ = dev.launch_dot4_iq4xs_q81_gemv_v3_for_ab(
-                a_r, as_rocm(b_sts[i].as_ref()).unwrap(), o_b, m, n, k);
+                a_r,
+                as_rocm(b_sts[i].as_ref()).unwrap(),
+                o_b,
+                m,
+                n,
+                k,
+            );
         });
         let t_v4 = time(&|i| {
             let _ = dev.launch_dot4_iq4xs_q81_gemv_v4_for_ab(
-                a_r, as_rocm(b_sts[i].as_ref()).unwrap(), o_c, m, n, k);
+                a_r,
+                as_rocm(b_sts[i].as_ref()).unwrap(),
+                o_c,
+                m,
+                n,
+                k,
+            );
         });
         let t_v5 = time(&|i| {
             let _ = dev.launch_dot4_iq4xs_q81_gemv_v5_for_ab(
-                a_r, as_rocm(b_sts[i].as_ref()).unwrap(), o_d, m, n, k);
+                a_r,
+                as_rocm(b_sts[i].as_ref()).unwrap(),
+                o_d,
+                m,
+                n,
+                k,
+            );
         });
         // Diagnostics: same access pattern, zero decode compute.
         let t_p1 = time(&|i| {
             let _ = dev.launch_iq4xs_q81_gemv_load_probe_for_ab(
-                a_r, as_rocm(b_sts[i].as_ref()).unwrap(), o_e, m, n, k);
+                a_r,
+                as_rocm(b_sts[i].as_ref()).unwrap(),
+                o_e,
+                m,
+                n,
+                k,
+            );
         });
         let t_p2 = time(&|i| {
             let _ = dev.launch_iq4xs_q81_gemv_loadb_probe_for_ab(
-                a_r, as_rocm(b_sts[i].as_ref()).unwrap(), o_e, m, n, k);
+                a_r,
+                as_rocm(b_sts[i].as_ref()).unwrap(),
+                o_e,
+                m,
+                n,
+                k,
+            );
         });
         let t_v5b = time(&|i| {
             let _ = dev.launch_dot4_iq4xs_q81_gemv_v5b_for_ab(
-                a_r, as_rocm(b_sts[i].as_ref()).unwrap(), o_f, m, n, k);
+                a_r,
+                as_rocm(b_sts[i].as_ref()).unwrap(),
+                o_f,
+                m,
+                n,
+                k,
+            );
         });
         let t_v7 = time(&|i| {
             let _ = dev.launch_dot4_iq4xs_q81_gemv_v7_for_ab(
-                a_r, as_rocm(b_sts[i].as_ref()).unwrap(), o_i, m, n, k);
+                a_r,
+                as_rocm(b_sts[i].as_ref()).unwrap(),
+                o_i,
+                m,
+                n,
+                k,
+            );
         });
         let t_v8 = time(&|i| {
             let _ = dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(
-                a_r, as_rocm(b_sts[i].as_ref()).unwrap(), o_h, m, n, k);
+                a_r,
+                as_rocm(b_sts[i].as_ref()).unwrap(),
+                o_h,
+                m,
+                n,
+                k,
+            );
         });
         let g_v2 = bytes_moved / t_v2 / 1e9;
         let g_v3 = bytes_moved / t_v3 / 1e9;
@@ -3059,12 +3446,18 @@ fn iq4xs_gemv_sub_v3_parity_and_speed() {
         if g_v5b / g_v2 >= 1.15 {
             eprintln!("[iq4xs-v5b] SHIP BAR MET for k={k} n={n}");
         } else {
-            eprintln!("[iq4xs-v5b] SHIP BAR MISSED for k={k} n={n}: v5b/v2 {:.3} < 1.15x", g_v5b / g_v2);
+            eprintln!(
+                "[iq4xs-v5b] SHIP BAR MISSED for k={k} n={n}: v5b/v2 {:.3} < 1.15x",
+                g_v5b / g_v2
+            );
         }
         if g_v8 / g_v2 >= 1.15 {
             eprintln!("[iq4xs-v8] SHIP BAR MET for k={k} n={n}");
         } else {
-            eprintln!("[iq4xs-v8] SHIP BAR MISSED for k={k} n={n}: v8/v2 {:.3} < 1.15x", g_v8 / g_v2);
+            eprintln!(
+                "[iq4xs-v8] SHIP BAR MISSED for k={k} n={n}: v8/v2 {:.3} < 1.15x",
+                g_v8 / g_v2
+            );
         }
     }
 }
@@ -3096,31 +3489,62 @@ fn iq4xs_gemv_rows_parity_and_speed() {
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
         let b: Vec<f32> = (0..n * k).map(|_| rng.next_f32()).collect();
 
-        let f32ty = DType { arith: ArithType::F32, storage: Storage::Native };
-        let u8ty = DType { arith: ArithType::U8, storage: Storage::Native };
+        let f32ty = DType {
+            arith: ArithType::F32,
+            storage: Storage::Native,
+        };
+        let u8ty = DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        };
         let a_st = MemoryOps::from_cpu_bytes(&dev, &f32_bytes(&a), &Shape::new(vec![m * k]), f32ty)
-            .map_err(|e| format!("a h2d: {e}")).unwrap();
+            .map_err(|e| format!("a h2d: {e}"))
+            .unwrap();
         let q81_len = m * (k / 32) * 36;
-        let q81_st = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; q81_len], &Shape::new(vec![q81_len]), u8ty.clone())
-            .map_err(|e| format!("q81 alloc: {e}")).unwrap();
-        dev.launch_quantize_q8_1(as_rocm(a_st.as_ref()).unwrap(), as_rocm(q81_st.as_ref()).unwrap(), m, k)
-            .map_err(|e| format!("quantize: {e}")).unwrap();
+        let q81_st = MemoryOps::from_cpu_bytes(
+            &dev,
+            &vec![0u8; q81_len],
+            &Shape::new(vec![q81_len]),
+            u8ty.clone(),
+        )
+        .map_err(|e| format!("q81 alloc: {e}"))
+        .unwrap();
+        dev.launch_quantize_q8_1(
+            as_rocm(a_st.as_ref()).unwrap(),
+            as_rocm(q81_st.as_ref()).unwrap(),
+            m,
+            k,
+        )
+        .map_err(|e| format!("quantize: {e}"))
+        .unwrap();
         dev.synchronize();
         let q81_host = bytes_of(&q81_st).unwrap();
         let a_deq = dequant_q81(&q81_host, m * k);
 
         let mut bq = vec![0u8; n * row_bytes];
         for col in 0..n {
-            let packed = quant(&b[col * k..(col + 1) * k]).map_err(|e| format!("quant: {e}")).unwrap();
+            let packed = quant(&b[col * k..(col + 1) * k])
+                .map_err(|e| format!("quant: {e}"))
+                .unwrap();
             assert_eq!(packed.len(), row_bytes, "iq4xs row length");
             bq[col * row_bytes..(col + 1) * row_bytes].copy_from_slice(&packed);
         }
         let b_st = MemoryOps::from_cpu_bytes(&dev, &bq, &Shape::new(vec![bq.len()]), u8ty)
-            .map_err(|e| format!("b h2d: {e}")).unwrap();
+            .map_err(|e| format!("b h2d: {e}"))
+            .unwrap();
 
-        let mk_out = || MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
-        ).map_err(|e| format!("out alloc: {e}")).unwrap();
+        let mk_out = || {
+            MemoryOps::alloc_storage(
+                &dev,
+                &Shape::new(vec![m * n]),
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
+            )
+            .map_err(|e| format!("out alloc: {e}"))
+            .unwrap()
+        };
         let out_v2 = mk_out();
         let out_r2 = mk_out();
         let out_r8 = mk_out();
@@ -3136,15 +3560,20 @@ fn iq4xs_gemv_rows_parity_and_speed() {
         let o_hv8 = as_rocm(out_hv8.as_ref()).unwrap();
 
         dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(a_r, b_r, o_v2, m, n, k)
-            .map_err(|e| format!("v8 (ref): {e}")).unwrap();
+            .map_err(|e| format!("v8 (ref): {e}"))
+            .unwrap();
         dev.launch_dot4_iq4xs_q81_gemv_rows2_for_ab(a_r, b_r, o_r2, m, n, k)
-            .map_err(|e| format!("v9-r2: {e}")).unwrap();
+            .map_err(|e| format!("v9-r2: {e}"))
+            .unwrap();
         dev.launch_dot4_iq4xs_q81_gemv_rows8_for_ab(a_r, b_r, o_r8, m, n, k)
-            .map_err(|e| format!("v9-r8: {e}")).unwrap();
+            .map_err(|e| format!("v9-r8: {e}"))
+            .unwrap();
         dev.launch_dot4_iq4xs_q81_gemv_rows_hv2_for_ab(a_r, b_r, o_hv2, m, n, k)
-            .map_err(|e| format!("v9-hv2: {e}")).unwrap();
+            .map_err(|e| format!("v9-hv2: {e}"))
+            .unwrap();
         dev.launch_dot4_iq4xs_q81_gemv_rows_hv8_for_ab(a_r, b_r, o_hv8, m, n, k)
-            .map_err(|e| format!("v9-hv8: {e}")).unwrap();
+            .map_err(|e| format!("v9-hv8: {e}"))
+            .unwrap();
         dev.synchronize();
 
         let got_v2 = f32_vec(&out_v2).unwrap();
@@ -3153,31 +3582,52 @@ fn iq4xs_gemv_rows_parity_and_speed() {
         let got_hv2 = f32_vec(&out_hv2).unwrap();
         let got_hv8 = f32_vec(&out_hv8).unwrap();
         for (i, (x, y)) in got_v2.iter().zip(got_r2.iter()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(),
-                "k={k} n={n} m={m}: v9-r2 diverged from v8 at [{i}]: {x} vs {y}");
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "k={k} n={n} m={m}: v9-r2 diverged from v8 at [{i}]: {x} vs {y}"
+            );
         }
         for (i, (x, y)) in got_v2.iter().zip(got_r8.iter()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(),
-                "k={k} n={n} m={m}: v9-r8 diverged from v8 at [{i}]: {x} vs {y}");
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "k={k} n={n} m={m}: v9-r8 diverged from v8 at [{i}]: {x} vs {y}"
+            );
         }
         for (i, (x, y)) in got_v2.iter().zip(got_hv2.iter()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(),
-                "k={k} n={n} m={m}: v9-hv2 diverged from v8 at [{i}]: {x} vs {y}");
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "k={k} n={n} m={m}: v9-hv2 diverged from v8 at [{i}]: {x} vs {y}"
+            );
         }
         for (i, (x, y)) in got_v2.iter().zip(got_hv8.iter()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(),
-                "k={k} n={n} m={m}: v9-hv8 diverged from v8 at [{i}]: {x} vs {y}");
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "k={k} n={n} m={m}: v9-hv8 diverged from v8 at [{i}]: {x} vs {y}"
+            );
         }
 
         // Envelope vs host oracle per row: dot(dequant_q81(a), dequant(bq)).
-        let scale = got_v2.iter().fold(0.0f32, |mx, v| mx.max(v.abs())).max(1e-6);
+        let scale = got_v2
+            .iter()
+            .fold(0.0f32, |mx, v| mx.max(v.abs()))
+            .max(1e-6);
         for row in 0..m {
             for col in 0..n {
                 let w = dequant(&bq[col * row_bytes..(col + 1) * row_bytes], k).unwrap();
-                let want: f32 = a_deq[row * k..(row + 1) * k].iter().zip(w.iter())
-                    .map(|(x, y)| x * y).sum();
+                let want: f32 = a_deq[row * k..(row + 1) * k]
+                    .iter()
+                    .zip(w.iter())
+                    .map(|(x, y)| x * y)
+                    .sum();
                 let rel = (got_r2[row * n + col] - want).abs() / scale;
-                assert!(rel <= 5e-3, "k={k} n={n} m={m} ({row},{col}): rel {rel} > 5e-3");
+                assert!(
+                    rel <= 5e-3,
+                    "k={k} n={n} m={m} ({row},{col}): rel {rel} > 5e-3"
+                );
             }
         }
         eprintln!("[iq4xs-v9] k={k} n={n} m={m}: parity green (bit-exact vs v8, envelope vs host)");
@@ -3187,7 +3637,11 @@ fn iq4xs_gemv_rows_parity_and_speed() {
     // iq4xs_gemv_sub_v3_parity_and_speed harness, extended to M rows.
     let n_copies = 8usize;
     let iters = 200usize;
-    let shapes = [(5120usize, 17408usize, 8usize), (17408usize, 5120usize, 8usize), (5120usize, 17408usize, 2usize)];
+    let shapes = [
+        (5120usize, 17408usize, 8usize),
+        (17408usize, 5120usize, 8usize),
+        (5120usize, 17408usize, 2usize),
+    ];
     for (k, n, m) in shapes {
         let (blk_bytes, quant, _deq) = scheme("iq4xs");
         let row_bytes = (k / 256) * blk_bytes;
@@ -3203,39 +3657,93 @@ fn iq4xs_gemv_rows_parity_and_speed() {
             }
             weight_blobs.push(packed);
         }
-        let f32ty = DType { arith: ArithType::F32, storage: Storage::Native };
-        let u8ty = DType { arith: ArithType::U8, storage: Storage::Native };
+        let f32ty = DType {
+            arith: ArithType::F32,
+            storage: Storage::Native,
+        };
+        let u8ty = DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        };
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
-        let a_st = MemoryOps::from_cpu_bytes(&dev, &f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone()).unwrap();
-        let q81_st = MemoryOps::from_cpu_bytes(&dev, &vec![0u8; q81_len], &Shape::new(vec![q81_len]), u8ty.clone()).unwrap();
-        dev.launch_quantize_q8_1(as_rocm(a_st.as_ref()).unwrap(), as_rocm(q81_st.as_ref()).unwrap(), m, k).unwrap();
+        let a_st = MemoryOps::from_cpu_bytes(
+            &dev,
+            &f32_bytes(&a),
+            &Shape::new(vec![m * k]),
+            f32ty.clone(),
+        )
+        .unwrap();
+        let q81_st = MemoryOps::from_cpu_bytes(
+            &dev,
+            &vec![0u8; q81_len],
+            &Shape::new(vec![q81_len]),
+            u8ty.clone(),
+        )
+        .unwrap();
+        dev.launch_quantize_q8_1(
+            as_rocm(a_st.as_ref()).unwrap(),
+            as_rocm(q81_st.as_ref()).unwrap(),
+            m,
+            k,
+        )
+        .unwrap();
         dev.synchronize();
         let a_r = as_rocm(q81_st.as_ref()).unwrap();
-        let b_sts: Vec<_> = weight_blobs.iter().map(|wb| {
-            MemoryOps::from_cpu_bytes(&dev, wb, &Shape::new(vec![wb.len()]), u8ty.clone()).unwrap()
-        }).collect();
-        let out_v8 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native }).unwrap();
-        let out_r2 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native }).unwrap();
-        let out_r8 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native }).unwrap();
+        let b_sts: Vec<_> = weight_blobs
+            .iter()
+            .map(|wb| {
+                MemoryOps::from_cpu_bytes(&dev, wb, &Shape::new(vec![wb.len()]), u8ty.clone())
+                    .unwrap()
+            })
+            .collect();
+        let out_v8 = MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
+        )
+        .unwrap();
+        let out_r2 = MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
+        )
+        .unwrap();
+        let out_r8 = MemoryOps::alloc_storage(
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
+        )
+        .unwrap();
         let o_v8 = as_rocm(out_v8.as_ref()).unwrap();
         let o_r2 = as_rocm(out_r2.as_ref()).unwrap();
         let o_r8 = as_rocm(out_r8.as_ref()).unwrap();
 
         let bytes_moved = (n * row_bytes + q81_len + m * n * 4) as f64;
         let time = |f: &dyn Fn(usize)| {
-            for i in 0..20 { f(i % n_copies); }
+            for i in 0..20 {
+                f(i % n_copies);
+            }
             dev.synchronize();
             let t0 = std::time::Instant::now();
-            for i in 0..iters { f(i % n_copies); }
+            for i in 0..iters {
+                f(i % n_copies);
+            }
             dev.synchronize();
             t0.elapsed().as_secs_f64() / iters as f64
         };
 
         let qw_words = (n * row_bytes) / 4;
-        let probe_out = MemoryOps::alloc_storage(&dev, &Shape::new(vec![4]), f32ty.clone()).unwrap();
+        let probe_out =
+            MemoryOps::alloc_storage(&dev, &Shape::new(vec![4]), f32ty.clone()).unwrap();
         let t_probe = time(&|i| {
             let _ = dev.launch_stream_read_probe(
                 as_rocm(b_sts[i].as_ref()).unwrap(),
@@ -3245,13 +3753,34 @@ fn iq4xs_gemv_rows_parity_and_speed() {
         });
         let g_ceil = (qw_words * 4) as f64 / t_probe / 1e9;
         let t_v8 = time(&|i| {
-            let _ = dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(a_r, as_rocm(b_sts[i].as_ref()).unwrap(), o_v8, m, n, k);
+            let _ = dev.launch_dot4_iq4xs_q81_gemv_v8_for_ab(
+                a_r,
+                as_rocm(b_sts[i].as_ref()).unwrap(),
+                o_v8,
+                m,
+                n,
+                k,
+            );
         });
         let t_r2 = time(&|i| {
-            let _ = dev.launch_dot4_iq4xs_q81_gemv_rows2_for_ab(a_r, as_rocm(b_sts[i].as_ref()).unwrap(), o_r2, m, n, k);
+            let _ = dev.launch_dot4_iq4xs_q81_gemv_rows2_for_ab(
+                a_r,
+                as_rocm(b_sts[i].as_ref()).unwrap(),
+                o_r2,
+                m,
+                n,
+                k,
+            );
         });
         let t_r8 = time(&|i| {
-            let _ = dev.launch_dot4_iq4xs_q81_gemv_rows8_for_ab(a_r, as_rocm(b_sts[i].as_ref()).unwrap(), o_r8, m, n, k);
+            let _ = dev.launch_dot4_iq4xs_q81_gemv_rows8_for_ab(
+                a_r,
+                as_rocm(b_sts[i].as_ref()).unwrap(),
+                o_r8,
+                m,
+                n,
+                k,
+            );
         });
         let g_v8 = bytes_moved / t_v8 / 1e9;
         let g_r2 = bytes_moved / t_r2 / 1e9;
@@ -3270,12 +3799,18 @@ fn iq4xs_gemv_rows_parity_and_speed() {
         if g_r2 / g_v8 >= 1.03 {
             eprintln!("[iq4xs-v9-r2] SHIP BAR MET for k={k} n={n} m={m}");
         } else {
-            eprintln!("[iq4xs-v9-r2] SHIP BAR MISSED for k={k} n={n} m={m}: r2/v8 {:.3} < 1.03x", g_r2 / g_v8);
+            eprintln!(
+                "[iq4xs-v9-r2] SHIP BAR MISSED for k={k} n={n} m={m}: r2/v8 {:.3} < 1.03x",
+                g_r2 / g_v8
+            );
         }
         if g_r8 / g_v8 >= 1.06 {
             eprintln!("[iq4xs-v9-r8] SHIP BAR MET for k={k} n={n} m={m}");
         } else {
-            eprintln!("[iq4xs-v9-r8] SHIP BAR MISSED for k={k} n={n} m={m}: r8/v8 {:.3} < 1.06x", g_r8 / g_v8);
+            eprintln!(
+                "[iq4xs-v9-r8] SHIP BAR MISSED for k={k} n={n} m={m}: r8/v8 {:.3} < 1.06x",
+                g_r8 / g_v8
+            );
         }
     }
 }
@@ -3295,232 +3830,409 @@ fn corvid_v9_raven_treepie_scrubjay_rook_parity_and_ab() -> Result<(), String> {
         eprintln!("[SKIP] requires RDNA4 (gfx1200/gfx1201)");
         return Ok(());
     }
-    let f32ty = DType { arith: ArithType::F32, storage: Storage::Native };
-    let f16ty = DType { arith: ArithType::F16, storage: Storage::Native };
-    let u32ty = DType { arith: ArithType::U32, storage: Storage::Native };
-    let u8ty = DType { arith: ArithType::U8, storage: Storage::Native };
+    let f32ty = DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    };
+    let f16ty = DType {
+        arith: ArithType::F16,
+        storage: Storage::Native,
+    };
+    let u32ty = DType {
+        arith: ArithType::U32,
+        storage: Storage::Native,
+    };
+    let u8ty = DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    };
 
     const ROT: usize = 8;
     const WARMUP: usize = 8;
     const ITERS: usize = 64;
 
-    println!("\n{:<20} {:<15} {:>10} {:>10} {:>7} | {:>10} {:>10} {:>7}",
-        "family", "shape(NxKxM)", "warm_v1", "warm_v9", "w_spdup", "cold_v1", "cold_v9", "c_spdup");
+    println!(
+        "\n{:<20} {:<15} {:>10} {:>10} {:>7} | {:>10} {:>10} {:>7}",
+        "family", "shape(NxKxM)", "warm_v1", "warm_v9", "w_spdup", "cold_v1", "cold_v9", "c_spdup"
+    );
     println!("{}", "-".repeat(98));
 
     // 1. Raven FP8 (`grim_dot4_fp8_gemv` vs `v2` (M=1) and `rows_r8` (M=8))
-    for &(n, k, m) in &[(4096usize, 5120usize, 1usize), (4096, 5120, 8), (17408, 5120, 8)] {
+    for &(n, k, m) in &[
+        (4096usize, 5120usize, 1usize),
+        (4096, 5120, 8),
+        (17408, 5120, 8),
+    ] {
         let mut rng = Lcg(0xBEEF_0001 ^ (n as u64) ^ ((k as u64) << 16) ^ ((m as u64) << 32));
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
-        let b_fp8: Vec<u8> = (0..n * k).map(|i| (((i * 13 + 7) % 96) + 0x10) as u8).collect();
-        let a_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
-            .map_err(|e| e.to_string())?;
+        let b_fp8: Vec<u8> = (0..n * k)
+            .map(|i| (((i * 13 + 7) % 96) + 0x10) as u8)
+            .collect();
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
+                .map_err(|e| e.to_string())?;
         let b_sts: Vec<_> = (0..ROT)
-            .map(|_| MemoryOps::from_cpu_bytes(&dev, &b_fp8, &Shape::new(vec![n * k]), u8ty.clone()))
+            .map(|_| {
+                MemoryOps::from_cpu_bytes(&dev, &b_fp8, &Shape::new(vec![n * k]), u8ty.clone())
+            })
             .collect::<grim_tensor::Result<_>>()
             .map_err(|e| e.to_string())?;
-        let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).map_err(|e| e.to_string())?;
-        let o2 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).map_err(|e| e.to_string())?;
+        let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone())
+            .map_err(|e| e.to_string())?;
+        let o2 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone())
+            .map_err(|e| e.to_string())?;
         let a_r = as_rocm(a_st.as_ref()).unwrap();
         let b_rs: Vec<_> = b_sts.iter().map(|s| as_rocm(s.as_ref()).unwrap()).collect();
         let (o1_r, o2_r) = (as_rocm(o1.as_ref()).unwrap(), as_rocm(o2.as_ref()).unwrap());
 
-        dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).map_err(|e| e.to_string())?;
-        dev.launch_dot4_fp8_gemv_for_ab(a_r, b_rs[0], o2_r, m, n, k).map_err(|e| e.to_string())?;
+        dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+            .map_err(|e| e.to_string())?;
+        dev.launch_dot4_fp8_gemv_for_ab(a_r, b_rs[0], o2_r, m, n, k)
+            .map_err(|e| e.to_string())?;
         dev.synchronize();
         let (v1_out, v2_out) = (f32_vec(&o1)?, f32_vec(&o2)?);
-        let diffs = v1_out.iter().zip(&v2_out).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-        assert_eq!(diffs, 0, "raven_fp8 v8/v9 not bit-identical to v1 at {n}x{k}x{m}");
+        let diffs = v1_out
+            .iter()
+            .zip(&v2_out)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        assert_eq!(
+            diffs, 0,
+            "raven_fp8 v8/v9 not bit-identical to v1 at {n}x{k}x{m}"
+        );
 
         let bytes = (n * k + m * k * 4 + m * n * 4) as f64;
         for _ in 0..WARMUP {
-            dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap();
-            dev.launch_dot4_fp8_gemv_for_ab(a_r, b_rs[0], o2_r, m, n, k).unwrap();
+            dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                .unwrap();
+            dev.launch_dot4_fp8_gemv_for_ab(a_r, b_rs[0], o2_r, m, n, k)
+                .unwrap();
         }
         dev.synchronize();
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_dot4_fp8_gemv_for_ab(a_r, b_rs[0], o2_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_dot4_fp8_gemv_for_ab(a_r, b_rs[0], o2_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[i % ROT], o1_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[i % ROT], o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_dot4_fp8_gemv_for_ab(a_r, b_rs[i % ROT], o2_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_dot4_fp8_gemv_for_ab(a_r, b_rs[i % ROT], o2_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
-        println!("{:<20} {:<15} {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x | {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x",
-            "raven_fp8", format!("{n}x{k}x{m}"), w_v1, w_v9, w_v9 / w_v1, c_v1, c_v9, c_v9 / c_v1);
+        println!(
+            "{:<20} {:<15} {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x | {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x",
+            "raven_fp8",
+            format!("{n}x{k}x{m}"),
+            w_v1,
+            w_v9,
+            w_v9 / w_v1,
+            c_v1,
+            c_v9,
+            c_v9 / c_v1
+        );
     }
 
     // 2. ForestRaven (`grim_dot4_forest_gemv` vs `v2` (M=1) and `rows_r8` (M=8))
-    for &(n, k, m) in &[(4096usize, 5120usize, 1usize), (4096, 5120, 8), (17408, 5120, 8)] {
+    for &(n, k, m) in &[
+        (4096usize, 5120usize, 1usize),
+        (4096, 5120, 8),
+        (17408, 5120, 8),
+    ] {
         let mut rng = Lcg(0xBEEF_0002 ^ (n as u64) ^ ((k as u64) << 16) ^ ((m as u64) << 32));
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
         let blob_len = 16 + n * k + 4 * n;
         let mut blob = vec![0u8; blob_len];
-        for i in 0..(n * k) { blob[8 + i] = ((i * 7 + 3) % 200) as u8; }
+        for i in 0..(n * k) {
+            blob[8 + i] = ((i * 7 + 3) % 200) as u8;
+        }
         for j in 0..n {
             let sc = 0.01f32 * (1.0 + (j % 17) as f32 * 0.1);
             blob[16 + n * k + j * 4..16 + n * k + (j + 1) * 4].copy_from_slice(&sc.to_le_bytes());
         }
-        let a_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
-            .map_err(|e| e.to_string())?;
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
+                .map_err(|e| e.to_string())?;
         let b_sts: Vec<_> = (0..ROT)
-            .map(|_| MemoryOps::from_cpu_bytes(&dev, &blob, &Shape::new(vec![blob_len]), u8ty.clone()))
+            .map(|_| {
+                MemoryOps::from_cpu_bytes(&dev, &blob, &Shape::new(vec![blob_len]), u8ty.clone())
+            })
             .collect::<grim_tensor::Result<_>>()
             .map_err(|e| e.to_string())?;
-        let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).map_err(|e| e.to_string())?;
-        let o2 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).map_err(|e| e.to_string())?;
+        let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone())
+            .map_err(|e| e.to_string())?;
+        let o2 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone())
+            .map_err(|e| e.to_string())?;
         let a_r = as_rocm(a_st.as_ref()).unwrap();
         let b_rs: Vec<_> = b_sts.iter().map(|s| as_rocm(s.as_ref()).unwrap()).collect();
         let (o1_r, o2_r) = (as_rocm(o1.as_ref()).unwrap(), as_rocm(o2.as_ref()).unwrap());
 
-        dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).map_err(|e| e.to_string())?;
-        dev.launch_dot4_forest_gemv(a_r, b_rs[0], o2_r, m, n, k).map_err(|e| e.to_string())?;
+        dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+            .map_err(|e| e.to_string())?;
+        dev.launch_dot4_forest_gemv(a_r, b_rs[0], o2_r, m, n, k)
+            .map_err(|e| e.to_string())?;
         dev.synchronize();
         let (v1_out, v2_out) = (f32_vec(&o1)?, f32_vec(&o2)?);
-        let diffs = v1_out.iter().zip(&v2_out).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-        assert_eq!(diffs, 0, "forest_raven v8/v9 not bit-identical to v1 at {n}x{k}x{m}");
+        let diffs = v1_out
+            .iter()
+            .zip(&v2_out)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        assert_eq!(
+            diffs, 0,
+            "forest_raven v8/v9 not bit-identical to v1 at {n}x{k}x{m}"
+        );
 
         let bytes = (blob_len + m * k * 4 + m * n * 4) as f64;
         for _ in 0..WARMUP {
-            dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap();
-            dev.launch_dot4_forest_gemv(a_r, b_rs[0], o2_r, m, n, k).unwrap();
+            dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                .unwrap();
+            dev.launch_dot4_forest_gemv(a_r, b_rs[0], o2_r, m, n, k)
+                .unwrap();
         }
         dev.synchronize();
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_dot4_forest_gemv(a_r, b_rs[0], o2_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_dot4_forest_gemv(a_r, b_rs[0], o2_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[i % ROT], o1_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[i % ROT], o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_dot4_forest_gemv(a_r, b_rs[i % ROT], o2_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_dot4_forest_gemv(a_r, b_rs[i % ROT], o2_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
-        println!("{:<20} {:<15} {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x | {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x",
-            "forest_raven", format!("{n}x{k}x{m}"), w_v1, w_v9, w_v9 / w_v1, c_v1, c_v9, c_v9 / c_v1);
+        println!(
+            "{:<20} {:<15} {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x | {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x",
+            "forest_raven",
+            format!("{n}x{k}x{m}"),
+            w_v1,
+            w_v9,
+            w_v9 / w_v1,
+            c_v1,
+            c_v9,
+            c_v9 / c_v1
+        );
     }
 
     // 3. TreePie (`grim_tree_pie_gemv` vs `v2` at M=1, and `grim_tree_pie_gemm` vs `v2` at M=8)
     for &(n, k, m) in &[(17408usize, 5120usize, 1usize), (17408, 5120, 8)] {
         let mut rng = Lcg(0xBEEF_0003 ^ (n as u64) ^ ((k as u64) << 16) ^ ((m as u64) << 32));
-        let a_f16: Vec<u16> = (0..m * k).map(|_| half::f16::from_f32(rng.next_f32()).to_bits()).collect();
+        let a_f16: Vec<u16> = (0..m * k)
+            .map(|_| half::f16::from_f32(rng.next_f32()).to_bits())
+            .collect();
         let w_f32: Vec<f32> = (0..n * k).map(|_| rng.next_f32() * 6.0).collect();
         let packed_i32 = grim_quant::tree_pie::pack_tree_pie(&w_f32);
         let packed_bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(packed_i32.as_ptr() as *const u8, packed_i32.len() * 4)
         };
         let a_bytes: Vec<u8> = a_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let a_st = MemoryOps::from_cpu_bytes(&dev, &a_bytes, &Shape::new(vec![m * k]), f16ty.clone())
-            .map_err(|e| e.to_string())?;
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, &a_bytes, &Shape::new(vec![m * k]), f16ty.clone())
+                .map_err(|e| e.to_string())?;
         let b_sts: Vec<_> = (0..ROT)
-            .map(|_| MemoryOps::from_cpu_bytes(&dev, packed_bytes, &Shape::new(vec![packed_i32.len()]), u32ty.clone()))
+            .map(|_| {
+                MemoryOps::from_cpu_bytes(
+                    &dev,
+                    packed_bytes,
+                    &Shape::new(vec![packed_i32.len()]),
+                    u32ty.clone(),
+                )
+            })
             .collect::<grim_tensor::Result<_>>()
             .map_err(|e| e.to_string())?;
-        let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).map_err(|e| e.to_string())?;
-        let o2 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).map_err(|e| e.to_string())?;
+        let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone())
+            .map_err(|e| e.to_string())?;
+        let o2 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone())
+            .map_err(|e| e.to_string())?;
         let a_r = as_rocm(a_st.as_ref()).unwrap();
         let b_rs: Vec<_> = b_sts.iter().map(|s| as_rocm(s.as_ref()).unwrap()).collect();
         let (o1_r, o2_r) = (as_rocm(o1.as_ref()).unwrap(), as_rocm(o2.as_ref()).unwrap());
 
         if m == 1 {
-            dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[0], o1_r, n, k).map_err(|e| e.to_string())?;
-            dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[0], o2_r, n, k).map_err(|e| e.to_string())?;
+            dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[0], o1_r, n, k)
+                .map_err(|e| e.to_string())?;
+            dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[0], o2_r, n, k)
+                .map_err(|e| e.to_string())?;
         } else {
-            dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).map_err(|e| e.to_string())?;
-            dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[0], o2_r, m, n, k).map_err(|e| e.to_string())?;
+            dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                .map_err(|e| e.to_string())?;
+            dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[0], o2_r, m, n, k)
+                .map_err(|e| e.to_string())?;
         }
         dev.synchronize();
         let (v1_out, v2_out) = (f32_vec(&o1)?, f32_vec(&o2)?);
-        let diffs = v1_out.iter().zip(&v2_out).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-        assert_eq!(diffs, 0, "tree_pie v2 not bit-identical to v1 at {n}x{k}x{m}");
+        let diffs = v1_out
+            .iter()
+            .zip(&v2_out)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        assert_eq!(
+            diffs, 0,
+            "tree_pie v2 not bit-identical to v1 at {n}x{k}x{m}"
+        );
 
         let row_bytes = (k / 32) * 20;
         let bytes = (n * row_bytes + m * k * 2 + m * n * 4) as f64;
         for _ in 0..WARMUP {
             if m == 1 {
-                dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[0], o1_r, n, k).unwrap();
-                dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[0], o2_r, n, k).unwrap();
+                dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[0], o1_r, n, k)
+                    .unwrap();
+                dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[0], o2_r, n, k)
+                    .unwrap();
             } else {
-                dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap();
-                dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[0], o2_r, m, n, k).unwrap();
+                dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                    .unwrap();
+                dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[0], o2_r, m, n, k)
+                    .unwrap();
             }
         }
         dev.synchronize();
         let t0 = std::time::Instant::now();
         for _ in 0..ITERS {
-            if m == 1 { dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[0], o1_r, n, k).unwrap(); }
-            else { dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[0], o1_r, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                    .unwrap();
+            }
         }
         dev.synchronize();
         let w_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for _ in 0..ITERS {
-            if m == 1 { dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[0], o2_r, n, k).unwrap(); }
-            else { dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[0], o2_r, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[0], o2_r, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[0], o2_r, m, n, k)
+                    .unwrap();
+            }
         }
         dev.synchronize();
         let w_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for i in 0..ITERS {
-            if m == 1 { dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[i % ROT], o1_r, n, k).unwrap(); }
-            else { dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[i % ROT], o1_r, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[i % ROT], o1_r, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[i % ROT], o1_r, m, n, k)
+                    .unwrap();
+            }
         }
         dev.synchronize();
         let c_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for i in 0..ITERS {
-            if m == 1 { dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[i % ROT], o2_r, n, k).unwrap(); }
-            else { dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[i % ROT], o2_r, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[i % ROT], o2_r, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[i % ROT], o2_r, m, n, k)
+                    .unwrap();
+            }
         }
         dev.synchronize();
         let c_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
-        println!("{:<20} {:<15} {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x | {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x",
-            "tree_pie", format!("{n}x{k}x{m}"), w_v1, w_v9, w_v9 / w_v1, c_v1, c_v9, c_v9 / c_v1);
+        println!(
+            "{:<20} {:<15} {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x | {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x",
+            "tree_pie",
+            format!("{n}x{k}x{m}"),
+            w_v1,
+            w_v9,
+            w_v9 / w_v1,
+            c_v1,
+            c_v9,
+            c_v9 / c_v1
+        );
     }
 
     // 4. ScrubJay (`grim_scrub_jay_gemv` vs `v2` at M=1, and `gemm_tiled` vs `rows_v9` at M=8)
-    for &(n, k, m) in &[(4096usize, 5120usize, 1usize), (4096, 5120, 8), (17408, 5120, 8)] {
+    for &(n, k, m) in &[
+        (4096usize, 5120usize, 1usize),
+        (4096, 5120, 8),
+        (17408, 5120, 8),
+    ] {
         let mut rng = Lcg(0xBEEF_0004 ^ (n as u64) ^ ((k as u64) << 16) ^ ((m as u64) << 32));
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
         let n_blocks = n * (k / 8);
         let sel_v: Vec<u8> = (0..n_blocks).map(|i| (i % 16) as u8).collect();
         let idx_v: Vec<u8> = (0..n * k).map(|i| ((i * 7 + 3) % 16) as u8).collect();
         let sgn_v: Vec<u8> = (0..n_blocks).map(|i| ((i * 29 + 5) & 0xFF) as u8).collect();
-        let scl_v: Vec<f32> = (0..n_blocks).map(|i| 0.02f32 * (1.0 + (i % 11) as f32 * 0.1)).collect();
+        let scl_v: Vec<f32> = (0..n_blocks)
+            .map(|i| 0.02f32 * (1.0 + (i % 11) as f32 * 0.1))
+            .collect();
         let pre = 0.5f32;
 
-        let a_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone()).unwrap();
-        let sel_st = MemoryOps::from_cpu_bytes(&dev, &sel_v, &Shape::new(vec![n_blocks]), u8ty.clone()).unwrap();
-        let sgn_st = MemoryOps::from_cpu_bytes(&dev, &sgn_v, &Shape::new(vec![n_blocks]), u8ty.clone()).unwrap();
-        let scl_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&scl_v), &Shape::new(vec![n_blocks]), f32ty.clone()).unwrap();
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
+                .unwrap();
+        let sel_st =
+            MemoryOps::from_cpu_bytes(&dev, &sel_v, &Shape::new(vec![n_blocks]), u8ty.clone())
+                .unwrap();
+        let sgn_st =
+            MemoryOps::from_cpu_bytes(&dev, &sgn_v, &Shape::new(vec![n_blocks]), u8ty.clone())
+                .unwrap();
+        let scl_st = MemoryOps::from_cpu_bytes(
+            &dev,
+            f32_bytes(&scl_v),
+            &Shape::new(vec![n_blocks]),
+            f32ty.clone(),
+        )
+        .unwrap();
         let idx_sts: Vec<_> = (0..ROT)
-            .map(|_| MemoryOps::from_cpu_bytes(&dev, &idx_v, &Shape::new(vec![n * k]), u8ty.clone()).unwrap())
+            .map(|_| {
+                MemoryOps::from_cpu_bytes(&dev, &idx_v, &Shape::new(vec![n * k]), u8ty.clone())
+                    .unwrap()
+            })
             .collect();
         let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let o2 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
@@ -3529,133 +4241,305 @@ fn corvid_v9_raven_treepie_scrubjay_rook_parity_and_ab() -> Result<(), String> {
         let sel_r = as_rocm(sel_st.as_ref()).unwrap();
         let sgn_r = as_rocm(sgn_st.as_ref()).unwrap();
         let scl_r = as_rocm(scl_st.as_ref()).unwrap();
-        let idx_rs: Vec<_> = idx_sts.iter().map(|s| as_rocm(s.as_ref()).unwrap()).collect();
+        let idx_rs: Vec<_> = idx_sts
+            .iter()
+            .map(|s| as_rocm(s.as_ref()).unwrap())
+            .collect();
         let (o1_r, o2_r) = (as_rocm(o1.as_ref()).unwrap(), as_rocm(o2.as_ref()).unwrap());
 
         if m == 1 {
-            dev.launch_scrub_jay_gemv_v1_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, n, k).unwrap();
-            dev.launch_scrub_jay_gemv_v2_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o2_r, pre, n, k).unwrap();
+            dev.launch_scrub_jay_gemv_v1_for_ab(
+                a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, n, k,
+            )
+            .unwrap();
+            dev.launch_scrub_jay_gemv_v2_for_ab(
+                a_r, sel_r, idx_rs[0], sgn_r, scl_r, o2_r, pre, n, k,
+            )
+            .unwrap();
             dev.synchronize();
             let (v1_out, v2_out) = (f32_vec(&o1)?, f32_vec(&o2)?);
-            let diffs = v1_out.iter().zip(&v2_out).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-            assert_eq!(diffs, 0, "scrub_jay_gemv_v2 not bit-identical to v1 at {n}x{k}");
+            let diffs = v1_out
+                .iter()
+                .zip(&v2_out)
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count();
+            assert_eq!(
+                diffs, 0,
+                "scrub_jay_gemv_v2 not bit-identical to v1 at {n}x{k}"
+            );
         } else {
-            dev.launch_scrub_jay_gemm_v1_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, m, n, k).unwrap();
-            dev.launch_scrub_jay_gemm_v9_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o2_r, pre, m, n, k).unwrap();
+            dev.launch_scrub_jay_gemm_v1_for_ab(
+                a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, m, n, k,
+            )
+            .unwrap();
+            dev.launch_scrub_jay_gemm_v9_for_ab(
+                a_r, sel_r, idx_rs[0], sgn_r, scl_r, o2_r, pre, m, n, k,
+            )
+            .unwrap();
             dev.synchronize();
             let (v1_out, v9_out) = (f32_vec(&o1)?, f32_vec(&o2)?);
-            let max_abs = v1_out.iter().fold(0.0f32, |mx, v| mx.max(v.abs())).max(1e-6);
+            let max_abs = v1_out
+                .iter()
+                .fold(0.0f32, |mx, v| mx.max(v.abs()))
+                .max(1e-6);
             for (x, y) in v1_out.iter().zip(&v9_out) {
-                assert!((x - y).abs() / max_abs <= 1e-4, "scrub_jay_gemm_v9 diverged: {x} vs {y}");
+                assert!(
+                    (x - y).abs() / max_abs <= 1e-4,
+                    "scrub_jay_gemm_v9 diverged: {x} vs {y}"
+                );
             }
         }
 
         let bytes = (n * k + n_blocks * 6 + m * k * 4 + m * n * 4) as f64;
         for _ in 0..WARMUP {
             if m == 1 {
-                dev.launch_scrub_jay_gemv_v1_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, n, k).unwrap();
-                dev.launch_scrub_jay_gemv_v2_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o2_r, pre, n, k).unwrap();
+                dev.launch_scrub_jay_gemv_v1_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, n, k,
+                )
+                .unwrap();
+                dev.launch_scrub_jay_gemv_v2_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o2_r, pre, n, k,
+                )
+                .unwrap();
             } else {
-                dev.launch_scrub_jay_gemm_v1_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, m, n, k).unwrap();
-                dev.launch_scrub_jay_gemm_v9_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o2_r, pre, m, n, k).unwrap();
+                dev.launch_scrub_jay_gemm_v1_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, m, n, k,
+                )
+                .unwrap();
+                dev.launch_scrub_jay_gemm_v9_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o2_r, pre, m, n, k,
+                )
+                .unwrap();
             }
         }
         dev.synchronize();
         let t0 = std::time::Instant::now();
         for _ in 0..ITERS {
-            if m == 1 { dev.launch_scrub_jay_gemv_v1_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, n, k).unwrap(); }
-            else { dev.launch_scrub_jay_gemm_v1_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_scrub_jay_gemv_v1_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, n, k,
+                )
+                .unwrap();
+            } else {
+                dev.launch_scrub_jay_gemm_v1_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, m, n, k,
+                )
+                .unwrap();
+            }
         }
         dev.synchronize();
         let w_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for _ in 0..ITERS {
-            if m == 1 { dev.launch_scrub_jay_gemv_v2_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o2_r, pre, n, k).unwrap(); }
-            else { dev.launch_scrub_jay_gemm_v9_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o2_r, pre, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_scrub_jay_gemv_v2_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o2_r, pre, n, k,
+                )
+                .unwrap();
+            } else {
+                dev.launch_scrub_jay_gemm_v9_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o2_r, pre, m, n, k,
+                )
+                .unwrap();
+            }
         }
         dev.synchronize();
         let w_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for i in 0..ITERS {
-            if m == 1 { dev.launch_scrub_jay_gemv_v1_for_ab(a_r, sel_r, idx_rs[i % ROT], sgn_r, scl_r, o1_r, pre, n, k).unwrap(); }
-            else { dev.launch_scrub_jay_gemm_v1_for_ab(a_r, sel_r, idx_rs[i % ROT], sgn_r, scl_r, o1_r, pre, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_scrub_jay_gemv_v1_for_ab(
+                    a_r,
+                    sel_r,
+                    idx_rs[i % ROT],
+                    sgn_r,
+                    scl_r,
+                    o1_r,
+                    pre,
+                    n,
+                    k,
+                )
+                .unwrap();
+            } else {
+                dev.launch_scrub_jay_gemm_v1_for_ab(
+                    a_r,
+                    sel_r,
+                    idx_rs[i % ROT],
+                    sgn_r,
+                    scl_r,
+                    o1_r,
+                    pre,
+                    m,
+                    n,
+                    k,
+                )
+                .unwrap();
+            }
         }
         dev.synchronize();
         let c_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for i in 0..ITERS {
-            if m == 1 { dev.launch_scrub_jay_gemv_v2_for_ab(a_r, sel_r, idx_rs[i % ROT], sgn_r, scl_r, o2_r, pre, n, k).unwrap(); }
-            else { dev.launch_scrub_jay_gemm_v9_for_ab(a_r, sel_r, idx_rs[i % ROT], sgn_r, scl_r, o2_r, pre, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_scrub_jay_gemv_v2_for_ab(
+                    a_r,
+                    sel_r,
+                    idx_rs[i % ROT],
+                    sgn_r,
+                    scl_r,
+                    o2_r,
+                    pre,
+                    n,
+                    k,
+                )
+                .unwrap();
+            } else {
+                dev.launch_scrub_jay_gemm_v9_for_ab(
+                    a_r,
+                    sel_r,
+                    idx_rs[i % ROT],
+                    sgn_r,
+                    scl_r,
+                    o2_r,
+                    pre,
+                    m,
+                    n,
+                    k,
+                )
+                .unwrap();
+            }
         }
         dev.synchronize();
         let c_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
-        println!("{:<20} {:<15} {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x | {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x",
-            "scrub_jay", format!("{n}x{k}x{m}"), w_v1, w_v9, w_v9 / w_v1, c_v1, c_v9, c_v9 / c_v1);
+        println!(
+            "{:<20} {:<15} {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x | {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x",
+            "scrub_jay",
+            format!("{n}x{k}x{m}"),
+            w_v1,
+            w_v9,
+            w_v9 / w_v1,
+            c_v1,
+            c_v9,
+            c_v9 / c_v1
+        );
     }
 
     // 5. Rook MXFP4 (`launch_mxfp4_gemm_v1_for_ab` vs `launch_mxfp4_gemm_v2_for_ab` at M=1, M=8, M=16)
-    for &(n, k, m) in &[(4096usize, 5120usize, 1usize), (4096, 5120, 8), (17408, 5120, 8), (17408, 5120, 16)] {
+    for &(n, k, m) in &[
+        (4096usize, 5120usize, 1usize),
+        (4096, 5120, 8),
+        (17408, 5120, 8),
+        (17408, 5120, 16),
+    ] {
         let mut rng = Lcg(0xBEEF_0005 ^ (n as u64) ^ ((k as u64) << 16) ^ ((m as u64) << 32));
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
         let codes_len = n * (k / 2);
         let exps_len = n * (k / 32);
-        let codes_v: Vec<u8> = (0..codes_len).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        let codes_v: Vec<u8> = (0..codes_len)
+            .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+            .collect();
         let exps_v: Vec<u8> = (0..exps_len).map(|i| (124 + (i % 5)) as u8).collect();
 
-        let a_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone()).unwrap();
-        let exps_st = MemoryOps::from_cpu_bytes(&dev, &exps_v, &Shape::new(vec![exps_len]), u8ty.clone()).unwrap();
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
+                .unwrap();
+        let exps_st =
+            MemoryOps::from_cpu_bytes(&dev, &exps_v, &Shape::new(vec![exps_len]), u8ty.clone())
+                .unwrap();
         let codes_sts: Vec<_> = (0..ROT)
-            .map(|_| MemoryOps::from_cpu_bytes(&dev, &codes_v, &Shape::new(vec![codes_len]), u8ty.clone()).unwrap())
+            .map(|_| {
+                MemoryOps::from_cpu_bytes(
+                    &dev,
+                    &codes_v,
+                    &Shape::new(vec![codes_len]),
+                    u8ty.clone(),
+                )
+                .unwrap()
+            })
             .collect();
         let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let o2 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
 
         let a_r = as_rocm(a_st.as_ref()).unwrap();
         let exps_ptr = as_rocm(exps_st.as_ref()).unwrap().device_ptr().unwrap() as u64;
-        let codes_ptrs: Vec<u64> = codes_sts.iter().map(|s| as_rocm(s.as_ref()).unwrap().device_ptr().unwrap() as u64).collect();
+        let codes_ptrs: Vec<u64> = codes_sts
+            .iter()
+            .map(|s| as_rocm(s.as_ref()).unwrap().device_ptr().unwrap() as u64)
+            .collect();
         let (o1_r, o2_r) = (as_rocm(o1.as_ref()).unwrap(), as_rocm(o2.as_ref()).unwrap());
 
-        dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[0], exps_ptr, o1_r, m, n, k).unwrap();
-        dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[0], exps_ptr, o2_r, m, n, k).unwrap();
+        dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[0], exps_ptr, o1_r, m, n, k)
+            .unwrap();
+        dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[0], exps_ptr, o2_r, m, n, k)
+            .unwrap();
         dev.synchronize();
         let (v1_out, v2_out) = (f32_vec(&o1)?, f32_vec(&o2)?);
-        let max_abs = v1_out.iter().fold(0.0f32, |mx, v| mx.max(v.abs())).max(1e-6);
+        let max_abs = v1_out
+            .iter()
+            .fold(0.0f32, |mx, v| mx.max(v.abs()))
+            .max(1e-6);
         for (x, y) in v1_out.iter().zip(&v2_out) {
-            assert!((x - y).abs() / max_abs <= 1e-4, "rook mxfp4 v2 diverged: {x} vs {y}");
+            assert!(
+                (x - y).abs() / max_abs <= 1e-4,
+                "rook mxfp4 v2 diverged: {x} vs {y}"
+            );
         }
 
         let bytes = (codes_len + exps_len + m * k * 4 + m * n * 4) as f64;
         for _ in 0..WARMUP {
-            dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[0], exps_ptr, o1_r, m, n, k).unwrap();
-            dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[0], exps_ptr, o2_r, m, n, k).unwrap();
+            dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[0], exps_ptr, o1_r, m, n, k)
+                .unwrap();
+            dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[0], exps_ptr, o2_r, m, n, k)
+                .unwrap();
         }
         dev.synchronize();
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[0], exps_ptr, o1_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[0], exps_ptr, o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[0], exps_ptr, o2_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[0], exps_ptr, o2_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[i % ROT], exps_ptr, o1_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[i % ROT], exps_ptr, o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[i % ROT], exps_ptr, o2_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[i % ROT], exps_ptr, o2_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
-        println!("{:<20} {:<15} {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x | {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x",
-            "rook_mxfp4", format!("{n}x{k}x{m}"), w_v1, w_v9, w_v9 / w_v1, c_v1, c_v9, c_v9 / c_v1);
+        println!(
+            "{:<20} {:<15} {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x | {:>7.1} GB/s {:>7.1} GB/s {:>6.3}x",
+            "rook_mxfp4",
+            format!("{n}x{k}x{m}"),
+            w_v1,
+            w_v9,
+            w_v9 / w_v1,
+            c_v1,
+            c_v9,
+            c_v9 / c_v1
+        );
     }
 
     Ok(())
@@ -3677,284 +4561,531 @@ fn corvid_v10_raven_forest_treepie_scrubjay_rook_magpie_parity_and_ab() -> Resul
         eprintln!("[SKIP] requires RDNA4 (gfx1200/gfx1201)");
         return Ok(());
     }
-    let f32ty = DType { arith: ArithType::F32, storage: Storage::Native };
-    let f16ty = DType { arith: ArithType::F16, storage: Storage::Native };
-    let u32ty = DType { arith: ArithType::U32, storage: Storage::Native };
-    let u8ty = DType { arith: ArithType::U8, storage: Storage::Native };
+    let f32ty = DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    };
+    let f16ty = DType {
+        arith: ArithType::F16,
+        storage: Storage::Native,
+    };
+    let u32ty = DType {
+        arith: ArithType::U32,
+        storage: Storage::Native,
+    };
+    let u8ty = DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    };
 
     const ROT: usize = 8;
     const WARMUP: usize = 8;
     const ITERS: usize = 64;
 
-    println!("\n{:<16} {:<14} {:>8} {:>8} {:>8} {:>7} | {:>8} {:>8} {:>8} {:>7} {:>7}",
-        "family", "shape(NxKxM)", "w_v1", "w_v9", "w_v10", "w10/v1", "c_v1", "c_v9", "c_v10", "c10/v1", "c10/v9");
+    println!(
+        "\n{:<16} {:<14} {:>8} {:>8} {:>8} {:>7} | {:>8} {:>8} {:>8} {:>7} {:>7}",
+        "family",
+        "shape(NxKxM)",
+        "w_v1",
+        "w_v9",
+        "w_v10",
+        "w10/v1",
+        "c_v1",
+        "c_v9",
+        "c_v10",
+        "c10/v1",
+        "c10/v9"
+    );
     println!("{}", "-".repeat(118));
 
     // 1. Raven FP8 (`v1` vs `v9` vs `v10` hardware `V_CVT_PK_FP8_F32` + LDS cooperative-A)
-    for &(n, k, m) in &[(4096usize, 5120usize, 1usize), (4096, 5120, 8), (17408, 5120, 8)] {
+    for &(n, k, m) in &[
+        (4096usize, 5120usize, 1usize),
+        (4096, 5120, 8),
+        (17408, 5120, 8),
+    ] {
         let mut rng = Lcg(0xCAFE_0001 ^ (n as u64) ^ ((k as u64) << 16) ^ ((m as u64) << 32));
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
-        let b_fp8: Vec<u8> = (0..n * k).map(|i| (((i * 13 + 7) % 96) + 0x10) as u8).collect();
-        let a_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone()).unwrap();
+        let b_fp8: Vec<u8> = (0..n * k)
+            .map(|i| (((i * 13 + 7) % 96) + 0x10) as u8)
+            .collect();
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
+                .unwrap();
         let b_sts: Vec<_> = (0..ROT)
-            .map(|_| MemoryOps::from_cpu_bytes(&dev, &b_fp8, &Shape::new(vec![n * k]), u8ty.clone()).unwrap())
+            .map(|_| {
+                MemoryOps::from_cpu_bytes(&dev, &b_fp8, &Shape::new(vec![n * k]), u8ty.clone())
+                    .unwrap()
+            })
             .collect();
         let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let o9 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let o10 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let a_r = as_rocm(a_st.as_ref()).unwrap();
         let b_rs: Vec<_> = b_sts.iter().map(|s| as_rocm(s.as_ref()).unwrap()).collect();
-        let (o1_r, o9_r, o10_r) = (as_rocm(o1.as_ref()).unwrap(), as_rocm(o9.as_ref()).unwrap(), as_rocm(o10.as_ref()).unwrap());
+        let (o1_r, o9_r, o10_r) = (
+            as_rocm(o1.as_ref()).unwrap(),
+            as_rocm(o9.as_ref()).unwrap(),
+            as_rocm(o10.as_ref()).unwrap(),
+        );
 
-        dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap();
+        dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+            .unwrap();
         if m == 1 {
-            dev.launch_dot4_fp8_gemv_v2_for_ab(a_r, b_rs[0], o9_r, m, n, k).unwrap();
+            dev.launch_dot4_fp8_gemv_v2_for_ab(a_r, b_rs[0], o9_r, m, n, k)
+                .unwrap();
         } else {
-            dev.launch_dot4_fp8_gemv_rows2_for_ab(a_r, b_rs[0], o9_r, m, n, k).unwrap();
+            dev.launch_dot4_fp8_gemv_rows2_for_ab(a_r, b_rs[0], o9_r, m, n, k)
+                .unwrap();
         }
-        dev.launch_dot4_fp8_gemv_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k).unwrap();
+        dev.launch_dot4_fp8_gemv_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k)
+            .unwrap();
         dev.synchronize();
         let (v1_out, v10_out) = (f32_vec(&o1)?, f32_vec(&o10)?);
-        let diffs = v1_out.iter().zip(&v10_out).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-        assert_eq!(diffs, 0, "raven_fp8 v10 not bit-identical to v1 at {n}x{k}x{m} ({diffs} diffs)");
+        let diffs = v1_out
+            .iter()
+            .zip(&v10_out)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        assert_eq!(
+            diffs, 0,
+            "raven_fp8 v10 not bit-identical to v1 at {n}x{k}x{m} ({diffs} diffs)"
+        );
 
         let bytes = (n * k + m * k * 4 + m * n * 4) as f64;
         for _ in 0..WARMUP {
-            dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap();
-            if m == 1 { dev.launch_dot4_fp8_gemv_v2_for_ab(a_r, b_rs[0], o9_r, m, n, k).unwrap(); }
-            else { dev.launch_dot4_fp8_gemv_rows2_for_ab(a_r, b_rs[0], o9_r, m, n, k).unwrap(); }
-            dev.launch_dot4_fp8_gemv_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k).unwrap();
+            dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                .unwrap();
+            if m == 1 {
+                dev.launch_dot4_fp8_gemv_v2_for_ab(a_r, b_rs[0], o9_r, m, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_dot4_fp8_gemv_rows2_for_ab(a_r, b_rs[0], o9_r, m, n, k)
+                    .unwrap();
+            }
+            dev.launch_dot4_fp8_gemv_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k)
+                .unwrap();
         }
         dev.synchronize();
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for _ in 0..ITERS {
-            if m == 1 { dev.launch_dot4_fp8_gemv_v2_for_ab(a_r, b_rs[0], o9_r, m, n, k).unwrap(); }
-            else { dev.launch_dot4_fp8_gemv_rows2_for_ab(a_r, b_rs[0], o9_r, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_dot4_fp8_gemv_v2_for_ab(a_r, b_rs[0], o9_r, m, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_dot4_fp8_gemv_rows2_for_ab(a_r, b_rs[0], o9_r, m, n, k)
+                    .unwrap();
+            }
         }
         dev.synchronize();
         let w_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_dot4_fp8_gemv_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_dot4_fp8_gemv_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v10 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[i % ROT], o1_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_dot4_fp8_gemv_v1_for_ab(a_r, b_rs[i % ROT], o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for i in 0..ITERS {
-            if m == 1 { dev.launch_dot4_fp8_gemv_v2_for_ab(a_r, b_rs[i % ROT], o9_r, m, n, k).unwrap(); }
-            else { dev.launch_dot4_fp8_gemv_rows2_for_ab(a_r, b_rs[i % ROT], o9_r, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_dot4_fp8_gemv_v2_for_ab(a_r, b_rs[i % ROT], o9_r, m, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_dot4_fp8_gemv_rows2_for_ab(a_r, b_rs[i % ROT], o9_r, m, n, k)
+                    .unwrap();
+            }
         }
         dev.synchronize();
         let c_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_dot4_fp8_gemv_v10_for_ab(a_r, b_rs[i % ROT], o10_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_dot4_fp8_gemv_v10_for_ab(a_r, b_rs[i % ROT], o10_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v10 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
-        println!("{:<16} {:<14} {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x | {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x {:>6.2}x",
-            "raven_fp8", format!("{n}x{k}x{m}"), w_v1, w_v9, w_v10, w_v10 / w_v1, c_v1, c_v9, c_v10, c_v10 / c_v1, c_v10 / c_v9);
+        println!(
+            "{:<16} {:<14} {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x | {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x {:>6.2}x",
+            "raven_fp8",
+            format!("{n}x{k}x{m}"),
+            w_v1,
+            w_v9,
+            w_v10,
+            w_v10 / w_v1,
+            c_v1,
+            c_v9,
+            c_v10,
+            c_v10 / c_v1,
+            c_v10 / c_v9
+        );
     }
 
     // 2. ForestRaven (`v1` vs `v9` vs `v10` 4-wave cooperative-LDS A-quantization)
-    for &(n, k, m) in &[(4096usize, 5120usize, 1usize), (4096, 5120, 8), (17408, 5120, 8)] {
+    for &(n, k, m) in &[
+        (4096usize, 5120usize, 1usize),
+        (4096, 5120, 8),
+        (17408, 5120, 8),
+    ] {
         let mut rng = Lcg(0xCAFE_0002 ^ (n as u64) ^ ((k as u64) << 16) ^ ((m as u64) << 32));
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
         let blob_len = 16 + n * k + 4 * n;
         let mut blob = vec![0u8; blob_len];
-        for i in 0..(n * k) { blob[8 + i] = ((i * 7 + 3) % 200) as u8; }
+        for i in 0..(n * k) {
+            blob[8 + i] = ((i * 7 + 3) % 200) as u8;
+        }
         for j in 0..n {
             let sc = 0.01f32 * (1.0 + (j % 17) as f32 * 0.1);
             blob[16 + n * k + j * 4..16 + n * k + (j + 1) * 4].copy_from_slice(&sc.to_le_bytes());
         }
-        let a_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone()).unwrap();
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
+                .unwrap();
         let b_sts: Vec<_> = (0..ROT)
-            .map(|_| MemoryOps::from_cpu_bytes(&dev, &blob, &Shape::new(vec![blob_len]), u8ty.clone()).unwrap())
+            .map(|_| {
+                MemoryOps::from_cpu_bytes(&dev, &blob, &Shape::new(vec![blob_len]), u8ty.clone())
+                    .unwrap()
+            })
             .collect();
         let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let o9 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let o10 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let a_r = as_rocm(a_st.as_ref()).unwrap();
         let b_rs: Vec<_> = b_sts.iter().map(|s| as_rocm(s.as_ref()).unwrap()).collect();
-        let (o1_r, o9_r, o10_r) = (as_rocm(o1.as_ref()).unwrap(), as_rocm(o9.as_ref()).unwrap(), as_rocm(o10.as_ref()).unwrap());
+        let (o1_r, o9_r, o10_r) = (
+            as_rocm(o1.as_ref()).unwrap(),
+            as_rocm(o9.as_ref()).unwrap(),
+            as_rocm(o10.as_ref()).unwrap(),
+        );
 
-        dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap();
-        dev.launch_dot4_forest_gemv(a_r, b_rs[0], o9_r, m, n, k).unwrap();
-        dev.launch_dot4_forest_gemv_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k).unwrap();
+        dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+            .unwrap();
+        dev.launch_dot4_forest_gemv(a_r, b_rs[0], o9_r, m, n, k)
+            .unwrap();
+        dev.launch_dot4_forest_gemv_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k)
+            .unwrap();
         dev.synchronize();
         let (v1_out, v10_out) = (f32_vec(&o1)?, f32_vec(&o10)?);
-        let diffs = v1_out.iter().zip(&v10_out).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-        assert_eq!(diffs, 0, "forest_raven v10 not bit-identical to v1 at {n}x{k}x{m}");
+        let diffs = v1_out
+            .iter()
+            .zip(&v10_out)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        assert_eq!(
+            diffs, 0,
+            "forest_raven v10 not bit-identical to v1 at {n}x{k}x{m}"
+        );
 
         let bytes = (blob_len + m * k * 4 + m * n * 4) as f64;
         for _ in 0..WARMUP {
-            dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap();
-            dev.launch_dot4_forest_gemv(a_r, b_rs[0], o9_r, m, n, k).unwrap();
-            dev.launch_dot4_forest_gemv_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k).unwrap();
+            dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                .unwrap();
+            dev.launch_dot4_forest_gemv(a_r, b_rs[0], o9_r, m, n, k)
+                .unwrap();
+            dev.launch_dot4_forest_gemv_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k)
+                .unwrap();
         }
         dev.synchronize();
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_dot4_forest_gemv(a_r, b_rs[0], o9_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_dot4_forest_gemv(a_r, b_rs[0], o9_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_dot4_forest_gemv_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_dot4_forest_gemv_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v10 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[i % ROT], o1_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_dot4_forest_gemv_v1_for_ab(a_r, b_rs[i % ROT], o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_dot4_forest_gemv(a_r, b_rs[i % ROT], o9_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_dot4_forest_gemv(a_r, b_rs[i % ROT], o9_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_dot4_forest_gemv_v10_for_ab(a_r, b_rs[i % ROT], o10_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_dot4_forest_gemv_v10_for_ab(a_r, b_rs[i % ROT], o10_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v10 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
-        println!("{:<16} {:<14} {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x | {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x {:>6.2}x",
-            "forest_raven", format!("{n}x{k}x{m}"), w_v1, w_v9, w_v10, w_v10 / w_v1, c_v1, c_v9, c_v10, c_v10 / c_v1, c_v10 / c_v9);
+        println!(
+            "{:<16} {:<14} {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x | {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x {:>6.2}x",
+            "forest_raven",
+            format!("{n}x{k}x{m}"),
+            w_v1,
+            w_v9,
+            w_v10,
+            w_v10 / w_v1,
+            c_v1,
+            c_v9,
+            c_v10,
+            c_v10 / c_v1,
+            c_v10 / c_v9
+        );
     }
 
     // 3. TreePie (`v1` vs `v9` vs `v10` 4-wave cooperative-LDS)
     for &(n, k, m) in &[(17408usize, 5120usize, 1usize), (17408, 5120, 8)] {
         let mut rng = Lcg(0xCAFE_0003 ^ (n as u64) ^ ((k as u64) << 16) ^ ((m as u64) << 32));
-        let a_f16: Vec<u16> = (0..m * k).map(|_| half::f16::from_f32(rng.next_f32()).to_bits()).collect();
+        let a_f16: Vec<u16> = (0..m * k)
+            .map(|_| half::f16::from_f32(rng.next_f32()).to_bits())
+            .collect();
         let w_f32: Vec<f32> = (0..n * k).map(|_| rng.next_f32() * 6.0).collect();
         let packed_i32 = grim_quant::tree_pie::pack_tree_pie(&w_f32);
         let packed_bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(packed_i32.as_ptr() as *const u8, packed_i32.len() * 4)
         };
         let a_bytes: Vec<u8> = a_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let a_st = MemoryOps::from_cpu_bytes(&dev, &a_bytes, &Shape::new(vec![m * k]), f16ty.clone()).unwrap();
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, &a_bytes, &Shape::new(vec![m * k]), f16ty.clone())
+                .unwrap();
         let b_sts: Vec<_> = (0..ROT)
-            .map(|_| MemoryOps::from_cpu_bytes(&dev, packed_bytes, &Shape::new(vec![packed_i32.len()]), u32ty.clone()).unwrap())
+            .map(|_| {
+                MemoryOps::from_cpu_bytes(
+                    &dev,
+                    packed_bytes,
+                    &Shape::new(vec![packed_i32.len()]),
+                    u32ty.clone(),
+                )
+                .unwrap()
+            })
             .collect();
         let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let o9 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let o10 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let a_r = as_rocm(a_st.as_ref()).unwrap();
         let b_rs: Vec<_> = b_sts.iter().map(|s| as_rocm(s.as_ref()).unwrap()).collect();
-        let (o1_r, o9_r, o10_r) = (as_rocm(o1.as_ref()).unwrap(), as_rocm(o9.as_ref()).unwrap(), as_rocm(o10.as_ref()).unwrap());
+        let (o1_r, o9_r, o10_r) = (
+            as_rocm(o1.as_ref()).unwrap(),
+            as_rocm(o9.as_ref()).unwrap(),
+            as_rocm(o10.as_ref()).unwrap(),
+        );
 
         if m == 1 {
-            dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[0], o1_r, n, k).unwrap();
-            dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[0], o9_r, n, k).unwrap();
-            dev.launch_tree_pie_gemv_v10_for_ab(a_r, b_rs[0], o10_r, n, k).unwrap();
+            dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[0], o1_r, n, k)
+                .unwrap();
+            dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[0], o9_r, n, k)
+                .unwrap();
+            dev.launch_tree_pie_gemv_v10_for_ab(a_r, b_rs[0], o10_r, n, k)
+                .unwrap();
         } else {
-            dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap();
-            dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[0], o9_r, m, n, k).unwrap();
-            dev.launch_tree_pie_gemm_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k).unwrap();
+            dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                .unwrap();
+            dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[0], o9_r, m, n, k)
+                .unwrap();
+            dev.launch_tree_pie_gemm_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k)
+                .unwrap();
         }
         dev.synchronize();
         let (v1_out, v10_out) = (f32_vec(&o1)?, f32_vec(&o10)?);
-        let diffs = v1_out.iter().zip(&v10_out).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-        assert_eq!(diffs, 0, "tree_pie v10 not bit-identical to v1 at {n}x{k}x{m}");
+        let diffs = v1_out
+            .iter()
+            .zip(&v10_out)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        assert_eq!(
+            diffs, 0,
+            "tree_pie v10 not bit-identical to v1 at {n}x{k}x{m}"
+        );
 
         let row_bytes = (k / 32) * 20;
         let bytes = (n * row_bytes + m * k * 2 + m * n * 4) as f64;
         for _ in 0..WARMUP {
             if m == 1 {
-                dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[0], o1_r, n, k).unwrap();
-                dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[0], o9_r, n, k).unwrap();
-                dev.launch_tree_pie_gemv_v10_for_ab(a_r, b_rs[0], o10_r, n, k).unwrap();
+                dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[0], o1_r, n, k)
+                    .unwrap();
+                dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[0], o9_r, n, k)
+                    .unwrap();
+                dev.launch_tree_pie_gemv_v10_for_ab(a_r, b_rs[0], o10_r, n, k)
+                    .unwrap();
             } else {
-                dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap();
-                dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[0], o9_r, m, n, k).unwrap();
-                dev.launch_tree_pie_gemm_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k).unwrap();
+                dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                    .unwrap();
+                dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[0], o9_r, m, n, k)
+                    .unwrap();
+                dev.launch_tree_pie_gemm_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k)
+                    .unwrap();
             }
         }
         dev.synchronize();
         let t0 = std::time::Instant::now();
         for _ in 0..ITERS {
-            if m == 1 { dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[0], o1_r, n, k).unwrap(); }
-            else { dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[0], o1_r, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[0], o1_r, m, n, k)
+                    .unwrap();
+            }
         }
         dev.synchronize();
         let w_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for _ in 0..ITERS {
-            if m == 1 { dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[0], o9_r, n, k).unwrap(); }
-            else { dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[0], o9_r, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[0], o9_r, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[0], o9_r, m, n, k)
+                    .unwrap();
+            }
         }
         dev.synchronize();
         let w_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for _ in 0..ITERS {
-            if m == 1 { dev.launch_tree_pie_gemv_v10_for_ab(a_r, b_rs[0], o10_r, n, k).unwrap(); }
-            else { dev.launch_tree_pie_gemm_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_tree_pie_gemv_v10_for_ab(a_r, b_rs[0], o10_r, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_tree_pie_gemm_v10_for_ab(a_r, b_rs[0], o10_r, m, n, k)
+                    .unwrap();
+            }
         }
         dev.synchronize();
         let w_v10 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for i in 0..ITERS {
-            if m == 1 { dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[i % ROT], o1_r, n, k).unwrap(); }
-            else { dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[i % ROT], o1_r, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_tree_pie_gemv_v1_for_ab(a_r, b_rs[i % ROT], o1_r, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_tree_pie_gemm_v1_for_ab(a_r, b_rs[i % ROT], o1_r, m, n, k)
+                    .unwrap();
+            }
         }
         dev.synchronize();
         let c_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for i in 0..ITERS {
-            if m == 1 { dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[i % ROT], o9_r, n, k).unwrap(); }
-            else { dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[i % ROT], o9_r, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_tree_pie_gemv_v2_for_ab(a_r, b_rs[i % ROT], o9_r, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_tree_pie_gemm_v2_for_ab(a_r, b_rs[i % ROT], o9_r, m, n, k)
+                    .unwrap();
+            }
         }
         dev.synchronize();
         let c_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for i in 0..ITERS {
-            if m == 1 { dev.launch_tree_pie_gemv_v10_for_ab(a_r, b_rs[i % ROT], o10_r, n, k).unwrap(); }
-            else { dev.launch_tree_pie_gemm_v10_for_ab(a_r, b_rs[i % ROT], o10_r, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_tree_pie_gemv_v10_for_ab(a_r, b_rs[i % ROT], o10_r, n, k)
+                    .unwrap();
+            } else {
+                dev.launch_tree_pie_gemm_v10_for_ab(a_r, b_rs[i % ROT], o10_r, m, n, k)
+                    .unwrap();
+            }
         }
         dev.synchronize();
         let c_v10 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
-        println!("{:<16} {:<14} {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x | {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x {:>6.2}x",
-            "tree_pie", format!("{n}x{k}x{m}"), w_v1, w_v9, w_v10, w_v10 / w_v1, c_v1, c_v9, c_v10, c_v10 / c_v1, c_v10 / c_v9);
+        println!(
+            "{:<16} {:<14} {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x | {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x {:>6.2}x",
+            "tree_pie",
+            format!("{n}x{k}x{m}"),
+            w_v1,
+            w_v9,
+            w_v10,
+            w_v10 / w_v1,
+            c_v1,
+            c_v9,
+            c_v10,
+            c_v10 / c_v1,
+            c_v10 / c_v9
+        );
     }
 
     // 4. ScrubJay (`v1` vs `v9` vs `v10` 4-wave cooperative-LDS)
-    for &(n, k, m) in &[(4096usize, 5120usize, 1usize), (4096, 5120, 8), (17408, 5120, 8)] {
+    for &(n, k, m) in &[
+        (4096usize, 5120usize, 1usize),
+        (4096, 5120, 8),
+        (17408, 5120, 8),
+    ] {
         let mut rng = Lcg(0xCAFE_0004 ^ (n as u64) ^ ((k as u64) << 16) ^ ((m as u64) << 32));
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
         let n_blocks = n * (k / 8);
         let sel_v: Vec<u8> = (0..n_blocks).map(|i| (i % 16) as u8).collect();
         let idx_v: Vec<u8> = (0..n * k).map(|i| ((i * 7 + 3) % 16) as u8).collect();
         let sgn_v: Vec<u8> = (0..n_blocks).map(|i| ((i * 29 + 5) & 0xFF) as u8).collect();
-        let scl_v: Vec<f32> = (0..n_blocks).map(|i| 0.02f32 * (1.0 + (i % 11) as f32 * 0.1)).collect();
+        let scl_v: Vec<f32> = (0..n_blocks)
+            .map(|i| 0.02f32 * (1.0 + (i % 11) as f32 * 0.1))
+            .collect();
         let pre = 0.5f32;
 
-        let a_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone()).unwrap();
-        let sel_st = MemoryOps::from_cpu_bytes(&dev, &sel_v, &Shape::new(vec![n_blocks]), u8ty.clone()).unwrap();
-        let sgn_st = MemoryOps::from_cpu_bytes(&dev, &sgn_v, &Shape::new(vec![n_blocks]), u8ty.clone()).unwrap();
-        let scl_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&scl_v), &Shape::new(vec![n_blocks]), f32ty.clone()).unwrap();
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
+                .unwrap();
+        let sel_st =
+            MemoryOps::from_cpu_bytes(&dev, &sel_v, &Shape::new(vec![n_blocks]), u8ty.clone())
+                .unwrap();
+        let sgn_st =
+            MemoryOps::from_cpu_bytes(&dev, &sgn_v, &Shape::new(vec![n_blocks]), u8ty.clone())
+                .unwrap();
+        let scl_st = MemoryOps::from_cpu_bytes(
+            &dev,
+            f32_bytes(&scl_v),
+            &Shape::new(vec![n_blocks]),
+            f32ty.clone(),
+        )
+        .unwrap();
         let idx_sts: Vec<_> = (0..ROT)
-            .map(|_| MemoryOps::from_cpu_bytes(&dev, &idx_v, &Shape::new(vec![n * k]), u8ty.clone()).unwrap())
+            .map(|_| {
+                MemoryOps::from_cpu_bytes(&dev, &idx_v, &Shape::new(vec![n * k]), u8ty.clone())
+                    .unwrap()
+            })
             .collect();
         let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let o9 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
@@ -3964,105 +5095,297 @@ fn corvid_v10_raven_forest_treepie_scrubjay_rook_magpie_parity_and_ab() -> Resul
         let sel_r = as_rocm(sel_st.as_ref()).unwrap();
         let sgn_r = as_rocm(sgn_st.as_ref()).unwrap();
         let scl_r = as_rocm(scl_st.as_ref()).unwrap();
-        let idx_rs: Vec<_> = idx_sts.iter().map(|s| as_rocm(s.as_ref()).unwrap()).collect();
-        let (o1_r, o9_r, o10_r) = (as_rocm(o1.as_ref()).unwrap(), as_rocm(o9.as_ref()).unwrap(), as_rocm(o10.as_ref()).unwrap());
+        let idx_rs: Vec<_> = idx_sts
+            .iter()
+            .map(|s| as_rocm(s.as_ref()).unwrap())
+            .collect();
+        let (o1_r, o9_r, o10_r) = (
+            as_rocm(o1.as_ref()).unwrap(),
+            as_rocm(o9.as_ref()).unwrap(),
+            as_rocm(o10.as_ref()).unwrap(),
+        );
 
         if m == 1 {
-            dev.launch_scrub_jay_gemv_v1_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, n, k).unwrap();
-            dev.launch_scrub_jay_gemv_v2_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o9_r, pre, n, k).unwrap();
-            dev.launch_scrub_jay_gemv_v10_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o10_r, pre, n, k).unwrap();
+            dev.launch_scrub_jay_gemv_v1_for_ab(
+                a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, n, k,
+            )
+            .unwrap();
+            dev.launch_scrub_jay_gemv_v2_for_ab(
+                a_r, sel_r, idx_rs[0], sgn_r, scl_r, o9_r, pre, n, k,
+            )
+            .unwrap();
+            dev.launch_scrub_jay_gemv_v10_for_ab(
+                a_r, sel_r, idx_rs[0], sgn_r, scl_r, o10_r, pre, n, k,
+            )
+            .unwrap();
             dev.synchronize();
             let (v1_out, v10_out) = (f32_vec(&o1)?, f32_vec(&o10)?);
-            let diffs = v1_out.iter().zip(&v10_out).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-            assert_eq!(diffs, 0, "scrub_jay_gemv_v10 not bit-identical to v1 at {n}x{k}");
+            let diffs = v1_out
+                .iter()
+                .zip(&v10_out)
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count();
+            assert_eq!(
+                diffs, 0,
+                "scrub_jay_gemv_v10 not bit-identical to v1 at {n}x{k}"
+            );
         } else {
-            dev.launch_scrub_jay_gemm_v1_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, m, n, k).unwrap();
-            dev.launch_scrub_jay_gemm_v9_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o9_r, pre, m, n, k).unwrap();
-            dev.launch_scrub_jay_gemm_v10_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o10_r, pre, m, n, k).unwrap();
+            dev.launch_scrub_jay_gemm_v1_for_ab(
+                a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, m, n, k,
+            )
+            .unwrap();
+            dev.launch_scrub_jay_gemm_v9_for_ab(
+                a_r, sel_r, idx_rs[0], sgn_r, scl_r, o9_r, pre, m, n, k,
+            )
+            .unwrap();
+            dev.launch_scrub_jay_gemm_v10_for_ab(
+                a_r, sel_r, idx_rs[0], sgn_r, scl_r, o10_r, pre, m, n, k,
+            )
+            .unwrap();
             dev.synchronize();
             let (v9_out, v10_out) = (f32_vec(&o9)?, f32_vec(&o10)?);
-            let diffs = v9_out.iter().zip(&v10_out).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-            assert_eq!(diffs, 0, "scrub_jay_gemm_v10 not bit-identical to v9 at {n}x{k}x{m}");
+            let diffs = v9_out
+                .iter()
+                .zip(&v10_out)
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count();
+            assert_eq!(
+                diffs, 0,
+                "scrub_jay_gemm_v10 not bit-identical to v9 at {n}x{k}x{m}"
+            );
         }
 
         let bytes = (n * k + n_blocks * 6 + m * k * 4 + m * n * 4) as f64;
         for _ in 0..WARMUP {
             if m == 1 {
-                dev.launch_scrub_jay_gemv_v1_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, n, k).unwrap();
-                dev.launch_scrub_jay_gemv_v2_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o9_r, pre, n, k).unwrap();
-                dev.launch_scrub_jay_gemv_v10_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o10_r, pre, n, k).unwrap();
+                dev.launch_scrub_jay_gemv_v1_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, n, k,
+                )
+                .unwrap();
+                dev.launch_scrub_jay_gemv_v2_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o9_r, pre, n, k,
+                )
+                .unwrap();
+                dev.launch_scrub_jay_gemv_v10_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o10_r, pre, n, k,
+                )
+                .unwrap();
             } else {
-                dev.launch_scrub_jay_gemm_v1_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, m, n, k).unwrap();
-                dev.launch_scrub_jay_gemm_v9_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o9_r, pre, m, n, k).unwrap();
-                dev.launch_scrub_jay_gemm_v10_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o10_r, pre, m, n, k).unwrap();
+                dev.launch_scrub_jay_gemm_v1_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, m, n, k,
+                )
+                .unwrap();
+                dev.launch_scrub_jay_gemm_v9_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o9_r, pre, m, n, k,
+                )
+                .unwrap();
+                dev.launch_scrub_jay_gemm_v10_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o10_r, pre, m, n, k,
+                )
+                .unwrap();
             }
         }
         dev.synchronize();
         let t0 = std::time::Instant::now();
         for _ in 0..ITERS {
-            if m == 1 { dev.launch_scrub_jay_gemv_v1_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, n, k).unwrap(); }
-            else { dev.launch_scrub_jay_gemm_v1_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_scrub_jay_gemv_v1_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, n, k,
+                )
+                .unwrap();
+            } else {
+                dev.launch_scrub_jay_gemm_v1_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o1_r, pre, m, n, k,
+                )
+                .unwrap();
+            }
         }
         dev.synchronize();
         let w_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for _ in 0..ITERS {
-            if m == 1 { dev.launch_scrub_jay_gemv_v2_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o9_r, pre, n, k).unwrap(); }
-            else { dev.launch_scrub_jay_gemm_v9_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o9_r, pre, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_scrub_jay_gemv_v2_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o9_r, pre, n, k,
+                )
+                .unwrap();
+            } else {
+                dev.launch_scrub_jay_gemm_v9_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o9_r, pre, m, n, k,
+                )
+                .unwrap();
+            }
         }
         dev.synchronize();
         let w_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for _ in 0..ITERS {
-            if m == 1 { dev.launch_scrub_jay_gemv_v10_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o10_r, pre, n, k).unwrap(); }
-            else { dev.launch_scrub_jay_gemm_v10_for_ab(a_r, sel_r, idx_rs[0], sgn_r, scl_r, o10_r, pre, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_scrub_jay_gemv_v10_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o10_r, pre, n, k,
+                )
+                .unwrap();
+            } else {
+                dev.launch_scrub_jay_gemm_v10_for_ab(
+                    a_r, sel_r, idx_rs[0], sgn_r, scl_r, o10_r, pre, m, n, k,
+                )
+                .unwrap();
+            }
         }
         dev.synchronize();
         let w_v10 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for i in 0..ITERS {
-            if m == 1 { dev.launch_scrub_jay_gemv_v1_for_ab(a_r, sel_r, idx_rs[i % ROT], sgn_r, scl_r, o1_r, pre, n, k).unwrap(); }
-            else { dev.launch_scrub_jay_gemm_v1_for_ab(a_r, sel_r, idx_rs[i % ROT], sgn_r, scl_r, o1_r, pre, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_scrub_jay_gemv_v1_for_ab(
+                    a_r,
+                    sel_r,
+                    idx_rs[i % ROT],
+                    sgn_r,
+                    scl_r,
+                    o1_r,
+                    pre,
+                    n,
+                    k,
+                )
+                .unwrap();
+            } else {
+                dev.launch_scrub_jay_gemm_v1_for_ab(
+                    a_r,
+                    sel_r,
+                    idx_rs[i % ROT],
+                    sgn_r,
+                    scl_r,
+                    o1_r,
+                    pre,
+                    m,
+                    n,
+                    k,
+                )
+                .unwrap();
+            }
         }
         dev.synchronize();
         let c_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for i in 0..ITERS {
-            if m == 1 { dev.launch_scrub_jay_gemv_v2_for_ab(a_r, sel_r, idx_rs[i % ROT], sgn_r, scl_r, o9_r, pre, n, k).unwrap(); }
-            else { dev.launch_scrub_jay_gemm_v9_for_ab(a_r, sel_r, idx_rs[i % ROT], sgn_r, scl_r, o9_r, pre, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_scrub_jay_gemv_v2_for_ab(
+                    a_r,
+                    sel_r,
+                    idx_rs[i % ROT],
+                    sgn_r,
+                    scl_r,
+                    o9_r,
+                    pre,
+                    n,
+                    k,
+                )
+                .unwrap();
+            } else {
+                dev.launch_scrub_jay_gemm_v9_for_ab(
+                    a_r,
+                    sel_r,
+                    idx_rs[i % ROT],
+                    sgn_r,
+                    scl_r,
+                    o9_r,
+                    pre,
+                    m,
+                    n,
+                    k,
+                )
+                .unwrap();
+            }
         }
         dev.synchronize();
         let c_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
         for i in 0..ITERS {
-            if m == 1 { dev.launch_scrub_jay_gemv_v10_for_ab(a_r, sel_r, idx_rs[i % ROT], sgn_r, scl_r, o10_r, pre, n, k).unwrap(); }
-            else { dev.launch_scrub_jay_gemm_v10_for_ab(a_r, sel_r, idx_rs[i % ROT], sgn_r, scl_r, o10_r, pre, m, n, k).unwrap(); }
+            if m == 1 {
+                dev.launch_scrub_jay_gemv_v10_for_ab(
+                    a_r,
+                    sel_r,
+                    idx_rs[i % ROT],
+                    sgn_r,
+                    scl_r,
+                    o10_r,
+                    pre,
+                    n,
+                    k,
+                )
+                .unwrap();
+            } else {
+                dev.launch_scrub_jay_gemm_v10_for_ab(
+                    a_r,
+                    sel_r,
+                    idx_rs[i % ROT],
+                    sgn_r,
+                    scl_r,
+                    o10_r,
+                    pre,
+                    m,
+                    n,
+                    k,
+                )
+                .unwrap();
+            }
         }
         dev.synchronize();
         let c_v10 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
-        println!("{:<16} {:<14} {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x | {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x {:>6.2}x",
-            "scrub_jay", format!("{n}x{k}x{m}"), w_v1, w_v9, w_v10, w_v10 / w_v1, c_v1, c_v9, c_v10, c_v10 / c_v1, c_v10 / c_v9);
+        println!(
+            "{:<16} {:<14} {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x | {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x {:>6.2}x",
+            "scrub_jay",
+            format!("{n}x{k}x{m}"),
+            w_v1,
+            w_v9,
+            w_v10,
+            w_v10 / w_v1,
+            c_v1,
+            c_v9,
+            c_v10,
+            c_v10 / c_v1,
+            c_v10 / c_v9
+        );
     }
 
     // 5. Rook MXFP4 (`v1` vs `v9` vs `v10` hardware `V_DOT2_F32_F16` + 4-wave cooperative-LDS)
-    for &(n, k, m) in &[(4096usize, 5120usize, 1usize), (4096, 5120, 8), (17408, 5120, 8)] {
+    for &(n, k, m) in &[
+        (4096usize, 5120usize, 1usize),
+        (4096, 5120, 8),
+        (17408, 5120, 8),
+    ] {
         let mut rng = Lcg(0xCAFE_0005 ^ (n as u64) ^ ((k as u64) << 16) ^ ((m as u64) << 32));
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
         let codes_len = n * (k / 2);
         let exps_len = n * (k / 32);
-        let codes_v: Vec<u8> = (0..codes_len).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        let codes_v: Vec<u8> = (0..codes_len)
+            .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+            .collect();
         let exps_v: Vec<u8> = (0..exps_len).map(|i| (124 + (i % 5)) as u8).collect();
 
-        let a_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone()).unwrap();
-        let exps_st = MemoryOps::from_cpu_bytes(&dev, &exps_v, &Shape::new(vec![exps_len]), u8ty.clone()).unwrap();
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
+                .unwrap();
+        let exps_st =
+            MemoryOps::from_cpu_bytes(&dev, &exps_v, &Shape::new(vec![exps_len]), u8ty.clone())
+                .unwrap();
         let codes_sts: Vec<_> = (0..ROT)
-            .map(|_| MemoryOps::from_cpu_bytes(&dev, &codes_v, &Shape::new(vec![codes_len]), u8ty.clone()).unwrap())
+            .map(|_| {
+                MemoryOps::from_cpu_bytes(
+                    &dev,
+                    &codes_v,
+                    &Shape::new(vec![codes_len]),
+                    u8ty.clone(),
+                )
+                .unwrap()
+            })
             .collect();
         let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let o9 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
@@ -4070,119 +5393,226 @@ fn corvid_v10_raven_forest_treepie_scrubjay_rook_magpie_parity_and_ab() -> Resul
 
         let a_r = as_rocm(a_st.as_ref()).unwrap();
         let exps_ptr = as_rocm(exps_st.as_ref()).unwrap().device_ptr().unwrap() as u64;
-        let codes_ptrs: Vec<u64> = codes_sts.iter().map(|s| as_rocm(s.as_ref()).unwrap().device_ptr().unwrap() as u64).collect();
-        let (o1_r, o9_r, o10_r) = (as_rocm(o1.as_ref()).unwrap(), as_rocm(o9.as_ref()).unwrap(), as_rocm(o10.as_ref()).unwrap());
+        let codes_ptrs: Vec<u64> = codes_sts
+            .iter()
+            .map(|s| as_rocm(s.as_ref()).unwrap().device_ptr().unwrap() as u64)
+            .collect();
+        let (o1_r, o9_r, o10_r) = (
+            as_rocm(o1.as_ref()).unwrap(),
+            as_rocm(o9.as_ref()).unwrap(),
+            as_rocm(o10.as_ref()).unwrap(),
+        );
 
-        dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[0], exps_ptr, o1_r, m, n, k).unwrap();
-        dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[0], exps_ptr, o9_r, m, n, k).unwrap();
-        dev.launch_mxfp4_gemm_v10_for_ab(a_r, codes_ptrs[0], exps_ptr, o10_r, m, n, k).unwrap();
+        dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[0], exps_ptr, o1_r, m, n, k)
+            .unwrap();
+        dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[0], exps_ptr, o9_r, m, n, k)
+            .unwrap();
+        dev.launch_mxfp4_gemm_v10_for_ab(a_r, codes_ptrs[0], exps_ptr, o10_r, m, n, k)
+            .unwrap();
         dev.synchronize();
         let (v1_out, v10_out) = (f32_vec(&o1)?, f32_vec(&o10)?);
-        let max_abs = v1_out.iter().fold(0.0f32, |mx, v| mx.max(v.abs())).max(1e-6);
+        let max_abs = v1_out
+            .iter()
+            .fold(0.0f32, |mx, v| mx.max(v.abs()))
+            .max(1e-6);
         for (x, y) in v1_out.iter().zip(&v10_out) {
-            assert!((x - y).abs() / max_abs <= 2e-3, "rook mxfp4 v10 diverged: {x} vs {y} (max_abs={max_abs})");
+            assert!(
+                (x - y).abs() / max_abs <= 2e-3,
+                "rook mxfp4 v10 diverged: {x} vs {y} (max_abs={max_abs})"
+            );
         }
 
         let bytes = (codes_len + exps_len + m * k * 4 + m * n * 4) as f64;
         for _ in 0..WARMUP {
-            dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[0], exps_ptr, o1_r, m, n, k).unwrap();
-            dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[0], exps_ptr, o9_r, m, n, k).unwrap();
-            dev.launch_mxfp4_gemm_v10_for_ab(a_r, codes_ptrs[0], exps_ptr, o10_r, m, n, k).unwrap();
+            dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[0], exps_ptr, o1_r, m, n, k)
+                .unwrap();
+            dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[0], exps_ptr, o9_r, m, n, k)
+                .unwrap();
+            dev.launch_mxfp4_gemm_v10_for_ab(a_r, codes_ptrs[0], exps_ptr, o10_r, m, n, k)
+                .unwrap();
         }
         dev.synchronize();
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[0], exps_ptr, o1_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[0], exps_ptr, o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[0], exps_ptr, o9_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[0], exps_ptr, o9_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_mxfp4_gemm_v10_for_ab(a_r, codes_ptrs[0], exps_ptr, o10_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_mxfp4_gemm_v10_for_ab(a_r, codes_ptrs[0], exps_ptr, o10_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v10 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[i % ROT], exps_ptr, o1_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_mxfp4_gemm_v1_for_ab(a_r, codes_ptrs[i % ROT], exps_ptr, o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[i % ROT], exps_ptr, o9_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_mxfp4_gemm_v2_for_ab(a_r, codes_ptrs[i % ROT], exps_ptr, o9_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v9 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_mxfp4_gemm_v10_for_ab(a_r, codes_ptrs[i % ROT], exps_ptr, o10_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_mxfp4_gemm_v10_for_ab(a_r, codes_ptrs[i % ROT], exps_ptr, o10_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v10 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
-        println!("{:<16} {:<14} {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x | {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x {:>6.2}x",
-            "rook_mxfp4", format!("{n}x{k}x{m}"), w_v1, w_v9, w_v10, w_v10 / w_v1, c_v1, c_v9, c_v10, c_v10 / c_v1, c_v10 / c_v9);
+        println!(
+            "{:<16} {:<14} {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x | {:>7.1}G {:>7.1}G {:>7.1}G {:>6.2}x {:>6.2}x",
+            "rook_mxfp4",
+            format!("{n}x{k}x{m}"),
+            w_v1,
+            w_v9,
+            w_v10,
+            w_v10 / w_v1,
+            c_v1,
+            c_v9,
+            c_v10,
+            c_v10 / c_v1,
+            c_v10 / c_v9
+        );
     }
 
     // 6. Magpie MXFP8 (`grim_fused_dequant_gemm_mxfp8` v1 vs `grim_magpie_mxfp8_*_v10` hardware `V_CVT_PK_F32_FP8`)
-    for &(n, k, m) in &[(4096usize, 5120usize, 1usize), (4096, 5120, 8), (17408, 5120, 8)] {
+    for &(n, k, m) in &[
+        (4096usize, 5120usize, 1usize),
+        (4096, 5120, 8),
+        (17408, 5120, 8),
+    ] {
         let mut rng = Lcg(0xCAFE_0006 ^ (n as u64) ^ ((k as u64) << 16) ^ ((m as u64) << 32));
         let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
         let codes_len = n * k;
         let exps_len = n * (k / 32);
-        let codes_v: Vec<u8> = (0..codes_len).map(|i| (((i * 19 + 5) % 96) + 0x10) as u8).collect();
+        let codes_v: Vec<u8> = (0..codes_len)
+            .map(|i| (((i * 19 + 5) % 96) + 0x10) as u8)
+            .collect();
         let exps_v: Vec<u8> = (0..exps_len).map(|i| (125 + (i % 4)) as u8).collect();
 
-        let a_st = MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone()).unwrap();
-        let exps_st = MemoryOps::from_cpu_bytes(&dev, &exps_v, &Shape::new(vec![exps_len]), u8ty.clone()).unwrap();
+        let a_st =
+            MemoryOps::from_cpu_bytes(&dev, f32_bytes(&a), &Shape::new(vec![m * k]), f32ty.clone())
+                .unwrap();
+        let exps_st =
+            MemoryOps::from_cpu_bytes(&dev, &exps_v, &Shape::new(vec![exps_len]), u8ty.clone())
+                .unwrap();
         let codes_sts: Vec<_> = (0..ROT)
-            .map(|_| MemoryOps::from_cpu_bytes(&dev, &codes_v, &Shape::new(vec![codes_len]), u8ty.clone()).unwrap())
+            .map(|_| {
+                MemoryOps::from_cpu_bytes(
+                    &dev,
+                    &codes_v,
+                    &Shape::new(vec![codes_len]),
+                    u8ty.clone(),
+                )
+                .unwrap()
+            })
             .collect();
         let o1 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
         let o10 = MemoryOps::alloc_storage(&dev, &Shape::new(vec![m * n]), f32ty.clone()).unwrap();
 
         let a_r = as_rocm(a_st.as_ref()).unwrap();
         let exps_r = as_rocm(exps_st.as_ref()).unwrap();
-        let codes_rs: Vec<_> = codes_sts.iter().map(|s| as_rocm(s.as_ref()).unwrap()).collect();
-        let (o1_r, o10_r) = (as_rocm(o1.as_ref()).unwrap(), as_rocm(o10.as_ref()).unwrap());
+        let codes_rs: Vec<_> = codes_sts
+            .iter()
+            .map(|s| as_rocm(s.as_ref()).unwrap())
+            .collect();
+        let (o1_r, o10_r) = (
+            as_rocm(o1.as_ref()).unwrap(),
+            as_rocm(o10.as_ref()).unwrap(),
+        );
 
-        dev.launch_magpie_mxfp8_v1_for_ab(a_r, codes_rs[0], exps_r, o1_r, m, n, k).unwrap();
-        dev.launch_magpie_mxfp8_v10_for_ab(a_r, codes_rs[0], exps_r, o10_r, m, n, k).unwrap();
+        dev.launch_magpie_mxfp8_v1_for_ab(a_r, codes_rs[0], exps_r, o1_r, m, n, k)
+            .unwrap();
+        dev.launch_magpie_mxfp8_v10_for_ab(a_r, codes_rs[0], exps_r, o10_r, m, n, k)
+            .unwrap();
         dev.synchronize();
         let (v1_out, v10_out) = (f32_vec(&o1)?, f32_vec(&o10)?);
-        let max_abs = v1_out.iter().fold(0.0f32, |mx, v| mx.max(v.abs())).max(1e-6);
+        let max_abs = v1_out
+            .iter()
+            .fold(0.0f32, |mx, v| mx.max(v.abs()))
+            .max(1e-6);
         for (x, y) in v1_out.iter().zip(&v10_out) {
-            assert!((x - y).abs() / max_abs <= 1e-4, "magpie mxfp8 v10 diverged: {x} vs {y} (max_abs={max_abs})");
+            assert!(
+                (x - y).abs() / max_abs <= 1e-4,
+                "magpie mxfp8 v10 diverged: {x} vs {y} (max_abs={max_abs})"
+            );
         }
 
         let bytes = (codes_len + exps_len + m * k * 4 + m * n * 4) as f64;
         for _ in 0..WARMUP {
-            dev.launch_magpie_mxfp8_v1_for_ab(a_r, codes_rs[0], exps_r, o1_r, m, n, k).unwrap();
-            dev.launch_magpie_mxfp8_v10_for_ab(a_r, codes_rs[0], exps_r, o10_r, m, n, k).unwrap();
+            dev.launch_magpie_mxfp8_v1_for_ab(a_r, codes_rs[0], exps_r, o1_r, m, n, k)
+                .unwrap();
+            dev.launch_magpie_mxfp8_v10_for_ab(a_r, codes_rs[0], exps_r, o10_r, m, n, k)
+                .unwrap();
         }
         dev.synchronize();
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_magpie_mxfp8_v1_for_ab(a_r, codes_rs[0], exps_r, o1_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_magpie_mxfp8_v1_for_ab(a_r, codes_rs[0], exps_r, o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for _ in 0..ITERS { dev.launch_magpie_mxfp8_v10_for_ab(a_r, codes_rs[0], exps_r, o10_r, m, n, k).unwrap(); }
+        for _ in 0..ITERS {
+            dev.launch_magpie_mxfp8_v10_for_ab(a_r, codes_rs[0], exps_r, o10_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let w_v10 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_magpie_mxfp8_v1_for_ab(a_r, codes_rs[i % ROT], exps_r, o1_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_magpie_mxfp8_v1_for_ab(a_r, codes_rs[i % ROT], exps_r, o1_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v1 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
         let t0 = std::time::Instant::now();
-        for i in 0..ITERS { dev.launch_magpie_mxfp8_v10_for_ab(a_r, codes_rs[i % ROT], exps_r, o10_r, m, n, k).unwrap(); }
+        for i in 0..ITERS {
+            dev.launch_magpie_mxfp8_v10_for_ab(a_r, codes_rs[i % ROT], exps_r, o10_r, m, n, k)
+                .unwrap();
+        }
         dev.synchronize();
         let c_v10 = bytes / (t0.elapsed().as_secs_f64() / ITERS as f64) / 1e9;
 
-        println!("{:<16} {:<14} {:>7.1}G {:>8} {:>7.1}G {:>6.2}x | {:>7.1}G {:>8} {:>7.1}G {:>6.2}x {:>7}",
-            "magpie_mxfp8", format!("{n}x{k}x{m}"), w_v1, "—", w_v10, w_v10 / w_v1, c_v1, "—", c_v10, c_v10 / c_v1, "—");
+        println!(
+            "{:<16} {:<14} {:>7.1}G {:>8} {:>7.1}G {:>6.2}x | {:>7.1}G {:>8} {:>7.1}G {:>6.2}x {:>7}",
+            "magpie_mxfp8",
+            format!("{n}x{k}x{m}"),
+            w_v1,
+            "—",
+            w_v10,
+            w_v10 / w_v1,
+            c_v1,
+            "—",
+            c_v10,
+            c_v10 / c_v1,
+            "—"
+        );
     }
 
     Ok(())

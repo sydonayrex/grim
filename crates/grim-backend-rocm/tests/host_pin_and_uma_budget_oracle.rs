@@ -1,13 +1,14 @@
 use grim_backend_rocm::memory::hugepage::{
-    HostPinAction, cgroup_v2_pin_room, compute_cgroup_v2_reclaimable_bytes, compute_host_pin_budget,
-    decide_host_pin, parse_meminfo_host_ram, should_madvise_hugepage_from_proc,
-    should_skip_uma_host_pin,
+    HostPinAction, cgroup_v2_pin_room, compute_cgroup_v2_reclaimable_bytes,
+    compute_host_pin_budget, decide_host_pin, parse_meminfo_host_ram,
+    should_madvise_hugepage_from_proc, should_skip_uma_host_pin,
 };
 
 #[test]
 fn oracle_meminfo_parse_and_two_tier_pin_decision() {
     let gib = 1024 * 1024 * 1024u64;
-    let meminfo = "MemTotal:       67108864 kB\nMemFree:         1048576 kB\nMemAvailable:   52428800 kB\n";
+    let meminfo =
+        "MemTotal:       67108864 kB\nMemFree:         1048576 kB\nMemAvailable:   52428800 kB\n";
     let (total, avail) = parse_meminfo_host_ram(meminfo).expect("both fields present");
     assert_eq!(total, 64 * gib);
     assert_eq!(avail, 50 * gib);
@@ -49,11 +50,7 @@ file_writeback 0
     // reclaimable = 200 MiB - 50 MiB = 150 MiB
     assert_eq!(compute_cgroup_v2_reclaimable_bytes(stat), 150 * mib);
     // room = 1024 MiB - (600 MiB - 150 MiB) = 574 MiB
-    let room = cgroup_v2_pin_room(
-        &format!("{}", 1024 * mib),
-        &format!("{}", 600 * mib),
-        stat,
-    );
+    let room = cgroup_v2_pin_room(&format!("{}", 1024 * mib), &format!("{}", 600 * mib), stat);
     assert_eq!(room, Some(574 * mib));
     // An unlimited cgroup has no extra constraint.
     assert_eq!(cgroup_v2_pin_room("max", "12345", stat), None);
@@ -61,10 +58,8 @@ file_writeback 0
 
 #[test]
 fn oracle_buddyinfo_and_thp_guard_prevents_compaction_freeze() {
-    let buddy_plenty =
-        "Node 0, zone   Normal      1      2      3      4      5      6      7      8      9    100     50\n";
-    let buddy_fragmented =
-        "Node 0, zone   Normal     99     88     77     66     55     44     33     22     11      2      0\n";
+    let buddy_plenty = "Node 0, zone   Normal      1      2      3      4      5      6      7      8      9    100     50\n";
+    let buddy_fragmented = "Node 0, zone   Normal     99     88     77     66     55     44     33     22     11      2      0\n";
 
     assert!(!should_madvise_hugepage_from_proc(
         "[always] madvise never",

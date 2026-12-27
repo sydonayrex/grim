@@ -33,7 +33,11 @@ fn dequant_iq1s_sb(sb: &[u8], out: &mut [f32; QK_K]) {
     for ib in 0..8 {
         let qh = u16::from_le_bytes([qh_bytes[2 * ib], qh_bytes[2 * ib + 1]]);
         let dl = d * ((2 * ((qh >> 12) & 7) + 1) as f32);
-        let delta = if (qh & 0x8000) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+        let delta = if (qh & 0x8000) != 0 {
+            -IQ1S_DELTA
+        } else {
+            IQ1S_DELTA
+        };
         for l in 0..4 {
             let gi = (qs[4 * ib + l] as usize) | ((((qh >> (3 * l)) & 7) as usize) << 8);
             let gv = IQ1S_GRID[gi];
@@ -105,7 +109,9 @@ fn iq1s_grouped_bank_matches_cpu_oracle() {
     let x_dev = rocm
         .from_cpu(&x_f32, &Shape::new(vec![1, k]), DType::F32)
         .expect("upload x_dev");
-    let a_q8 = rocm.inkling2_quantize_q8_1(x_dev.as_ref(), 1, k).expect("quantize_q8_1");
+    let a_q8 = rocm
+        .inkling2_quantize_q8_1(x_dev.as_ref(), 1, k)
+        .expect("quantize_q8_1");
     let ids_dev = rocm
         .from_cpu_bytes(&0i32.to_le_bytes(), &Shape::new(vec![1]), DType::U32)
         .expect("upload ids");
@@ -115,7 +121,9 @@ fn iq1s_grouped_bank_matches_cpu_oracle() {
     let map_dev = rocm
         .from_cpu_bytes(&0i32.to_le_bytes(), &Shape::new(vec![1]), DType::U32)
         .expect("upload map");
-    let out_dev = rocm.zeros(&Shape::new(vec![1, n]), DType::F32).expect("alloc out");
+    let out_dev = rocm
+        .zeros(&Shape::new(vec![1, n]), DType::F32)
+        .expect("alloc out");
 
     rocm.inkling2_dot4_quant_q81_moe_grouped(
         "grim_dot4_iq1s_q81_moe_grouped_bank",

@@ -134,6 +134,9 @@ fn jit_w4a4_dot8_compiles_for_rdna2_and_rdna4() {
         let (code, lowered) = jit_compile_hsaco(&src, "grim_dot8_w4a4_gemv", arch)
             .unwrap_or_else(|e| panic!("hiprtc failed for {arch}: {e}"));
         assert!(!code.is_empty(), "empty code object for {arch}");
-        eprintln!("[dot8] {arch}: {} bytes, lowered name {lowered}", code.len());
+        eprintln!(
+            "[dot8] {arch}: {} bytes, lowered name {lowered}",
+            code.len()
+        );
     }
 }

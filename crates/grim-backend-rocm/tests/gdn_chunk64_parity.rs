@@ -54,11 +54,7 @@ fn silu(x: f32) -> f32 {
 }
 
 fn softplus(x: f32) -> f32 {
-    if x > 20.0 {
-        x
-    } else {
-        (1.0 + x.exp()).ln()
-    }
+    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
 }
 
 fn cpu_gdn_reference(
@@ -216,19 +212,8 @@ fn gdn_chunk64_matches_sequential_oracle_on_gpu0() {
         // 2) Run independent FP32 CPU reference on identical inputs.
         let mut s_ref = s0_h.clone();
         let y_ref = cpu_gdn_reference(
-            &conv_h,
-            &alpha_h,
-            &beta_h,
-            &dt_bias_h,
-            &ssm_a_h,
-            &norm_w_h,
-            &z_h,
-            &mut s_ref,
-            seq_len,
-            nv,
-            nk,
-            hd,
-            eps,
+            &conv_h, &alpha_h, &beta_h, &dt_bias_h, &ssm_a_h, &norm_w_h, &z_h, &mut s_ref, seq_len,
+            nv, nk, hd, eps,
         );
 
         let y5 = copy_f32(out_v5.as_ref());
@@ -248,7 +233,9 @@ fn gdn_chunk64_matches_sequential_oracle_on_gpu0() {
 
         let y_diff = max_abs_diff(&y5, &y_ref);
         let s_diff = max_abs_diff(&s5, &s_ref);
-        eprintln!("[phase1-wmma12-parity] seq_len={seq_len}: out_max_diff={y_diff:.3e}, state_max_diff={s_diff:.3e}");
+        eprintln!(
+            "[phase1-wmma12-parity] seq_len={seq_len}: out_max_diff={y_diff:.3e}, state_max_diff={s_diff:.3e}"
+        );
         // FP16 WMMA12 operands with FP32 accumulators & FP32 state: expect < 2e-3 on out, < 1e-4 on state.
         assert!(
             y_diff < 2e-3,
@@ -311,7 +298,10 @@ fn hc4_fused_scale_silu_and_sigmoid_stream_reduce_parity_on_gpu0() {
     }
     let red_diff = max_abs_diff(&red_gpu, &red_cpu);
     eprintln!("[phase2-hc4-parity] sigmoid_weighted_stream_reduce max_diff={red_diff:.3e}");
-    assert!(red_diff < 1e-5, "sigmoid_weighted_stream_reduce max_diff={red_diff}");
+    assert!(
+        red_diff < 1e-5,
+        "sigmoid_weighted_stream_reduce max_diff={red_diff}"
+    );
 }
 
 #[test]
@@ -372,11 +362,21 @@ fn gdn_commit_ssm_n_and_pack_router_parity_on_gpu0() {
         .map(|x| 0.2 + x.abs() * 0.5)
         .collect();
 
-    let s_dev = dev.from_cpu(&s0, &Shape::new(vec![nv, hd, hd]), DType::F32).unwrap();
-    let nk_dev = dev.from_cpu(&nk_w, &Shape::new(vec![n_accept, nk, hd]), DType::F32).unwrap();
-    let v_dev = dev.from_cpu(&v_w, &Shape::new(vec![n_accept, nv, hd]), DType::F32).unwrap();
-    let dec_dev = dev.from_cpu(&dec_w, &Shape::new(vec![n_accept, nv]), DType::F32).unwrap();
-    let b_dev = dev.from_cpu(&beta_w, &Shape::new(vec![n_accept, nv]), DType::F32).unwrap();
+    let s_dev = dev
+        .from_cpu(&s0, &Shape::new(vec![nv, hd, hd]), DType::F32)
+        .unwrap();
+    let nk_dev = dev
+        .from_cpu(&nk_w, &Shape::new(vec![n_accept, nk, hd]), DType::F32)
+        .unwrap();
+    let v_dev = dev
+        .from_cpu(&v_w, &Shape::new(vec![n_accept, nv, hd]), DType::F32)
+        .unwrap();
+    let dec_dev = dev
+        .from_cpu(&dec_w, &Shape::new(vec![n_accept, nv]), DType::F32)
+        .unwrap();
+    let b_dev = dev
+        .from_cpu(&beta_w, &Shape::new(vec![n_accept, nv]), DType::F32)
+        .unwrap();
 
     dev.gdn_commit_ssm_n(
         s_dev.as_ref(),
@@ -427,8 +427,12 @@ fn gdn_commit_ssm_n_and_pack_router_parity_on_gpu0() {
         storage: grim_tensor::dtype::Storage::Native,
     };
     let ids_bytes: Vec<u8> = ids_u32.iter().flat_map(|u| u.to_le_bytes()).collect();
-    let e_dev = dev.from_cpu_bytes(&ids_bytes, &Shape::new(vec![k]), u32_dt.clone()).unwrap();
-    let w_dev = dev.from_cpu(&weights_f32, &Shape::new(vec![k]), DType::F32).unwrap();
+    let e_dev = dev
+        .from_cpu_bytes(&ids_bytes, &Shape::new(vec![k]), u32_dt.clone())
+        .unwrap();
+    let w_dev = dev
+        .from_cpu(&weights_f32, &Shape::new(vec![k]), DType::F32)
+        .unwrap();
     let p_dev = dev.zeros(&Shape::new(vec![2 * k]), u32_dt).unwrap();
     dev.pack_router_topk_into(e_dev.as_ref(), w_dev.as_ref(), p_dev.as_ref(), k, scale)
         .expect("pack_router_topk_into");
@@ -436,8 +440,14 @@ fn gdn_commit_ssm_n_and_pack_router_parity_on_gpu0() {
     let p_rocm = p_dev.as_any().downcast_ref::<RocmStorage>().unwrap();
     let packed = p_rocm.copy_to_host().unwrap();
     let (eb, wb) = packed.split_at(k * 4);
-    let got_ids: Vec<u32> = eb.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    let got_w: Vec<f32> = wb.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let got_ids: Vec<u32> = eb
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let got_w: Vec<f32> = wb
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
     assert_eq!(got_ids, ids_u32);
     for (g, e) in got_w.iter().zip(weights_f32.iter().map(|w| w * scale)) {
         assert!((g - e).abs() < 1e-6);
@@ -463,20 +473,50 @@ fn kv_fp4_e2m1_append_and_attend_27b_geometry_on_gpu0() {
         arith: grim_tensor::ArithType::U8,
         storage: grim_tensor::dtype::Storage::Native,
     };
-    let q_dev = dev.from_cpu(&q_h, &Shape::new(vec![num_heads, head_dim]), DType::F32).unwrap();
-    let k_dev = dev.from_cpu(&k_h, &Shape::new(vec![seq_len, kv_dim]), DType::F32).unwrap();
-    let v_dev = dev.from_cpu(&v_h, &Shape::new(vec![seq_len, kv_dim]), DType::F32).unwrap();
+    let q_dev = dev
+        .from_cpu(&q_h, &Shape::new(vec![num_heads, head_dim]), DType::F32)
+        .unwrap();
+    let k_dev = dev
+        .from_cpu(&k_h, &Shape::new(vec![seq_len, kv_dim]), DType::F32)
+        .unwrap();
+    let v_dev = dev
+        .from_cpu(&v_h, &Shape::new(vec![seq_len, kv_dim]), DType::F32)
+        .unwrap();
 
-    let k_packed = dev.zeros(&Shape::new(vec![seq_len, kv_dim / 2]), u8_dt.clone()).unwrap();
-    let k_scales = dev.zeros(&Shape::new(vec![seq_len, kv_dim / 16]), DType::F32).unwrap();
-    let v_packed = dev.zeros(&Shape::new(vec![seq_len, kv_dim / 2]), u8_dt).unwrap();
-    let v_scales = dev.zeros(&Shape::new(vec![seq_len, kv_dim / 16]), DType::F32).unwrap();
-    let out_dev = dev.zeros(&Shape::new(vec![num_heads, head_dim]), DType::F32).unwrap();
+    let k_packed = dev
+        .zeros(&Shape::new(vec![seq_len, kv_dim / 2]), u8_dt.clone())
+        .unwrap();
+    let k_scales = dev
+        .zeros(&Shape::new(vec![seq_len, kv_dim / 16]), DType::F32)
+        .unwrap();
+    let v_packed = dev
+        .zeros(&Shape::new(vec![seq_len, kv_dim / 2]), u8_dt)
+        .unwrap();
+    let v_scales = dev
+        .zeros(&Shape::new(vec![seq_len, kv_dim / 16]), DType::F32)
+        .unwrap();
+    let out_dev = dev
+        .zeros(&Shape::new(vec![num_heads, head_dim]), DType::F32)
+        .unwrap();
 
-    dev.kv_append_fp4(k_dev.as_ref(), k_packed.as_ref(), k_scales.as_ref(), seq_len, kv_dim, 0)
-        .expect("kv_append_fp4 K");
-    dev.kv_append_fp4(v_dev.as_ref(), v_packed.as_ref(), v_scales.as_ref(), seq_len, kv_dim, 0)
-        .expect("kv_append_fp4 V");
+    dev.kv_append_fp4(
+        k_dev.as_ref(),
+        k_packed.as_ref(),
+        k_scales.as_ref(),
+        seq_len,
+        kv_dim,
+        0,
+    )
+    .expect("kv_append_fp4 K");
+    dev.kv_append_fp4(
+        v_dev.as_ref(),
+        v_packed.as_ref(),
+        v_scales.as_ref(),
+        seq_len,
+        kv_dim,
+        0,
+    )
+    .expect("kv_append_fp4 V");
     dev.kv_attend_fp4(
         q_dev.as_ref(),
         k_packed.as_ref(),
@@ -530,7 +570,9 @@ fn kv_fp4_e2m1_append_and_attend_27b_geometry_on_gpu0() {
     let n_g: f32 = out_gpu.iter().map(|a| a * a).sum::<f32>().sqrt();
     let n_c: f32 = out_cpu.iter().map(|a| a * a).sum::<f32>().sqrt();
     let cos = dot / (n_g * n_c + 1e-12);
-    eprintln!("[phase5-kv-fp4] 27B geometry (24x4x256, T={seq_len}): cos={cos:.6}, max_diff={diff:.3e}");
+    eprintln!(
+        "[phase5-kv-fp4] 27B geometry (24x4x256, T={seq_len}): cos={cos:.6}, max_diff={diff:.3e}"
+    );
     assert!(cos > 0.985, "kv_fp4 cosine {cos} too low");
     assert!(diff < 0.05, "kv_fp4 max_diff {diff} too high");
 }

@@ -55,7 +55,12 @@ fn per_run(total: u32, ctas: u32) -> u32 {
 
 #[test]
 fn schedule_covers_every_iteration_exactly_once() {
-    for (tiles, k, ctas) in [(16u32, 32u32, 64u32), (64, 16, 64), (256, 8, 64), (3, 5, 64)] {
+    for (tiles, k, ctas) in [
+        (16u32, 32u32, 64u32),
+        (64, 16, 64),
+        (256, 8, 64),
+        (3, 5, 64),
+    ] {
         let total = tiles * k;
         let per = per_run(total, ctas);
         let segs = streamk_schedule(tiles, k, ctas);
@@ -230,13 +235,23 @@ fn measure_streamk_vs_splitk_short_prompt() {
     let Some(dev) = gpu_device() else { return };
     dev.set_split_k_enabled(true);
     let iters = 20u32;
-    for (m, n, k) in [(4usize, 512usize, 4096usize), (32, 512, 5120), (32, 4096, 5120)] {
+    for (m, n, k) in [
+        (4usize, 512usize, 4096usize),
+        (32, 512, 5120),
+        (32, 4096, 5120),
+    ] {
         let a_data = order_sensitive(m * k, 21);
         let b_data = order_sensitive(n * k, 23);
-        let a = dev.from_cpu(&a_data, &Shape::from_slice(&[m, k]), DType::F32).unwrap();
-        let b = dev.from_cpu(&b_data, &Shape::from_slice(&[n, k]), DType::F32).unwrap();
+        let a = dev
+            .from_cpu(&a_data, &Shape::from_slice(&[m, k]), DType::F32)
+            .unwrap();
+        let b = dev
+            .from_cpu(&b_data, &Shape::from_slice(&[n, k]), DType::F32)
+            .unwrap();
         let run = || {
-            let (out, handle) = dev.matmul(a.as_ref(), b.as_ref(), &Shape::from_slice(&[m, n])).unwrap();
+            let (out, handle) = dev
+                .matmul(a.as_ref(), b.as_ref(), &Shape::from_slice(&[m, n]))
+                .unwrap();
             handle.synchronize().unwrap();
             drop(out);
         };
@@ -276,7 +291,11 @@ fn streamk_matmul_is_bitwise_equal_to_splitk() {
     let Some(dev) = gpu_device() else { return };
     dev.set_split_k_enabled(true);
     // Real Q4_K/Q8_0 layer dimensions: n=4096, k=4096 and k=5120.
-    for (m, n, k) in [(2usize, 4096usize, 4096usize), (4, 4096, 5120), (8, 4096, 4096)] {
+    for (m, n, k) in [
+        (2usize, 4096usize, 4096usize),
+        (4, 4096, 5120),
+        (8, 4096, 4096),
+    ] {
         let a_data = order_sensitive(m * k, 11);
         let b_data = order_sensitive(n * k, 13);
         let a = dev
@@ -285,7 +304,9 @@ fn streamk_matmul_is_bitwise_equal_to_splitk() {
         let b = dev
             .from_cpu(&b_data, &Shape::from_slice(&[n, k]), DType::F32)
             .unwrap();
-        let (out_ref, handle) = dev.matmul(a.as_ref(), b.as_ref(), &Shape::from_slice(&[m, n])).unwrap();
+        let (out_ref, handle) = dev
+            .matmul(a.as_ref(), b.as_ref(), &Shape::from_slice(&[m, n]))
+            .unwrap();
         handle.synchronize().unwrap();
         let reference = out_ref.to_cpu_vec_f32().unwrap();
 
@@ -296,10 +317,14 @@ fn streamk_matmul_is_bitwise_equal_to_splitk() {
             std::env::set_var("GRIM_STREAMK", "1");
             std::env::set_var("GRIM_STREAMK_SPLITS", "2");
         }
-        let (out_sk, handle) = dev.matmul(a.as_ref(), b.as_ref(), &Shape::from_slice(&[m, n])).unwrap();
+        let (out_sk, handle) = dev
+            .matmul(a.as_ref(), b.as_ref(), &Shape::from_slice(&[m, n]))
+            .unwrap();
         handle.synchronize().unwrap();
         let streamk = out_sk.to_cpu_vec_f32().unwrap();
-        let (out_sk2, handle) = dev.matmul(a.as_ref(), b.as_ref(), &Shape::from_slice(&[m, n])).unwrap();
+        let (out_sk2, handle) = dev
+            .matmul(a.as_ref(), b.as_ref(), &Shape::from_slice(&[m, n]))
+            .unwrap();
         handle.synchronize().unwrap();
         let streamk2 = out_sk2.to_cpu_vec_f32().unwrap();
         unsafe {

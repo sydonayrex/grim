@@ -9,7 +9,7 @@
 //! Run: GRIM_GPU_TEST=1 GRIM_RUN_GPU_TEST=1 cargo test -p grim-backend-rocm \
 //!        --release --test iq3xxs_rows_r4_gate -- --nocapture
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, BackendStorage, DType, KQuantScheme, MemoryOps, Shape, Storage};
 use std::time::Instant;
 
@@ -48,7 +48,10 @@ fn f32_vec(t: &Box<dyn BackendStorage>) -> Result<Vec<f32>, String> {
 }
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
 }
 
 #[test]
@@ -76,7 +79,10 @@ fn iq3xxs_rows_r4_parity_and_speed() -> TestResult {
         &dev,
         &packed,
         &Shape::new(vec![n, k]),
-        DType { arith: ArithType::F32, storage: Storage::KQuant(KQuantScheme::IQ3XXS) },
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::KQuant(KQuantScheme::IQ3XXS),
+        },
     )?;
 
     for m in [3usize, 4, 5, 7] {
@@ -85,12 +91,18 @@ fn iq3xxs_rows_r4_parity_and_speed() -> TestResult {
             &dev,
             f32_bytes(&a_vals),
             &Shape::new(vec![m, k]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )?;
         let q81_st = MemoryOps::alloc_storage(
             &dev,
             &Shape::new(vec![m * (k / 32) * 36]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )?;
         dev.launch_quantize_q8_1(
             as_rocm(a_st.as_ref()).unwrap(),
@@ -103,7 +115,10 @@ fn iq3xxs_rows_r4_parity_and_speed() -> TestResult {
             Ok(MemoryOps::alloc_storage(
                 &dev,
                 &shape,
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )?)
         };
         let out_base = mk_out(Shape::new(vec![m * n]))?;
@@ -127,18 +142,35 @@ fn iq3xxs_rows_r4_parity_and_speed() -> TestResult {
         let v_prod = f32_vec(&out_prod)?;
         let d_r4 = max_abs_diff(&v_base, &v_r4);
         let d_prod = max_abs_diff(&v_r4, &v_prod);
-        println!("  m={m}: rows_r4 vs base max|d|={d_r4:.6}, production vs rows_r4 max|d|={d_prod:.6}");
+        println!(
+            "  m={m}: rows_r4 vs base max|d|={d_r4:.6}, production vs rows_r4 max|d|={d_prod:.6}"
+        );
         assert!(d_r4 < 1e-4, "m={m}: rows_r4 disagrees with base dot4");
         assert!(d_prod < 1e-4, "m={m}: production entry did not run rows_r4");
 
         // Interleaved, min over rounds: a later arm measured alone compares a
         // different clock state.
-        let mut arms: Vec<(&str, Box<dyn FnMut() -> grim_tensor::Result<*mut std::ffi::c_void>>)> = vec![
-            ("base", Box::new(|| dev.launch_dot4_iq3xxs_q81_gemv_for_ab(q81_r, w_r, base_r, m, n, k))),
-            ("r4", Box::new(|| dev.launch_dot4_iq3xxs_q81_gemv_rows_r4_for_ab(q81_r, w_r, r4_r, m, n, k))),
-            ("prod", Box::new(|| {
-                dev.linear_decode_into(a_r, w_r, prod_r, q81_r).map(|_| std::ptr::null_mut())
-            })),
+        let mut arms: Vec<(
+            &str,
+            Box<dyn FnMut() -> grim_tensor::Result<*mut std::ffi::c_void>>,
+        )> = vec![
+            (
+                "base",
+                Box::new(|| dev.launch_dot4_iq3xxs_q81_gemv_for_ab(q81_r, w_r, base_r, m, n, k)),
+            ),
+            (
+                "r4",
+                Box::new(|| {
+                    dev.launch_dot4_iq3xxs_q81_gemv_rows_r4_for_ab(q81_r, w_r, r4_r, m, n, k)
+                }),
+            ),
+            (
+                "prod",
+                Box::new(|| {
+                    dev.linear_decode_into(a_r, w_r, prod_r, q81_r)
+                        .map(|_| std::ptr::null_mut())
+                }),
+            ),
         ];
         let iters = 25;
         let mut best = vec![f64::INFINITY; arms.len()];

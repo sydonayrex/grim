@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use grim_backend_rocm::device::util::gpu_test_lock;
-use grim_backend_rocm::{gpu_test_enabled, RocmDevice, RocmStorage};
+use grim_backend_rocm::{RocmDevice, RocmStorage, gpu_test_enabled};
 use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 use grim_tensor::{BackendStorage, MemoryOps, Shape};
 
@@ -52,9 +52,15 @@ fn run_fused_gate_up_bench(cfg: &BenchConfig) {
         "========================================================================================="
     );
 
-    let act: Vec<f32> = (0..(m * k)).map(|i| ((i % 50) as f32 + 1.0) * 0.02).collect();
-    let gate_w: Vec<f32> = (0..(n * k)).map(|i| (((i % 17) as f32) - 8.0) * 0.005).collect();
-    let up_w: Vec<f32> = (0..(n * k)).map(|i| (((i % 19) as f32) - 9.0) * 0.005).collect();
+    let act: Vec<f32> = (0..(m * k))
+        .map(|i| ((i % 50) as f32 + 1.0) * 0.02)
+        .collect();
+    let gate_w: Vec<f32> = (0..(n * k))
+        .map(|i| (((i % 17) as f32) - 8.0) * 0.005)
+        .collect();
+    let up_w: Vec<f32> = (0..(n * k))
+        .map(|i| (((i % 19) as f32) - 9.0) * 0.005)
+        .collect();
 
     let act_storage = upload_f32(&dev, &act, Shape::new(vec![m, k]));
     let gate_w_storage = upload_f32(&dev, &gate_w, Shape::new(vec![n, k]));
@@ -66,18 +72,35 @@ fn run_fused_gate_up_bench(cfg: &BenchConfig) {
     let fused_out_storage = upload_f32(&dev, &vec![0.0f32; m * n], Shape::new(vec![m, n]));
 
     let act_s = act_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let gate_w_s = gate_w_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
+    let gate_w_s = gate_w_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
     let up_w_s = up_w_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
 
-    let gate_out_s = gate_out_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let up_out_s = up_out_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let _unfused_out_s = unfused_out_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let fused_out_s = fused_out_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
+    let gate_out_s = gate_out_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let up_out_s = up_out_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let _unfused_out_s = unfused_out_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let fused_out_s = fused_out_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
 
     // 1. Parity Check
     print!("[1/3] Parity check Unfused vs Fused Gate-Up MM-Tile... ");
-    dev.launch_fp32_mm_tile_for_ab(act_s, gate_w_s, gate_out_s, m, n, k).unwrap();
-    dev.launch_fp32_mm_tile_for_ab(act_s, up_w_s, up_out_s, m, n, k).unwrap();
+    dev.launch_fp32_mm_tile_for_ab(act_s, gate_w_s, gate_out_s, m, n, k)
+        .unwrap();
+    dev.launch_fp32_mm_tile_for_ab(act_s, up_w_s, up_out_s, m, n, k)
+        .unwrap();
     // Host compute unfused silu reference
     dev.synchronize();
     let g_res = gate_out_s.to_cpu_vec_f32().unwrap();
@@ -90,22 +113,27 @@ fn run_fused_gate_up_bench(cfg: &BenchConfig) {
         ref_out[i] = silu_g * u;
     }
 
-    dev.launch_fp32_gate_up_silu_mm_tile_for_ab(act_s, gate_w_s, up_w_s, fused_out_s, m, n, k).unwrap();
+    dev.launch_fp32_gate_up_silu_mm_tile_for_ab(act_s, gate_w_s, up_w_s, fused_out_s, m, n, k)
+        .unwrap();
     dev.synchronize();
     let fused_res = fused_out_s.to_cpu_vec_f32().unwrap();
 
     let mut max_diff = 0.0f32;
     for i in 0..(m * n) {
         let d = (ref_out[i] - fused_res[i]).abs();
-        if d > max_diff { max_diff = d; }
+        if d > max_diff {
+            max_diff = d;
+        }
     }
     println!("OK (diff={:.2e})", max_diff);
     assert!(max_diff < 1e-4, "Parity check failed for Fused Gate-Up");
 
     // 2. Timing Unfused Path (Gate GEMV + Up GEMV)
     for _ in 0..cfg.warmup_iters {
-        dev.launch_fp32_mm_tile_for_ab(act_s, gate_w_s, gate_out_s, m, n, k).unwrap();
-        dev.launch_fp32_mm_tile_for_ab(act_s, up_w_s, up_out_s, m, n, k).unwrap();
+        dev.launch_fp32_mm_tile_for_ab(act_s, gate_w_s, gate_out_s, m, n, k)
+            .unwrap();
+        dev.launch_fp32_mm_tile_for_ab(act_s, up_w_s, up_out_s, m, n, k)
+            .unwrap();
     }
     dev.synchronize();
 
@@ -113,8 +141,10 @@ fn run_fused_gate_up_bench(cfg: &BenchConfig) {
     let mut times_unfused: Vec<f64> = Vec::with_capacity(cfg.bench_iters);
     for _ in 0..cfg.bench_iters {
         let t0 = Instant::now();
-        dev.launch_fp32_mm_tile_for_ab(act_s, gate_w_s, gate_out_s, m, n, k).unwrap();
-        dev.launch_fp32_mm_tile_for_ab(act_s, up_w_s, up_out_s, m, n, k).unwrap();
+        dev.launch_fp32_mm_tile_for_ab(act_s, gate_w_s, gate_out_s, m, n, k)
+            .unwrap();
+        dev.launch_fp32_mm_tile_for_ab(act_s, up_w_s, up_out_s, m, n, k)
+            .unwrap();
         dev.synchronize();
         times_unfused.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -122,7 +152,8 @@ fn run_fused_gate_up_bench(cfg: &BenchConfig) {
 
     // 3. Timing Fused Gate-Up MM-Tile
     for _ in 0..cfg.warmup_iters {
-        dev.launch_fp32_gate_up_silu_mm_tile_for_ab(act_s, gate_w_s, up_w_s, fused_out_s, m, n, k).unwrap();
+        dev.launch_fp32_gate_up_silu_mm_tile_for_ab(act_s, gate_w_s, up_w_s, fused_out_s, m, n, k)
+            .unwrap();
     }
     dev.synchronize();
 
@@ -130,7 +161,8 @@ fn run_fused_gate_up_bench(cfg: &BenchConfig) {
     let mut times_fused: Vec<f64> = Vec::with_capacity(cfg.bench_iters);
     for _ in 0..cfg.bench_iters {
         let t0 = Instant::now();
-        dev.launch_fp32_gate_up_silu_mm_tile_for_ab(act_s, gate_w_s, up_w_s, fused_out_s, m, n, k).unwrap();
+        dev.launch_fp32_gate_up_silu_mm_tile_for_ab(act_s, gate_w_s, up_w_s, fused_out_s, m, n, k)
+            .unwrap();
         dev.synchronize();
         times_fused.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -143,14 +175,31 @@ fn run_fused_gate_up_bench(cfg: &BenchConfig) {
     let med_fused = times_fused[cfg.bench_iters / 2];
 
     println!("\nComparative Summary (Iterations = {}):", cfg.bench_iters);
-    println!("---------------------------------------------------------------------------------------------------");
-    println!("{:<32} | {:<20} | {:<20} | {:<12}", "Metric", "Unfused (Gate + Up)", "Fused Gate-Up SwiGLU", "Speedup");
-    println!("---------------------------------------------------------------------------------------------------");
-    println!("{:<32} | {:>17.2} us | {:>17.2} us | {:>10.2}x ({})",
-             "Latency (Sync Median)", med_unfused, med_fused,
-             med_unfused / med_fused,
-             if med_fused < med_unfused { "Fused faster" } else { "Unfused faster" });
-    println!("---------------------------------------------------------------------------------------------------\n");
+    println!(
+        "---------------------------------------------------------------------------------------------------"
+    );
+    println!(
+        "{:<32} | {:<20} | {:<20} | {:<12}",
+        "Metric", "Unfused (Gate + Up)", "Fused Gate-Up SwiGLU", "Speedup"
+    );
+    println!(
+        "---------------------------------------------------------------------------------------------------"
+    );
+    println!(
+        "{:<32} | {:>17.2} us | {:>17.2} us | {:>10.2}x ({})",
+        "Latency (Sync Median)",
+        med_unfused,
+        med_fused,
+        med_unfused / med_fused,
+        if med_fused < med_unfused {
+            "Fused faster"
+        } else {
+            "Unfused faster"
+        }
+    );
+    println!(
+        "---------------------------------------------------------------------------------------------------\n"
+    );
 }
 
 #[test]

@@ -9,9 +9,7 @@ mod gpu_tests {
         hipGetDeviceCount, hipStreamCreateWithFlags, hipStreamDestroy, hipStreamSynchronize,
     };
     use grim_backend_rocm::kernels::kv_lloyd_attention::KERNEL_SOURCE;
-    use grim_kvquant::kvq_lloyd::{
-        KvqBits, block_bytes_for_dim, dequantize_row_d, quantize_row_d,
-    };
+    use grim_kvquant::kvq_lloyd::{KvqBits, block_bytes_for_dim, dequantize_row_d, quantize_row_d};
     use std::ffi::c_void;
 
     fn f64_gqa_decode_oracle(
@@ -72,11 +70,17 @@ mod gpu_tests {
             .expect("compile kv_lloyd_attention via hipRTC");
         let c_path = std::ffi::CString::new(hsaco_path.to_string_lossy().as_ref()).expect("c_path");
         let mut module: grim_hip_sys::hipModule_t = std::ptr::null_mut();
-        assert_eq!(unsafe { grim_hip_sys::hipModuleLoad(&mut module, c_path.as_ptr()) }, 0);
+        assert_eq!(
+            unsafe { grim_hip_sys::hipModuleLoad(&mut module, c_path.as_ptr()) },
+            0
+        );
         let get_fn = |name: &str| -> grim_hip_sys::hipFunction_t {
             let cname = std::ffi::CString::new(name).expect("cname");
             let mut f: grim_hip_sys::hipFunction_t = std::ptr::null_mut();
-            assert_eq!(unsafe { grim_hip_sys::hipModuleGetFunction(&mut f, module, cname.as_ptr()) }, 0);
+            assert_eq!(
+                unsafe { grim_hip_sys::hipModuleGetFunction(&mut f, module, cname.as_ptr()) },
+                0
+            );
             f
         };
         let f_pack = get_fn("grim_kvq_lloyd_pack_f32");
@@ -110,7 +114,10 @@ mod gpu_tests {
             v_host[3] = 25.0;
 
             let mut mses = [0.0f32; 3];
-            for (fi, fmt) in [KvqBits::Kv4, KvqBits::Kv5, KvqBits::Kv6].iter().enumerate() {
+            for (fi, fmt) in [KvqBits::Kv4, KvqBits::Kv5, KvqBits::Kv6]
+                .iter()
+                .enumerate()
+            {
                 let bits = fmt.bits() as i32;
                 let bs = block_bytes_for_dim(head_dim, *fmt);
                 let packed_bytes = num_kv_rows * bs;
@@ -136,11 +143,33 @@ mod gpu_tests {
 
                     let h2d = grim_hip_sys::hipMemcpyHostToDevice;
                     let d2h = grim_hip_sys::hipMemcpyDeviceToHost;
-                    assert_eq!(grim_hip_sys::hipMemcpy(d_q, q_host.as_ptr() as _, q_host.len() * 4, h2d), 0);
-                    assert_eq!(grim_hip_sys::hipMemcpy(d_k_f32, k_host.as_ptr() as _, k_host.len() * 4, h2d), 0);
-                    assert_eq!(grim_hip_sys::hipMemcpy(d_v_f32, v_host.as_ptr() as _, v_host.len() * 4, h2d), 0);
+                    assert_eq!(
+                        grim_hip_sys::hipMemcpy(d_q, q_host.as_ptr() as _, q_host.len() * 4, h2d),
+                        0
+                    );
+                    assert_eq!(
+                        grim_hip_sys::hipMemcpy(
+                            d_k_f32,
+                            k_host.as_ptr() as _,
+                            k_host.len() * 4,
+                            h2d
+                        ),
+                        0
+                    );
+                    assert_eq!(
+                        grim_hip_sys::hipMemcpy(
+                            d_v_f32,
+                            v_host.as_ptr() as _,
+                            v_host.len() * 4,
+                            h2d
+                        ),
+                        0
+                    );
                     let total_i32 = kv_seq_len as i32;
-                    assert_eq!(grim_hip_sys::hipMemcpy(d_total, &total_i32 as *const i32 as _, 4, h2d), 0);
+                    assert_eq!(
+                        grim_hip_sys::hipMemcpy(d_total, &total_i32 as *const i32 as _, 4, h2d),
+                        0
+                    );
 
                     // 1. Pack K & V on GPU
                     let mut n_rows_i = num_kv_rows as i32;
@@ -160,9 +189,16 @@ mod gpu_tests {
                     assert_eq!(
                         grim_hip_sys::hipModuleLaunchKernel(
                             f_pack as _,
-                            num_kv_rows as u32, 1, 1,
-                            head_dim as u32, 1, 1,
-                            0, stream as _, args_k.as_mut_ptr(), std::ptr::null_mut()
+                            num_kv_rows as u32,
+                            1,
+                            1,
+                            head_dim as u32,
+                            1,
+                            1,
+                            0,
+                            stream as _,
+                            args_k.as_mut_ptr(),
+                            std::ptr::null_mut()
                         ),
                         0
                     );
@@ -178,9 +214,16 @@ mod gpu_tests {
                     assert_eq!(
                         grim_hip_sys::hipModuleLaunchKernel(
                             f_pack as _,
-                            num_kv_rows as u32, 1, 1,
-                            head_dim as u32, 1, 1,
-                            0, stream as _, args_v.as_mut_ptr(), std::ptr::null_mut()
+                            num_kv_rows as u32,
+                            1,
+                            1,
+                            head_dim as u32,
+                            1,
+                            1,
+                            0,
+                            stream as _,
+                            args_v.as_mut_ptr(),
+                            std::ptr::null_mut()
                         ),
                         0
                     );
@@ -196,9 +239,16 @@ mod gpu_tests {
                     assert_eq!(
                         grim_hip_sys::hipModuleLaunchKernel(
                             f_unpack as _,
-                            num_kv_rows as u32, 1, 1,
-                            head_dim as u32, 1, 1,
-                            0, stream as _, args_u.as_mut_ptr(), std::ptr::null_mut()
+                            num_kv_rows as u32,
+                            1,
+                            1,
+                            head_dim as u32,
+                            1,
+                            1,
+                            0,
+                            stream as _,
+                            args_u.as_mut_ptr(),
+                            std::ptr::null_mut()
                         ),
                         0
                     );
@@ -224,9 +274,16 @@ mod gpu_tests {
                     assert_eq!(
                         grim_hip_sys::hipModuleLaunchKernel(
                             f_decode as _,
-                            num_heads as u32, 1, 1,
-                            head_dim as u32, 1, 1,
-                            0, stream as _, args_d.as_mut_ptr(), std::ptr::null_mut()
+                            num_heads as u32,
+                            1,
+                            1,
+                            head_dim as u32,
+                            1,
+                            1,
+                            0,
+                            stream as _,
+                            args_d.as_mut_ptr(),
+                            std::ptr::null_mut()
                         ),
                         0
                     );
@@ -234,8 +291,24 @@ mod gpu_tests {
 
                     let mut k_unpk_host = vec![0.0f32; k_host.len()];
                     let mut out_gpu = vec![0.0f32; q_host.len()];
-                    assert_eq!(grim_hip_sys::hipMemcpy(k_unpk_host.as_mut_ptr() as _, d_k_unpk, k_host.len() * 4, d2h), 0);
-                    assert_eq!(grim_hip_sys::hipMemcpy(out_gpu.as_mut_ptr() as _, d_out, q_host.len() * 4, d2h), 0);
+                    assert_eq!(
+                        grim_hip_sys::hipMemcpy(
+                            k_unpk_host.as_mut_ptr() as _,
+                            d_k_unpk,
+                            k_host.len() * 4,
+                            d2h
+                        ),
+                        0
+                    );
+                    assert_eq!(
+                        grim_hip_sys::hipMemcpy(
+                            out_gpu.as_mut_ptr() as _,
+                            d_out,
+                            q_host.len() * 4,
+                            d2h
+                        ),
+                        0
+                    );
 
                     // CPU golden oracle dequantized K & V
                     let mut k_cpu_deq = Vec::with_capacity(k_host.len());
@@ -300,7 +373,9 @@ mod gpu_tests {
             assert!(
                 mses[2] < mses[1] && mses[1] < mses[0] && mses[0] < 0.025,
                 "strict MSE ordering failed for D={head_dim}: kv4={} kv5={} kv6={}",
-                mses[0], mses[1], mses[2]
+                mses[0],
+                mses[1],
+                mses[2]
             );
             eprintln!(
                 "[kvq-rocm] D={head_dim} PASS: rel_mse kv4={:.5} kv5={:.5} kv6={:.5}",

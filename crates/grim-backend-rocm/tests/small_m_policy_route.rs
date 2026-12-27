@@ -5,10 +5,10 @@
 
 use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_backend_rocm::{
-    kernel_route_snapshot, reset_kernel_route_counters, RocmDevice, RocmStorage,
+    RocmDevice, RocmStorage, kernel_route_snapshot, reset_kernel_route_counters,
 };
 use grim_core::small_m::{
-    with_small_m_policy, ModelFlavor, MtpWindowMode, SmallMPolicy, SmallMPolicyCell,
+    ModelFlavor, MtpWindowMode, SmallMPolicy, SmallMPolicyCell, with_small_m_policy,
 };
 use grim_tensor::dtype::{ArithType, DType, KQuantScheme, Storage};
 use grim_tensor::{QuantOps, Shape};
@@ -93,7 +93,10 @@ fn dot4_route_follows_small_m_policy() {
             let _ = out;
         });
         dev.synchronize();
-        kernel_route_snapshot().into_iter().map(|(k, _)| k).collect()
+        kernel_route_snapshot()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
     };
 
     let on = run(true);
@@ -186,7 +189,10 @@ fn exact_route_follows_small_m_policy() {
                 .unwrap();
         });
         dev.synchronize();
-        kernel_route_snapshot().into_iter().map(|(k, _)| k).collect()
+        kernel_route_snapshot()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
     };
 
     let on = run(true);
@@ -239,11 +245,20 @@ fn rows_route_follows_small_m_policy() {
         reset_kernel_route_counters();
         with_small_m_policy(&handle, || {
             let _ = dev
-                .quantized_matmul(&a, &w, &[], grim_tensor::QuantFormat::Q4K, &Shape::new(vec![m, n]))
+                .quantized_matmul(
+                    &a,
+                    &w,
+                    &[],
+                    grim_tensor::QuantFormat::Q4K,
+                    &Shape::new(vec![m, n]),
+                )
                 .unwrap();
         });
         dev.synchronize();
-        kernel_route_snapshot().into_iter().map(|(k, _)| k).collect()
+        kernel_route_snapshot()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
     };
 
     let on = run(2);
@@ -299,11 +314,20 @@ fn mtp_window_mode_follows_small_m_policy() {
         reset_kernel_route_counters();
         with_small_m_policy(&handle, || {
             let _ = dev
-                .quantized_matmul(&a, &w, &[], grim_tensor::QuantFormat::Q4K, &Shape::new(vec![m, n]))
+                .quantized_matmul(
+                    &a,
+                    &w,
+                    &[],
+                    grim_tensor::QuantFormat::Q4K,
+                    &Shape::new(vec![m, n]),
+                )
                 .unwrap();
         });
         dev.synchronize();
-        kernel_route_snapshot().into_iter().map(|(k, _)| k).collect()
+        kernel_route_snapshot()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
     };
 
     let shared = run(MtpWindowMode::Shared);
@@ -368,10 +392,15 @@ fn window_route(
     let handle = std::sync::Arc::new(SmallMPolicyCell::new(p));
     reset_kernel_route_counters();
     with_small_m_policy(&handle, || {
-        let _ = dev.quantized_matmul(a, w, &[], fmt, &Shape::new(vec![rows, n])).unwrap();
+        let _ = dev
+            .quantized_matmul(a, w, &[], fmt, &Shape::new(vec![rows, n]))
+            .unwrap();
     });
     dev.synchronize();
-    kernel_route_snapshot().into_iter().map(|(k, _)| k).collect()
+    kernel_route_snapshot()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect()
 }
 
 fn route_with_policy(
@@ -386,10 +415,15 @@ fn route_with_policy(
     let handle = std::sync::Arc::new(SmallMPolicyCell::new(policy));
     reset_kernel_route_counters();
     with_small_m_policy(&handle, || {
-        let _ = dev.quantized_matmul(a, w, &[], fmt, &Shape::new(vec![rows, n])).unwrap();
+        let _ = dev
+            .quantized_matmul(a, w, &[], fmt, &Shape::new(vec![rows, n]))
+            .unwrap();
     });
     dev.synchronize();
-    kernel_route_snapshot().into_iter().map(|(k, _)| k).collect()
+    kernel_route_snapshot()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect()
 }
 
 /// Golden route table: every touched site must select TODAY's default route
@@ -434,7 +468,15 @@ fn seeded_policy_selects_todays_default_route_per_flavor() {
 
     for flavor in ModelFlavor::ALL {
         let seed = SmallMPolicy::seed(flavor);
-        let r = route_with_policy(&dev, &a1, &w_q80, grim_tensor::QuantFormat::Q8_0, 1, n, seed);
+        let r = route_with_policy(
+            &dev,
+            &a1,
+            &w_q80,
+            grim_tensor::QuantFormat::Q8_0,
+            1,
+            n,
+            seed,
+        );
         assert!(
             r.iter().any(|s| s.contains("dot4_q80_f32act_gemv_v2")),
             "{flavor} Q8_0 m=1 default changed: {r:?}"
@@ -449,9 +491,18 @@ fn seeded_policy_selects_todays_default_route_per_flavor() {
             r.iter().any(|s| s.contains("q5k") && s.contains("4row_u4")),
             "{flavor} Q5_K m=4 default changed: {r:?}"
         );
-        let r = route_with_policy(&dev, &a4, &w_iq4xs, grim_tensor::QuantFormat::Iq4Xs, 4, n, seed);
+        let r = route_with_policy(
+            &dev,
+            &a4,
+            &w_iq4xs,
+            grim_tensor::QuantFormat::Iq4Xs,
+            4,
+            n,
+            seed,
+        );
         assert!(
-            r.iter().any(|s| s.contains("iq4xs") && s.contains("rows_hv4")),
+            r.iter()
+                .any(|s| s.contains("iq4xs") && s.contains("rows_hv4")),
             "{flavor} IQ4_XS m=4 default changed: {r:?}"
         );
         eprintln!("[small-m-policy-route] golden {flavor}: all four sites match today's defaults");
@@ -466,7 +517,9 @@ fn device_policy_install_clear_lifetime() {
         dev.small_m_policy().is_none(),
         "starts uninstalled (phase one)"
     );
-    let a = std::sync::Arc::new(SmallMPolicyCell::new(SmallMPolicy::seed(ModelFlavor::Qwen4)));
+    let a = std::sync::Arc::new(SmallMPolicyCell::new(SmallMPolicy::seed(
+        ModelFlavor::Qwen4,
+    )));
     dev.install_small_m_policy(a);
     assert_eq!(
         dev.small_m_policy().unwrap().read().flavor,
@@ -500,16 +553,36 @@ fn q5k_window_follows_small_m_policy() {
     let a = make_act(&dev, m, k);
     let w = make_weight(&dev, n, k, 176, KQuantScheme::Q5K);
 
-    let multi = window_route(&dev, &a, &w, grim_tensor::QuantFormat::Q5K, m, n, MtpWindowMode::Multi);
-    let rowwise = window_route(&dev, &a, &w, grim_tensor::QuantFormat::Q5K, m, n, MtpWindowMode::Rowwise);
+    let multi = window_route(
+        &dev,
+        &a,
+        &w,
+        grim_tensor::QuantFormat::Q5K,
+        m,
+        n,
+        MtpWindowMode::Multi,
+    );
+    let rowwise = window_route(
+        &dev,
+        &a,
+        &w,
+        grim_tensor::QuantFormat::Q5K,
+        m,
+        n,
+        MtpWindowMode::Rowwise,
+    );
 
     assert_ne!(multi, rowwise, "window mode must change the Q5_K route");
     assert!(
-        rowwise.iter().any(|k| k.contains("q5k") && k.contains("4row_u4")),
+        rowwise
+            .iter()
+            .any(|k| k.contains("q5k") && k.contains("4row_u4")),
         "Rowwise must take the Q5_K window arm, got {rowwise:?}"
     );
     assert!(
-        !multi.iter().any(|k| k.contains("q5k") && k.contains("4row_u4")),
+        !multi
+            .iter()
+            .any(|k| k.contains("q5k") && k.contains("4row_u4")),
         "Multi must skip the Q5_K window arm, got {multi:?}"
     );
     eprintln!("[small-m-policy-route] q5k multi={multi:?} rowwise={rowwise:?}");
@@ -527,14 +600,34 @@ fn iq4xs_window_shared_follows_small_m_policy() {
     let a = make_act(&dev, m, k);
     let w = make_weight(&dev, n, k, 136, KQuantScheme::IQ4XS);
 
-    let shared = window_route(&dev, &a, &w, grim_tensor::QuantFormat::Iq4Xs, m, n, MtpWindowMode::Shared);
-    let rowwise = window_route(&dev, &a, &w, grim_tensor::QuantFormat::Iq4Xs, m, n, MtpWindowMode::Rowwise);
+    let shared = window_route(
+        &dev,
+        &a,
+        &w,
+        grim_tensor::QuantFormat::Iq4Xs,
+        m,
+        n,
+        MtpWindowMode::Shared,
+    );
+    let rowwise = window_route(
+        &dev,
+        &a,
+        &w,
+        grim_tensor::QuantFormat::Iq4Xs,
+        m,
+        n,
+        MtpWindowMode::Rowwise,
+    );
 
-    assert_ne!(shared, rowwise, "shared window must change the IQ4_XS route");
+    assert_ne!(
+        shared, rowwise,
+        "shared window must change the IQ4_XS route"
+    );
     assert!(
-        shared.iter().any(|k| k.contains("iq4xs") && k.contains("4row_u4_multi")),
+        shared
+            .iter()
+            .any(|k| k.contains("iq4xs") && k.contains("4row_u4_multi")),
         "Shared must take the IQ4_XS shared window, got {shared:?}"
     );
     eprintln!("[small-m-policy-route] iq4xs shared={shared:?} rowwise={rowwise:?}");
 }
-

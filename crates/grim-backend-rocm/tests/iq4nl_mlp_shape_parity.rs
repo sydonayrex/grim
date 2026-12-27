@@ -168,7 +168,10 @@ fn check(dev: &RocmDevice, m: usize, n: usize, k: usize, label: &str) -> f32 {
     }
     let mirror_out = grim_quant::gemm_iq4nl_packed(&a_q81, &w_packed, m, n, k)
         .expect("host gemm over q8_1 activations");
-    let scale_mirror = mirror_out.iter().fold(0.0f32, |acc, w| acc.max(w.abs())).max(1.0);
+    let scale_mirror = mirror_out
+        .iter()
+        .fold(0.0f32, |acc, w| acc.max(w.abs()))
+        .max(1.0);
     let mut worst_dev_vs_mirror = 0.0f32;
     for r in 0..m {
         for c in 0..n {

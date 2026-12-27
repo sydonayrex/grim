@@ -29,8 +29,8 @@ fn f32_bytes(v: &[f32]) -> &[u8] {
 }
 
 #[test]
-fn k8v4_multi_row_rows_match_single_row_launches(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn k8v4_multi_row_rows_match_single_row_launches()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let Some(dev) = gpu_device() else {
         eprintln!("SKIP: GRIM_GPU_TEST unset");
         return Ok(());
@@ -67,13 +67,19 @@ fn k8v4_multi_row_rows_match_single_row_launches(
         &dev,
         &k_host,
         &Shape::new(vec![k_host.len()]),
-        DType { arith: ArithType::U8, storage: Storage::Native },
+        DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        },
     )?;
     let v_st = MemoryOps::from_cpu_bytes(
         &dev,
         &v_host,
         &Shape::new(vec![v_host.len()]),
-        DType { arith: ArithType::U8, storage: Storage::Native },
+        DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        },
     )?;
 
     // One launch of the production launcher; returns the combined output.
@@ -82,13 +88,19 @@ fn k8v4_multi_row_rows_match_single_row_launches(
             &dev,
             f32_bytes(q_host),
             &Shape::new(vec![rows, num_heads * head_dim]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )
         .map_err(|e| e.to_string())?;
         let out_st = MemoryOps::alloc_storage(
             &dev,
             &Shape::new(vec![rows * num_heads * head_dim]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )
         .map_err(|e| e.to_string())?;
         // split_k = 64 inside the launcher; partial scratch is split_k * total_h.
@@ -96,13 +108,19 @@ fn k8v4_multi_row_rows_match_single_row_launches(
         let omm_st = MemoryOps::alloc_storage(
             &dev,
             &Shape::new(vec![n_part]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )
         .map_err(|e| e.to_string())?;
         let oss_st = MemoryOps::alloc_storage(
             &dev,
             &Shape::new(vec![n_part]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )
         .map_err(|e| e.to_string())?;
         // The kernel forms total = total_dev + steps: total_dev is the cached
@@ -112,7 +130,10 @@ fn k8v4_multi_row_rows_match_single_row_launches(
             &dev,
             unsafe { std::slice::from_raw_parts(tot_host.as_ptr() as *const u8, 4) },
             &Shape::new(vec![1]),
-            DType { arith: ArithType::U32, storage: Storage::Native },
+            DType {
+                arith: ArithType::U32,
+                storage: Storage::Native,
+            },
         )
         .map_err(|e| e.to_string())?;
         let h = grim_backend_rocm::kernels::qkv_attention::launch_qkv_attention_dev_batch_k8v4(
@@ -134,7 +155,10 @@ fn k8v4_multi_row_rows_match_single_row_launches(
         .map_err(|e| e.to_string())?;
         let _ = h;
         dev.synchronize();
-        let out = as_rocm(out_st.as_ref()).unwrap().copy_to_host().map_err(|e| e.to_string())?;
+        let out = as_rocm(out_st.as_ref())
+            .unwrap()
+            .copy_to_host()
+            .map_err(|e| e.to_string())?;
         Ok(out
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))

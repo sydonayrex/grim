@@ -170,7 +170,10 @@ fn pq2_0_dot4_gemv_matches_host_oracle() -> TestResult {
         let denom = exp.abs().max(1e-6);
         let rel = ((act - exp).abs() / denom) as f64;
         worst = worst.max(rel);
-        assert!(rel < 1e-4, "PQ2_0 GEMV mismatch at [{i}]: got={act}, oracle={exp}, rel={rel}");
+        assert!(
+            rel < 1e-4,
+            "PQ2_0 GEMV mismatch at [{i}]: got={act}, oracle={exp}, rel={rel}"
+        );
     }
     println!("pq2_0 dot4 GEMV parity: worst rel err {worst:.2e} over {n}x{k}");
     Ok(())

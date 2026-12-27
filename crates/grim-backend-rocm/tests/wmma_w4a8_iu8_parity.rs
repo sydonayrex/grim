@@ -3,7 +3,7 @@ use grim_backend_rocm::kernels::wmma_i8_gemm::WMMA_I8_KERNEL_SOURCE;
 /// Reference unpack of 8 unsigned 4-bit nibbles into two 32-bit words where each byte holds 16 * nibble.
 fn unpack_u4x8_times_16(packed_u32: u32) -> (u32, u32) {
     let lo = (packed_u32 << 4) & 0xF0F0_F0F0u32; // nibbles 0, 2, 4, 6 * 16
-    let hi = packed_u32 & 0xF0F0_F0F0u32;        // nibbles 1, 3, 5, 7 * 16
+    let hi = packed_u32 & 0xF0F0_F0F0u32; // nibbles 1, 3, 5, 7 * 16
     (lo, hi)
 }
 

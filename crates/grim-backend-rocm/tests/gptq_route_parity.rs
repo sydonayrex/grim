@@ -69,7 +69,8 @@ fn build_blob(k: usize, n: usize, bits: u8, group_size: usize) -> (Vec<u8>, Vec<
             let code = (rnd() % (mask as u64)) as u32;
             let w = (ki / vpw) * n + ni;
             qweight[w] |= code << ((ki % vpw) * bits);
-            let zero = (((qzeros[g * n.div_ceil(vpw) + ni / vpw] >> ((ni % vpw) * bits)) & mask) + 1) as f32;
+            let zero = (((qzeros[g * n.div_ceil(vpw) + ni / vpw] >> ((ni % vpw) * bits)) & mask)
+                + 1) as f32;
             oracle_w[ki * n + ni] = (code as f32 - zero) * scales[g * n + ni];
         }
     }
@@ -103,8 +104,8 @@ fn gptq_route_through_quantized_matmul_matches_oracle_and_kernel() {
         .map(|i| ((i % 11) as f32) * 0.125 - 0.625)
         .collect();
 
-    let a_t = CoreTensorOps::from_cpu(&dev, &a_data, &Shape::new(vec![M, K]), DType::F32)
-        .expect("a h2d");
+    let a_t =
+        CoreTensorOps::from_cpu(&dev, &a_data, &Shape::new(vec![M, K]), DType::F32).expect("a h2d");
     let b_t = MemoryOps::from_cpu_bytes(
         &dev,
         &blob,
@@ -159,5 +160,8 @@ fn gptq_route_through_quantized_matmul_matches_oracle_and_kernel() {
         }
     }
     println!("gptq route parity: worst rel error {worst:.3e}");
-    assert!(worst <= 2e-3, "GPTQ route parity worse than house dot4 bar: {worst:.3e}");
+    assert!(
+        worst <= 2e-3,
+        "GPTQ route parity worse than house dot4 bar: {worst:.3e}"
+    );
 }

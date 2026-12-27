@@ -17,7 +17,7 @@
 //! RUN: GRIM_GPU_TEST=1 HIP_VISIBLE_DEVICES=0 cargo test -p grim-backend-rocm \
 //!      --release --test moe_grouped_gemv_bench -- --nocapture --test-threads=1
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, DType, MemoryOps, Shape, Storage};
 use std::ffi::CString;
 use std::os::raw::c_void;
@@ -196,8 +196,7 @@ fn bench_config(
     println!(
         "[moe-grouped] {label:<22} kernel={kernel:<38} n={n} k={k} k_top={k_top} pool={pool} \
          ipe={} reps={reps} med={med_us:.1} us/launch {gbs:.1} GB/s runs=[{:.1},{:.1},{:.1}]",
-        ipe as u8,
-        samples[0], samples[1], samples[2]
+        ipe as u8, samples[0], samples[1], samples[2]
     );
     Ok(())
 }
@@ -211,8 +210,30 @@ fn moe_grouped_gemv_bandwidth() -> TestResult {
     };
     println!("[moe-grouped] HBM read reference for gfx1201 in the corpus: 580-624 GB/s");
     // Production Inkling shapes (w13 IQ4NL / w2 Q3_K candidates).
-    bench_config(&dev, "iq4nl-w2shape", "grim_dot4_iq4nl_q81_moe_grouped", 2304, 1152, 8, 64, true, 32, 0)?;
-    bench_config(&dev, "q3k-w13shape", "grim_dot4_q3k_q81_moe_grouped", 2304, 2304, 8, 64, false, 32, 0)?;
+    bench_config(
+        &dev,
+        "iq4nl-w2shape",
+        "grim_dot4_iq4nl_q81_moe_grouped",
+        2304,
+        1152,
+        8,
+        64,
+        true,
+        32,
+        0,
+    )?;
+    bench_config(
+        &dev,
+        "q3k-w13shape",
+        "grim_dot4_q3k_q81_moe_grouped",
+        2304,
+        2304,
+        8,
+        64,
+        false,
+        32,
+        0,
+    )?;
     // Q3_K 8-column tile vs its 4-column baseline.
     // I2/I3 run-scheduled kernel: neutral at top-k (df=1), pays with duplicates.
     Ok(())
@@ -837,8 +858,32 @@ fn moe_grouped_iq4nl_col8_bitwise() -> TestResult {
         &format!("{VARIANT_PRELUDE}{IQ4NL_COL8_ARM}"),
         "moe_arm_iq4nl_col8",
     )?;
-    variant_bitwise(&dev, "iq4nl-col8", "grim_dot4_iq4nl_q81_moe_grouped", &arm, true, 2304, 2304, 8, 64, false, 0)?;
-    variant_bitwise(&dev, "iq4nl-col8-w2", "grim_dot4_iq4nl_q81_moe_grouped", &arm, true, 2304, 1152, 8, 64, true, 0)?;
+    variant_bitwise(
+        &dev,
+        "iq4nl-col8",
+        "grim_dot4_iq4nl_q81_moe_grouped",
+        &arm,
+        true,
+        2304,
+        2304,
+        8,
+        64,
+        false,
+        0,
+    )?;
+    variant_bitwise(
+        &dev,
+        "iq4nl-col8-w2",
+        "grim_dot4_iq4nl_q81_moe_grouped",
+        &arm,
+        true,
+        2304,
+        1152,
+        8,
+        64,
+        true,
+        0,
+    )?;
     Ok(())
 }
 
@@ -854,8 +899,32 @@ fn moe_grouped_q3k_col8_bitwise() -> TestResult {
         &format!("{VARIANT_PRELUDE}{Q3K_COL8_ARM}"),
         "moe_arm_q3k_col8",
     )?;
-    variant_bitwise(&dev, "q3k-col8", "grim_dot4_q3k_q81_moe_grouped", &arm, true, 2304, 2304, 8, 64, false, 0)?;
-    variant_bitwise(&dev, "q3k-col8-w2", "grim_dot4_q3k_q81_moe_grouped", &arm, true, 2304, 2304, 8, 64, true, 0)?;
+    variant_bitwise(
+        &dev,
+        "q3k-col8",
+        "grim_dot4_q3k_q81_moe_grouped",
+        &arm,
+        true,
+        2304,
+        2304,
+        8,
+        64,
+        false,
+        0,
+    )?;
+    variant_bitwise(
+        &dev,
+        "q3k-col8-w2",
+        "grim_dot4_q3k_q81_moe_grouped",
+        &arm,
+        true,
+        2304,
+        2304,
+        8,
+        64,
+        true,
+        0,
+    )?;
     Ok(())
 }
 
@@ -873,14 +942,57 @@ fn moe_grouped_iq4nl_run_bitwise() -> TestResult {
     )?;
     // distinct experts (the decode case), then runs of 2 and 4 (the case the
     // run arm exists for), plus a per-expert-activation run.
-    variant_bitwise(&dev, "iq4nl-run", "grim_dot4_iq4nl_q81_moe_grouped", &arm, false, 2304, 2304, 8, 64, false, 0)?;
-    variant_bitwise(&dev, "iq4nl-run-dup2", "grim_dot4_iq4nl_q81_moe_grouped", &arm, false, 2304, 2304, 8, 64, false, 2)?;
-    variant_bitwise(&dev, "iq4nl-run-dup4", "grim_dot4_iq4nl_q81_moe_grouped", &arm, false, 2304, 2304, 8, 64, false, 4)?;
-    variant_bitwise(&dev, "iq4nl-run-w2", "grim_dot4_iq4nl_q81_moe_grouped", &arm, false, 2304, 1152, 8, 64, true, 2)?;
+    variant_bitwise(
+        &dev,
+        "iq4nl-run",
+        "grim_dot4_iq4nl_q81_moe_grouped",
+        &arm,
+        false,
+        2304,
+        2304,
+        8,
+        64,
+        false,
+        0,
+    )?;
+    variant_bitwise(
+        &dev,
+        "iq4nl-run-dup2",
+        "grim_dot4_iq4nl_q81_moe_grouped",
+        &arm,
+        false,
+        2304,
+        2304,
+        8,
+        64,
+        false,
+        2,
+    )?;
+    variant_bitwise(
+        &dev,
+        "iq4nl-run-dup4",
+        "grim_dot4_iq4nl_q81_moe_grouped",
+        &arm,
+        false,
+        2304,
+        2304,
+        8,
+        64,
+        false,
+        4,
+    )?;
+    variant_bitwise(
+        &dev,
+        "iq4nl-run-w2",
+        "grim_dot4_iq4nl_q81_moe_grouped",
+        &arm,
+        false,
+        2304,
+        1152,
+        8,
+        64,
+        true,
+        2,
+    )?;
     Ok(())
 }
-
-
-
-
-

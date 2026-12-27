@@ -3,8 +3,8 @@
 //! to a seq=1 launch on the same row-0 inputs. The model-level anchor bisect
 //! suspects this write, so this test confirms or clears the kernel itself.
 
-use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_backend_rocm::RocmDevice;
+use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
 use grim_tensor::{CoreTensorOps, DType, Shape};
 
 fn gpu_device() -> Option<RocmDevice> {
@@ -43,10 +43,19 @@ fn pool_row0_bitwise_seq4_matches_seq1() {
             .expect("states");
         let c =
             CoreTensorOps::from_cpu(&dev, cur, &Shape::new(vec![s, dim]), DType::F32).expect("cur");
-        let q =
-            CoreTensorOps::from_cpu(&dev, &queries, &Shape::new(vec![nq, dim]), DType::F32).expect("q");
+        let q = CoreTensorOps::from_cpu(&dev, &queries, &Shape::new(vec![nq, dim]), DType::F32)
+            .expect("q");
         let (o, h) = dev
-            .inkling2_block_attn(Some(st.as_ref()), c.as_ref(), q.as_ref(), nb, nq, s, dim, 1e-6)
+            .inkling2_block_attn(
+                Some(st.as_ref()),
+                c.as_ref(),
+                q.as_ref(),
+                nb,
+                nq,
+                s,
+                dim,
+                1e-6,
+            )
             .expect("block_attn");
         h.synchronize().expect("sync");
         o.to_cpu_vec_f32().expect("d2h")
@@ -63,7 +72,11 @@ fn pool_row0_bitwise_seq4_matches_seq1() {
             .zip(b)
             .map(|(x, y)| (x - y).abs())
             .fold(0f32, f32::max);
-        let bad = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        let bad = a
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
         eprintln!("[pool-row0] q={q} max_abs={md:.3e} non-bitwise={bad}/{dim}");
         assert_eq!(bad, 0, "pooling row 0 is NOT bitwise for q={q} (max {md})");
     }

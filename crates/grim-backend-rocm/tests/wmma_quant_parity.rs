@@ -119,7 +119,11 @@ fn ref_matmul_q81(
             let d = if amax > 1e-9 { amax / 127.0 } else { 0.0 };
             let d = f16q(d); // the scale is stored as fp16
             for (i, x) in xs.iter().enumerate() {
-                let q = if d > 0.0 { (x / d).round().clamp(-127.0, 127.0) } else { 0.0 };
+                let q = if d > 0.0 {
+                    (x / d).round().clamp(-127.0, 127.0)
+                } else {
+                    0.0
+                };
                 a_q[row * k + blk * 32 + i] = q * d;
             }
         }
@@ -130,7 +134,10 @@ fn ref_matmul_q81(
             let brow = &b_packed[col * row_bytes..(col + 1) * row_bytes];
             let mut b_f32 = Vec::with_capacity(k);
             for b in 0..blocks_per_row {
-                b_f32.extend(deq(&brow[b * block_bytes..(b + 1) * block_bytes], block_elems));
+                b_f32.extend(deq(
+                    &brow[b * block_bytes..(b + 1) * block_bytes],
+                    block_elems,
+                ));
             }
             let mut acc = 0.0f32;
             for kk in 0..k {
@@ -169,7 +176,10 @@ fn ref_matmul_f16(
             let brow = &b_packed[col * row_bytes..(col + 1) * row_bytes];
             let mut b_f32 = Vec::with_capacity(k);
             for b in 0..blocks_per_row {
-                b_f32.extend(deq(&brow[b * block_bytes..(b + 1) * block_bytes], block_elems));
+                b_f32.extend(deq(
+                    &brow[b * block_bytes..(b + 1) * block_bytes],
+                    block_elems,
+                ));
             }
             let mut acc = 0.0f32;
             for kk in 0..k {
@@ -321,9 +331,15 @@ fn run_case(
     //   2. scale-relative against the exact reference -- catches a kernel
     //      that is off by more than fp16 operand rounding allows.
     let (oracle_name, want_c) = if ran_wmma {
-        ("fp16-operand WMMA", ref_matmul_f16(&a_host, &b_packed, m, n, k, scheme, deq))
+        (
+            "fp16-operand WMMA",
+            ref_matmul_f16(&a_host, &b_packed, m, n, k, scheme, deq),
+        )
     } else if ran_dot4 {
-        ("q8_1-activation dot4", ref_matmul_q81(&a_host, &b_packed, m, n, k, scheme, deq))
+        (
+            "q8_1-activation dot4",
+            ref_matmul_q81(&a_host, &b_packed, m, n, k, scheme, deq),
+        )
     } else {
         panic!("{format:?}: no known kernel in the route snapshot: {route:?}");
     };
@@ -652,7 +668,9 @@ fn wmma_quant_fp16_input_parity() {
     // only ever measure the gap between int8 and fp16 rounding.
     let deq = |blk: &[u8], n: usize| {
         let d = f16_deq(blk);
-        (0..n).map(|w| d * (blk[2 + w] as i8) as f32).collect::<Vec<f32>>()
+        (0..n)
+            .map(|w| d * (blk[2 + w] as i8) as f32)
+            .collect::<Vec<f32>>()
     };
     let amax = {
         let want = ref_matmul(&a_host, &b_packed, m, n, k, KQuantScheme::Q80, &deq);
@@ -1227,7 +1245,11 @@ fn kquant_scheme_sweep() {
         println!(
             "{label:<9} {tensors:>8} {block_bytes:>8} {max_diff:>12.3e} {nonfinite:>10}  {} (tol {tol_eff:.1e}, route {})",
             if ok { "ok" } else { "FAIL" },
-            route.iter().map(|(kk, _)| kk.as_str()).collect::<Vec<_>>().join("+")
+            route
+                .iter()
+                .map(|(kk, _)| kk.as_str())
+                .collect::<Vec<_>>()
+                .join("+")
         );
         if !ok {
             failures.push(format!(

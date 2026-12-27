@@ -6,7 +6,7 @@
 //!    - IQ2_XXS: N=32768, K=5120 (48640 * 20 * 66 = 64,204,800 bytes = 61.23 MB)
 //!    - IQ2_S:   N=28672, K=5120 (39424 * 20 * 82 = 64,655,360 bytes = 61.66 MB)
 
-use grim_backend_rocm::{as_rocm, QuantOps, RocmDevice, RocmStorage};
+use grim_backend_rocm::{QuantOps, RocmDevice, RocmStorage, as_rocm};
 use grim_tensor::{ArithType, BackendStorage, DType, KQuantScheme, MemoryOps, Shape, Storage};
 use std::time::Instant;
 
@@ -51,17 +51,23 @@ fn test_iq2_parity_and_variants() -> TestResult {
         return Ok(());
     };
 
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
     println!("IQ2_XXS & IQ2_S PARITY VERIFICATION (K=5120, N=256)");
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 
     let k = 5120;
     let n_test = 256;
 
     // Test IQ2_XXS
     {
-        println!("
-Testing IQ2_XXS parity...");
+        println!(
+            "
+Testing IQ2_XXS parity..."
+        );
         let mut rng = Lcg(0x12345678);
         let vals: Vec<f32> = (0..n_test * k).map(|_| rng.next_f32()).collect();
         let packed = grim_quant::quant_iq2xxs(&vals).map_err(|e| format!("quant: {e}"))?;
@@ -159,7 +165,9 @@ Testing IQ2_XXS parity...");
                 }
             }
             let avg_diff = sum_diff / (m * n_test) as f32;
-            println!("  IQ2_XXS M={m} vs fused stock: max_diff={max_diff:.4}, avg_diff={avg_diff:.6}, max_rel={max_rel:.4}");
+            println!(
+                "  IQ2_XXS M={m} vs fused stock: max_diff={max_diff:.4}, avg_diff={avg_diff:.6}, max_rel={max_rel:.4}"
+            );
 
             if m == 2 {
                 let out_r2_st = MemoryOps::alloc_storage(
@@ -194,11 +202,12 @@ Testing IQ2_XXS parity...");
         }
     }
 
-    
     // Test IQ2_XS
     {
-        println!("
-Testing IQ2_XS parity...");
+        println!(
+            "
+Testing IQ2_XS parity..."
+        );
         let mut rng = Lcg(0x56789ABC);
         let vals: Vec<f32> = (0..n_test * k).map(|_| rng.next_f32()).collect();
         let packed = grim_quant::quant_iq2xs(&vals).map_err(|e| format!("quant: {e}"))?;
@@ -331,10 +340,12 @@ Testing IQ2_XS parity...");
         }
     }
 
-// Test IQ2_S
+    // Test IQ2_S
     {
-        println!("
-Testing IQ2_S parity...");
+        println!(
+            "
+Testing IQ2_S parity..."
+        );
         let mut rng = Lcg(0x87654321);
         let vals: Vec<f32> = (0..n_test * k).map(|_| rng.next_f32()).collect();
         let packed = grim_quant::quant_iq2s(&vals).map_err(|e| format!("quant: {e}"))?;
@@ -432,8 +443,9 @@ Testing IQ2_S parity...");
                 }
             }
             let avg_diff = sum_diff / (m * n_test) as f32;
-            println!("  IQ2_S M={m} vs fused stock: max_diff={max_diff:.4}, avg_diff={avg_diff:.6}, max_rel={max_rel:.4}");
-
+            println!(
+                "  IQ2_S M={m} vs fused stock: max_diff={max_diff:.4}, avg_diff={avg_diff:.6}, max_rel={max_rel:.4}"
+            );
         }
     }
 
@@ -447,10 +459,14 @@ fn bench_iq2_all_variants_60mb() -> TestResult {
         return Ok(());
     };
 
-    println!("
-==========================================================================================");
+    println!(
+        "
+=========================================================================================="
+    );
     println!("IQ2_XXS & IQ2_S 60 MB BENCHMARK ON RX 9070 XT (K=5120)");
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 
     let k = 5120;
     let iters = 25;
@@ -460,8 +476,11 @@ fn bench_iq2_all_variants_60mb() -> TestResult {
     {
         let n = 48640;
         let tensor_bytes = n * (k / 256) * 66;
-        println!("
---- IQ2_XXS: N={n}, K={k} ({:.2} MB weight tensor) ---", tensor_bytes as f64 / 1e6);
+        println!(
+            "
+--- IQ2_XXS: N={n}, K={k} ({:.2} MB weight tensor) ---",
+            tensor_bytes as f64 / 1e6
+        );
 
         // Pre-quantize 1 column (20 superblocks = 1960 bytes) and tile across all N columns
         // to avoid waiting minutes on CPU quantization of 167M weights.
@@ -577,11 +596,24 @@ fn bench_iq2_all_variants_60mb() -> TestResult {
 
             let bw = |dur: f64| (tensor_bytes as f64 * m as f64) / (dur * 1e-6) / 1e9;
 
-            println!("
-Latency & Bandwidth for IQ2_XXS M={m}:");
-            println!("  Fused Stock:                {dur_stock:6.2} us | eff BW: {:6.1} GB/s ", bw(dur_stock));
-            println!("  Fused LDS:                  {dur_lds:6.2} us | eff BW: {:6.1} GB/s (speedup vs stock: {:4.2}x)", bw(dur_lds), dur_stock / dur_lds);
-            println!("  Dot4 GEMV (base):           {dur_dot4:6.2} us | eff BW: {:6.1} GB/s (speedup vs stock: {:4.2}x)", bw(dur_dot4), dur_stock / dur_dot4);
+            println!(
+                "
+Latency & Bandwidth for IQ2_XXS M={m}:"
+            );
+            println!(
+                "  Fused Stock:                {dur_stock:6.2} us | eff BW: {:6.1} GB/s ",
+                bw(dur_stock)
+            );
+            println!(
+                "  Fused LDS:                  {dur_lds:6.2} us | eff BW: {:6.1} GB/s (speedup vs stock: {:4.2}x)",
+                bw(dur_lds),
+                dur_stock / dur_lds
+            );
+            println!(
+                "  Dot4 GEMV (base):           {dur_dot4:6.2} us | eff BW: {:6.1} GB/s (speedup vs stock: {:4.2}x)",
+                bw(dur_dot4),
+                dur_stock / dur_dot4
+            );
             // println!("  Dot4 v4_pref (pipelined):   {dur_v4_pref:6.2} us | eff BW: {:6.1} GB/s (speedup vs stock: {:4.2}x)", bw(dur_v4_pref), dur_stock / dur_v4_pref);
 
             if m == 2 {
@@ -611,8 +643,11 @@ Latency & Bandwidth for IQ2_XXS M={m}:");
     {
         let n = 39424;
         let tensor_bytes = n * (k / 256) * 82;
-        println!("
---- IQ2_S: N={n}, K={k} ({:.2} MB weight tensor) ---", tensor_bytes as f64 / 1e6);
+        println!(
+            "
+--- IQ2_S: N={n}, K={k} ({:.2} MB weight tensor) ---",
+            tensor_bytes as f64 / 1e6
+        );
 
         // Pre-quantize 1 column (20 superblocks = 2200 bytes) and tile across all N columns
         let mut rng = Lcg(0xFEED2);
@@ -727,13 +762,25 @@ Latency & Bandwidth for IQ2_XXS M={m}:");
 
             let bw = |dur: f64| (tensor_bytes as f64 * m as f64) / (dur * 1e-6) / 1e9;
 
-            println!("
-Latency & Bandwidth for IQ2_S M={m}:");
-            println!("  Fused Stock:                {dur_stock:6.2} us | eff BW: {:6.1} GB/s ", bw(dur_stock));
-            println!("  Fused LDS:                  {dur_lds:6.2} us | eff BW: {:6.1} GB/s (speedup vs stock: {:4.2}x)", bw(dur_lds), dur_stock / dur_lds);
-            println!("  Dot4 GEMV (base):           {dur_dot4:6.2} us | eff BW: {:6.1} GB/s (speedup vs stock: {:4.2}x)", bw(dur_dot4), dur_stock / dur_dot4);
+            println!(
+                "
+Latency & Bandwidth for IQ2_S M={m}:"
+            );
+            println!(
+                "  Fused Stock:                {dur_stock:6.2} us | eff BW: {:6.1} GB/s ",
+                bw(dur_stock)
+            );
+            println!(
+                "  Fused LDS:                  {dur_lds:6.2} us | eff BW: {:6.1} GB/s (speedup vs stock: {:4.2}x)",
+                bw(dur_lds),
+                dur_stock / dur_lds
+            );
+            println!(
+                "  Dot4 GEMV (base):           {dur_dot4:6.2} us | eff BW: {:6.1} GB/s (speedup vs stock: {:4.2}x)",
+                bw(dur_dot4),
+                dur_stock / dur_dot4
+            );
             // println!("  Dot4 v4_pref (pipelined):   {dur_v4_pref:6.2} us | eff BW: {:6.1} GB/s (speedup vs stock: {:4.2}x)", bw(dur_v4_pref), dur_stock / dur_v4_pref);
-
         }
     }
 
@@ -743,7 +790,12 @@ Latency & Bandwidth for IQ2_S M={m}:");
     {
         let n = 43520;
         let tensor_bytes = n * (k / 256) * 74;
-        println!("--- IQ2_XS: N={}, K={} ({:.2} MB weight tensor) ---", n, k, tensor_bytes as f64 / 1e6);
+        println!(
+            "--- IQ2_XS: N={}, K={} ({:.2} MB weight tensor) ---",
+            n,
+            k,
+            tensor_bytes as f64 / 1e6
+        );
 
         let mut rng = Lcg(0xFEED3);
         let col_vals: Vec<f32> = (0..k).map(|_| rng.next_f32()).collect();
@@ -834,8 +886,15 @@ Latency & Bandwidth for IQ2_S M={m}:");
             let bw = |dur: f64| (tensor_bytes as f64 * m as f64) / (dur * 1e-6) / 1e9;
 
             println!("Latency & Bandwidth for IQ2_XS M={}:", m);
-            println!("  Fused Stock:                {dur_stock:6.2} us | eff BW: {:6.1} GB/s ", bw(dur_stock));
-            println!("  Dot4 GEMV (base):           {dur_dot4:6.2} us | eff BW: {:6.1} GB/s (speedup vs stock: {:4.2}x)", bw(dur_dot4), dur_stock / dur_dot4);
+            println!(
+                "  Fused Stock:                {dur_stock:6.2} us | eff BW: {:6.1} GB/s ",
+                bw(dur_stock)
+            );
+            println!(
+                "  Dot4 GEMV (base):           {dur_dot4:6.2} us | eff BW: {:6.1} GB/s (speedup vs stock: {:4.2}x)",
+                bw(dur_dot4),
+                dur_stock / dur_dot4
+            );
 
             if m == 2 {
                 for _ in 0..3 {
@@ -860,7 +919,7 @@ Latency & Bandwidth for IQ2_S M={m}:");
 
     Ok(())
 }
-    
+
 // ===========================================================================
 // Row-2 / row-4 bake-off for the IQ2 family (multi-row weight reuse).
 //
@@ -932,15 +991,42 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
     let k = 5120;
     // (name, scheme, quant fn, block bytes, bench N) -- N gives ~64 MB weights,
     // the 27B expert-bank scale where DRAM, not L2, is the source.
-    let formats: [(&str, KQuantScheme, fn(&[f32]) -> grim_tensor::Result<Vec<u8>>, usize, usize); 3] = [
-        ("IQ2_XXS", KQuantScheme::IQ2XXS, grim_quant::quant_iq2xxs, 66, 48640),
-        ("IQ2_XS", KQuantScheme::IQ2XS, grim_quant::quant_iq2xs, 74, 43520),
-        ("IQ2_S", KQuantScheme::IQ2S, grim_quant::quant_iq2s, 82, 39424),
+    let formats: [(
+        &str,
+        KQuantScheme,
+        fn(&[f32]) -> grim_tensor::Result<Vec<u8>>,
+        usize,
+        usize,
+    ); 3] = [
+        (
+            "IQ2_XXS",
+            KQuantScheme::IQ2XXS,
+            grim_quant::quant_iq2xxs,
+            66,
+            48640,
+        ),
+        (
+            "IQ2_XS",
+            KQuantScheme::IQ2XS,
+            grim_quant::quant_iq2xs,
+            74,
+            43520,
+        ),
+        (
+            "IQ2_S",
+            KQuantScheme::IQ2S,
+            grim_quant::quant_iq2s,
+            82,
+            39424,
+        ),
     ];
 
     for (name, scheme, quant, block_bytes, n) in formats {
         let tensor_bytes = n * (k / 256) * block_bytes;
-        println!("\n--- {name}: N={n}, K={k} ({:.2} MB weight tensor) ---", tensor_bytes as f64 / 1e6);
+        println!(
+            "\n--- {name}: N={n}, K={k} ({:.2} MB weight tensor) ---",
+            tensor_bytes as f64 / 1e6
+        );
 
         // One quantized column tiled across N columns: the same weight bytes
         // for every column keeps the kernel's decode work representative while
@@ -957,7 +1043,10 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
             &dev,
             &packed,
             &Shape::new(vec![n, k]),
-            DType { arith: ArithType::F32, storage: Storage::KQuant(scheme) },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::KQuant(scheme),
+            },
         )?;
 
         let iters = 25;
@@ -965,28 +1054,49 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
         {
             let a_burn_vals = vec![rng.next_f32(); 4 * k];
             let a_burn = MemoryOps::from_cpu_bytes(
-                &dev, f32_bytes(&a_burn_vals),
+                &dev,
+                f32_bytes(&a_burn_vals),
                 &Shape::new(vec![4, k]),
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )?;
             let q81_burn = MemoryOps::alloc_storage(
-                &dev, &Shape::new(vec![4 * (k / 32) * 36]),
-                DType { arith: ArithType::U8, storage: Storage::Native },
+                &dev,
+                &Shape::new(vec![4 * (k / 32) * 36]),
+                DType {
+                    arith: ArithType::U8,
+                    storage: Storage::Native,
+                },
             )?;
             dev.launch_quantize_q8_1(
-                as_rocm(a_burn.as_ref()).unwrap(), as_rocm(q81_burn.as_ref()).unwrap(), 4, k,
+                as_rocm(a_burn.as_ref()).unwrap(),
+                as_rocm(q81_burn.as_ref()).unwrap(),
+                4,
+                k,
             )?;
             let y_burn = MemoryOps::alloc_storage(
-                &dev, &Shape::new(vec![4 * n]),
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                &dev,
+                &Shape::new(vec![4 * n]),
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )?;
             let q_r = as_rocm(q81_burn.as_ref()).unwrap();
             let w_r = as_rocm(w_st.as_ref()).unwrap();
             let y_r = as_rocm(y_burn.as_ref()).unwrap();
             burn(&dev, 1.0, || match scheme {
-                KQuantScheme::IQ2XXS => { let _ = dev.launch_dot4_iq2xxs_q81_gemv_rows_r4_for_ab(q_r, w_r, y_r, 4, n, k); }
-                KQuantScheme::IQ2XS => { let _ = dev.launch_dot4_iq2xs_q81_gemv_rows_r4_for_ab(q_r, w_r, y_r, 4, n, k); }
-                _ => { let _ = dev.launch_dot4_iq2s_q81_gemv_rows_r4_for_ab(q_r, w_r, y_r, 4, n, k); }
+                KQuantScheme::IQ2XXS => {
+                    let _ = dev.launch_dot4_iq2xxs_q81_gemv_rows_r4_for_ab(q_r, w_r, y_r, 4, n, k);
+                }
+                KQuantScheme::IQ2XS => {
+                    let _ = dev.launch_dot4_iq2xs_q81_gemv_rows_r4_for_ab(q_r, w_r, y_r, 4, n, k);
+                }
+                _ => {
+                    let _ = dev.launch_dot4_iq2s_q81_gemv_rows_r4_for_ab(q_r, w_r, y_r, 4, n, k);
+                }
             });
         }
         for m in [1usize, 2, 3, 4, 5, 6, 7, 8, 16] {
@@ -995,12 +1105,18 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
                 &dev,
                 f32_bytes(&a_vals),
                 &Shape::new(vec![m, k]),
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )?;
             let q81_st = MemoryOps::alloc_storage(
                 &dev,
                 &Shape::new(vec![m * (k / 32) * 36]),
-                DType { arith: ArithType::U8, storage: Storage::Native },
+                DType {
+                    arith: ArithType::U8,
+                    storage: Storage::Native,
+                },
             )?;
             dev.launch_quantize_q8_1(
                 as_rocm(a_st.as_ref()).unwrap(),
@@ -1012,37 +1128,55 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
                 &dev,
                 f32_bytes(&vec![f32::NAN; m * n]),
                 &Shape::new(vec![m * n]),
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )?;
             let out_r2 = MemoryOps::from_cpu_bytes(
                 &dev,
                 f32_bytes(&vec![f32::NAN; m * n]),
                 &Shape::new(vec![m * n]),
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )?;
             let out_r8 = MemoryOps::from_cpu_bytes(
                 &dev,
                 f32_bytes(&vec![f32::NAN; m * n]),
                 &Shape::new(vec![m * n]),
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )?;
             let out_r5 = MemoryOps::from_cpu_bytes(
                 &dev,
                 f32_bytes(&vec![f32::NAN; m * n]),
                 &Shape::new(vec![m * n]),
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )?;
             let out_r4 = MemoryOps::from_cpu_bytes(
                 &dev,
                 f32_bytes(&vec![f32::NAN; m * n]),
                 &Shape::new(vec![m * n]),
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )?;
             let out_prod = MemoryOps::from_cpu_bytes(
                 &dev,
                 f32_bytes(&vec![f32::NAN; m * n]),
                 &Shape::new(vec![m, n]),
-                DType { arith: ArithType::F32, storage: Storage::Native },
+                DType {
+                    arith: ArithType::F32,
+                    storage: Storage::Native,
+                },
             )?;
 
             let a_r = as_rocm(a_st.as_ref()).unwrap();
@@ -1061,24 +1195,40 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
                 _ => dev.launch_dot4_iq2s_q81_gemv_for_ab(q, w_r, o, m, n, k),
             };
             let launch_r2 = |q: &RocmStorage, o: &RocmStorage| match scheme {
-                KQuantScheme::IQ2XXS => dev.launch_dot4_iq2xxs_q81_gemv_rows_r2_for_ab(q, w_r, o, m, n, k),
-                KQuantScheme::IQ2XS => dev.launch_dot4_iq2xs_q81_gemv_rows_r2_for_ab(q, w_r, o, m, n, k),
+                KQuantScheme::IQ2XXS => {
+                    dev.launch_dot4_iq2xxs_q81_gemv_rows_r2_for_ab(q, w_r, o, m, n, k)
+                }
+                KQuantScheme::IQ2XS => {
+                    dev.launch_dot4_iq2xs_q81_gemv_rows_r2_for_ab(q, w_r, o, m, n, k)
+                }
                 _ => dev.launch_dot4_iq2s_q81_gemv_rows_r2_for_ab(q, w_r, o, m, n, k),
             };
             let launch_r4 = |q: &RocmStorage, o: &RocmStorage| match scheme {
-                KQuantScheme::IQ2XXS => dev.launch_dot4_iq2xxs_q81_gemv_rows_r4_for_ab(q, w_r, o, m, n, k),
-                KQuantScheme::IQ2XS => dev.launch_dot4_iq2xs_q81_gemv_rows_r4_for_ab(q, w_r, o, m, n, k),
+                KQuantScheme::IQ2XXS => {
+                    dev.launch_dot4_iq2xxs_q81_gemv_rows_r4_for_ab(q, w_r, o, m, n, k)
+                }
+                KQuantScheme::IQ2XS => {
+                    dev.launch_dot4_iq2xs_q81_gemv_rows_r4_for_ab(q, w_r, o, m, n, k)
+                }
                 _ => dev.launch_dot4_iq2s_q81_gemv_rows_r4_for_ab(q, w_r, o, m, n, k),
             };
 
             let launch_r5 = |q: &RocmStorage, o: &RocmStorage| match scheme {
-                KQuantScheme::IQ2XXS => dev.launch_dot4_iq2xxs_q81_gemv_rows_r5_for_ab(q, w_r, o, m, n, k),
-                KQuantScheme::IQ2XS => dev.launch_dot4_iq2xs_q81_gemv_rows_r5_for_ab(q, w_r, o, m, n, k),
+                KQuantScheme::IQ2XXS => {
+                    dev.launch_dot4_iq2xxs_q81_gemv_rows_r5_for_ab(q, w_r, o, m, n, k)
+                }
+                KQuantScheme::IQ2XS => {
+                    dev.launch_dot4_iq2xs_q81_gemv_rows_r5_for_ab(q, w_r, o, m, n, k)
+                }
                 _ => dev.launch_dot4_iq2s_q81_gemv_rows_r5_for_ab(q, w_r, o, m, n, k),
             };
             let launch_r8 = |q: &RocmStorage, o: &RocmStorage| match scheme {
-                KQuantScheme::IQ2XXS => dev.launch_dot4_iq2xxs_q81_gemv_rows_r8_for_ab(q, w_r, o, m, n, k),
-                KQuantScheme::IQ2XS => dev.launch_dot4_iq2xs_q81_gemv_rows_r8_for_ab(q, w_r, o, m, n, k),
+                KQuantScheme::IQ2XXS => {
+                    dev.launch_dot4_iq2xxs_q81_gemv_rows_r8_for_ab(q, w_r, o, m, n, k)
+                }
+                KQuantScheme::IQ2XS => {
+                    dev.launch_dot4_iq2xs_q81_gemv_rows_r8_for_ab(q, w_r, o, m, n, k)
+                }
                 _ => dev.launch_dot4_iq2s_q81_gemv_rows_r8_for_ab(q, w_r, o, m, n, k),
             };
 
@@ -1098,11 +1248,25 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
             let d_r4 = max_abs_diff(&v_base, &v_r4);
             let d_r5 = max_abs_diff(&v_base, &v_r5);
             let d_r8 = max_abs_diff(&v_base, &v_r8);
-            println!("  m={m} parity vs base dot4: rows_r2 max|d|={d_r2:.6}, rows_r4 max|d|={d_r4:.6}, rows_r5 max|d|={d_r5:.6}, rows_r8 max|d|={d_r8:.6}");
-            assert!(d_r2 < 1e-4, "{name} m={m}: rows_r2 disagrees with base dot4");
-            assert!(d_r4 < 1e-4, "{name} m={m}: rows_r4 disagrees with base dot4");
-            assert!(d_r5 < 1e-4, "{name} m={m}: rows_r5 disagrees with base dot4");
-            assert!(d_r8 < 1e-4, "{name} m={m}: rows_r8 disagrees with base dot4");
+            println!(
+                "  m={m} parity vs base dot4: rows_r2 max|d|={d_r2:.6}, rows_r4 max|d|={d_r4:.6}, rows_r5 max|d|={d_r5:.6}, rows_r8 max|d|={d_r8:.6}"
+            );
+            assert!(
+                d_r2 < 1e-4,
+                "{name} m={m}: rows_r2 disagrees with base dot4"
+            );
+            assert!(
+                d_r4 < 1e-4,
+                "{name} m={m}: rows_r4 disagrees with base dot4"
+            );
+            assert!(
+                d_r5 < 1e-4,
+                "{name} m={m}: rows_r5 disagrees with base dot4"
+            );
+            assert!(
+                d_r8 < 1e-4,
+                "{name} m={m}: rows_r8 disagrees with base dot4"
+            );
 
             // Production entry: must produce exactly the arm the ladder names.
             dev.linear_decode_into(a_r, w_r, prod_r, q81_r)?;
@@ -1123,22 +1287,31 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
             };
             let d_prod = max_abs_diff(&v_prod, expected);
             println!("  m={m} production route == {expected_name}: max|d|={d_prod:.6}");
-            assert!(d_prod < 1e-4, "{name} m={m}: production entry did not run {expected_name}");
+            assert!(
+                d_prod < 1e-4,
+                "{name} m={m}: production entry did not run {expected_name}"
+            );
 
             // Round-robin across arms, min per arm: the card's clock drifts
             // over a run (a later arm measured 955 us while an earlier one at
             // the same shape measured 740), so timing one arm to completion
             // before the next compares different clock states.
-            let mut arms: Vec<(&str, Box<dyn FnMut() -> grim_tensor::Result<*mut std::ffi::c_void>>)> = vec![
+            let mut arms: Vec<(
+                &str,
+                Box<dyn FnMut() -> grim_tensor::Result<*mut std::ffi::c_void>>,
+            )> = vec![
                 ("base", Box::new(|| launch_base(q81_r, base_r))),
                 ("r2", Box::new(|| launch_r2(q81_r, r2_r))),
                 ("r4", Box::new(|| launch_r4(q81_r, r4_r))),
                 ("r5", Box::new(|| launch_r5(q81_r, r5_r))),
                 ("r8", Box::new(|| launch_r8(q81_r, r8_r))),
-                ("prod", Box::new(|| {
-                    dev.linear_decode_into(a_r, w_r, prod_r, q81_r)
-                        .map(|_| std::ptr::null_mut())
-                })),
+                (
+                    "prod",
+                    Box::new(|| {
+                        dev.linear_decode_into(a_r, w_r, prod_r, q81_r)
+                            .map(|_| std::ptr::null_mut())
+                    }),
+                ),
             ];
             let mut best = vec![f64::INFINITY; arms.len()];
             for _round in 0..4 {
@@ -1163,18 +1336,23 @@ fn bench_iq2_row24_bakeoff() -> TestResult {
 
             // Actual DRAM traffic floor is one weight read per launch for the
             // reuse arms; the base kernel reads them once per row group.
-            let gbs = |t_us: f64, rows: usize| (tensor_bytes as f64 * rows as f64) / (t_us * 1e-6) / 1e9;
+            let gbs =
+                |t_us: f64, rows: usize| (tensor_bytes as f64 * rows as f64) / (t_us * 1e-6) / 1e9;
             println!(
                 "  m={m} time (us): base {:7.2} | rows_r2 {:7.2} | rows_r4 {:7.2} | rows_r5 {:7.2} | rows_r8 {:7.2} | production {:7.2}",
                 t_base, t_r2, t_r4, t_r5, t_r8, t_prod
             );
             println!(
                 "  m={m} eff GB/s: base {:6.1} | rows_r2 {:6.1} | rows_r4 {:6.1} | production {:6.1}",
-                gbs(t_base, m), gbs(t_r2, m), gbs(t_r4, m), gbs(t_prod, m)
+                gbs(t_base, m),
+                gbs(t_r2, m),
+                gbs(t_r4, m),
+                gbs(t_prod, m)
             );
             println!(
                 "  m={m} weight-stream GB/s (1 read/launch): rows_r2 {:6.1} | rows_r4 {:6.1}",
-                gbs(t_r2, 1), gbs(t_r4, 1)
+                gbs(t_r2, 1),
+                gbs(t_r4, 1)
             );
         }
     }
@@ -1214,25 +1392,43 @@ fn bench_iq2_row24_l2_vs_dram() -> TestResult {
             &dev,
             &packed,
             &Shape::new(vec![n, k]),
-            DType { arith: ArithType::F32, storage: Storage::KQuant(KQuantScheme::IQ2XXS) },
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::KQuant(KQuantScheme::IQ2XXS),
+            },
         )?;
         let m = 4usize;
         let a_vals: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
         let a_st = MemoryOps::from_cpu_bytes(
-            &dev, f32_bytes(&a_vals), &Shape::new(vec![m, k]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            &dev,
+            f32_bytes(&a_vals),
+            &Shape::new(vec![m, k]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )?;
         let q81_st = MemoryOps::alloc_storage(
-            &dev, &Shape::new(vec![m * (k / 32) * 36]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            &dev,
+            &Shape::new(vec![m * (k / 32) * 36]),
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )?;
         dev.launch_quantize_q8_1(
             as_rocm(a_st.as_ref()).unwrap(),
-            as_rocm(q81_st.as_ref()).unwrap(), m, k,
+            as_rocm(q81_st.as_ref()).unwrap(),
+            m,
+            k,
         )?;
         let out_st = MemoryOps::alloc_storage(
-            &dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )?;
         let q81_r = as_rocm(q81_st.as_ref()).unwrap();
         let w_r = as_rocm(w_st.as_ref()).unwrap();
@@ -1251,7 +1447,10 @@ fn bench_iq2_row24_l2_vs_dram() -> TestResult {
         let per_mb = |t: f64| t / (tensor_bytes as f64 / 1e6);
         println!(
             "  N={n:5} ({:5.1} MB): r4 {t_r4:7.2} us ({:5.2} us/MB) | r2 {t_r2:7.2} us ({:5.2} us/MB) | base {t_base:7.2} us ({:5.2} us/MB)",
-            tensor_bytes as f64 / 1e6, per_mb(t_r4), per_mb(t_r2), per_mb(t_base)
+            tensor_bytes as f64 / 1e6,
+            per_mb(t_r4),
+            per_mb(t_r2),
+            per_mb(t_base)
         );
     }
     Ok(())
@@ -1287,36 +1486,59 @@ fn bench_iq2_production_arm_knobs() -> TestResult {
         packed.extend_from_slice(&col_packed);
     }
     let w_st = MemoryOps::from_cpu_bytes(
-        &dev, &packed, &Shape::new(vec![n, k]),
-        DType { arith: ArithType::F32, storage: Storage::KQuant(KQuantScheme::IQ2XS) },
+        &dev,
+        &packed,
+        &Shape::new(vec![n, k]),
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::KQuant(KQuantScheme::IQ2XS),
+        },
     )?;
     let w_r = as_rocm(w_st.as_ref()).unwrap();
 
-    println!("\n--- IQ2_XS production arms (K={k}, N={n}) env: GRIM_DOT_GEMV={:?} GRIM_WMM_MAX_M={:?} GRIM_DECODE_W4A4={:?} ---",
+    println!(
+        "\n--- IQ2_XS production arms (K={k}, N={n}) env: GRIM_DOT_GEMV={:?} GRIM_WMM_MAX_M={:?} GRIM_DECODE_W4A4={:?} ---",
         std::env::var("GRIM_DOT_GEMV").ok(),
         std::env::var("GRIM_WMM_MAX_M").ok(),
-        std::env::var("GRIM_DECODE_W4A4").ok());
+        std::env::var("GRIM_DECODE_W4A4").ok()
+    );
 
     for m in [2usize, 4] {
         let a_vals: Vec<f32> = (0..m * k).map(|_| rng.next_f32()).collect();
         let a_st = MemoryOps::from_cpu_bytes(
-            &dev, f32_bytes(&a_vals), &Shape::new(vec![m, k]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            &dev,
+            f32_bytes(&a_vals),
+            &Shape::new(vec![m, k]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )?;
         let q81_st = MemoryOps::alloc_storage(
-            &dev, &Shape::new(vec![m * (k / 32) * 36]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            &dev,
+            &Shape::new(vec![m * (k / 32) * 36]),
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )?;
         dev.launch_quantize_q8_1(
-            as_rocm(a_st.as_ref()).unwrap(), as_rocm(q81_st.as_ref()).unwrap(), m, k,
+            as_rocm(a_st.as_ref()).unwrap(),
+            as_rocm(q81_st.as_ref()).unwrap(),
+            m,
+            k,
         )?;
         let a_r = as_rocm(a_st.as_ref()).unwrap();
         let q81_r = as_rocm(q81_st.as_ref()).unwrap();
 
         // Oracle: the single-row dot4 base kernel.
         let out_ref = MemoryOps::alloc_storage(
-            &dev, &Shape::new(vec![m * n]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            &dev,
+            &Shape::new(vec![m * n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )?;
         let ref_r = as_rocm(out_ref.as_ref()).unwrap();
         dev.launch_dot4_iq2xs_q81_gemv_for_ab(q81_r, w_r, ref_r, m, n, k)?;
@@ -1325,12 +1547,17 @@ fn bench_iq2_production_arm_knobs() -> TestResult {
 
         // linear_decode_into under the env-selected route.
         let out_ld = MemoryOps::alloc_storage(
-            &dev, &Shape::new(vec![m, n]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            &dev,
+            &Shape::new(vec![m, n]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )?;
         let ld_r = as_rocm(out_ld.as_ref()).unwrap();
         let t_ld = time_arm(&dev, 3, 10, || {
-            dev.linear_decode_into(a_r, w_r, ld_r, q81_r).map(|_| std::ptr::null_mut())
+            dev.linear_decode_into(a_r, w_r, ld_r, q81_r)
+                .map(|_| std::ptr::null_mut())
         });
         dev.synchronize();
         let v_ld = f32_vec(&out_ld)?;
@@ -1342,7 +1569,11 @@ fn bench_iq2_production_arm_knobs() -> TestResult {
                 let t0 = Instant::now();
                 for _ in 0..10 {
                     let (_o, h) = dev.quantized_matmul(
-                        a_r, w_r, &[], grim_tensor::QuantFormat::Iq2Xs, &Shape::new(vec![m, n]),
+                        a_r,
+                        w_r,
+                        &[],
+                        grim_tensor::QuantFormat::Iq2Xs,
+                        &Shape::new(vec![m, n]),
                     )?;
                     drop(h);
                 }
@@ -1352,13 +1583,23 @@ fn bench_iq2_production_arm_knobs() -> TestResult {
             best
         };
         let (out_q, _h) = dev.quantized_matmul(
-            a_r, w_r, &[], grim_tensor::QuantFormat::Iq2Xs, &Shape::new(vec![m, n]),
+            a_r,
+            w_r,
+            &[],
+            grim_tensor::QuantFormat::Iq2Xs,
+            &Shape::new(vec![m, n]),
         )?;
         dev.synchronize();
         let v_q = f32_vec(&out_q)?;
 
-        println!("  m={m} linear_decode_into {t_ld:8.2} us  max|d| vs dot4 = {:.4}", max_abs_diff(&v_ref, &v_ld));
-        println!("  m={m} quantized_matmul   {t_qmm:8.2} us  max|d| vs dot4 = {:.4}", max_abs_diff(&v_ref, &v_q));
+        println!(
+            "  m={m} linear_decode_into {t_ld:8.2} us  max|d| vs dot4 = {:.4}",
+            max_abs_diff(&v_ref, &v_ld)
+        );
+        println!(
+            "  m={m} quantized_matmul   {t_qmm:8.2} us  max|d| vs dot4 = {:.4}",
+            max_abs_diff(&v_ref, &v_q)
+        );
     }
     Ok(())
 }

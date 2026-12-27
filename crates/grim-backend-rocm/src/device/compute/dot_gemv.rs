@@ -7591,6 +7591,45 @@ impl RocmDevice {
         )
     }
 
+    /// Bitwise MTP-window multi-row FP32 GEMV: 4 activation rows per CTA,
+    /// streaming each weight row once. Grid = (N, ceil(M/4)), block = 128.
+    pub fn launch_fp32_gemv_4wave_4rows_mtp(
+        &self,
+        act: &RocmStorage,
+        weight: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act
+            .device_ptr
+            .ok_or_else(|| Error::Backend("fp32_gemv_4wave_4rows_mtp: act has no ptr".into()))?;
+        let w_ptr = weight
+            .device_ptr
+            .ok_or_else(|| Error::Backend("fp32_gemv_4wave_4rows_mtp: weight has no ptr".into()))?;
+        let o_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("fp32_gemv_4wave_4rows_mtp: out has no ptr".into()))?;
+        let grid_dim = HipDim3::new(n as u32, m.div_ceil(4) as u32, 1);
+        let block_dim = HipDim3::new(128, 1, 1);
+        let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
+        let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
+        self.launch_compute_kernel(
+            "grim_fp32_gemv_4wave_4rows_mtp",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut ap),
+                arg(&mut wp),
+                arg(&mut op),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
     pub fn launch_fp32_gemv_nt4_m1_for_ab(
         &self,
         act: &RocmStorage,

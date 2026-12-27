@@ -233,10 +233,7 @@ fn build_history_csr(row_histories: &[&[u32]]) -> (Vec<u32>, Vec<i32>) {
     (ids, offsets)
 }
 
-fn upload_u32_words(
-    device: &RocmDevice,
-    words: &[u32],
-) -> Result<RocmStorage> {
+fn upload_u32_words(device: &RocmDevice, words: &[u32]) -> Result<RocmStorage> {
     let storage = RocmStorage::alloc_gpu(
         &Shape::new(vec![words.len().max(1)]),
         DType::U32,
@@ -333,8 +330,8 @@ pub fn launch_spec_verify_transform(
     )?;
 
     let _guard = DeviceGuard::set(device.ordinal as i32);
-    let mut logits_ptr = logits.device_ptr_checked()?
-        + (row_offset * vocab * std::mem::size_of::<f32>()) as u64;
+    let mut logits_ptr =
+        logits.device_ptr_checked()? + (row_offset * vocab * std::mem::size_of::<f32>()) as u64;
     let mut probs_ptr = dev_ptr(&probs)?;
     let mut scratch_ptr = dev_ptr(&scratch)?;
     let mut keep_ptr = dev_ptr(&keep)?;
@@ -459,13 +456,16 @@ pub fn launch_spec_greedy_accept_penalized(
         )?;
         draft_dev.write_host_f32_async(&draft_words, stream)?;
 
-        let mut logits_ptr =
-            base + (row_offset * vocab * std::mem::size_of::<f32>()) as u64;
+        let mut logits_ptr = base + (row_offset * vocab * std::mem::size_of::<f32>()) as u64;
         let mut draft_ptr = dev_ptr(&draft_dev)?;
         let mut out_ptr = dev_ptr(&state.out)?;
         let mut hist_ptr = dev_ptr(&hist_dev)?;
         let mut offs_ptr = dev_ptr(&offs_dev)?;
-        let mut pen = if repeat_penalty > 1.0 { repeat_penalty } else { 1.0 };
+        let mut pen = if repeat_penalty > 1.0 {
+            repeat_penalty
+        } else {
+            1.0
+        };
         let mut kk = k as i32;
         let mut vv = vocab as i32;
         let stream = device.launch_compute_kernel(
@@ -545,7 +545,12 @@ pub fn launch_spec_probs_argmax(
         "grim_sample_logits_argmax",
         HipDim3::new(rows as u32, 1, 1),
         HipDim3::new(256, 1, 1),
-        &mut [arg(&mut probs_ptr), arg(&mut out_ptr), arg(&mut nrows), arg(&mut vv)],
+        &mut [
+            arg(&mut probs_ptr),
+            arg(&mut out_ptr),
+            arg(&mut nrows),
+            arg(&mut vv),
+        ],
     )?;
     check_hip("spec_probs_argmax sync", unsafe {
         crate::hipStreamSynchronize(stream)

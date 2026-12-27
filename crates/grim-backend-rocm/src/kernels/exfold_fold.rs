@@ -113,7 +113,9 @@ pub fn launch_exfold_fold(
         let s = b
             .as_any()
             .downcast_ref::<crate::memory::storage::RocmStorage>()
-            .ok_or_else(|| crate::Error::Backend(format!("exfold_fold: {what} must be RocmStorage")))?;
+            .ok_or_else(|| {
+                crate::Error::Backend(format!("exfold_fold: {what} must be RocmStorage"))
+            })?;
         if s.dtype.arith != grim_tensor::dtype::ArithType::F32 {
             return Err(crate::Error::Backend(format!(
                 "exfold_fold: {what} must be f32, got {:?}",
@@ -176,70 +178,16 @@ mod tests {
     #[test]
     fn exfold_fold_rejects_mismatched_shapes() {
         // Valid geometry passes.
-        assert!(validate_exfold_fold_shapes(
-            &[2, 8],
-            &[3, 8],
-            &[2, 3],
-            &[2, 8],
-            2,
-            3,
-            8,
-        )
-        .is_ok());
+        assert!(validate_exfold_fold_shapes(&[2, 8], &[3, 8], &[2, 3], &[2, 8], 2, 3, 8,).is_ok());
         // Every operand must match the host dimensions used as kernel strides.
-        assert!(validate_exfold_fold_shapes(
-            &[3, 8],
-            &[3, 8],
-            &[2, 3],
-            &[2, 8],
-            2,
-            3,
-            8,
-        )
-        .is_err());
-        assert!(validate_exfold_fold_shapes(
-            &[2, 8],
-            &[3, 7],
-            &[2, 3],
-            &[2, 8],
-            2,
-            3,
-            8,
-        )
-        .is_err());
-        assert!(validate_exfold_fold_shapes(
-            &[2, 8],
-            &[3, 8],
-            &[2, 4],
-            &[2, 8],
-            2,
-            3,
-            8,
-        )
-        .is_err());
-        assert!(validate_exfold_fold_shapes(
-            &[2, 8],
-            &[3, 8],
-            &[2, 3],
-            &[1, 8],
-            2,
-            3,
-            8,
-        )
-        .is_err());
+        assert!(validate_exfold_fold_shapes(&[3, 8], &[3, 8], &[2, 3], &[2, 8], 2, 3, 8,).is_err());
+        assert!(validate_exfold_fold_shapes(&[2, 8], &[3, 7], &[2, 3], &[2, 8], 2, 3, 8,).is_err());
+        assert!(validate_exfold_fold_shapes(&[2, 8], &[3, 8], &[2, 4], &[2, 8], 2, 3, 8,).is_err());
+        assert!(validate_exfold_fold_shapes(&[2, 8], &[3, 8], &[2, 3], &[1, 8], 2, 3, 8,).is_err());
     }
 
     #[test]
     fn exfold_fold_allows_zero_excluded_dimension() {
-        assert!(validate_exfold_fold_shapes(
-            &[2, 8],
-            &[0, 8],
-            &[2, 0],
-            &[2, 8],
-            2,
-            0,
-            8,
-        )
-        .is_ok());
+        assert!(validate_exfold_fold_shapes(&[2, 8], &[0, 8], &[2, 0], &[2, 8], 2, 0, 8,).is_ok());
     }
 }

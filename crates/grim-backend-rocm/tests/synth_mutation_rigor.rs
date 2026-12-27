@@ -16,7 +16,7 @@
 //!      --test synth_mutation_rigor -- --nocapture --test-threads=1
 
 use grim_backend_rocm::kernels::synth_g1::group_runs_by_expert;
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, BackendStorage, DType, MemoryOps, Shape, Storage};
 
 fn gpu_device() -> Option<RocmDevice> {
@@ -228,8 +228,19 @@ fn synth_boundaries_and_triple_agree() -> Result<(), String> {
         let mut rng = Lcg(0x2E20);
         let b: Vec<f32> = (0..n * k).map(|_| rng.next_f32() * 0.5).collect();
         let (packed, _) = pack_and_dequant("q4k", &b, n, k)?;
-        let got = run_gemv(&dev, "grim_synth_g1_q4k_gemv", &vec![0f32; m * k], &packed, m, n, k)?;
-        assert!(got.iter().all(|v| *v == 0.0), "zero acts must give exact zeros");
+        let got = run_gemv(
+            &dev,
+            "grim_synth_g1_q4k_gemv",
+            &vec![0f32; m * k],
+            &packed,
+            m,
+            n,
+            k,
+        )?;
+        assert!(
+            got.iter().all(|v| *v == 0.0),
+            "zero acts must give exact zeros"
+        );
         eprintln!("[rigor] zero-acts exact-zero OK");
     }
     // Single-hot acts isolate one K column (dequant indexing probe).
@@ -307,7 +318,10 @@ fn run_source_as_gemv(
     let a_st = h2d_f32(dev, a)?;
     let b_st = h2d_u8(dev, packed)?;
     // Sentinel NaN output: a trapping mutant stays NaN => worst=inf => killed.
-    let sentinel: Vec<u8> = vec![f32::NAN; m * n].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let sentinel: Vec<u8> = vec![f32::NAN; m * n]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
     let o_st = MemoryOps::from_cpu_bytes(
         dev,
         &sentinel,
@@ -336,11 +350,28 @@ fn run_source_as_gemv(
     ];
     let _ = &mut args;
     unsafe {
-        assert_eq!(hipModuleLoad(&mut module, cpath.as_ptr()), hipSuccess, "hipModuleLoad");
-        assert_eq!(hipModuleGetFunction(&mut func, module, centry.as_ptr()), hipSuccess, "getFunction");
+        assert_eq!(
+            hipModuleLoad(&mut module, cpath.as_ptr()),
+            hipSuccess,
+            "hipModuleLoad"
+        );
+        assert_eq!(
+            hipModuleGetFunction(&mut func, module, centry.as_ptr()),
+            hipSuccess,
+            "getFunction"
+        );
         let r = hipModuleLaunchKernel(
-            func, grid_x, 1, 1, 256, 1, 1, 0,
-            std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut(),
+            func,
+            grid_x,
+            1,
+            1,
+            256,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+            args.as_mut_ptr(),
+            std::ptr::null_mut(),
         );
         assert_eq!(r, hipSuccess, "launch mutant");
     }
@@ -366,7 +397,10 @@ fn synth_source_mutants_are_killed() -> Result<(), String> {
     let clean = run_source_as_gemv(&dev, &base, entry, &a, &packed, m, n, k, (n / 8) as u32)?;
     let e_clean = worst_l1_err(&clean, &want, m, n);
     eprintln!("[rigor] clean source err={e_clean:.2e}");
-    assert!(e_clean < 2e-3, "unmutated source must pass, got {e_clean:.2e}");
+    assert!(
+        e_clean < 2e-3,
+        "unmutated source must pass, got {e_clean:.2e}"
+    );
     // Mutants scoped to the G1 Q4K kernel body.
     let start = base
         .find("grim_synth_g1_q4k_gemv(")
@@ -374,14 +408,38 @@ fn synth_source_mutants_are_killed() -> Result<(), String> {
     let end = start + base[start..].find("\n}\n").expect("kernel end");
     let body = &base[start..end];
     let mutants: &[(&str, &str, &str)] = &[
-        ("acc[1][r] += w * base[K];", "acc[1][r] += w * base[0];", "row1 reads row0 acts"),
-        ("acc[0][r] += w * base[0];", "acc[0][r] -= w * base[0];", "sign flip row0"),
-        ("reds[(wave * 4 + j) * 8 + r] = acc[j][r];", "reds[(wave * 4 + j) * 8 + r] = acc[j][7 - r];", "reduce slot permute"),
-        ("O[(size_t)(m0 + j) * N + r0 + r] = v;", "O[(size_t)(m0 + j) * N + r0 + (7 - r)] = v;", "store row permute"),
+        (
+            "acc[1][r] += w * base[K];",
+            "acc[1][r] += w * base[0];",
+            "row1 reads row0 acts",
+        ),
+        (
+            "acc[0][r] += w * base[0];",
+            "acc[0][r] -= w * base[0];",
+            "sign flip row0",
+        ),
+        (
+            "reds[(wave * 4 + j) * 8 + r] = acc[j][r];",
+            "reds[(wave * 4 + j) * 8 + r] = acc[j][7 - r];",
+            "reduce slot permute",
+        ),
+        (
+            "O[(size_t)(m0 + j) * N + r0 + r] = v;",
+            "O[(size_t)(m0 + j) * N + r0 + (7 - r)] = v;",
+            "store row permute",
+        ),
     ];
     for (i, (from, to, label)) in mutants.iter().enumerate() {
-        assert!(body.contains(from), "mutant {i} ({label}) does not apply: {from}");
-        let mutated = format!("{}{}{}", &base[..start], body.replacen(from, to, 1), &base[end..]);
+        assert!(
+            body.contains(from),
+            "mutant {i} ({label}) does not apply: {from}"
+        );
+        let mutated = format!(
+            "{}{}{}",
+            &base[..start],
+            body.replacen(from, to, 1),
+            &base[end..]
+        );
         let got = run_source_as_gemv(&dev, &mutated, entry, &a, &packed, m, n, k, (n / 8) as u32)?;
         let e = worst_l1_err(&got, &want, m, n);
         eprintln!("[rigor] mutant {i} ({label}): err={e:.2e} (must exceed 2e-3)");
@@ -395,7 +453,12 @@ fn synth_source_mutants_are_killed() -> Result<(), String> {
         let rbody = &base[s2..e2pos];
         let from = "grim_synth_xor1(acc[j])";
         assert!(rbody.contains(from), "g2 mutant does not apply");
-        let mutated = format!("{}{}{}", &base[..s2], rbody.replacen(from, "grim_synth_xor2(acc[j])", 1), &base[e2pos..]);
+        let mutated = format!(
+            "{}{}{}",
+            &base[..s2],
+            rbody.replacen(from, "grim_synth_xor2(acc[j])", 1),
+            &base[e2pos..]
+        );
         let got = run_source_as_gemv(&dev, &mutated, entry2, &a, &packed, m, n, k, n as u32)?;
         let e = worst_l1_err(&got, &want, m, n);
         eprintln!("[rigor] mutant G2 xor1->xor2: err={e:.2e} (must exceed 2e-3)");

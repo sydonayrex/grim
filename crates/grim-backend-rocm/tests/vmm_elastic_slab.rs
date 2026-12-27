@@ -150,11 +150,16 @@ fn live_gpu_async_stage_admits_after_landing_at_same_va() {
     assert!(!backend.is_mapped(slab_id));
 
     // Stage the reattach asynchronously and admit only after landing.
-    let ticket = pool.begin_stage_reattach(slab_id, backend.clone()).expect("stage");
+    let ticket = pool
+        .begin_stage_reattach(slab_id, backend.clone())
+        .expect("stage");
     assert!(pool.is_staging(slab_id));
     // The mapping has no gate here, but admission still comes from the poll.
     assert!(
-        matches!(pool.poll_stage(ticket), StageState::Pending | StageState::Landed),
+        matches!(
+            pool.poll_stage(ticket),
+            StageState::Pending | StageState::Landed
+        ),
         "poll must never admit on a stale/failed ticket"
     );
     pool.wait_stage(ticket).expect("staged mapping lands");

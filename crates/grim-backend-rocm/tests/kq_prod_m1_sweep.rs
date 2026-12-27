@@ -14,7 +14,12 @@ use grim_backend_rocm::{BackendStorage, MemoryOps, RocmDevice, as_rocm};
 use grim_tensor::Shape;
 use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 
-fn upload(dev: &RocmDevice, bytes: &[u8], arith: ArithType, shape: Shape) -> Box<dyn BackendStorage> {
+fn upload(
+    dev: &RocmDevice,
+    bytes: &[u8],
+    arith: ArithType,
+    shape: Shape,
+) -> Box<dyn BackendStorage> {
     dev.from_cpu_bytes(
         bytes,
         &shape,
@@ -34,7 +39,9 @@ fn lcg(n: usize, seed: u64) -> Vec<u8> {
     let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ seed;
     (0..n)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (s >> 33) as u8
         })
         .collect()
@@ -50,13 +57,26 @@ fn kq_prod_m1_sweep() {
     let dev = RocmDevice::try_new(0).expect("device 0");
     let (k, n) = (4096usize, 16384usize);
     for &m in &[1usize, 2, 8, 64, 256] {
-        let a: Vec<f32> = (0..m * k).map(|i| ((i % 37) as f32 - 18.0) * 0.017).collect();
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| ((i % 37) as f32 - 18.0) * 0.017)
+            .collect();
         let a_st = upload(&dev, &f32_bytes(&a), ArithType::F32, Shape::new(vec![m, k]));
-        let out = upload(&dev, &vec![0u8; m * n * 4], ArithType::F32, Shape::new(vec![m * n]));
+        let out = upload(
+            &dev,
+            &vec![0u8; m * n * 4],
+            ArithType::F32,
+            Shape::new(vec![m * n]),
+        );
         let a_r = as_rocm(a_st.as_ref()).expect("rocm");
         let o_r = as_rocm(out.as_ref()).expect("rocm");
 
-        for &(tag, blk) in &[("q2k", 84usize), ("q3k", 110), ("q4k", 144), ("q5k", 176), ("q6k", 210)] {
+        for &(tag, blk) in &[
+            ("q2k", 84usize),
+            ("q3k", 110),
+            ("q4k", 144),
+            ("q5k", 176),
+            ("q6k", 210),
+        ] {
             let mut b = lcg(n * (k / 256) * blk, 11);
             for blkk in b.chunks_exact_mut(blk) {
                 blkk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
@@ -99,7 +119,14 @@ fn kq_prod_m1_sweep() {
         for _ in 0..5 {
             let t = std::time::Instant::now();
             dev.launch_fused_deq_gemm_simple_block_for_ab(
-                "grim_fused_dequant_gemm_q8_0", a_r, b_r, o_r, m, n, k, 256,
+                "grim_fused_dequant_gemm_q8_0",
+                a_r,
+                b_r,
+                o_r,
+                m,
+                n,
+                k,
+                256,
             )
             .expect("q8_0");
             dev.synchronize();

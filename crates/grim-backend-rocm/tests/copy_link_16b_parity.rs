@@ -45,7 +45,10 @@ fn simulate_radiance_copy_link_16b(dst: &mut [[u32; 4]], src: &[[u32; 4]], n_vec
 
 #[test]
 fn copy_link_16b_kernel_source_and_clamped_tail_oracle() {
-    assert!(COMM_FUSE_KERNEL_SOURCE.contains("extern \"C\" __global__ __launch_bounds__(128) void grim_copy_link_16b"));
+    assert!(
+        COMM_FUSE_KERNEL_SOURCE
+            .contains("extern \"C\" __global__ __launch_bounds__(128) void grim_copy_link_16b")
+    );
     assert!(COMM_FUSE_KERNEL_SOURCE.contains("j < n_vec ? j : n_vec - 1ULL"));
 
     // Test across step boundaries: 0, 1, 127, 128, 2047, 2048 (1 full step), 2049, 4113
@@ -58,7 +61,10 @@ fn copy_link_16b_kernel_source_and_clamped_tail_oracle() {
         simulate_radiance_copy_link_16b(&mut dst, &src, n_vec);
         assert_eq!(&dst[..n_vec], src.as_slice(), "mismatch for n_vec={n_vec}");
         for (idx, &tail) in dst[n_vec..].iter().enumerate() {
-            assert_eq!(tail, sentinel, "sentinel overwritten at +{idx} for n_vec={n_vec}");
+            assert_eq!(
+                tail, sentinel,
+                "sentinel overwritten at +{idx} for n_vec={n_vec}"
+            );
         }
     }
 }

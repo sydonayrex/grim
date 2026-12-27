@@ -32,7 +32,10 @@ fn dg3_cu_mask_decode_graph_replays_concurrently_with_prefill_stream() {
         assert_eq!(grim_hip_sys::hipMalloc(&mut d_pref, 4096), 0);
 
         let pat = vec![0x7Eu8; 4096];
-        assert_eq!(grim_hip_sys::hipMemcpy(d_src, pat.as_ptr() as _, 4096, h2d), 0);
+        assert_eq!(
+            grim_hip_sys::hipMemcpy(d_src, pat.as_ptr() as _, 4096, h2d),
+            0
+        );
 
         // Capture decode graph on `s_dec`
         assert_eq!(
@@ -42,23 +45,38 @@ fn dg3_cu_mask_decode_graph_replays_concurrently_with_prefill_stream() {
             ),
             0
         );
-        assert_eq!(grim_hip_sys::hipMemcpyAsync(d_dst, d_src, 4096, d2d, s_dec as _), 0);
+        assert_eq!(
+            grim_hip_sys::hipMemcpyAsync(d_dst, d_src, 4096, d2d, s_dec as _),
+            0
+        );
         let mut graph: grim_hip_sys::hipGraph_t = std::ptr::null_mut();
         assert_eq!(grim_hip_sys::hipStreamEndCapture(s_dec as _, &mut graph), 0);
         let mut exec: grim_hip_sys::hipGraphExec_t = std::ptr::null_mut();
         assert_eq!(
-            grim_hip_sys::hipGraphInstantiate(&mut exec, graph, std::ptr::null_mut(), std::ptr::null_mut(), 0),
+            grim_hip_sys::hipGraphInstantiate(
+                &mut exec,
+                graph,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0
+            ),
             0
         );
 
         // Launch decode graph on `s_dec` concurrently with prefill copy on `s_pref`
         assert_eq!(grim_hip_sys::hipGraphLaunch(exec, s_dec as _), 0);
-        assert_eq!(grim_hip_sys::hipMemcpyAsync(d_pref, d_src, 4096, d2d, s_pref as _), 0);
+        assert_eq!(
+            grim_hip_sys::hipMemcpyAsync(d_pref, d_src, 4096, d2d, s_pref as _),
+            0
+        );
         assert_eq!(hipStreamSynchronize(s_dec), 0);
         assert_eq!(hipStreamSynchronize(s_pref), 0);
 
         let mut out = vec![0u8; 4096];
-        assert_eq!(grim_hip_sys::hipMemcpy(out.as_mut_ptr() as _, d_dst, 4096, d2h), 0);
+        assert_eq!(
+            grim_hip_sys::hipMemcpy(out.as_mut_ptr() as _, d_dst, 4096, d2h),
+            0
+        );
         assert_eq!(out, pat);
 
         let _ = grim_hip_sys::hipGraphExecDestroy(exec);

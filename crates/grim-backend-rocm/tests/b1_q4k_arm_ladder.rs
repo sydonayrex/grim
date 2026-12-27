@@ -25,7 +25,8 @@ fn make_q4k_bytes(n: usize, k: usize) -> Vec<u8> {
             buf[off..off + 2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
             buf[off + 2..off + 4].copy_from_slice(&half::f16::from_f32(dmin).to_le_bytes());
             for i in 0..12 {
-                buf[off + 4 + i] = ((col.wrapping_mul(3) + sb.wrapping_mul(5) + i * 7 + 1) & 0xFF) as u8;
+                buf[off + 4 + i] =
+                    ((col.wrapping_mul(3) + sb.wrapping_mul(5) + i * 7 + 1) & 0xFF) as u8;
             }
             for i in 0..128 {
                 let lo = ((col * 3 + sb * 5 + i * 11) & 0x0F) as u8;
@@ -75,7 +76,14 @@ fn dequant_q4k_row_f64(row_bytes: &[u8], k: usize, out: &mut [f64]) {
 
 /// Compute f64 CPU reference for a subset of output columns (first `check_n` cols)
 /// across all `m` rows to keep CPU reference fast even at large N.
-fn cpu_ref_f64(a: &[f32], b_bytes: &[u8], m: usize, n: usize, k: usize, check_n: usize) -> Vec<f64> {
+fn cpu_ref_f64(
+    a: &[f32],
+    b_bytes: &[u8],
+    m: usize,
+    n: usize,
+    k: usize,
+    check_n: usize,
+) -> Vec<f64> {
     let cols = check_n.min(n);
     let row_bytes_len = (k / Q4K_SB_ELEMS) * Q4K_SB_BYTES;
     let mut w_row = vec![0.0f64; k];
@@ -225,7 +233,10 @@ fn b1_baseline_m_ladder() {
         .unwrap();
         let weight_bytes = b_bytes.len() as f64;
 
-        eprintln!("\nShape N={n}, K={k} (weight={:.2} MB):", weight_bytes / 1e6);
+        eprintln!(
+            "\nShape N={n}, K={k} (weight={:.2} MB):",
+            weight_bytes / 1e6
+        );
         eprintln!("| m | dispatched_arm | median_us | eff_GB_s | rel_L2_vs_f64 |");
         eprintln!("|---:|---|---:|---:|---:|");
 
@@ -431,8 +442,7 @@ fn b1_sub_rows_opt_in_accuracy_and_mutation_proof() {
         RocmStorage::alloc_gpu(&Shape::new(vec![q81_bytes]), DType::U8, &alloc, ord).unwrap();
     let out_base =
         RocmStorage::alloc_gpu(&Shape::new(vec![m, n]), DType::F32, &alloc, ord).unwrap();
-    let out_sub =
-        RocmStorage::alloc_gpu(&Shape::new(vec![m, n]), DType::F32, &alloc, ord).unwrap();
+    let out_sub = RocmStorage::alloc_gpu(&Shape::new(vec![m, n]), DType::F32, &alloc, ord).unwrap();
 
     // 1. Default route (GRIM_SUB_ROWS unset)
     reset_kernel_route_counters();
@@ -447,7 +457,10 @@ fn b1_sub_rows_opt_in_accuracy_and_mutation_proof() {
     reset_kernel_route_counters();
     dev.linear_decode_into(&a, &w, &out_sub, &act_q81).unwrap();
     dev.synchronize();
-    assert_eq!(dispatched_q4k_arm(), "grim_dot4_q4k_q81_gemv_sub_v3_prefetch");
+    assert_eq!(
+        dispatched_q4k_arm(),
+        "grim_dot4_q4k_q81_gemv_sub_v3_prefetch"
+    );
 
     let base_v = out_base.to_cpu_vec_f32().unwrap();
     let sub_v = out_sub.to_cpu_vec_f32().unwrap();
@@ -474,9 +487,9 @@ fn b1_sub_rows_opt_in_accuracy_and_mutation_proof() {
         ord,
     )
     .unwrap();
-    let out_mut =
-        RocmStorage::alloc_gpu(&Shape::new(vec![m, n]), DType::F32, &alloc, ord).unwrap();
-    dev.linear_decode_into(&a, &w_mut, &out_mut, &act_q81).unwrap();
+    let out_mut = RocmStorage::alloc_gpu(&Shape::new(vec![m, n]), DType::F32, &alloc, ord).unwrap();
+    dev.linear_decode_into(&a, &w_mut, &out_mut, &act_q81)
+        .unwrap();
     dev.synchronize();
     let mut_v = out_mut.to_cpu_vec_f32().unwrap();
     assert!(
@@ -495,14 +508,9 @@ fn b1_sub_rows_opt_in_accuracy_and_mutation_proof() {
     let a2_host: Vec<f32> = (0..m2 * k)
         .map(|i| (((i * 19 + 5) % 251) as f32 - 125.0) * 0.01)
         .collect();
-    let a2 = RocmStorage::copy_from_host(
-        &a2_host,
-        &Shape::new(vec![m2, k]),
-        DType::F32,
-        &alloc,
-        ord,
-    )
-    .unwrap();
+    let a2 =
+        RocmStorage::copy_from_host(&a2_host, &Shape::new(vec![m2, k]), DType::F32, &alloc, ord)
+            .unwrap();
     let q81_bytes2 = m2 * (k / 32) * 36;
     let act2 =
         RocmStorage::alloc_gpu(&Shape::new(vec![q81_bytes2]), DType::U8, &alloc, ord).unwrap();

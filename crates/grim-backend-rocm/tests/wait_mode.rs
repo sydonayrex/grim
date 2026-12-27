@@ -2,8 +2,8 @@
 //! Pure policy & poll-loop tests run on CPU-only CI; hardware HIP test is feature + device guarded.
 
 use grim_backend_rocm::wait_mode::{
-    WaitMode, auto_detect_wait_mode, global_wait_mode, poll_until_ready, set_global_wait_mode,
-    DEFAULT_COMPLETION_SPIN_NS,
+    DEFAULT_COMPLETION_SPIN_NS, WaitMode, auto_detect_wait_mode, global_wait_mode,
+    poll_until_ready, set_global_wait_mode,
 };
 
 #[test]
@@ -14,8 +14,14 @@ fn auto_detect_blocking_on_cpu_offload() {
 
 #[test]
 fn auto_detect_blocking_on_four_or_fewer_cores() {
-    assert_eq!(auto_detect_wait_mode(false, 4, None, None), WaitMode::Blocking);
-    assert_eq!(auto_detect_wait_mode(false, 2, None, None), WaitMode::Blocking);
+    assert_eq!(
+        auto_detect_wait_mode(false, 4, None, None),
+        WaitMode::Blocking
+    );
+    assert_eq!(
+        auto_detect_wait_mode(false, 2, None, None),
+        WaitMode::Blocking
+    );
 }
 
 #[test]
@@ -56,10 +62,7 @@ fn global_wait_mode_roundtrips_all_variants() {
     set_global_wait_mode(WaitMode::Blocking);
     assert_eq!(global_wait_mode(), WaitMode::Blocking);
     set_global_wait_mode(WaitMode::Active { spin_ns: 2_500_000 });
-    assert_eq!(
-        global_wait_mode(),
-        WaitMode::Active { spin_ns: 2_500_000 }
-    );
+    assert_eq!(global_wait_mode(), WaitMode::Active { spin_ns: 2_500_000 });
     set_global_wait_mode(WaitMode::Legacy);
     assert_eq!(global_wait_mode(), WaitMode::Legacy);
     set_global_wait_mode(prev);
@@ -134,7 +137,9 @@ fn hardware_hip_stream_synchronize_succeeds_in_all_wait_modes() {
     let mut count = 0i32;
     let rc = unsafe { hipGetDeviceCount(&mut count) };
     if rc != 0 || count <= 0 {
-        eprintln!("[ws2-gpu] skipping hardware test: no ROCm GPU detected (rc={rc}, count={count})");
+        eprintln!(
+            "[ws2-gpu] skipping hardware test: no ROCm GPU detected (rc={rc}, count={count})"
+        );
         return;
     }
 

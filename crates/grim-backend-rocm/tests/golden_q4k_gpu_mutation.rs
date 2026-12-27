@@ -146,9 +146,8 @@ fn test_q4k_gpu_gemm_golden_mutation_resistant() -> TestResult {
                     envelope += (f16_prod - exact).abs();
                 }
                 let denom = envelope.max(acc_f64.abs() * 1e-3).max(1e-6);
-                worst_ratio = worst_ratio.max(
-                    (actual_c[mi * n + ni] as f64 - acc_f64).abs() / denom,
-                );
+                worst_ratio =
+                    worst_ratio.max((actual_c[mi * n + ni] as f64 - acc_f64).abs() / denom);
             }
         }
         eprintln!(
@@ -221,7 +220,10 @@ fn test_q4k_gpu_gemm_mutation_is_detected() -> TestResult {
         .map(|i| 1.0 + (i as f32 * 0.015).cos().abs() * 8.0)
         .collect();
     let b_packed = quant_q4k(&b_orig).expect("quant_q4k");
-    assert!(b_packed.len() > 1, "Q4K buffer must have block scales to mutate");
+    assert!(
+        b_packed.len() > 1,
+        "Q4K buffer must have block scales to mutate"
+    );
 
     let b_dequant = dequant_q4k(&b_packed, b_orig.len()).expect("dequant_q4k");
     let mut expected_c = vec![0.0f32; m * n];
@@ -255,7 +257,10 @@ fn test_q4k_gpu_gemm_mutation_is_detected() -> TestResult {
     // the envelope verdict against the TRUE oracle must FAIL on it.
     let cpu_pass_unmutated = q4k_within_envelope(&expected_c, &a_data, &b_dequant, m, k, n);
     let cpu_pass_mutated = q4k_within_envelope(&cpu_mut, &a_data, &b_dequant, m, k, n);
-    assert!(cpu_pass_unmutated, "oracle must pass its own envelope verdict");
+    assert!(
+        cpu_pass_unmutated,
+        "oracle must pass its own envelope verdict"
+    );
     assert!(
         !cpu_pass_mutated,
         "M-Q4K-SCALE-01 not detected at CPU level: mutated oracle still within envelope — \
@@ -294,7 +299,10 @@ fn test_q4k_gpu_gemm_mutation_is_detected() -> TestResult {
 
     let passes_unmutated = q4k_within_envelope(&actual_unmutated, &a_data, &b_dequant, m, k, n);
     let passes_mutated = q4k_within_envelope(&actual_mutated, &a_data, &b_dequant, m, k, n);
-    assert!(passes_unmutated, "unmutated GPU run must pass the envelope verdict");
+    assert!(
+        passes_unmutated,
+        "unmutated GPU run must pass the envelope verdict"
+    );
     assert!(
         !passes_mutated,
         "M-Q4K-SCALE-01 NOT detected: mutated-scale GPU output still within envelope — gate did not fire"

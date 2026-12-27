@@ -19,11 +19,11 @@ pub mod compute_kernels;
 /// NEEDS DETERMINATION (2026-12-23 audit) — see kernels/TLDR.md.
 pub mod cross_attention;
 pub mod decode_gemm;
-/// DFlash2 block-diffusion drafter kernels (conv, selector, slot-RoPE).
-pub mod dflash2;
 /// WI-X3: device-side stochastic sampler (`grim_sample_logits_stochastic`) —
 /// temperature/top-k/top-p + Gumbel-max multinomial draw, 4-byte token readback.
 pub mod device_sampler;
+/// DFlash2 block-diffusion drafter kernels (conv, selector, slot-RoPE).
+pub mod dflash2;
 /// SPEED-DOT: VOP3 vector dot-product GEMV kernels for M=1 decode on RDNA3/4
 /// (`grim_dot4_q80_q81_gemv` + q8_1 activation quantizer). WMMA wastes 15/16 rows
 /// at M=1; these use one wave per output column with the VOP3 `v_dot4_i32_i8`.

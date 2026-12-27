@@ -48,23 +48,13 @@ fn as_rocm_ref(s: &Box<dyn grim_tensor::BackendStorage>) -> &RocmStorage {
     as_rocm(s.as_ref()).expect("rocm storage")
 }
 
-fn from_cpu_bytes_f32(
-    dev: &RocmDevice,
-    data: &[f32],
-) -> Box<dyn grim_tensor::BackendStorage> {
+fn from_cpu_bytes_f32(dev: &RocmDevice, data: &[f32]) -> Box<dyn grim_tensor::BackendStorage> {
     let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_ne_bytes()).collect();
-    dev.from_cpu_bytes(
-        &bytes,
-        &Shape::new(vec![data.len()]),
-        DType::F32,
-    )
-    .expect("from_cpu_bytes")
+    dev.from_cpu_bytes(&bytes, &Shape::new(vec![data.len()]), DType::F32)
+        .expect("from_cpu_bytes")
 }
 
-fn from_cpu_bytes_u32(
-    dev: &RocmDevice,
-    data: &[u32],
-) -> Box<dyn grim_tensor::BackendStorage> {
+fn from_cpu_bytes_u32(dev: &RocmDevice, data: &[u32]) -> Box<dyn grim_tensor::BackendStorage> {
     let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_ne_bytes()).collect();
     grim_backend_rocm::MemoryOps::from_cpu_bytes(
         dev,
@@ -122,15 +112,11 @@ fn test_megakernel_chained_rms_residual_matches_f64() {
     // weight invisible. Scale ≤ 2 so no value can blow past the smoke region.
     let hidden = 64usize;
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-    let x: Vec<f32> = (0..hidden)
-        .map(|_| (lcg(&mut seed) * 2.0) as f32)
-        .collect();
+    let x: Vec<f32> = (0..hidden).map(|_| (lcg(&mut seed) * 2.0) as f32).collect();
     let norm_w: Vec<f32> = (0..hidden)
         .map(|_| (1.0 + 0.1 * lcg(&mut seed)) as f32)
         .collect();
-    let residual: Vec<f32> = (0..hidden)
-        .map(|_| (lcg(&mut seed) * 2.0) as f32)
-        .collect();
+    let residual: Vec<f32> = (0..hidden).map(|_| (lcg(&mut seed) * 2.0) as f32).collect();
 
     // ── Independent f64 oracle (the two lines the kernels implement). ──
     let eps = 1e-5f64;
@@ -211,7 +197,11 @@ fn test_megakernel_chained_rms_residual_matches_f64() {
         hidden_dim: hidden,
         num_cus: 32,
     });
-    assert!(res.is_ok(), "persistent megakernel launch failed: {:?}", res.err());
+    assert!(
+        res.is_ok(),
+        "persistent megakernel launch failed: {:?}",
+        res.err()
+    );
     dev.synchronize();
 
     let pool_out = read_f32(&pool_s);

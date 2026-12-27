@@ -12,7 +12,6 @@
 //!   asserting the dispatch *target*, so a regression that picks the right
 //!   enum but calls the wrong kernel is caught.
 
-
 use grim_backend_cpu::cpu_tensor;
 use grim_backend_rocm::RocmDevice;
 use grim_backend_rocm::kernels::charon::{

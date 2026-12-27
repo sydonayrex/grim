@@ -11,8 +11,8 @@
 //! autotune cache is loaded from the cwd at device creation, so this test owns
 //! both.
 
-use grim_backend_rocm::RocmDevice;
 use grim_backend_rocm::AttentionOps;
+use grim_backend_rocm::RocmDevice;
 use grim_backend_rocm::autotune::{AutotuneConfig, Autotuner, KernelKey};
 use grim_tensor::backend::BackendStorage;
 use grim_tensor::{CoreTensorOps, Shape, dtype::DType};
@@ -86,7 +86,9 @@ fn flash_decode_same_len_same_bits_across_autotune_state() {
             return;
         };
 
-        let q: Vec<f32> = (0..nh * hd).map(|i| ((i * 13 + 5) as f32 * 0.01).sin()).collect();
+        let q: Vec<f32> = (0..nh * hd)
+            .map(|i| ((i * 13 + 5) as f32 * 0.01).sin())
+            .collect();
         let k: Vec<f32> = (0..kv * nkv * hd)
             .map(|i| ((i * 7 + 1) as f32 * 0.003).cos())
             .collect();
@@ -119,8 +121,8 @@ fn flash_decode_same_len_same_bits_across_autotune_state() {
         // References through the SAME kernel with explicit split counts.
         let run = |splits: usize| -> Vec<u32> {
             let out = CoreTensorOps::zeros(&dev, &out_shape, DType::F32).expect("out zeros");
-            let out_s = grim_backend_rocm::device::util::as_rocm(out.as_ref())
-                .expect("rocm out storage");
+            let out_s =
+                grim_backend_rocm::device::util::as_rocm(out.as_ref()).expect("rocm out storage");
             dev.launch_flash_decode(
                 grim_backend_rocm::device::util::as_rocm(q_st.as_ref()).expect("q"),
                 grim_backend_rocm::device::util::as_rocm(k_st.as_ref()).expect("k"),

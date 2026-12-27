@@ -39,7 +39,7 @@
 //!      --release --test mtp_subvocab_parity -- --nocapture
 
 use grim_backend_rocm::device::util::take_gpu_test_lock_logged;
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, BackendStorage, DType, KQuantScheme, MemoryOps, Shape, Storage};
 
 type TestResult<R = ()> = Result<R, Box<dyn std::error::Error + Send + Sync>>;
@@ -309,7 +309,10 @@ fn mtp_draft_subvocab_matches_full_q6k_head() -> TestResult {
             );
 
             assert!(full.iter().all(|x| x.is_finite()), "full GEMV non-finite");
-            assert!(sub.iter().all(|x| x.is_finite()), "sub-vocab GEMV non-finite");
+            assert!(
+                sub.iter().all(|x| x.is_finite()),
+                "sub-vocab GEMV non-finite"
+            );
             assert!(
                 full.iter().any(|x| *x != 0.0) && sub.iter().any(|x| *x != 0.0),
                 "all-zero output would make the parity comparison vacuous"

@@ -68,7 +68,11 @@ fn ref_decode(
                 acc[d] = acc[d] * alpha + beta * packed_kv[base + d];
             }
         }
-        let inv = if running_sum > 0.0 { 1.0 / running_sum } else { 0.0 };
+        let inv = if running_sum > 0.0 {
+            1.0 / running_sum
+        } else {
+            0.0
+        };
         for d in 0..rank {
             out[h * rank + d] = acc[d] * inv;
         }
@@ -91,9 +95,24 @@ fn mla_absorbed_decode_matches_cpu_oracle() -> TestResult {
     let q_pe = fill(num_heads * rope_d, 23);
     let packed_kv = fill(seq_len * (rank + rope_d), 37);
 
-    let q_nope_t = CoreTensorOps::from_cpu(&dev, &q_nope, &Shape::new(vec![num_heads, rank]), DType::F32)?;
-    let q_pe_t = CoreTensorOps::from_cpu(&dev, &q_pe, &Shape::new(vec![num_heads, rope_d]), DType::F32)?;
-    let kv_t = CoreTensorOps::from_cpu(&dev, &packed_kv, &Shape::new(vec![seq_len, rank + rope_d]), DType::F32)?;
+    let q_nope_t = CoreTensorOps::from_cpu(
+        &dev,
+        &q_nope,
+        &Shape::new(vec![num_heads, rank]),
+        DType::F32,
+    )?;
+    let q_pe_t = CoreTensorOps::from_cpu(
+        &dev,
+        &q_pe,
+        &Shape::new(vec![num_heads, rope_d]),
+        DType::F32,
+    )?;
+    let kv_t = CoreTensorOps::from_cpu(
+        &dev,
+        &packed_kv,
+        &Shape::new(vec![seq_len, rank + rope_d]),
+        DType::F32,
+    )?;
     let out_t = CoreTensorOps::zeros(&dev, &Shape::new(vec![num_heads, rank]), DType::F32)?;
 
     let q_s = grim_backend_rocm::device::util::as_rocm(q_nope_t.as_ref())?;
@@ -102,14 +121,16 @@ fn mla_absorbed_decode_matches_cpu_oracle() -> TestResult {
     let o_s = grim_backend_rocm::device::util::as_rocm(out_t.as_ref())?;
 
     dev.launch_mla_absorbed_decode_scaled(
-        q_s, r_s, kv_s, None, o_s,
-        num_heads, rank, rope_d, rank /* v_head_dim unused without W_UV */, seq_len,
-        0, 0, None, inv_sqrt_d,
+        q_s, r_s, kv_s, None, o_s, num_heads, rank, rope_d,
+        rank, /* v_head_dim unused without W_UV */
+        seq_len, 0, 0, None, inv_sqrt_d,
     )?;
     dev.synchronize();
 
     let got = out_t.to_cpu_vec_f32()?;
-    let want = ref_decode(&q_nope, &q_pe, &packed_kv, num_heads, rank, rope_d, seq_len, inv_sqrt_d);
+    let want = ref_decode(
+        &q_nope, &q_pe, &packed_kv, num_heads, rank, rope_d, seq_len, inv_sqrt_d,
+    );
     assert_eq!(got.len(), want.len(), "mla decode: length mismatch");
     let mut worst = 0.0f32;
     for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {

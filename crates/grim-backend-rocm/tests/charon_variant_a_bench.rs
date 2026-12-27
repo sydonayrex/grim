@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use grim_backend_rocm::device::util::gpu_test_lock;
-use grim_backend_rocm::{gpu_test_enabled, RocmDevice, RocmStorage};
+use grim_backend_rocm::{RocmDevice, RocmStorage, gpu_test_enabled};
 use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 use grim_tensor::{BackendStorage, MemoryOps, Shape};
 
@@ -57,14 +57,29 @@ fn bench_charon_baseline_vs_variant_a() {
     let warmup_iters = 5;
     let bench_iters = 20;
 
-    println!("\n=========================================================================================");
-    println!("Charon Baseline vs Variant A (CTA Parallelism): batch={}, hidden={}, inter={}, pairs={}", batch, hidden, inter, num_pairs);
-    println!("=========================================================================================");
+    println!(
+        "\n========================================================================================="
+    );
+    println!(
+        "Charon Baseline vs Variant A (CTA Parallelism): batch={}, hidden={}, inter={}, pairs={}",
+        batch, hidden, inter, num_pairs
+    );
+    println!(
+        "========================================================================================="
+    );
 
-    let activations: Vec<f32> = (0..(batch * hidden)).map(|i| ((i % 100) as f32 + 1.0) * 0.01).collect();
-    let expert_gate_w: Vec<f32> = (0..(num_experts * inter * hidden)).map(|i| (((i % 13) as f32) - 6.0) * 0.005).collect();
-    let expert_up_w: Vec<f32> = (0..(num_experts * inter * hidden)).map(|i| (((i % 11) as f32) - 5.0) * 0.005).collect();
-    let expert_down_w: Vec<f32> = (0..(num_experts * hidden * inter)).map(|i| (((i % 7) as f32) - 3.0) * 0.005).collect();
+    let activations: Vec<f32> = (0..(batch * hidden))
+        .map(|i| ((i % 100) as f32 + 1.0) * 0.01)
+        .collect();
+    let expert_gate_w: Vec<f32> = (0..(num_experts * inter * hidden))
+        .map(|i| (((i % 13) as f32) - 6.0) * 0.005)
+        .collect();
+    let expert_up_w: Vec<f32> = (0..(num_experts * inter * hidden))
+        .map(|i| (((i % 11) as f32) - 5.0) * 0.005)
+        .collect();
+    let expert_down_w: Vec<f32> = (0..(num_experts * hidden * inter))
+        .map(|i| (((i % 7) as f32) - 3.0) * 0.005)
+        .collect();
 
     let token_ids: Vec<u32> = vec![0, 0];
     let expert_ids: Vec<u32> = vec![0, 1];
@@ -79,21 +94,56 @@ fn bench_charon_baseline_vs_variant_a() {
     let ei_storage = upload_u32(&dev, &expert_ids, Shape::new(vec![num_pairs]));
     let w_storage = upload_f32(&dev, &weights, Shape::new(vec![num_pairs]));
 
-    let out_base_storage = upload_f32(&dev, &vec![0.0f32; batch * hidden], Shape::new(vec![batch, hidden]));
-    let out_a_storage = upload_f32(&dev, &vec![0.0f32; batch * hidden], Shape::new(vec![batch, hidden]));
-    let out_ab_storage = upload_f32(&dev, &vec![0.0f32; batch * hidden], Shape::new(vec![batch, hidden]));
-    let out_abc_storage = upload_f32(&dev, &vec![0.0f32; batch * hidden], Shape::new(vec![batch, hidden]));
-    let out_nca_storage = upload_f32(&dev, &vec![0.0f32; batch * hidden], Shape::new(vec![batch, hidden]));
+    let out_base_storage = upload_f32(
+        &dev,
+        &vec![0.0f32; batch * hidden],
+        Shape::new(vec![batch, hidden]),
+    );
+    let out_a_storage = upload_f32(
+        &dev,
+        &vec![0.0f32; batch * hidden],
+        Shape::new(vec![batch, hidden]),
+    );
+    let out_ab_storage = upload_f32(
+        &dev,
+        &vec![0.0f32; batch * hidden],
+        Shape::new(vec![batch, hidden]),
+    );
+    let out_abc_storage = upload_f32(
+        &dev,
+        &vec![0.0f32; batch * hidden],
+        Shape::new(vec![batch, hidden]),
+    );
+    let out_nca_storage = upload_f32(
+        &dev,
+        &vec![0.0f32; batch * hidden],
+        Shape::new(vec![batch, hidden]),
+    );
 
     let act_s = act_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
     let ti_s = ti_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
     let ei_s = ei_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
     let w_s = w_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_base_s = out_base_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_a_s = out_a_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_ab_s = out_ab_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_abc_s = out_abc_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_nca_s = out_nca_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
+    let out_base_s = out_base_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_a_s = out_a_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_ab_s = out_ab_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_abc_s = out_abc_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_nca_s = out_nca_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
 
     // 1. Parity Check
     print!("[1/6] Parity check Baseline vs Variants A, A+B, A+B+C, Normal+C+A... ");
@@ -110,7 +160,8 @@ fn bench_charon_baseline_vs_variant_a() {
         hidden,
         inter,
         1.0,
-    ).unwrap();
+    )
+    .unwrap();
 
     dev.moe_fused_dispatch_resident_routing_into_cta(
         act_s,
@@ -125,7 +176,8 @@ fn bench_charon_baseline_vs_variant_a() {
         hidden,
         inter,
         1.0,
-    ).unwrap();
+    )
+    .unwrap();
 
     dev.moe_fused_dispatch_resident_routing_into_ab(
         act_s,
@@ -140,7 +192,8 @@ fn bench_charon_baseline_vs_variant_a() {
         hidden,
         inter,
         1.0,
-    ).unwrap();
+    )
+    .unwrap();
 
     dev.moe_fused_dispatch_resident_routing_into_abc(
         act_s,
@@ -155,7 +208,8 @@ fn bench_charon_baseline_vs_variant_a() {
         hidden,
         inter,
         1.0,
-    ).unwrap();
+    )
+    .unwrap();
 
     dev.moe_fused_dispatch_resident_routing_into_normal_ca(
         act_s,
@@ -170,7 +224,8 @@ fn bench_charon_baseline_vs_variant_a() {
         hidden,
         inter,
         1.0,
-    ).unwrap();
+    )
+    .unwrap();
 
     dev.synchronize();
 
@@ -186,19 +241,46 @@ fn bench_charon_baseline_vs_variant_a() {
     let mut max_diff_nca = 0.0f32;
     for i in 0..r_base.len() {
         let da = (r_base[i] - r_a[i]).abs();
-        if da > max_diff_a { max_diff_a = da; }
+        if da > max_diff_a {
+            max_diff_a = da;
+        }
         let dab = (r_base[i] - r_ab[i]).abs();
-        if dab > max_diff_ab { max_diff_ab = dab; }
+        if dab > max_diff_ab {
+            max_diff_ab = dab;
+        }
         let dabc = (r_base[i] - r_abc[i]).abs();
-        if dabc > max_diff_abc { max_diff_abc = dabc; }
+        if dabc > max_diff_abc {
+            max_diff_abc = dabc;
+        }
         let dnca = (r_base[i] - r_nca[i]).abs();
-        if dnca > max_diff_nca { max_diff_nca = dnca; }
+        if dnca > max_diff_nca {
+            max_diff_nca = dnca;
+        }
     }
-    println!("OK (diffs: A={:.2e}, A+B={:.2e}, A+B+C={:.2e}, Normal+C+A={:.2e})", max_diff_a, max_diff_ab, max_diff_abc, max_diff_nca);
-    assert!(max_diff_a < 1e-4, "Parity check failed: max diff A {:.6e} >= 1e-4", max_diff_a);
-    assert!(max_diff_ab < 1e-4, "Parity check failed: max diff A+B {:.6e} >= 1e-4", max_diff_ab);
-    assert!(max_diff_abc < 1e-4, "Parity check failed: max diff A+B+C {:.6e} >= 1e-4", max_diff_abc);
-    assert!(max_diff_nca < 1e-4, "Parity check failed: max diff Normal+C+A {:.6e} >= 1e-4", max_diff_nca);
+    println!(
+        "OK (diffs: A={:.2e}, A+B={:.2e}, A+B+C={:.2e}, Normal+C+A={:.2e})",
+        max_diff_a, max_diff_ab, max_diff_abc, max_diff_nca
+    );
+    assert!(
+        max_diff_a < 1e-4,
+        "Parity check failed: max diff A {:.6e} >= 1e-4",
+        max_diff_a
+    );
+    assert!(
+        max_diff_ab < 1e-4,
+        "Parity check failed: max diff A+B {:.6e} >= 1e-4",
+        max_diff_ab
+    );
+    assert!(
+        max_diff_abc < 1e-4,
+        "Parity check failed: max diff A+B+C {:.6e} >= 1e-4",
+        max_diff_abc
+    );
+    assert!(
+        max_diff_nca < 1e-4,
+        "Parity check failed: max diff Normal+C+A {:.6e} >= 1e-4",
+        max_diff_nca
+    );
 
     // 2. Warmup & Benchmark Baseline
     for _ in 0..warmup_iters {
@@ -215,7 +297,8 @@ fn bench_charon_baseline_vs_variant_a() {
             hidden,
             inter,
             1.0,
-        ).unwrap();
+        )
+        .unwrap();
     }
     dev.synchronize();
 
@@ -236,7 +319,8 @@ fn bench_charon_baseline_vs_variant_a() {
             hidden,
             inter,
             1.0,
-        ).unwrap();
+        )
+        .unwrap();
         dev.synchronize();
         times_base.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -257,7 +341,8 @@ fn bench_charon_baseline_vs_variant_a() {
             hidden,
             inter,
             1.0,
-        ).unwrap();
+        )
+        .unwrap();
     }
     dev.synchronize();
 
@@ -278,7 +363,8 @@ fn bench_charon_baseline_vs_variant_a() {
             hidden,
             inter,
             1.0,
-        ).unwrap();
+        )
+        .unwrap();
         dev.synchronize();
         times_a.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -299,7 +385,8 @@ fn bench_charon_baseline_vs_variant_a() {
             hidden,
             inter,
             1.0,
-        ).unwrap();
+        )
+        .unwrap();
     }
     dev.synchronize();
 
@@ -320,7 +407,8 @@ fn bench_charon_baseline_vs_variant_a() {
             hidden,
             inter,
             1.0,
-        ).unwrap();
+        )
+        .unwrap();
         dev.synchronize();
         times_ab.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -341,7 +429,8 @@ fn bench_charon_baseline_vs_variant_a() {
             hidden,
             inter,
             1.0,
-        ).unwrap();
+        )
+        .unwrap();
     }
     dev.synchronize();
 
@@ -362,7 +451,8 @@ fn bench_charon_baseline_vs_variant_a() {
             hidden,
             inter,
             1.0,
-        ).unwrap();
+        )
+        .unwrap();
         dev.synchronize();
         times_abc.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -383,7 +473,8 @@ fn bench_charon_baseline_vs_variant_a() {
             hidden,
             inter,
             1.0,
-        ).unwrap();
+        )
+        .unwrap();
     }
     dev.synchronize();
 
@@ -404,7 +495,8 @@ fn bench_charon_baseline_vs_variant_a() {
             hidden,
             inter,
             1.0,
-        ).unwrap();
+        )
+        .unwrap();
         dev.synchronize();
         times_nca.push(t0.elapsed().as_nanos() as f64 / 1000.0);
     }
@@ -423,11 +515,39 @@ fn bench_charon_baseline_vs_variant_a() {
     let med_nca = times_nca[bench_iters / 2];
 
     println!("\nFinal Comparative Summary across all Optimization Variants:");
-    println!("============================================================================================================================");
-    println!("{:<32} | {:<16} | {:<16} | {:<16} | {:<16} | {:<16}", "Metric", "Baseline", "Variant A", "Variant A+B", "Variant A+B+C", "Normal+C+A");
-    println!("============================================================================================================================");
-    println!("{:<32} | {:>13.2} us | {:>13.2} us | {:>13.2} us | {:>13.2} us | {:>13.2} us", "Latency (Sync Median)", med_base, med_a, med_ab, med_abc, med_nca);
-    println!("{:<32} | {:>16} | {:>13.2}x | {:>13.2}x | {:>13.2}x | {:>13.2}x", "Speedup vs Baseline", "1.00x", med_base / med_a, med_base / med_ab, med_base / med_abc, med_base / med_nca);
-    println!("{:<32} | {:>16} | {:>16} | {:>13.2}x | {:>13.2}x | {:>13.2}x", "Speedup vs Variant A", "-", "1.00x", med_a / med_ab, med_a / med_abc, med_a / med_nca);
-    println!("============================================================================================================================\n");
+    println!(
+        "============================================================================================================================"
+    );
+    println!(
+        "{:<32} | {:<16} | {:<16} | {:<16} | {:<16} | {:<16}",
+        "Metric", "Baseline", "Variant A", "Variant A+B", "Variant A+B+C", "Normal+C+A"
+    );
+    println!(
+        "============================================================================================================================"
+    );
+    println!(
+        "{:<32} | {:>13.2} us | {:>13.2} us | {:>13.2} us | {:>13.2} us | {:>13.2} us",
+        "Latency (Sync Median)", med_base, med_a, med_ab, med_abc, med_nca
+    );
+    println!(
+        "{:<32} | {:>16} | {:>13.2}x | {:>13.2}x | {:>13.2}x | {:>13.2}x",
+        "Speedup vs Baseline",
+        "1.00x",
+        med_base / med_a,
+        med_base / med_ab,
+        med_base / med_abc,
+        med_base / med_nca
+    );
+    println!(
+        "{:<32} | {:>16} | {:>16} | {:>13.2}x | {:>13.2}x | {:>13.2}x",
+        "Speedup vs Variant A",
+        "-",
+        "1.00x",
+        med_a / med_ab,
+        med_a / med_abc,
+        med_a / med_nca
+    );
+    println!(
+        "============================================================================================================================\n"
+    );
 }

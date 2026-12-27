@@ -70,7 +70,9 @@ fn ws5b_stage0_vmm_stable_va_spike() {
         let m2 = unsafe { hipMemMap(va, size, 0, h2, 0) };
         let a2 = unsafe { hipMemSetAccess(va, size, &access, 1) };
         let u2 = unsafe { hipMemUnmap(va, size) };
-        eprintln!("[ws5b-vmm-spike] map1={m1:?} acc1={a1:?} unmap1={u1:?} map2={m2:?} acc2={a2:?} unmap2={u2:?}");
+        eprintln!(
+            "[ws5b-vmm-spike] map1={m1:?} acc1={a1:?} unmap1={u1:?} map2={m2:?} acc2={a2:?} unmap2={u2:?}"
+        );
         path_a_ok = m1 == 0 && a1 == 0 && u1 == 0 && m2 == 0 && a2 == 0 && u2 == 0;
     }
 
@@ -83,8 +85,12 @@ fn ws5b_stage0_vmm_stable_va_spike() {
     let _ = unsafe { hipMemAddressFree(va, size) };
 
     if path_a_ok {
-        eprintln!("[ws5b-vmm-spike] RESULT: PATH_A_CONFIRMED (stable GPU VA physical slab swap works!)");
+        eprintln!(
+            "[ws5b-vmm-spike] RESULT: PATH_A_CONFIRMED (stable GPU VA physical slab swap works!)"
+        );
     } else {
-        eprintln!("[ws5b-vmm-spike] RESULT: PATH_B (VMM remap failed; use graph-invalidation fallback)");
+        eprintln!(
+            "[ws5b-vmm-spike] RESULT: PATH_B (VMM remap failed; use graph-invalidation fallback)"
+        );
     }
 }

@@ -22,7 +22,10 @@ fn persisted_mcut_drives_the_production_prefill_route() {
     std::fs::create_dir_all(dir.join(".cache/grim")).unwrap();
     // Env-overridable so a mutation run can prove the route tracks the TABLE:
     // MCUT_TEST_CUT=4 (the RDNA4 default) must flip m=64 to the engine arm.
-    let cut: usize = std::env::var("MCUT_TEST_CUT").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let cut: usize = std::env::var("MCUT_TEST_CUT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
     std::fs::write(
         dir.join(".cache/grim/rocm_mcut_table.json"),
         format!(r#"{{"gfx1201|iq4nl|4096|4096": {cut}}}"#),
@@ -34,9 +37,12 @@ fn persisted_mcut_drives_the_production_prefill_route() {
         std::env::set_var("GRIM_IQ_MMQ_PREFILL", "1");
     }
     let dev = grim_backend_rocm::RocmDevice::shared(0);
-    let (_t1, route_m1) = time_matmul(&dev, KQuantScheme::IQ4NL, 32, 18, 4096, 4096, 1, 2).expect("m=1");
-    let (_t64, route_m64) = time_matmul(&dev, KQuantScheme::IQ4NL, 32, 18, 4096, 4096, 64, 2).expect("m=64");
-    let (_t128, route_m128) = time_matmul(&dev, KQuantScheme::IQ4NL, 32, 18, 4096, 4096, 128, 2).expect("m=128");
+    let (_t1, route_m1) =
+        time_matmul(&dev, KQuantScheme::IQ4NL, 32, 18, 4096, 4096, 1, 2).expect("m=1");
+    let (_t64, route_m64) =
+        time_matmul(&dev, KQuantScheme::IQ4NL, 32, 18, 4096, 4096, 64, 2).expect("m=64");
+    let (_t128, route_m128) =
+        time_matmul(&dev, KQuantScheme::IQ4NL, 32, 18, 4096, 4096, 128, 2).expect("m=128");
     eprintln!("[mcut-route] cut={cut} m1={route_m1} m64={route_m64} m128={route_m128}");
     // Read-back of the measured arm at the production entry with the seeded
     // cut: m=64 (== cut) is not engine-preferred and takes the WMMA-big arm,

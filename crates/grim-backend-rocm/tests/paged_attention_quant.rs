@@ -902,7 +902,10 @@ fn whitecrow_paged_sudot8_head128() {
         .map(|(g, w)| (*g as f64 - w).abs())
         .fold(0.0f64, f64::max);
     eprintln!("[quant-paged-sudot8] vs f32 reference: max err {worst:.4}");
-    assert!(worst < 0.15, "whitecrow sudot8 f32 fidelity too low: {worst}");
+    assert!(
+        worst < 0.15,
+        "whitecrow sudot8 f32 fidelity too low: {worst}"
+    );
 }
 
 /// Token-parallel (flash-decoding) split gate: `launch_paged_attention_quant_split`
@@ -1001,7 +1004,10 @@ fn whitecrow_paged_split_matches_serial_kernel() {
         .zeros(&Shape::new(vec![n_chunks * num_heads]), DType::F32)
         .unwrap();
     let po = dev
-        .zeros(&Shape::new(vec![n_chunks * num_heads * head_dim]), DType::F32)
+        .zeros(
+            &Shape::new(vec![n_chunks * num_heads * head_dim]),
+            DType::F32,
+        )
         .unwrap();
     let table = block_table(&dev);
     let mut out_split = dev.zeros(&q_shape, DType::F32).unwrap();
@@ -1046,7 +1052,10 @@ fn whitecrow_paged_split_matches_serial_kernel() {
         );
     }
     eprintln!("[quant-paged-split] split vs serial: max abs err {worst:.2e}");
-    assert!(split.iter().all(|x| x.is_finite()), "split output non-finite");
+    assert!(
+        split.iter().all(|x| x.is_finite()),
+        "split output non-finite"
+    );
 }
 
 /// Host-only calibration: how much error does the WhiteCrow encoder itself
@@ -1070,16 +1079,48 @@ fn whitecrow_host_quant_fidelity_baseline() {
         .map(|x| ((x as f32) * 0.1).sin())
         .collect();
 
-    let kd = grim_quant::dequant_whitecrow(&grim_quant::quant_whitecrow(&k_cpu).unwrap(), k_cpu.len()).unwrap();
-    let vd = grim_quant::dequant_whitecrow(&grim_quant::quant_whitecrow(&v_cpu).unwrap(), v_cpu.len()).unwrap();
-    let kerr = k_cpu.iter().zip(&kd).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    let verr = v_cpu.iter().zip(&vd).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let kd =
+        grim_quant::dequant_whitecrow(&grim_quant::quant_whitecrow(&k_cpu).unwrap(), k_cpu.len())
+            .unwrap();
+    let vd =
+        grim_quant::dequant_whitecrow(&grim_quant::quant_whitecrow(&v_cpu).unwrap(), v_cpu.len())
+            .unwrap();
+    let kerr = k_cpu
+        .iter()
+        .zip(&kd)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let verr = v_cpu
+        .iter()
+        .zip(&vd)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
 
     // The test's flat layout already matches the physical-token order (block_id
     // == b), so no page reordering is needed here.
-    let want = reference_attention(&q_cpu, &k_cpu, &v_cpu, NUM_HEADS as usize, NUM_KV_HEADS as usize, HEAD_DIM as usize, KV_SEQ_LEN as usize);
-    let got = reference_attention(&q_cpu, &kd, &vd, NUM_HEADS as usize, NUM_KV_HEADS as usize, HEAD_DIM as usize, KV_SEQ_LEN as usize);
-    let attn_err = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0.0f64, f64::max);
+    let want = reference_attention(
+        &q_cpu,
+        &k_cpu,
+        &v_cpu,
+        NUM_HEADS as usize,
+        NUM_KV_HEADS as usize,
+        HEAD_DIM as usize,
+        KV_SEQ_LEN as usize,
+    );
+    let got = reference_attention(
+        &q_cpu,
+        &kd,
+        &vd,
+        NUM_HEADS as usize,
+        NUM_KV_HEADS as usize,
+        HEAD_DIM as usize,
+        KV_SEQ_LEN as usize,
+    );
+    let attn_err = got
+        .iter()
+        .zip(&want)
+        .map(|(g, w)| (g - w).abs())
+        .fold(0.0f64, f64::max);
     eprintln!(
         "[whitecrow-host] dequant elem max err K={kerr:.4} V={verr:.4}; \
          host-dequant attention vs f32 ref max err {attn_err:.4}"

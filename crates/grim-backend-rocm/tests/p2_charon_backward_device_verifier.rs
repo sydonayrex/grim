@@ -21,7 +21,6 @@
 //! computation of the same math. Device-vs-host agreement at this
 //! tolerance proves the HIP kernel executes the decomposition correctly.
 
-
 use grim_backend_cpu::cpu_tensor;
 use grim_backend_rocm::RocmDevice;
 use grim_nn::Linear;

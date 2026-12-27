@@ -16,7 +16,6 @@
 //! assert numeric match AND arm identity separately (C2 split: D2D vs host
 //! MoE dispatch conflated under "forward matches").
 
-
 use grim_backend_cpu::cpu_tensor;
 use grim_backend_rocm::RocmDevice;
 use grim_backend_rocm::kernels::charon::RoutingAssignment;

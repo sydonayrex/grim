@@ -82,16 +82,35 @@ fn argmax_single_block_matches_host_and_legacy() {
         let out_dev = dev
             .zeros(&Shape::new(vec![256]), DType::F32)
             .expect("alloc out");
-        let xp = x_dev.as_ref().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap().device_ptr_u64().unwrap();
-        let op = out_dev.as_ref().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap().device_ptr_u64().unwrap();
+        let xp = x_dev
+            .as_ref()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .unwrap()
+            .device_ptr_u64()
+            .unwrap();
+        let op = out_dev
+            .as_ref()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .unwrap()
+            .device_ptr_u64()
+            .unwrap();
         dev.gpu_argmax_single_block_into_dev(xp, vocab, op)
             .expect("single-block argmax launch");
         dev.synchronize();
         let got = out_dev.to_cpu_vec_f32().unwrap()[0].to_bits();
         let want = host_argmax(x);
-        assert_eq!(got, want, "case {ci}: single-block argmax diverged from host");
+        assert_eq!(
+            got, want,
+            "case {ci}: single-block argmax diverged from host"
+        );
         // Cross-check against the legacy two-stage path on the same input.
-        let xr = x_dev.as_ref().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+        let xr = x_dev
+            .as_ref()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .unwrap();
         let legacy = dev.gpu_argmax(xr).expect("legacy argmax");
         assert_eq!(legacy, want, "case {ci}: legacy argmax diverged from host");
     }
@@ -101,8 +120,20 @@ fn argmax_single_block_matches_host_and_legacy() {
     x[42] = 1e6;
     let x_dev = CoreTensorOps::from_cpu(&dev, &x, &Shape::new(vec![vocab]), DType::F32).unwrap();
     let out_dev = dev.zeros(&Shape::new(vec![256]), DType::F32).unwrap();
-    let xp = x_dev.as_ref().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap().device_ptr_u64().unwrap();
-    let op = out_dev.as_ref().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap().device_ptr_u64().unwrap();
+    let xp = x_dev
+        .as_ref()
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .unwrap()
+        .device_ptr_u64()
+        .unwrap();
+    let op = out_dev
+        .as_ref()
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .unwrap()
+        .device_ptr_u64()
+        .unwrap();
     dev.gpu_argmax_single_block_into_dev(xp, vocab, op).unwrap();
     dev.synchronize();
     assert_eq!(out_dev.to_cpu_vec_f32().unwrap()[0].to_bits(), 42u32);

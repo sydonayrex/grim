@@ -4,7 +4,18 @@ use grim_backend_rocm::kernels::wmma_iq_gemm::KERNEL_SOURCE;
 fn oracle_ieee754_magic_bias_i32_to_f32_is_exact() {
     const MAGIC_I32: i32 = 0x4B40_0000;
     const MAGIC_F32: f32 = 12_582_912.0;
-    for x in [-4_194_304i32, -1_000_000, -32768, -1, 0, 1, 42, 32767, 1_000_000, 4_194_303] {
+    for x in [
+        -4_194_304i32,
+        -1_000_000,
+        -32768,
+        -1,
+        0,
+        1,
+        42,
+        32767,
+        1_000_000,
+        4_194_303,
+    ] {
         let bits = (x.wrapping_add(MAGIC_I32)) as u32;
         let fast = f32::from_bits(bits) - MAGIC_F32;
         let exact = x as f32;
@@ -18,9 +29,7 @@ fn oracle_iq_sign_bytes_and_two_complement_negate_exact() {
         let b = (s4 & 1) | ((s4 & 2) << 7) | ((s4 & 4) << 14) | ((s4 & 8) << 21);
         b.wrapping_mul(0xFF)
     };
-    let iq_negate = |grid: u32, m: u32| -> u32 {
-        (grid ^ m).wrapping_add(m & 0x0101_0101u32)
-    };
+    let iq_negate = |grid: u32, m: u32| -> u32 { (grid ^ m).wrapping_add(m & 0x0101_0101u32) };
 
     let grid_bytes: [i8; 4] = [3, 17, 45, 113];
     let grid_u32 = u32::from_le_bytes(grid_bytes.map(|b| b as u8));

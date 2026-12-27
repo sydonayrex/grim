@@ -20,7 +20,7 @@
 //! Run: GRIM_GPU_TEST=1 GRIM_RUN_GPU_TEST=1 cargo test -p grim-backend-rocm \
 //!        --release --test iq_decode_m1_classification -- --nocapture
 
-use grim_backend_rocm::{as_rocm, RocmDevice};
+use grim_backend_rocm::{RocmDevice, as_rocm};
 use grim_tensor::{ArithType, BackendStorage, DType, KQuantScheme, MemoryOps, Shape, Storage};
 use std::time::Instant;
 
@@ -72,27 +72,45 @@ fn make_arm(
         dev,
         &packed,
         &Shape::new(vec![n, k]),
-        DType { arith: ArithType::F32, storage: Storage::KQuant(scheme) },
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::KQuant(scheme),
+        },
     )?;
     let a_vals: Vec<f32> = (0..k).map(|_| rng.next_f32()).collect();
     let a = MemoryOps::from_cpu_bytes(
         dev,
         unsafe { std::slice::from_raw_parts(a_vals.as_ptr() as *const u8, a_vals.len() * 4) },
         &Shape::new(vec![1, k]),
-        DType { arith: ArithType::F32, storage: Storage::Native },
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::Native,
+        },
     )?;
     let q81 = MemoryOps::alloc_storage(
         dev,
         &Shape::new(vec![(k / 32) * 36]),
-        DType { arith: ArithType::U8, storage: Storage::Native },
+        DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        },
     )?;
     dev.launch_quantize_q8_1(as_rocm(a.as_ref())?, as_rocm(q81.as_ref())?, 1, k)?;
     let out = MemoryOps::alloc_storage(
         dev,
         &Shape::new(vec![1, n]),
-        DType { arith: ArithType::F32, storage: Storage::Native },
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::Native,
+        },
     )?;
-    Ok(Arm { w, a, q81, out, bytes: (n * col_packed.len()) as f64 })
+    Ok(Arm {
+        w,
+        a,
+        q81,
+        out,
+        bytes: (n * col_packed.len()) as f64,
+    })
 }
 
 fn launch(dev: &RocmDevice, arm: &Arm) -> grim_tensor::Result<()> {
@@ -146,10 +164,34 @@ fn iq_decode_m1_classification() -> TestResult {
 
     let k = 5120usize;
     // (name, scheme, quant fn, block bytes, production N ~ 64 MB)
-    let formats: [(&str, KQuantScheme, fn(&[f32]) -> grim_tensor::Result<Vec<u8>>, usize, usize); 3] = [
-        ("IQ2_S", KQuantScheme::IQ2S, grim_quant::quant_iq2s, 82, 39424),
-        ("IQ2_XXS", KQuantScheme::IQ2XXS, grim_quant::quant_iq2xxs, 66, 48640),
-        ("IQ3_S", KQuantScheme::IQ3S, grim_quant::quant_iq3s, 110, 28672),
+    let formats: [(
+        &str,
+        KQuantScheme,
+        fn(&[f32]) -> grim_tensor::Result<Vec<u8>>,
+        usize,
+        usize,
+    ); 3] = [
+        (
+            "IQ2_S",
+            KQuantScheme::IQ2S,
+            grim_quant::quant_iq2s,
+            82,
+            39424,
+        ),
+        (
+            "IQ2_XXS",
+            KQuantScheme::IQ2XXS,
+            grim_quant::quant_iq2xxs,
+            66,
+            48640,
+        ),
+        (
+            "IQ3_S",
+            KQuantScheme::IQ3S,
+            grim_quant::quant_iq3s,
+            110,
+            28672,
+        ),
     ];
 
     for (name, scheme, quant, block_bytes, big_n) in formats {

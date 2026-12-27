@@ -8,8 +8,8 @@
 use std::time::Instant;
 
 use grim_backend_rocm::device::util::gpu_test_lock;
-use grim_backend_rocm::kernels::charon::{moe_align_block_size, RoutingAssignment};
-use grim_backend_rocm::{as_rocm, dev_ptr, gpu_test_enabled, RocmDevice};
+use grim_backend_rocm::kernels::charon::{RoutingAssignment, moe_align_block_size};
+use grim_backend_rocm::{RocmDevice, as_rocm, dev_ptr, gpu_test_enabled};
 use grim_tensor::dtype::DType;
 use grim_tensor::{BackendStorage, CoreTensorOps, MemoryOps, Shape};
 
@@ -276,12 +276,16 @@ fn run_gemv_vs_gemm_bench(cfg: &BenchConfig) {
         "\nResults summary ({} iters, per dispatch):",
         cfg.bench_iters
     );
-    println!("-----------------------------------------------------------------------------------------");
+    println!(
+        "-----------------------------------------------------------------------------------------"
+    );
     println!(
         "{:<36} | {:<16} | {:<16} | {:<14}",
         "Metric", "Scythe GEMV", "Scythe WMMA GEMM", "Speedup"
     );
-    println!("-----------------------------------------------------------------------------------------");
+    println!(
+        "-----------------------------------------------------------------------------------------"
+    );
     println!(
         "{:<36} | {:>13.2} us | {:>13.2} us | {:>12.2}x ({})",
         "Kernel Latency (Sync Median)",
@@ -308,7 +312,9 @@ fn run_gemv_vs_gemm_bench(cfg: &BenchConfig) {
         gemm_tokens_per_sec,
         gemm_tokens_per_sec / gemv_tokens_per_sec
     );
-    println!("-----------------------------------------------------------------------------------------\n");
+    println!(
+        "-----------------------------------------------------------------------------------------\n"
+    );
 }
 
 #[test]

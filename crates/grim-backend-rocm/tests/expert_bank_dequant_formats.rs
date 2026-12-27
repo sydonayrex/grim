@@ -254,17 +254,13 @@ fn expert_bank_dequant_all_formats_match_host_oracle() {
     // IQ1_M LAST: census rule from the plan (its 56-byte stride is asserted
     // explicitly below).
     let formats = [
-        FMT_IQ3S,
-        FMT_Q4K,
-        FMT_IQ3XXS,
-        FMT_IQ2S,
-        FMT_IQ2XS,
-        FMT_IQ2XXS,
-        FMT_IQ1M,
+        FMT_IQ3S, FMT_Q4K, FMT_IQ3XXS, FMT_IQ2S, FMT_IQ2XS, FMT_IQ2XXS, FMT_IQ1M,
     ];
 
     // Deterministic activation for the arm-shaped matmul check.
-    let act: Vec<f32> = (0..HIDDEN).map(|i| ((i % 17) as f32 - 8.0) * 0.0625).collect();
+    let act: Vec<f32> = (0..HIDDEN)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.0625)
+        .collect();
 
     for fmt in formats {
         let bb = block_bytes(fmt);
@@ -302,7 +298,9 @@ fn expert_bank_dequant_all_formats_match_host_oracle() {
         let down_row_bytes = (DOWN_BLOCKS_PER_ROW * device_block_bytes(fmt)) as u64;
 
         // One-expert routing table: one 64-bit bank address as two u32 words.
-        let addr = rocm_of(&gate_st).device_ptr_checked().expect("gate bank ptr");
+        let addr = rocm_of(&gate_st)
+            .device_ptr_checked()
+            .expect("gate bank ptr");
         let mut words = Vec::with_capacity(2);
         words.extend_from_slice(&(addr as u32).to_le_bytes());
         words.extend_from_slice(&((addr >> 32) as u32).to_le_bytes());
@@ -348,7 +346,11 @@ fn expert_bank_dequant_all_formats_match_host_oracle() {
             let row_bytes = blocks_per_row * bb;
             let mut flat = Vec::with_capacity(n_rows * k);
             for r in 0..n_rows {
-                flat.extend_from_slice(&host_dequant(fmt, &blob[r * row_bytes..(r + 1) * row_bytes], k));
+                flat.extend_from_slice(&host_dequant(
+                    fmt,
+                    &blob[r * row_bytes..(r + 1) * row_bytes],
+                    k,
+                ));
             }
             flat
         };
@@ -360,9 +362,17 @@ fn expert_bank_dequant_all_formats_match_host_oracle() {
         let got_up = read_f32(&out_up, INTER * HIDDEN);
         let got_down = read_f32(&out_down, HIDDEN * INTER);
 
-        check_bank(&format!("{} gate bank", fmt_name(fmt)), &got_gate, &want_gate);
+        check_bank(
+            &format!("{} gate bank", fmt_name(fmt)),
+            &got_gate,
+            &want_gate,
+        );
         check_bank(&format!("{} up bank", fmt_name(fmt)), &got_up, &want_up);
-        check_bank(&format!("{} down bank", fmt_name(fmt)), &got_down, &want_down);
+        check_bank(
+            &format!("{} down bank", fmt_name(fmt)),
+            &got_down,
+            &want_down,
+        );
 
         // Arm-shaped consumer check: the prefill arm's first GEMM is
         // Y = X * B^T over the dequantized [out, in] bank; the same matmul on
@@ -505,9 +515,13 @@ fn expert_bank_exactness_and_cancellation() {
                 worst = i;
             }
         }
-        eprintln!("[exactness] {} max_abs={max_abs:e} at [{worst}]", fmt_name(fmt));
+        eprintln!(
+            "[exactness] {} max_abs={max_abs:e} at [{worst}]",
+            fmt_name(fmt)
+        );
         assert_eq!(
-            max_abs, 0.0,
+            max_abs,
+            0.0,
             "{}: the dyadic decode must be bitwise equal to the oracle",
             fmt_name(fmt)
         );

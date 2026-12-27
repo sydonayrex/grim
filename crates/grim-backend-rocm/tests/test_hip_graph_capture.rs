@@ -168,8 +168,8 @@ fn test_hip_graph_multi_op_decode_cycle() -> TestResult {
         // Manual capture of the same 4-op pipeline, then destroy exactly ONE
         // of the two handles: isolates which driver destroy corrupts the heap.
         use grim_backend_rocm::{
-            hipGraphDestroy, hipGraphExecDestroy, hipGraphInstantiate,
-            hipStreamBeginCapture, hipStreamEndCapture,
+            hipGraphDestroy, hipGraphExecDestroy, hipGraphInstantiate, hipStreamBeginCapture,
+            hipStreamEndCapture,
         };
         use std::os::raw::c_void;
         let stream = dev.get_stream_from_pool(0).unwrap();
@@ -179,13 +179,27 @@ fn test_hip_graph_multi_op_decode_cycle() -> TestResult {
             let mut g: *mut c_void = std::ptr::null_mut();
             assert_eq!(hipStreamBeginCapture(stream, 2) as u32, 0);
             // Re-issue the 4 ops under capture.
-            let (mm, _) = CoreTensorOps::matmul(&dev, a_dev.as_ref(), b_dev.as_ref(), &out_shape).unwrap();
-            let (biased, _) = CoreTensorOps::add(&dev, mm.as_ref(), bias_dev.as_ref(), &out_shape).unwrap();
-            let (normed, _) = CoreTensorOps::rms_norm(&dev, biased.as_ref(), norm_w_dev.as_ref(), 1e-5, &out_shape).unwrap();
-            let (_scaled, _) = CoreTensorOps::mul(&dev, normed.as_ref(), scale_dev.as_ref(), &out_shape).unwrap();
+            let (mm, _) =
+                CoreTensorOps::matmul(&dev, a_dev.as_ref(), b_dev.as_ref(), &out_shape).unwrap();
+            let (biased, _) =
+                CoreTensorOps::add(&dev, mm.as_ref(), bias_dev.as_ref(), &out_shape).unwrap();
+            let (normed, _) = CoreTensorOps::rms_norm(
+                &dev,
+                biased.as_ref(),
+                norm_w_dev.as_ref(),
+                1e-5,
+                &out_shape,
+            )
+            .unwrap();
+            let (_scaled, _) =
+                CoreTensorOps::mul(&dev, normed.as_ref(), scale_dev.as_ref(), &out_shape).unwrap();
             assert_eq!(hipStreamEndCapture(stream, &mut g) as u32, 0);
             let mut exec: *mut c_void = std::ptr::null_mut();
-            assert_eq!(hipGraphInstantiate(&mut exec, g, std::ptr::null_mut(), std::ptr::null_mut(), 0) as u32, 0);
+            assert_eq!(
+                hipGraphInstantiate(&mut exec, g, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+                    as u32,
+                0
+            );
             dev.synchronize();
             eprintln!("[tail] manual capture + instantiate done");
             if mode == "replay_only" {
@@ -363,10 +377,13 @@ fn scratch_e_in_original_binary() {
     let scale_data: Vec<f32> = (0..m * n).map(|i| 0.5 + ((i % 5) as f32 * 0.1)).collect();
     let scale_dev = CoreTensorOps::from_cpu(&dev, &scale_data, &out_shape, DType::F32).unwrap();
     {
-        let (mm, _) = CoreTensorOps::matmul(&dev, a_dev.as_ref(), b_dev.as_ref(), &out_shape).unwrap();
-        let (biased, _) = CoreTensorOps::add(&dev, mm.as_ref(), bias_dev.as_ref(), &out_shape).unwrap();
+        let (mm, _) =
+            CoreTensorOps::matmul(&dev, a_dev.as_ref(), b_dev.as_ref(), &out_shape).unwrap();
+        let (biased, _) =
+            CoreTensorOps::add(&dev, mm.as_ref(), bias_dev.as_ref(), &out_shape).unwrap();
         let (normed, _) =
-            CoreTensorOps::rms_norm(&dev, biased.as_ref(), norm_w_dev.as_ref(), 1e-5, &out_shape).unwrap();
+            CoreTensorOps::rms_norm(&dev, biased.as_ref(), norm_w_dev.as_ref(), 1e-5, &out_shape)
+                .unwrap();
         let (_scaled, _) =
             CoreTensorOps::mul(&dev, normed.as_ref(), scale_dev.as_ref(), &out_shape).unwrap();
         dev.synchronize();
@@ -376,12 +393,20 @@ fn scratch_e_in_original_binary() {
     let graph_key = "test_hip_graph_decode_pipeline";
     dev.begin_graph_capture(graph_key).unwrap();
     eprintln!("[D-trunc] capture begun");
-    let (mm_cap, _) = CoreTensorOps::matmul(&dev, a_dev.as_ref(), b_dev.as_ref(), &out_shape).unwrap();
+    let (mm_cap, _) =
+        CoreTensorOps::matmul(&dev, a_dev.as_ref(), b_dev.as_ref(), &out_shape).unwrap();
     eprintln!("[D-trunc] captured mm");
-    let (biased_cap, _) = CoreTensorOps::add(&dev, mm_cap.as_ref(), bias_dev.as_ref(), &out_shape).unwrap();
+    let (biased_cap, _) =
+        CoreTensorOps::add(&dev, mm_cap.as_ref(), bias_dev.as_ref(), &out_shape).unwrap();
     eprintln!("[D-trunc] captured add");
-    let (normed_cap, _) =
-        CoreTensorOps::rms_norm(&dev, biased_cap.as_ref(), norm_w_dev.as_ref(), 1e-5, &out_shape).unwrap();
+    let (normed_cap, _) = CoreTensorOps::rms_norm(
+        &dev,
+        biased_cap.as_ref(),
+        norm_w_dev.as_ref(),
+        1e-5,
+        &out_shape,
+    )
+    .unwrap();
     eprintln!("[D-trunc] captured rms");
     let (scaled_cap, _) =
         CoreTensorOps::mul(&dev, normed_cap.as_ref(), scale_dev.as_ref(), &out_shape).unwrap();
@@ -402,16 +427,27 @@ fn scratch_e_in_original_binary() {
         let graph_out = scaled_cap.to_cpu_vec_f32().unwrap();
         eprintln!("[D-trunc] step {step} read done");
         let a_eager = CoreTensorOps::from_cpu(&dev, &a_data, &a_shape, DType::F32).unwrap();
-        let (mm_eag, _) = CoreTensorOps::matmul(&dev, a_eager.as_ref(), b_dev.as_ref(), &out_shape).unwrap();
-        let (bias_eag, _) = CoreTensorOps::add(&dev, mm_eag.as_ref(), bias_dev.as_ref(), &out_shape).unwrap();
-        let (norm_eag, _) =
-            CoreTensorOps::rms_norm(&dev, bias_eag.as_ref(), norm_w_dev.as_ref(), 1e-5, &out_shape).unwrap();
+        let (mm_eag, _) =
+            CoreTensorOps::matmul(&dev, a_eager.as_ref(), b_dev.as_ref(), &out_shape).unwrap();
+        let (bias_eag, _) =
+            CoreTensorOps::add(&dev, mm_eag.as_ref(), bias_dev.as_ref(), &out_shape).unwrap();
+        let (norm_eag, _) = CoreTensorOps::rms_norm(
+            &dev,
+            bias_eag.as_ref(),
+            norm_w_dev.as_ref(),
+            1e-5,
+            &out_shape,
+        )
+        .unwrap();
         let (scale_eag, _) =
             CoreTensorOps::mul(&dev, norm_eag.as_ref(), scale_dev.as_ref(), &out_shape).unwrap();
         dev.synchronize();
         let eager_out = scale_eag.to_cpu_vec_f32().unwrap();
         for i in 0..eager_out.len() {
-            assert!((eager_out[i] - graph_out[i]).abs() < 1e-4, "step {step} idx {i}");
+            assert!(
+                (eager_out[i] - graph_out[i]).abs() < 1e-4,
+                "step {step} idx {i}"
+            );
         }
         eprintln!("[D-trunc] step {step} parity ok");
     }
@@ -435,7 +471,8 @@ fn graph_replay_attention_matches_eager_after_inplace_mutation() -> TestResult {
         return Ok(());
     };
     // Preallocated Q/K/V in decode shape (matches qkv_attention.rs fixtures).
-    let (seq_len, num_heads, num_kv_heads, head_dim, kv_seq_len) = (4usize, 4usize, 4usize, 8usize, 4usize);
+    let (seq_len, num_heads, num_kv_heads, head_dim, kv_seq_len) =
+        (4usize, 4usize, 4usize, 8usize, 4usize);
     let out_shape = Shape::from_slice(&[seq_len, num_heads, head_dim]);
     let kv_shape = Shape::from_slice(&[kv_seq_len, num_kv_heads, head_dim]);
     let mut q_data: Vec<f32> = (0..(seq_len * num_heads * head_dim))
@@ -517,7 +554,10 @@ fn graph_replay_attention_matches_eager_after_inplace_mutation() -> TestResult {
             diff = diff.max((a - b).abs());
         }
         eprintln!("[graph-attn] pre-mutation replay-vs-eager max diff={diff:.3e}");
-        assert!(diff <= 1e-5, "pre-mutation replay diverges from eager: {diff:.3e}");
+        assert!(
+            diff <= 1e-5,
+            "pre-mutation replay diverges from eager: {diff:.3e}"
+        );
 
         // Mutate ONE element of Q in place (10-step template, condensed to one
         // mutation), replay again, and require the replayed output == eager.
@@ -552,7 +592,6 @@ fn graph_replay_attention_matches_eager_after_inplace_mutation() -> TestResult {
     Ok(())
 }
 
-
 /// `copy_via_route` must be recorded INTO the graph.
 ///
 /// It issues its copy on a stream chosen internally; a pooled (non-capture)
@@ -582,7 +621,13 @@ fn test_hip_graph_copy_via_route_is_recorded_under_capture() -> TestResult {
     let b_ptr = BackendStorage::device_ptr(b.as_ref()).expect("b ptr") as *mut std::ffi::c_void;
 
     dev.begin_graph_capture(graph_key)?;
-    dev.copy_via_route(dev.ordinal() as i32, dev.ordinal() as i32, a_ptr, b_ptr, 8 * 4)?;
+    dev.copy_via_route(
+        dev.ordinal() as i32,
+        dev.ordinal() as i32,
+        a_ptr,
+        b_ptr,
+        8 * 4,
+    )?;
     dev.end_graph_capture(graph_key)?;
 
     // Mutate both operands AFTER capture: only a recorded copy can reproduce a.

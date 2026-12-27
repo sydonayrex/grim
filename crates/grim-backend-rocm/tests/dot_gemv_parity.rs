@@ -223,7 +223,11 @@ fn dot4_all_negative_probe() {
             worst_rel = rel;
         }
     }
-    eprintln!("[dot4-all-negative] n={n} k={k} worst_rel={worst_rel:.3e} sample got={:?} want={:?}", &got[..4], &want[..4]);
+    eprintln!(
+        "[dot4-all-negative] n={n} k={k} worst_rel={worst_rel:.3e} sample got={:?} want={:?}",
+        &got[..4],
+        &want[..4]
+    );
     // Constant-input dot sums k=1024 f32 products; f32 summation order
     // across lanes/K-halves leaves a ~6e-5 relative residual (measured
     // on gfx1201: 511.9375 vs 511.96875). A true NEG-bit bug is O(1e2)
@@ -263,7 +267,11 @@ fn dot_gemv_tail_k() {
     let m = 1usize;
     let n = 1024usize;
     let k = 288usize;
-    assert_eq!(k % 32, 0, "tail K must satisfy the 32-alignment dispatch gate");
+    assert_eq!(
+        k % 32,
+        0,
+        "tail K must satisfy the 32-alignment dispatch gate"
+    );
     assert_ne!(k % 256, 0, "tail K must NOT be a multiple of 256");
 
     let (a, b_packed) = build_q80_case(m, n, k);
@@ -279,7 +287,9 @@ fn dot_gemv_tail_k() {
     // block magnitude). worst_rel is inflated by near-zero elements —
     // the max_diff/amax ratio is the discriminator here.
     let ratio = diff / amax;
-    eprintln!("[dot4-tail-k] n={n} k={k} max_diff={diff} amax={amax} ratio={ratio:.4} worst_rel={worst}");
+    eprintln!(
+        "[dot4-tail-k] n={n} k={k} max_diff={diff} amax={amax} ratio={ratio:.4} worst_rel={worst}"
+    );
     assert!(
         ratio <= 0.05,
         "dot4 GEMV diverges from CPU reference at tail K={k}: diff={diff} amax={amax} ratio={ratio} worst_rel={worst} (whole-block tail drop would be ratio >= 0.5)"
@@ -837,7 +847,9 @@ fn q6k_head_parity() {
 
     let mut seed = 0x9070_5120u64;
     let mut rand = move || {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((seed >> 33) as f32 / u32::MAX as f32) * 2.0 - 1.0
     };
 
@@ -849,8 +861,9 @@ fn q6k_head_parity() {
         arith: ArithType::F32,
         storage: Storage::KQuant(KQuantScheme::Q6K),
     };
-    let b_dev = MemoryOps::from_cpu_bytes(&dev, &b_bytes, &Shape::new(vec![b_bytes.len()]), q6k_dtype)
-        .expect("upload q6k head weights");
+    let b_dev =
+        MemoryOps::from_cpu_bytes(&dev, &b_bytes, &Shape::new(vec![b_bytes.len()]), q6k_dtype)
+            .expect("upload q6k head weights");
 
     let a_dev = CoreTensorOps::from_cpu(&dev, &a_f32, &Shape::new(vec![m, k]), DType::F32).unwrap();
     let out_shape = Shape::new(vec![m, n]);
@@ -889,7 +902,9 @@ fn q6k_head_parity() {
             worst_rel = rel;
         }
     }
-    eprintln!("[q6k-head-parity] worst relative error vs host oracle: {worst_rel:.6e} (scale: {scale:.3})");
+    eprintln!(
+        "[q6k-head-parity] worst relative error vs host oracle: {worst_rel:.6e} (scale: {scale:.3})"
+    );
     assert!(
         worst_rel <= 5e-3,
         "q6k head diverges from oracle: worst_rel={worst_rel} > 5e-3"
@@ -3278,8 +3293,12 @@ fn dot4_q80_gemv_deterministic_across_runs() {
 #[test]
 fn probe_blk3_wq_dispatch_vs_direct() {
     let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
-    let Some(dev) = gpu_device() else { return; };
-    let Ok(bytes) = std::fs::read("/tmp/real_w_blk3_wq__attention_layer_.bin") else { return; };
+    let Some(dev) = gpu_device() else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read("/tmp/real_w_blk3_wq__attention_layer_.bin") else {
+        return;
+    };
     let k = 5120usize;
     let row_bytes = (k / 256) * 176;
     let n = bytes.len() / row_bytes;
@@ -3289,8 +3308,12 @@ fn probe_blk3_wq_dispatch_vs_direct() {
         (((seed >> 33) as u32) as f32 / u32::MAX as f32) * 2.0 - 1.0
     };
     let a_f32: Vec<f32> = (0..k).map(|_| rand()).collect();
-    let q5k_dtype = DType { arith: ArithType::F32, storage: Storage::KQuant(KQuantScheme::Q5K) };
-    let b_dev = MemoryOps::from_cpu_bytes(&dev, &bytes, &Shape::new(vec![bytes.len()]), q5k_dtype).unwrap();
+    let q5k_dtype = DType {
+        arith: ArithType::F32,
+        storage: Storage::KQuant(KQuantScheme::Q5K),
+    };
+    let b_dev =
+        MemoryOps::from_cpu_bytes(&dev, &bytes, &Shape::new(vec![bytes.len()]), q5k_dtype).unwrap();
     let a_dev = CoreTensorOps::from_cpu(&dev, &a_f32, &Shape::new(vec![1, k]), DType::F32).unwrap();
     let col = 10244usize;
     let w_row = grim_quant::dequant_q5k(&bytes[col * row_bytes..(col + 1) * row_bytes], k).unwrap();
@@ -3298,7 +3321,13 @@ fn probe_blk3_wq_dispatch_vs_direct() {
 
     // Path 1: quantized_matmul (what the real-weight test calls).
     let (s, h) = dev
-        .quantized_matmul(a_dev.as_ref(), b_dev.as_ref(), &[], grim_tensor::QuantFormat::Q5K, &Shape::new(vec![1, n]))
+        .quantized_matmul(
+            a_dev.as_ref(),
+            b_dev.as_ref(),
+            &[],
+            grim_tensor::QuantFormat::Q5K,
+            &Shape::new(vec![1, n]),
+        )
         .unwrap();
     h.synchronize().unwrap();
     let via_dispatch = s.to_cpu_vec_f32().unwrap()[col];
@@ -3307,12 +3336,29 @@ fn probe_blk3_wq_dispatch_vs_direct() {
     let out_dev = CoreTensorOps::zeros(&dev, &Shape::new(vec![1, n]), DType::F32).unwrap();
     let q81_dev = CoreTensorOps::zeros(&dev, &Shape::new(vec![(k / 32) * 36]), DType::U8).unwrap();
     let as_r = grim_backend_rocm::device::util::as_rocm;
-    let _ = dev.launch_quantize_q8_1(as_r(a_dev.as_ref()).unwrap(), as_r(q81_dev.as_ref()).unwrap(), 1, k).unwrap();
+    let _ = dev
+        .launch_quantize_q8_1(
+            as_r(a_dev.as_ref()).unwrap(),
+            as_r(q81_dev.as_ref()).unwrap(),
+            1,
+            k,
+        )
+        .unwrap();
     dev.synchronize();
-    dev.launch_dot4_q5k_q81_gemv_for_ab(as_r(q81_dev.as_ref()).unwrap(), as_r(b_dev.as_ref()).unwrap(), as_r(out_dev.as_ref()).unwrap(), 1, n, k).unwrap();
+    dev.launch_dot4_q5k_q81_gemv_for_ab(
+        as_r(q81_dev.as_ref()).unwrap(),
+        as_r(b_dev.as_ref()).unwrap(),
+        as_r(out_dev.as_ref()).unwrap(),
+        1,
+        n,
+        k,
+    )
+    .unwrap();
     dev.synchronize();
     let direct = out_dev.to_cpu_vec_f32().unwrap()[col];
-    eprintln!("[probe-dispatch] col={col} ref={ref0:.4e} via_dispatch={via_dispatch:.4e} direct={direct:.4e}");
+    eprintln!(
+        "[probe-dispatch] col={col} ref={ref0:.4e} via_dispatch={via_dispatch:.4e} direct={direct:.4e}"
+    );
     // Host Q8_1 emulation of the activation (per 32-block: d=amax/127, q=round(x/d)).
     let mut a_q = vec![0f32; k];
     for b in 0..k / 32 {
@@ -3334,10 +3380,17 @@ fn probe_blk3_wq_dispatch_vs_direct() {
         let e = (all[c] - r).abs();
         if e > 0.05 {
             bad += 1;
-            if first_bad == usize::MAX { first_bad = c; }
+            if first_bad == usize::MAX {
+                first_bad = c;
+            }
         }
-        if e > worst.1 { worst = (c, e); }
+        if e > worst.1 {
+            worst = (c, e);
+        }
     }
     let wq: f32 = a_q.iter().zip(&w_row).map(|(x, y)| x * y).sum();
-    eprintln!("[probe-dispatch] host-q81 ref at col {col} = {wq:.4e}; sampled cols bad(>0.05)={bad}/{} first_bad={first_bad} worst={worst:?}", (n + 15) / 16);
+    eprintln!(
+        "[probe-dispatch] host-q81 ref at col {col} = {wq:.4e}; sampled cols bad(>0.05)={bad}/{} first_bad={first_bad} worst={worst:?}",
+        (n + 15) / 16
+    );
 }

@@ -25,7 +25,14 @@ fn gpu_device() -> Option<RocmDevice> {
 /// CPU reference: row-wise softmax, then `dL/dz = f * (delta - P)`.
 /// Rows whose target is `ignore_index` or out of range yield zeros (matches
 /// the kernel's early-out).
-fn ref_grad(logits: &[f32], targets: &[u32], d_loss: f32, ignore_index: u32, vocab: usize, seq_len: usize) -> Vec<f32> {
+fn ref_grad(
+    logits: &[f32],
+    targets: &[u32],
+    d_loss: f32,
+    ignore_index: u32,
+    vocab: usize,
+    seq_len: usize,
+) -> Vec<f32> {
     let mut out = vec![0.0f32; seq_len * vocab];
     for row in 0..seq_len {
         let t = targets[row];
@@ -62,7 +69,16 @@ fn check_rel(what: &str, got: &[f32], want: &[f32], tol: f32) {
     println!("{what}: worst rel error {worst:.3e} (tol {tol:.0e})");
 }
 
-fn run(dev: &RocmDevice, alloc: &Arc<RocmCachingAllocator>, logits: &[f32], targets: &[u32], d_loss: f32, ignore_index: u32, vocab: usize, seq_len: usize) -> Vec<f32> {
+fn run(
+    dev: &RocmDevice,
+    alloc: &Arc<RocmCachingAllocator>,
+    logits: &[f32],
+    targets: &[u32],
+    d_loss: f32,
+    ignore_index: u32,
+    vocab: usize,
+    seq_len: usize,
+) -> Vec<f32> {
     let logits_s = RocmStorage::copy_from_host(
         logits,
         &Shape::new(vec![seq_len, vocab]),
@@ -80,13 +96,8 @@ fn run(dev: &RocmDevice, alloc: &Arc<RocmCachingAllocator>, logits: &[f32], targ
         0,
     )
     .expect("targets h2d");
-    let grad_s = RocmStorage::alloc_gpu(
-        &Shape::new(vec![seq_len, vocab]),
-        DType::F32,
-        alloc,
-        0,
-    )
-    .expect("grad alloc");
+    let grad_s = RocmStorage::alloc_gpu(&Shape::new(vec![seq_len, vocab]), DType::F32, alloc, 0)
+        .expect("grad alloc");
     dev.launch_log_softmax_vjp(
         &logits_s,
         &targets_s,
@@ -117,7 +128,16 @@ fn log_softmax_vjp_matches_cpu_reference() {
     let targets: Vec<u32> = vec![0, 7, 32, 16];
     let (d_loss, ignore_index) = (0.73f32, 999u32);
 
-    let got = run(&dev, &alloc, &logits, &targets, d_loss, ignore_index, vocab, seq_len);
+    let got = run(
+        &dev,
+        &alloc,
+        &logits,
+        &targets,
+        d_loss,
+        ignore_index,
+        vocab,
+        seq_len,
+    );
     let want = ref_grad(&logits, &targets, d_loss, ignore_index, vocab, seq_len);
     check_rel("log_softmax_vjp", &got, &want, 1e-4);
 }
@@ -135,7 +155,16 @@ fn log_softmax_vjp_ignored_rows_are_zero() {
     let targets: Vec<u32> = vec![999, 17, 5, 999];
     let ignore_index = 999u32;
 
-    let got = run(&dev, &alloc, &logits, &targets, 1.0, ignore_index, vocab, seq_len);
+    let got = run(
+        &dev,
+        &alloc,
+        &logits,
+        &targets,
+        1.0,
+        ignore_index,
+        vocab,
+        seq_len,
+    );
     // Ignored / out-of-range rows must be exactly zero.
     for row in [0usize, 1, 3] {
         for v in 0..vocab {

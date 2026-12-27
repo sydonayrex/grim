@@ -3,9 +3,7 @@
 //! Run:
 //!   cargo test --release -p grim-backend-rocm --test long_ctx_bench -- --ignored --nocapture
 
-use grim_backend_rocm::kernels::qkv_attention::{
-    launch_qkv_attention_dev_batch_q81, KvRingPolicy,
-};
+use grim_backend_rocm::kernels::qkv_attention::{KvRingPolicy, launch_qkv_attention_dev_batch_q81};
 use grim_backend_rocm::{AttentionOps, CoreTensorOps, MemoryOps, RocmDevice};
 use grim_tensor::{DType, Shape};
 use std::time::Instant;
@@ -42,8 +40,13 @@ fn bench_decode_splitk_and_prefill_wmma() {
         } else {
             320.0
         };
-        println!("\n================ GPU {ord} ({}) peak {peak_gb_s:.0} GB/s ================", dev.gpu_target_str());
-        println!("--- Shipped Decode Split-K Attention (n_heads={num_heads}, n_kv={num_kv_heads}, hd={head_dim}, SPLIT_K=8) ---");
+        println!(
+            "\n================ GPU {ord} ({}) peak {peak_gb_s:.0} GB/s ================",
+            dev.gpu_target_str()
+        );
+        println!(
+            "--- Shipped Decode Split-K Attention (n_heads={num_heads}, n_kv={num_kv_heads}, hd={head_dim}, SPLIT_K=8) ---"
+        );
         println!(
             "{:<6} {:<7} {:<3} {:>6} {:>9} {:>9} {:>8} {:>8}",
             "fmt", "kv_len", "M", "wgs", "med_ms", "bytes_MB", "GB/s", "%peak"
@@ -53,16 +56,28 @@ fn bench_decode_splitk_and_prefill_wmma() {
 
         for &kv_len in &[32_768usize, 65_536, 131_072, 200_000] {
             let k_f16_a = dev
-                .zeros(&Shape::new(vec![kv_len, num_kv_heads, head_dim]), DType::F16)
+                .zeros(
+                    &Shape::new(vec![kv_len, num_kv_heads, head_dim]),
+                    DType::F16,
+                )
                 .expect("k_f16_a");
             let v_f16_a = dev
-                .zeros(&Shape::new(vec![kv_len, num_kv_heads, head_dim]), DType::F16)
+                .zeros(
+                    &Shape::new(vec![kv_len, num_kv_heads, head_dim]),
+                    DType::F16,
+                )
                 .expect("v_f16_a");
             let k_f16_b = dev
-                .zeros(&Shape::new(vec![kv_len, num_kv_heads, head_dim]), DType::F16)
+                .zeros(
+                    &Shape::new(vec![kv_len, num_kv_heads, head_dim]),
+                    DType::F16,
+                )
                 .expect("k_f16_b");
             let v_f16_b = dev
-                .zeros(&Shape::new(vec![kv_len, num_kv_heads, head_dim]), DType::F16)
+                .zeros(
+                    &Shape::new(vec![kv_len, num_kv_heads, head_dim]),
+                    DType::F16,
+                )
                 .expect("v_f16_b");
 
             let q81_row_bytes = num_kv_heads * (head_dim / 32) * 36;
@@ -80,7 +95,11 @@ fn bench_decode_splitk_and_prefill_wmma() {
                 .expect("v_q81_b");
 
             let total_dev = dev
-                .from_cpu(&[f32::from_bits(kv_len as u32)], &Shape::new(vec![1]), DType::F32)
+                .from_cpu(
+                    &[f32::from_bits(kv_len as u32)],
+                    &Shape::new(vec![1]),
+                    DType::F32,
+                )
                 .expect("total_dev");
 
             // The eager split-KV path is seq_len 1..=3 by contract
@@ -94,8 +113,12 @@ fn bench_decode_splitk_and_prefill_wmma() {
                     .expect("q");
                 let out_shape = Shape::new(vec![m, num_heads, head_dim]);
                 let out_buf = dev.zeros(&out_shape, DType::F32).expect("out_buf");
-                let out_max = dev.zeros(&Shape::new(vec![m * num_heads]), DType::F32).expect("out_max");
-                let out_sum = dev.zeros(&Shape::new(vec![m * num_heads]), DType::F32).expect("out_sum");
+                let out_max = dev
+                    .zeros(&Shape::new(vec![m * num_heads]), DType::F32)
+                    .expect("out_max");
+                let out_sum = dev
+                    .zeros(&Shape::new(vec![m * num_heads]), DType::F32)
+                    .expect("out_sum");
                 let co = (kv_len - m) as u32;
                 let wgs = num_heads * 8 * m;
 
@@ -254,35 +277,110 @@ fn bench_prefill_wmma_v2_parity_and_tflops() {
         let sl = 4_096usize;
         let mut rng = 0x1234_5678_9abc_def0_u64;
         let mut next_f32 = || -> f32 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((rng >> 40) as f32 / ((1u32 << 24) as f32)) - 0.5
         };
         let q_h: Vec<f32> = (0..sl * num_heads * head_dim).map(|_| next_f32()).collect();
-        let k_h: Vec<f32> = (0..sl * num_kv_heads * head_dim).map(|_| next_f32()).collect();
-        let v_h: Vec<f32> = (0..sl * num_kv_heads * head_dim).map(|_| next_f32()).collect();
-        let q = dev.from_cpu(&q_h, &Shape::new(vec![sl, num_heads, head_dim]), DType::F32).unwrap();
-        let k = dev.from_cpu(&k_h, &Shape::new(vec![sl, num_kv_heads, head_dim]), DType::F16).unwrap();
-        let v = dev.from_cpu(&v_h, &Shape::new(vec![sl, num_kv_heads, head_dim]), DType::F16).unwrap();
+        let k_h: Vec<f32> = (0..sl * num_kv_heads * head_dim)
+            .map(|_| next_f32())
+            .collect();
+        let v_h: Vec<f32> = (0..sl * num_kv_heads * head_dim)
+            .map(|_| next_f32())
+            .collect();
+        let q = dev
+            .from_cpu(&q_h, &Shape::new(vec![sl, num_heads, head_dim]), DType::F32)
+            .unwrap();
+        let k = dev
+            .from_cpu(
+                &k_h,
+                &Shape::new(vec![sl, num_kv_heads, head_dim]),
+                DType::F16,
+            )
+            .unwrap();
+        let v = dev
+            .from_cpu(
+                &v_h,
+                &Shape::new(vec![sl, num_kv_heads, head_dim]),
+                DType::F16,
+            )
+            .unwrap();
         let out_shape = Shape::new(vec![sl, num_heads, head_dim]);
 
         unsafe { std::env::set_var("GRIM_PREFILL_WMMA_V2", "0") };
-        let (o1, _) = dev.qkv_attention(q.as_ref(), k.as_ref(), v.as_ref(), num_kv_heads, sl, 0, None, &out_shape, None, None).unwrap();
+        let (o1, _) = dev
+            .qkv_attention(
+                q.as_ref(),
+                k.as_ref(),
+                v.as_ref(),
+                num_kv_heads,
+                sl,
+                0,
+                None,
+                &out_shape,
+                None,
+                None,
+            )
+            .unwrap();
         dev.synchronize();
         let v1_vec = o1.to_cpu_vec_f32().unwrap();
 
         unsafe { std::env::set_var("GRIM_PREFILL_WMMA_V2", "1") };
-        let (o2a, _) = dev.qkv_attention(q.as_ref(), k.as_ref(), v.as_ref(), num_kv_heads, sl, 0, None, &out_shape, None, None).unwrap();
+        let (o2a, _) = dev
+            .qkv_attention(
+                q.as_ref(),
+                k.as_ref(),
+                v.as_ref(),
+                num_kv_heads,
+                sl,
+                0,
+                None,
+                &out_shape,
+                None,
+                None,
+            )
+            .unwrap();
         dev.synchronize();
         let v2a_vec = o2a.to_cpu_vec_f32().unwrap();
 
-        let (o2b, _) = dev.qkv_attention(q.as_ref(), k.as_ref(), v.as_ref(), num_kv_heads, sl, 0, None, &out_shape, None, None).unwrap();
+        let (o2b, _) = dev
+            .qkv_attention(
+                q.as_ref(),
+                k.as_ref(),
+                v.as_ref(),
+                num_kv_heads,
+                sl,
+                0,
+                None,
+                &out_shape,
+                None,
+                None,
+            )
+            .unwrap();
         dev.synchronize();
         let v2b_vec = o2b.to_cpu_vec_f32().unwrap();
 
-        let max_abs: f32 = v1_vec.iter().zip(&v2a_vec).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        let bit_eq = v2a_vec.iter().zip(&v2b_vec).all(|(a, b)| a.to_bits() == b.to_bits());
-        println!("[prefill-wmma-v2 parity @ 4k] max_abs(v1 vs v2) = {max_abs:.6e}, bitwise_deterministic = {bit_eq}");
-        let tol = if matches!(std::env::var("GRIM_PREFILL_WMMA_V4").as_deref(), Ok("0" | "false" | "off")) { 1e-5 } else { 1e-4 };
+        let max_abs: f32 = v1_vec
+            .iter()
+            .zip(&v2a_vec)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let bit_eq = v2a_vec
+            .iter()
+            .zip(&v2b_vec)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        println!(
+            "[prefill-wmma-v2 parity @ 4k] max_abs(v1 vs v2) = {max_abs:.6e}, bitwise_deterministic = {bit_eq}"
+        );
+        let tol = if matches!(
+            std::env::var("GRIM_PREFILL_WMMA_V4").as_deref(),
+            Ok("0" | "false" | "off")
+        ) {
+            1e-5
+        } else {
+            1e-4
+        };
         assert!(max_abs <= tol, "v2 parity failed: max_abs={max_abs}");
         assert!(bit_eq, "v2 not bitwise deterministic");
     }
@@ -291,22 +389,58 @@ fn bench_prefill_wmma_v2_parity_and_tflops() {
     for ord in [0usize, 1usize] {
         let dev = RocmDevice::shared(ord);
         println!("\n================ GPU {ord} Prefill WMMA F16 (v1 vs v2) ================");
-        println!("{:<8} {:>10} {:>10} {:>10} {:>10} {:>8}", "seq_len", "v1_ms", "v2_ms", "v1_TF/s", "v2_TF/s", "speedup");
+        println!(
+            "{:<8} {:>10} {:>10} {:>10} {:>10} {:>8}",
+            "seq_len", "v1_ms", "v2_ms", "v1_TF/s", "v2_TF/s", "speedup"
+        );
         for &sl in &[4_096usize, 16_384, 32_768] {
-            let q = dev.zeros(&Shape::new(vec![sl, num_heads, head_dim]), DType::F32).unwrap();
-            let k = dev.zeros(&Shape::new(vec![sl, num_kv_heads, head_dim]), DType::F16).unwrap();
-            let v = dev.zeros(&Shape::new(vec![sl, num_kv_heads, head_dim]), DType::F16).unwrap();
+            let q = dev
+                .zeros(&Shape::new(vec![sl, num_heads, head_dim]), DType::F32)
+                .unwrap();
+            let k = dev
+                .zeros(&Shape::new(vec![sl, num_kv_heads, head_dim]), DType::F16)
+                .unwrap();
+            let v = dev
+                .zeros(&Shape::new(vec![sl, num_kv_heads, head_dim]), DType::F16)
+                .unwrap();
             let out_shape = Shape::new(vec![sl, num_heads, head_dim]);
-            let tflop = 2.0 * (sl as f64) * (sl as f64) * (num_heads as f64) * (head_dim as f64) / 1e12;
+            let tflop =
+                2.0 * (sl as f64) * (sl as f64) * (num_heads as f64) * (head_dim as f64) / 1e12;
 
             let run_ver = |flag: &str| -> f64 {
                 unsafe { std::env::set_var("GRIM_PREFILL_WMMA_V2", flag) };
-                let _ = dev.qkv_attention(q.as_ref(), k.as_ref(), v.as_ref(), num_kv_heads, sl, 0, None, &out_shape, None, None).unwrap();
+                let _ = dev
+                    .qkv_attention(
+                        q.as_ref(),
+                        k.as_ref(),
+                        v.as_ref(),
+                        num_kv_heads,
+                        sl,
+                        0,
+                        None,
+                        &out_shape,
+                        None,
+                        None,
+                    )
+                    .unwrap();
                 dev.synchronize();
                 let mut ts = Vec::with_capacity(5);
                 for _ in 0..5 {
                     let t0 = Instant::now();
-                    let _ = dev.qkv_attention(q.as_ref(), k.as_ref(), v.as_ref(), num_kv_heads, sl, 0, None, &out_shape, None, None).unwrap();
+                    let _ = dev
+                        .qkv_attention(
+                            q.as_ref(),
+                            k.as_ref(),
+                            v.as_ref(),
+                            num_kv_heads,
+                            sl,
+                            0,
+                            None,
+                            &out_shape,
+                            None,
+                            None,
+                        )
+                        .unwrap();
                     dev.synchronize();
                     ts.push(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -317,7 +451,12 @@ fn bench_prefill_wmma_v2_parity_and_tflops() {
             let ms2 = run_ver("1");
             println!(
                 "{:<8} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>7.2}x",
-                sl, ms1, ms2, tflop / (ms1 / 1e3), tflop / (ms2 / 1e3), ms1 / ms2
+                sl,
+                ms1,
+                ms2,
+                tflop / (ms1 / 1e3),
+                tflop / (ms2 / 1e3),
+                ms1 / ms2
             );
         }
     }
@@ -337,7 +476,9 @@ fn bench_prefill_wmma_q81_parity_and_tflops() {
         let sl = 4_096usize;
         let mut rng = 0x55aa_1234_9abc_def0_u64;
         let mut next_f32 = || -> f32 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((rng >> 40) as f32 / ((1u32 << 24) as f32)) - 0.5
         };
         let pack_and_deq = |src: &[f32]| -> (Vec<u8>, Vec<f32>) {
@@ -368,33 +509,101 @@ fn bench_prefill_wmma_q81_parity_and_tflops() {
         };
 
         let q_h: Vec<f32> = (0..sl * num_heads * head_dim).map(|_| next_f32()).collect();
-        let k_h: Vec<f32> = (0..sl * num_kv_heads * head_dim).map(|_| next_f32()).collect();
-        let v_h: Vec<f32> = (0..sl * num_kv_heads * head_dim).map(|_| next_f32()).collect();
+        let k_h: Vec<f32> = (0..sl * num_kv_heads * head_dim)
+            .map(|_| next_f32())
+            .collect();
+        let v_h: Vec<f32> = (0..sl * num_kv_heads * head_dim)
+            .map(|_| next_f32())
+            .collect();
         let (k_bytes, k_deq) = pack_and_deq(&k_h);
         let (v_bytes, v_deq) = pack_and_deq(&v_h);
 
-        let q = dev.from_cpu(&q_h, &Shape::new(vec![sl, num_heads, head_dim]), DType::F32).unwrap();
-        let k_f16 = dev.from_cpu(&k_deq, &Shape::new(vec![sl, num_kv_heads, head_dim]), DType::F16).unwrap();
-        let v_f16 = dev.from_cpu(&v_deq, &Shape::new(vec![sl, num_kv_heads, head_dim]), DType::F16).unwrap();
-        let k_q81 = dev.from_cpu_bytes(&k_bytes, &Shape::new(vec![sl, q81_row_bytes]), DType::U8).unwrap();
-        let v_q81 = dev.from_cpu_bytes(&v_bytes, &Shape::new(vec![sl, q81_row_bytes]), DType::U8).unwrap();
+        let q = dev
+            .from_cpu(&q_h, &Shape::new(vec![sl, num_heads, head_dim]), DType::F32)
+            .unwrap();
+        let k_f16 = dev
+            .from_cpu(
+                &k_deq,
+                &Shape::new(vec![sl, num_kv_heads, head_dim]),
+                DType::F16,
+            )
+            .unwrap();
+        let v_f16 = dev
+            .from_cpu(
+                &v_deq,
+                &Shape::new(vec![sl, num_kv_heads, head_dim]),
+                DType::F16,
+            )
+            .unwrap();
+        let k_q81 = dev
+            .from_cpu_bytes(&k_bytes, &Shape::new(vec![sl, q81_row_bytes]), DType::U8)
+            .unwrap();
+        let v_q81 = dev
+            .from_cpu_bytes(&v_bytes, &Shape::new(vec![sl, q81_row_bytes]), DType::U8)
+            .unwrap();
         let out_shape = Shape::new(vec![sl, num_heads, head_dim]);
 
-        let (o_ref, _) = dev.qkv_attention(q.as_ref(), k_f16.as_ref(), v_f16.as_ref(), num_kv_heads, sl, 0, None, &out_shape, None, None).unwrap();
+        let (o_ref, _) = dev
+            .qkv_attention(
+                q.as_ref(),
+                k_f16.as_ref(),
+                v_f16.as_ref(),
+                num_kv_heads,
+                sl,
+                0,
+                None,
+                &out_shape,
+                None,
+                None,
+            )
+            .unwrap();
         dev.synchronize();
         let ref_vec = o_ref.to_cpu_vec_f32().unwrap();
 
-        let (o_a, _) = dev.qkv_attention_q81(q.as_ref(), k_q81.as_ref(), v_q81.as_ref(), num_kv_heads, sl, 0, None, &out_shape, true).unwrap();
+        let (o_a, _) = dev
+            .qkv_attention_q81(
+                q.as_ref(),
+                k_q81.as_ref(),
+                v_q81.as_ref(),
+                num_kv_heads,
+                sl,
+                0,
+                None,
+                &out_shape,
+                true,
+            )
+            .unwrap();
         dev.synchronize();
         let a_vec = o_a.to_cpu_vec_f32().unwrap();
 
-        let (o_b, _) = dev.qkv_attention_q81(q.as_ref(), k_q81.as_ref(), v_q81.as_ref(), num_kv_heads, sl, 0, None, &out_shape, true).unwrap();
+        let (o_b, _) = dev
+            .qkv_attention_q81(
+                q.as_ref(),
+                k_q81.as_ref(),
+                v_q81.as_ref(),
+                num_kv_heads,
+                sl,
+                0,
+                None,
+                &out_shape,
+                true,
+            )
+            .unwrap();
         dev.synchronize();
         let b_vec = o_b.to_cpu_vec_f32().unwrap();
 
-        let max_abs: f32 = ref_vec.iter().zip(&a_vec).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        let bit_eq = a_vec.iter().zip(&b_vec).all(|(a, b)| a.to_bits() == b.to_bits());
-        println!("[prefill-wmma-q81 parity @ 4k] max_abs(f16_deq vs q81_wmma) = {max_abs:.6e}, bitwise_deterministic = {bit_eq}");
+        let max_abs: f32 = ref_vec
+            .iter()
+            .zip(&a_vec)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let bit_eq = a_vec
+            .iter()
+            .zip(&b_vec)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        println!(
+            "[prefill-wmma-q81 parity @ 4k] max_abs(f16_deq vs q81_wmma) = {max_abs:.6e}, bitwise_deterministic = {bit_eq}"
+        );
         assert!(max_abs <= 1e-4, "q81 wmma parity failed: max_abs={max_abs}");
         assert!(bit_eq, "q81 wmma not bitwise deterministic");
     }
@@ -403,24 +612,64 @@ fn bench_prefill_wmma_q81_parity_and_tflops() {
     for ord in [0usize, 1usize] {
         let dev = RocmDevice::shared(ord);
         println!("\n================ GPU {ord} Prefill WMMA Q8_1 ================");
-        println!("{:<8} {:>10} {:>10} {:>10}", "seq_len", "q81_ms", "TFLOP", "TFLOP/s");
+        println!(
+            "{:<8} {:>10} {:>10} {:>10}",
+            "seq_len", "q81_ms", "TFLOP", "TFLOP/s"
+        );
         for &sl in &[4_096usize, 16_384, 32_768] {
-            let q = dev.zeros(&Shape::new(vec![sl, num_heads, head_dim]), DType::F32).unwrap();
-            let k = dev.zeros(&Shape::new(vec![sl, q81_row_bytes]), DType::U8).unwrap();
-            let v = dev.zeros(&Shape::new(vec![sl, q81_row_bytes]), DType::U8).unwrap();
+            let q = dev
+                .zeros(&Shape::new(vec![sl, num_heads, head_dim]), DType::F32)
+                .unwrap();
+            let k = dev
+                .zeros(&Shape::new(vec![sl, q81_row_bytes]), DType::U8)
+                .unwrap();
+            let v = dev
+                .zeros(&Shape::new(vec![sl, q81_row_bytes]), DType::U8)
+                .unwrap();
             let out_shape = Shape::new(vec![sl, num_heads, head_dim]);
-            let tflop = 2.0 * (sl as f64) * (sl as f64) * (num_heads as f64) * (head_dim as f64) / 1e12;
-            let _ = dev.qkv_attention_q81(q.as_ref(), k.as_ref(), v.as_ref(), num_kv_heads, sl, 0, None, &out_shape, true).unwrap();
+            let tflop =
+                2.0 * (sl as f64) * (sl as f64) * (num_heads as f64) * (head_dim as f64) / 1e12;
+            let _ = dev
+                .qkv_attention_q81(
+                    q.as_ref(),
+                    k.as_ref(),
+                    v.as_ref(),
+                    num_kv_heads,
+                    sl,
+                    0,
+                    None,
+                    &out_shape,
+                    true,
+                )
+                .unwrap();
             dev.synchronize();
             let mut ts = Vec::with_capacity(5);
             for _ in 0..5 {
                 let t0 = Instant::now();
-                let _ = dev.qkv_attention_q81(q.as_ref(), k.as_ref(), v.as_ref(), num_kv_heads, sl, 0, None, &out_shape, true).unwrap();
+                let _ = dev
+                    .qkv_attention_q81(
+                        q.as_ref(),
+                        k.as_ref(),
+                        v.as_ref(),
+                        num_kv_heads,
+                        sl,
+                        0,
+                        None,
+                        &out_shape,
+                        true,
+                    )
+                    .unwrap();
                 dev.synchronize();
                 ts.push(t0.elapsed().as_secs_f64() * 1e3);
             }
             let med = median(ts);
-            println!("{:<8} {:>10.2} {:>10.4} {:>10.2}", sl, med, tflop, tflop / (med / 1e3));
+            println!(
+                "{:<8} {:>10.2} {:>10.4} {:>10.2}",
+                sl,
+                med,
+                tflop,
+                tflop / (med / 1e3)
+            );
         }
     }
 }
@@ -449,13 +698,17 @@ fn test_gdn_v3_reg128_vs_v2_vs_fp64() {
     for &seq_len in &[2_048usize, 32_768, 131_072, 200_000, 262_144] {
         let mut rng = 0xdead_beef_cafe_1234_u64 ^ (seq_len as u64);
         let mut next_f32 = || -> f32 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((rng >> 40) as f32 / ((1u32 << 24) as f32)) - 0.5
         };
 
         let conv_h: Vec<f32> = (0..seq_len * conv_dim).map(|_| next_f32() * 0.5).collect();
         // Realistic long-memory gates: alpha + dt_bias ~ -4.5, ssm_a ~ -1.0 -> softplus ~ 0.01 -> decay ~ 0.99
-        let alpha_h: Vec<f32> = (0..seq_len * num_v).map(|_| -4.5 + next_f32() * 0.5).collect();
+        let alpha_h: Vec<f32> = (0..seq_len * num_v)
+            .map(|_| -4.5 + next_f32() * 0.5)
+            .collect();
         let beta_h: Vec<f32> = (0..seq_len * num_v).map(|_| -1.0 + next_f32()).collect();
         let dt_bias_h = vec![0.0f32; num_v];
         let ssm_a_h = vec![-1.0f32; num_v];
@@ -492,7 +745,8 @@ fn test_gdn_v3_reg128_vs_v2_vs_fp64() {
                     nk[j] /= kden;
                     nq[j] /= qden;
                 }
-                let gate = softplus64(alpha_h[t * num_v + h] as f64 + dt_bias_h[h] as f64) * (ssm_a_h[h] as f64);
+                let gate = softplus64(alpha_h[t * num_v + h] as f64 + dt_bias_h[h] as f64)
+                    * (ssm_a_h[h] as f64);
                 let beta = 1.0 / (1.0 + (-(beta_h[t * num_v + h] as f64)).exp());
                 let decay = gate.exp();
 
@@ -517,21 +771,36 @@ fn test_gdn_v3_reg128_vs_v2_vs_fp64() {
                 }
                 let inv_rms = 1.0 / (ss * rstd64 * rstd64 + eps64).sqrt();
                 for j in 0..head_dim {
-                    out64[t * value_dim + h * head_dim + j] = a_vec[j] * inv_rms * (norm_w_h[j] as f64);
+                    out64[t * value_dim + h * head_dim + j] =
+                        a_vec[j] * inv_rms * (norm_w_h[j] as f64);
                 }
             }
         }
 
-        let conv_d = dev.from_cpu(&conv_h, &Shape::new(vec![seq_len, conv_dim]), DType::F32).unwrap();
-        let alpha_d = dev.from_cpu(&alpha_h, &Shape::new(vec![seq_len, num_v]), DType::F32).unwrap();
-        let beta_d = dev.from_cpu(&beta_h, &Shape::new(vec![seq_len, num_v]), DType::F32).unwrap();
-        let dt_d = dev.from_cpu(&dt_bias_h, &Shape::new(vec![num_v]), DType::F32).unwrap();
-        let a_d = dev.from_cpu(&ssm_a_h, &Shape::new(vec![num_v]), DType::F32).unwrap();
-        let nw_d = dev.from_cpu(&norm_w_h, &Shape::new(vec![head_dim]), DType::F32).unwrap();
+        let conv_d = dev
+            .from_cpu(&conv_h, &Shape::new(vec![seq_len, conv_dim]), DType::F32)
+            .unwrap();
+        let alpha_d = dev
+            .from_cpu(&alpha_h, &Shape::new(vec![seq_len, num_v]), DType::F32)
+            .unwrap();
+        let beta_d = dev
+            .from_cpu(&beta_h, &Shape::new(vec![seq_len, num_v]), DType::F32)
+            .unwrap();
+        let dt_d = dev
+            .from_cpu(&dt_bias_h, &Shape::new(vec![num_v]), DType::F32)
+            .unwrap();
+        let a_d = dev
+            .from_cpu(&ssm_a_h, &Shape::new(vec![num_v]), DType::F32)
+            .unwrap();
+        let nw_d = dev
+            .from_cpu(&norm_w_h, &Shape::new(vec![head_dim]), DType::F32)
+            .unwrap();
 
         let run_gpu = |flag: &str| -> (Vec<f32>, Vec<f32>) {
             unsafe { std::env::set_var("GRIM_KDA_SCAN_REG", flag) };
-            let s_d = dev.zeros(&Shape::new(vec![num_v, head_dim, head_dim]), DType::F32).unwrap();
+            let s_d = dev
+                .zeros(&Shape::new(vec![num_v, head_dim, head_dim]), DType::F32)
+                .unwrap();
             let (o_d, _) = dev
                 .kda_gated_delta_rule_scan(
                     conv_d.as_ref(),
@@ -571,13 +840,23 @@ fn test_gdn_v3_reg128_vs_v2_vs_fp64() {
         let v3_o = rel_l2(&o3, &out64);
         let v2_s = rel_l2(&s2, &s64);
         let v3_s = rel_l2(&s3, &s64);
-        let v2_vs_v3: f32 = o2.iter().zip(&o3).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let v2_vs_v3: f32 = o2
+            .iter()
+            .zip(&o3)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
         println!(
             "{:<8} {:>12.4e} {:>12.4e} {:>12.4e} {:>12.4e} {:>12.4e}",
             seq_len, v2_o, v3_o, v2_s, v3_s, v2_vs_v3
         );
-        assert!(v3_o <= (2.0 * v2_o).max(1e-6), "v3 out L2 exceeded 2x v2 at {seq_len}");
-        assert!(v3_s <= (2.0 * v2_s).max(1e-6), "v3 state L2 exceeded 2x v2 at {seq_len}");
+        assert!(
+            v3_o <= (2.0 * v2_o).max(1e-6),
+            "v3 out L2 exceeded 2x v2 at {seq_len}"
+        );
+        assert!(
+            v3_s <= (2.0 * v2_s).max(1e-6),
+            "v3 state L2 exceeded 2x v2 at {seq_len}"
+        );
     }
 }
 
@@ -599,7 +878,9 @@ fn eager_q81_matches_graph_decode() {
     let kv_len = 2_048usize;
     let mut rng = 0x1122_3344_5566_7788_u64;
     let mut next_f32 = || -> f32 {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((rng >> 40) as f32 / ((1u32 << 24) as f32)) - 0.5
     };
     let pack_q81 = |src: &[f32]| -> Vec<u8> {
@@ -625,49 +906,130 @@ fn eager_q81_matches_graph_decode() {
         }
         out
     };
-    let k_h: Vec<f32> = (0..kv_len * num_kv_heads * head_dim).map(|_| next_f32()).collect();
-    let v_h: Vec<f32> = (0..kv_len * num_kv_heads * head_dim).map(|_| next_f32()).collect();
-    let k_d = dev.from_cpu_bytes(&pack_q81(&k_h), &Shape::new(vec![kv_len, q81_row_bytes]), DType::U8).unwrap();
-    let v_d = dev.from_cpu_bytes(&pack_q81(&v_h), &Shape::new(vec![kv_len, q81_row_bytes]), DType::U8).unwrap();
-    let tot_d = dev.from_cpu(&[f32::from_bits(kv_len as u32)], &Shape::new(vec![1]), DType::F32).unwrap();
+    let k_h: Vec<f32> = (0..kv_len * num_kv_heads * head_dim)
+        .map(|_| next_f32())
+        .collect();
+    let v_h: Vec<f32> = (0..kv_len * num_kv_heads * head_dim)
+        .map(|_| next_f32())
+        .collect();
+    let k_d = dev
+        .from_cpu_bytes(
+            &pack_q81(&k_h),
+            &Shape::new(vec![kv_len, q81_row_bytes]),
+            DType::U8,
+        )
+        .unwrap();
+    let v_d = dev
+        .from_cpu_bytes(
+            &pack_q81(&v_h),
+            &Shape::new(vec![kv_len, q81_row_bytes]),
+            DType::U8,
+        )
+        .unwrap();
+    let tot_d = dev
+        .from_cpu(
+            &[f32::from_bits(kv_len as u32)],
+            &Shape::new(vec![1]),
+            DType::F32,
+        )
+        .unwrap();
 
     for m in [1usize, 2usize] {
-        let q_h: Vec<f32> = (0..m * num_heads * head_dim).map(|_| next_f32() * 4.0).collect();
-        let q_d = dev.from_cpu(&q_h, &Shape::new(vec![m, num_heads, head_dim]), DType::F32).unwrap();
+        let q_h: Vec<f32> = (0..m * num_heads * head_dim)
+            .map(|_| next_f32() * 4.0)
+            .collect();
+        let q_d = dev
+            .from_cpu(&q_h, &Shape::new(vec![m, num_heads, head_dim]), DType::F32)
+            .unwrap();
         let out_shape = Shape::new(vec![m, num_heads, head_dim]);
         let g_out = dev.zeros(&out_shape, DType::F32).unwrap();
-        let om = dev.zeros(&Shape::new(vec![m * num_heads]), DType::F32).unwrap();
-        let os = dev.zeros(&Shape::new(vec![m * num_heads]), DType::F32).unwrap();
+        let om = dev
+            .zeros(&Shape::new(vec![m * num_heads]), DType::F32)
+            .unwrap();
+        let os = dev
+            .zeros(&Shape::new(vec![m * num_heads]), DType::F32)
+            .unwrap();
 
         launch_qkv_attention_dev_batch_q81(
-            &dev, q_d.as_ref(), k_d.as_ref(), v_d.as_ref(), g_out.as_ref(),
-            om.as_ref(), os.as_ref(), tot_d.as_ref(),
-            num_heads as u32, num_kv_heads as u32, head_dim as u32, m as u32, 0,
-            inv_sqrt_d, -1, 0.0, dummy.as_ref(), 0, 0, dummy.as_ref(), 0, 1, 0,
+            &dev,
+            q_d.as_ref(),
+            k_d.as_ref(),
+            v_d.as_ref(),
+            g_out.as_ref(),
+            om.as_ref(),
+            os.as_ref(),
+            tot_d.as_ref(),
+            num_heads as u32,
+            num_kv_heads as u32,
+            head_dim as u32,
+            m as u32,
+            0,
+            inv_sqrt_d,
+            -1,
+            0.0,
+            dummy.as_ref(),
+            0,
+            0,
+            dummy.as_ref(),
+            0,
+            1,
+            0,
             KvRingPolicy::new(0, 0),
-        ).unwrap();
+        )
+        .unwrap();
         dev.synchronize();
         let graph_vec = g_out.to_cpu_vec_f32().unwrap();
 
-        let (e_out, _) = dev.qkv_attention_q81(
-            q_d.as_ref(), k_d.as_ref(), v_d.as_ref(),
-            num_kv_heads, kv_len, (kv_len - m) as u32, None, &out_shape, true,
-        ).unwrap();
+        let (e_out, _) = dev
+            .qkv_attention_q81(
+                q_d.as_ref(),
+                k_d.as_ref(),
+                v_d.as_ref(),
+                num_kv_heads,
+                kv_len,
+                (kv_len - m) as u32,
+                None,
+                &out_shape,
+                true,
+            )
+            .unwrap();
         dev.synchronize();
         let eager_vec = e_out.to_cpu_vec_f32().unwrap();
 
-        let bit_eq = graph_vec.iter().zip(&eager_vec).all(|(a, b)| a.to_bits() == b.to_bits());
-        let max_abs: f32 = graph_vec.iter().zip(&eager_vec).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let bit_eq = graph_vec
+            .iter()
+            .zip(&eager_vec)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        let max_abs: f32 = graph_vec
+            .iter()
+            .zip(&eager_vec)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
         println!("[0A parity @ 2k M={m}] max_abs={max_abs:.6e}, bit_eq={bit_eq}");
-        assert!(bit_eq, "eager_q81_matches_graph_decode failed bitwise parity at M={m}: max_abs={max_abs}");
+        assert!(
+            bit_eq,
+            "eager_q81_matches_graph_decode failed bitwise parity at M={m}: max_abs={max_abs}"
+        );
     }
 
     // 2. Perf gate at 32k M=1: eager must be within 2.0x of graph GQA split-K
     let kv32 = 32_768usize;
-    let k32 = dev.zeros(&Shape::new(vec![kv32, q81_row_bytes]), DType::U8).unwrap();
-    let v32 = dev.zeros(&Shape::new(vec![kv32, q81_row_bytes]), DType::U8).unwrap();
-    let tot32 = dev.from_cpu(&[f32::from_bits(kv32 as u32)], &Shape::new(vec![1]), DType::F32).unwrap();
-    let q1 = dev.zeros(&Shape::new(vec![1, num_heads, head_dim]), DType::F32).unwrap();
+    let k32 = dev
+        .zeros(&Shape::new(vec![kv32, q81_row_bytes]), DType::U8)
+        .unwrap();
+    let v32 = dev
+        .zeros(&Shape::new(vec![kv32, q81_row_bytes]), DType::U8)
+        .unwrap();
+    let tot32 = dev
+        .from_cpu(
+            &[f32::from_bits(kv32 as u32)],
+            &Shape::new(vec![1]),
+            DType::F32,
+        )
+        .unwrap();
+    let q1 = dev
+        .zeros(&Shape::new(vec![1, num_heads, head_dim]), DType::F32)
+        .unwrap();
     let out_shape = Shape::new(vec![1, num_heads, head_dim]);
     let g_out = dev.zeros(&out_shape, DType::F32).unwrap();
     let om = dev.zeros(&Shape::new(vec![num_heads]), DType::F32).unwrap();
@@ -677,31 +1039,65 @@ fn eager_q81_matches_graph_decode() {
     for _ in 0..5 {
         let t0 = Instant::now();
         launch_qkv_attention_dev_batch_q81(
-            &dev, q1.as_ref(), k32.as_ref(), v32.as_ref(), g_out.as_ref(),
-            om.as_ref(), os.as_ref(), tot32.as_ref(),
-            num_heads as u32, num_kv_heads as u32, head_dim as u32, 1, 0,
-            inv_sqrt_d, -1, 0.0, dummy.as_ref(), 0, 0, dummy.as_ref(), 0, 1, 0,
+            &dev,
+            q1.as_ref(),
+            k32.as_ref(),
+            v32.as_ref(),
+            g_out.as_ref(),
+            om.as_ref(),
+            os.as_ref(),
+            tot32.as_ref(),
+            num_heads as u32,
+            num_kv_heads as u32,
+            head_dim as u32,
+            1,
+            0,
+            inv_sqrt_d,
+            -1,
+            0.0,
+            dummy.as_ref(),
+            0,
+            0,
+            dummy.as_ref(),
+            0,
+            1,
+            0,
             KvRingPolicy::new(0, 0),
-        ).unwrap();
+        )
+        .unwrap();
         dev.synchronize();
         gt.push(t0.elapsed().as_secs_f64() * 1e3);
     }
     let mut et = Vec::with_capacity(5);
     for _ in 0..5 {
         let t0 = Instant::now();
-        let _ = dev.qkv_attention_q81(
-            q1.as_ref(), k32.as_ref(), v32.as_ref(),
-            num_kv_heads, kv32, (kv32 - 1) as u32, None, &out_shape, true,
-        ).unwrap();
+        let _ = dev
+            .qkv_attention_q81(
+                q1.as_ref(),
+                k32.as_ref(),
+                v32.as_ref(),
+                num_kv_heads,
+                kv32,
+                (kv32 - 1) as u32,
+                None,
+                &out_shape,
+                true,
+            )
+            .unwrap();
         dev.synchronize();
         et.push(t0.elapsed().as_secs_f64() * 1e3);
     }
     let g_ms = median(gt);
     let e_ms = median(et);
-    println!("[0A perf @ 32k M=1] graph={g_ms:.3} ms, eager={e_ms:.3} ms (ratio={:.2}x)", e_ms / g_ms);
-    assert!(e_ms <= 2.0 * g_ms, "eager Q8_1 too slow: {e_ms:.3} ms vs graph {g_ms:.3} ms");
+    println!(
+        "[0A perf @ 32k M=1] graph={g_ms:.3} ms, eager={e_ms:.3} ms (ratio={:.2}x)",
+        e_ms / g_ms
+    );
+    assert!(
+        e_ms <= 2.0 * g_ms,
+        "eager Q8_1 too slow: {e_ms:.3} ms vs graph {g_ms:.3} ms"
+    );
 }
-
 
 #[test]
 #[ignore]
@@ -713,7 +1109,9 @@ fn test_wmma_i8_q80_q81_doublek_parity_and_speed() {
     let nb = k / 32;
     let mut rng = 0xfeed_face_cafe_beefu64;
     let mut next_f = || -> f32 {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((rng >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
     };
     let a_f32: Vec<f32> = (0..m * k).map(|_| next_f()).collect();
@@ -725,7 +1123,10 @@ fn test_wmma_i8_q80_q81_doublek_parity_and_speed() {
     for r in 0..m {
         for blk in 0..nb {
             let base = r * k + blk * 32;
-            let amax = a_f32[base..base + 32].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let amax = a_f32[base..base + 32]
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0f32, f32::max);
             let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
             let dh = half::f16::from_f32(d);
             let df = dh.to_f32();
@@ -733,7 +1134,11 @@ fn test_wmma_i8_q80_q81_doublek_parity_and_speed() {
             a_q81[off..off + 2].copy_from_slice(&dh.to_le_bytes());
             let mut sum = 0.0f32;
             for i in 0..32 {
-                let q = if df > 0.0 { (a_f32[base + i] / df).round().clamp(-127.0, 127.0) as i8 } else { 0i8 };
+                let q = if df > 0.0 {
+                    (a_f32[base + i] / df).round().clamp(-127.0, 127.0) as i8
+                } else {
+                    0i8
+                };
                 a_q81[off + 4 + i] = q as u8;
                 let v = (q as f32) * df;
                 a_deq[base + i] = v;
@@ -749,14 +1154,21 @@ fn test_wmma_i8_q80_q81_doublek_parity_and_speed() {
     for r in 0..n {
         for blk in 0..nb {
             let base = r * k + blk * 32;
-            let amax = b_f32[base..base + 32].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let amax = b_f32[base..base + 32]
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0f32, f32::max);
             let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
             let dh = half::f16::from_f32(d);
             let df = dh.to_f32();
             let off = (r * nb + blk) * 34;
             b_q80[off..off + 2].copy_from_slice(&dh.to_le_bytes());
             for i in 0..32 {
-                let q = if df > 0.0 { (b_f32[base + i] / df).round().clamp(-127.0, 127.0) as i8 } else { 0i8 };
+                let q = if df > 0.0 {
+                    (b_f32[base + i] / df).round().clamp(-127.0, 127.0) as i8
+                } else {
+                    0i8
+                };
                 b_q80[off + 2 + i] = q as u8;
                 b_deq[base + i] = (q as f32) * df;
             }
@@ -775,35 +1187,93 @@ fn test_wmma_i8_q80_q81_doublek_parity_and_speed() {
         }
     }
 
-    let a_dev = grim_backend_rocm::RocmStorage::copy_from_host_raw_bytes(&a_q81, &Shape::new(vec![m, nb * 36]), DType::U8, &dev.allocator_handle(), 0).unwrap();
-    let b_dev = grim_backend_rocm::RocmStorage::copy_from_host_raw_bytes(&b_q80, &Shape::new(vec![n, nb * 34]), DType::U8, &dev.allocator_handle(), 0).unwrap();
-    let c_dev1 = grim_backend_rocm::RocmStorage::alloc_gpu(&Shape::new(vec![m, n]), DType::F32, &dev.allocator_handle(), 0).unwrap();
-    let c_dev2 = grim_backend_rocm::RocmStorage::alloc_gpu(&Shape::new(vec![m, n]), DType::F32, &dev.allocator_handle(), 0).unwrap();
+    let a_dev = grim_backend_rocm::RocmStorage::copy_from_host_raw_bytes(
+        &a_q81,
+        &Shape::new(vec![m, nb * 36]),
+        DType::U8,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let b_dev = grim_backend_rocm::RocmStorage::copy_from_host_raw_bytes(
+        &b_q80,
+        &Shape::new(vec![n, nb * 34]),
+        DType::U8,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let c_dev1 = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![m, n]),
+        DType::F32,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let c_dev2 = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![m, n]),
+        DType::F32,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
 
-    dev.launch_wmma_i8_q80_q81_doublek_gfx12(&a_dev, &b_dev, &c_dev1, m, n, k).unwrap();
-    dev.launch_wmma_i8_q80_q81_doublek_gfx12(&a_dev, &b_dev, &c_dev2, m, n, k).unwrap();
+    dev.launch_wmma_i8_q80_q81_doublek_gfx12(&a_dev, &b_dev, &c_dev1, m, n, k)
+        .unwrap();
+    dev.launch_wmma_i8_q80_q81_doublek_gfx12(&a_dev, &b_dev, &c_dev2, m, n, k)
+        .unwrap();
     dev.synchronize();
 
     let c1 = c_dev1.to_cpu_vec_f32().unwrap();
     let c2 = c_dev2.to_cpu_vec_f32().unwrap();
-    let bit_eq = c1.iter().zip(c2.iter()).all(|(x, y)| x.to_bits() == y.to_bits());
-    let max_abs = c1.iter().zip(c_ref.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    let bit_eq = c1
+        .iter()
+        .zip(c2.iter())
+        .all(|(x, y)| x.to_bits() == y.to_bits());
+    let max_abs = c1
+        .iter()
+        .zip(c_ref.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
     eprintln!("[1C wmma-i8-doublek parity {m}x{n}x{k}] max_abs={max_abs:.4e}, bit_eq={bit_eq}");
     assert!(bit_eq, "wmma_i8_doublek not bitwise deterministic!");
-    assert!(max_abs < 1e-3, "wmma_i8_doublek max_abs too high: {max_abs}");
+    assert!(
+        max_abs < 1e-3,
+        "wmma_i8_doublek max_abs too high: {max_abs}"
+    );
 
     // 2. Speed bench at Qwen3.8-27B prefill shape M=2048, N=5120, K=5120
     let (bm, bn, bk) = (2048usize, 5120usize, 5120usize);
     let bnb = bk / 32;
-    let ba = grim_backend_rocm::RocmStorage::alloc_gpu(&Shape::new(vec![bm, bnb * 36]), DType::U8, &dev.allocator_handle(), 0).unwrap();
-    let bb = grim_backend_rocm::RocmStorage::alloc_gpu(&Shape::new(vec![bn, bnb * 34]), DType::U8, &dev.allocator_handle(), 0).unwrap();
-    let bc = grim_backend_rocm::RocmStorage::alloc_gpu(&Shape::new(vec![bm, bn]), DType::F32, &dev.allocator_handle(), 0).unwrap();
-    dev.launch_wmma_i8_q80_q81_doublek_gfx12(&ba, &bb, &bc, bm, bn, bk).unwrap();
+    let ba = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![bm, bnb * 36]),
+        DType::U8,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let bb = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![bn, bnb * 34]),
+        DType::U8,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let bc = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![bm, bn]),
+        DType::F32,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    dev.launch_wmma_i8_q80_q81_doublek_gfx12(&ba, &bb, &bc, bm, bn, bk)
+        .unwrap();
     dev.synchronize();
     let mut times = Vec::new();
     for _ in 0..5 {
         let t0 = Instant::now();
-        dev.launch_wmma_i8_q80_q81_doublek_gfx12(&ba, &bb, &bc, bm, bn, bk).unwrap();
+        dev.launch_wmma_i8_q80_q81_doublek_gfx12(&ba, &bb, &bc, bm, bn, bk)
+            .unwrap();
         dev.synchronize();
         times.push(t0.elapsed().as_secs_f64() * 1e3);
     }
@@ -823,27 +1293,71 @@ fn test_f32_kv_attention_determinism() {
     let kv_len = 2048usize;
     let mut rng = 0xabcd_1234_ef56_7890u64;
     let mut next_f = || -> f32 {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((rng >> 40) as f32 / (1u64 << 24) as f32) * 0.5 - 0.25
     };
     let k_h: Vec<f32> = (0..kv_len * nkv * hd).map(|_| next_f()).collect();
     let v_h: Vec<f32> = (0..kv_len * nkv * hd).map(|_| next_f()).collect();
-    let k_d = dev.from_cpu(&k_h, &Shape::new(vec![kv_len, nkv, hd]), DType::F32).unwrap();
-    let v_d = dev.from_cpu(&v_h, &Shape::new(vec![kv_len, nkv, hd]), DType::F32).unwrap();
+    let k_d = dev
+        .from_cpu(&k_h, &Shape::new(vec![kv_len, nkv, hd]), DType::F32)
+        .unwrap();
+    let v_d = dev
+        .from_cpu(&v_h, &Shape::new(vec![kv_len, nkv, hd]), DType::F32)
+        .unwrap();
 
     for &sl in &[1usize, 128] {
         let q_h: Vec<f32> = (0..sl * nh * hd).map(|_| next_f()).collect();
-        let q_d = dev.from_cpu(&q_h, &Shape::new(vec![sl, nh, hd]), DType::F32).unwrap();
+        let q_d = dev
+            .from_cpu(&q_h, &Shape::new(vec![sl, nh, hd]), DType::F32)
+            .unwrap();
         let out_shape = Shape::new(vec![sl, nh, hd]);
-        let (o1, _) = dev.qkv_attention(q_d.as_ref(), k_d.as_ref(), v_d.as_ref(), nkv, kv_len, (kv_len - sl) as u32, None, &out_shape, None, None).unwrap();
-        let (o2, _) = dev.qkv_attention(q_d.as_ref(), k_d.as_ref(), v_d.as_ref(), nkv, kv_len, (kv_len - sl) as u32, None, &out_shape, None, None).unwrap();
+        let (o1, _) = dev
+            .qkv_attention(
+                q_d.as_ref(),
+                k_d.as_ref(),
+                v_d.as_ref(),
+                nkv,
+                kv_len,
+                (kv_len - sl) as u32,
+                None,
+                &out_shape,
+                None,
+                None,
+            )
+            .unwrap();
+        let (o2, _) = dev
+            .qkv_attention(
+                q_d.as_ref(),
+                k_d.as_ref(),
+                v_d.as_ref(),
+                nkv,
+                kv_len,
+                (kv_len - sl) as u32,
+                None,
+                &out_shape,
+                None,
+                None,
+            )
+            .unwrap();
         dev.synchronize();
         let v1 = o1.to_cpu_vec_f32().unwrap();
         let v2 = o2.to_cpu_vec_f32().unwrap();
-        let bit_eq = v1.iter().zip(v2.iter()).all(|(a, b)| a.to_bits() == b.to_bits());
-        let max_diff = v1.iter().zip(v2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let bit_eq = v1
+            .iter()
+            .zip(v2.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        let max_diff = v1
+            .iter()
+            .zip(v2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
         eprintln!("[2B f32-kv-det sl={sl} kv={kv_len}] bit_eq={bit_eq}, max_diff={max_diff:.4e}");
-        assert!(bit_eq, "F32 KV attention nondeterministic at sl={sl}: max_diff={max_diff}");
+        assert!(
+            bit_eq,
+            "F32 KV attention nondeterministic at sl={sl}: max_diff={max_diff}"
+        );
     }
 }
 
@@ -889,18 +1403,51 @@ fn test_int8_epilogue_conformance() {
         }
     }
 
-    let a_dev = grim_backend_rocm::RocmStorage::copy_from_host_raw_bytes(&a_q81, &Shape::new(vec![m, nb * 36]), DType::U8, &dev.allocator_handle(), 0).unwrap();
-    let b_dev = grim_backend_rocm::RocmStorage::copy_from_host_raw_bytes(&b_q80, &Shape::new(vec![n, nb * 34]), DType::U8, &dev.allocator_handle(), 0).unwrap();
-    let c_dev1 = grim_backend_rocm::RocmStorage::alloc_gpu(&Shape::new(vec![m, n]), DType::F32, &dev.allocator_handle(), 0).unwrap();
-    let c_dev2 = grim_backend_rocm::RocmStorage::alloc_gpu(&Shape::new(vec![m, n]), DType::F32, &dev.allocator_handle(), 0).unwrap();
+    let a_dev = grim_backend_rocm::RocmStorage::copy_from_host_raw_bytes(
+        &a_q81,
+        &Shape::new(vec![m, nb * 36]),
+        DType::U8,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let b_dev = grim_backend_rocm::RocmStorage::copy_from_host_raw_bytes(
+        &b_q80,
+        &Shape::new(vec![n, nb * 34]),
+        DType::U8,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let c_dev1 = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![m, n]),
+        DType::F32,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let c_dev2 = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![m, n]),
+        DType::F32,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
 
-    dev.launch_wmma_i8_q80_q81_doublek_gfx12(&a_dev, &b_dev, &c_dev1, m, n, k).unwrap();
-    dev.launch_wmma_i8_q80_q81_doublek_gfx12(&a_dev, &b_dev, &c_dev2, m, n, k).unwrap();
+    dev.launch_wmma_i8_q80_q81_doublek_gfx12(&a_dev, &b_dev, &c_dev1, m, n, k)
+        .unwrap();
+    dev.launch_wmma_i8_q80_q81_doublek_gfx12(&a_dev, &b_dev, &c_dev2, m, n, k)
+        .unwrap();
     dev.synchronize();
 
     let c1 = c_dev1.to_cpu_vec_f32().unwrap();
     let c2 = c_dev2.to_cpu_vec_f32().unwrap();
-    assert!(c1.iter().zip(c2.iter()).all(|(x, y)| x.to_bits() == y.to_bits()), "INT8 epilogue not bitwise deterministic");
+    assert!(
+        c1.iter()
+            .zip(c2.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "INT8 epilogue not bitwise deterministic"
+    );
 
     let mut max_abs = 0.0f32;
     for i in 0..m {
@@ -913,8 +1460,13 @@ fn test_int8_epilogue_conformance() {
             max_abs = max_abs.max((c1[i * n + j] - expected).abs());
         }
     }
-    eprintln!("[Phase 4 int8-epilogue-conformance] max_abs={max_abs:.4e} (exact power-of-two scale)");
-    assert_eq!(max_abs, 0.0, "INT8 epilogue conformance mismatch: {max_abs}");
+    eprintln!(
+        "[Phase 4 int8-epilogue-conformance] max_abs={max_abs:.4e} (exact power-of-two scale)"
+    );
+    assert_eq!(
+        max_abs, 0.0,
+        "INT8 epilogue conformance mismatch: {max_abs}"
+    );
 }
 
 /// res12 Step 2 + HipKittens 8-wave ping-pong spike: Exact W4A8 Q4_K x Q8_1 INT8 WMMA.
@@ -928,7 +1480,9 @@ fn test_wmma_w4a8_q4k_q81_pingpong_spike() {
     let n_super = k / 256;
     let mut rng = 0x4488_1234_5678_9abcu64;
     let mut next_u32 = || -> u32 {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (rng >> 32) as u32
     };
 
@@ -1007,34 +1561,92 @@ fn test_wmma_w4a8_q4k_q81_pingpong_spike() {
         }
     }
 
-    let a_dev = grim_backend_rocm::RocmStorage::copy_from_host_raw_bytes(&a_q81, &Shape::new(vec![m, nb * 36]), DType::U8, &dev.allocator_handle(), 0).unwrap();
-    let b_dev = grim_backend_rocm::RocmStorage::copy_from_host_raw_bytes(&b_q4k, &Shape::new(vec![n, n_super * 144]), DType::U8, &dev.allocator_handle(), 0).unwrap();
-    let c1_d = grim_backend_rocm::RocmStorage::alloc_gpu(&Shape::new(vec![m, n]), DType::F32, &dev.allocator_handle(), 0).unwrap();
-    let c2_d = grim_backend_rocm::RocmStorage::alloc_gpu(&Shape::new(vec![m, n]), DType::F32, &dev.allocator_handle(), 0).unwrap();
+    let a_dev = grim_backend_rocm::RocmStorage::copy_from_host_raw_bytes(
+        &a_q81,
+        &Shape::new(vec![m, nb * 36]),
+        DType::U8,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let b_dev = grim_backend_rocm::RocmStorage::copy_from_host_raw_bytes(
+        &b_q4k,
+        &Shape::new(vec![n, n_super * 144]),
+        DType::U8,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let c1_d = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![m, n]),
+        DType::F32,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let c2_d = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![m, n]),
+        DType::F32,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
 
-    dev.launch_wmma_w4a8_q4k_q81_pingpong_gfx12(&a_dev, &b_dev, &c1_d, m, n, k).unwrap();
-    dev.launch_wmma_w4a8_q4k_q81_pingpong_gfx12(&a_dev, &b_dev, &c2_d, m, n, k).unwrap();
+    dev.launch_wmma_w4a8_q4k_q81_pingpong_gfx12(&a_dev, &b_dev, &c1_d, m, n, k)
+        .unwrap();
+    dev.launch_wmma_w4a8_q4k_q81_pingpong_gfx12(&a_dev, &b_dev, &c2_d, m, n, k)
+        .unwrap();
     dev.synchronize();
 
     let c1 = c1_d.to_cpu_vec_f32().unwrap();
     let c2 = c2_d.to_cpu_vec_f32().unwrap();
-    let bit_eq = c1.iter().zip(c2.iter()).all(|(x, y)| x.to_bits() == y.to_bits());
-    let max_abs = c1.iter().zip(c_ref.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    let bit_eq = c1
+        .iter()
+        .zip(c2.iter())
+        .all(|(x, y)| x.to_bits() == y.to_bits());
+    let max_abs = c1
+        .iter()
+        .zip(c_ref.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
     eprintln!("[W4A8-Q4K-pingpong parity {m}x{n}x{k}] max_abs={max_abs:.4e}, bit_eq={bit_eq}");
     assert!(bit_eq, "W4A8 Q4_K pingpong not bitwise deterministic");
-    assert!(max_abs < 1e-2, "W4A8 Q4_K pingpong max_abs too high: {max_abs}");
+    assert!(
+        max_abs < 1e-2,
+        "W4A8 Q4_K pingpong max_abs too high: {max_abs}"
+    );
 
     // Perf bench at Qwen3.8-27B prefill shape M=2048, N=5120, K=5120
     let (bm, bn, bk) = (2048usize, 5120usize, 5120usize);
-    let ba = grim_backend_rocm::RocmStorage::alloc_gpu(&Shape::new(vec![bm, (bk / 32) * 36]), DType::U8, &dev.allocator_handle(), 0).unwrap();
-    let bb = grim_backend_rocm::RocmStorage::alloc_gpu(&Shape::new(vec![bn, (bk / 256) * 144]), DType::U8, &dev.allocator_handle(), 0).unwrap();
-    let bc = grim_backend_rocm::RocmStorage::alloc_gpu(&Shape::new(vec![bm, bn]), DType::F32, &dev.allocator_handle(), 0).unwrap();
-    dev.launch_wmma_w4a8_q4k_q81_pingpong_gfx12(&ba, &bb, &bc, bm, bn, bk).unwrap();
+    let ba = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![bm, (bk / 32) * 36]),
+        DType::U8,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let bb = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![bn, (bk / 256) * 144]),
+        DType::U8,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    let bc = grim_backend_rocm::RocmStorage::alloc_gpu(
+        &Shape::new(vec![bm, bn]),
+        DType::F32,
+        &dev.allocator_handle(),
+        0,
+    )
+    .unwrap();
+    dev.launch_wmma_w4a8_q4k_q81_pingpong_gfx12(&ba, &bb, &bc, bm, bn, bk)
+        .unwrap();
     dev.synchronize();
     let mut times = Vec::new();
     for _ in 0..5 {
         let t0 = Instant::now();
-        dev.launch_wmma_w4a8_q4k_q81_pingpong_gfx12(&ba, &bb, &bc, bm, bn, bk).unwrap();
+        dev.launch_wmma_w4a8_q4k_q81_pingpong_gfx12(&ba, &bb, &bc, bm, bn, bk)
+            .unwrap();
         dev.synchronize();
         times.push(t0.elapsed().as_secs_f64() * 1e3);
     }
@@ -1057,7 +1669,7 @@ fn k8v4_minmax_incremental_matches_rebuild() {
     let dev = RocmDevice::shared(0);
     let nkv = 4usize;
     let n_blocks0 = 10usize; // adoption builds rows [0, 320) -> blocks 0..9
-    let appends = 5usize;    // 5 decode steps of 32 rows each -> blocks 10..14
+    let appends = 5usize; // 5 decode steps of 32 rows each -> blocks 10..14
     let total0 = n_blocks0 * 32;
     let total1 = total0 + appends * 32;
     let max_blocks = total1.div_ceil(32);
@@ -1083,27 +1695,64 @@ fn k8v4_minmax_incremental_matches_rebuild() {
     let meta_elems = (max_blocks * nkv * 256).div_ceil(4);
     let scale_elems = (max_blocks * nkv * 2).div_ceil(4);
     let mk_meta = |n: usize| dev.zeros(&Shape::new(vec![n]), DType::F32).expect("meta");
-    let (kmin_inc, kmax_inc, kscale_inc) = (mk_meta(meta_elems), mk_meta(meta_elems), mk_meta(scale_elems));
+    let (kmin_inc, kmax_inc, kscale_inc) = (
+        mk_meta(meta_elems),
+        mk_meta(meta_elems),
+        mk_meta(scale_elems),
+    );
 
     // Adoption-time full build over rows [0, total0).
-    build_minmax_f16_bc32_into(&dev, k_arena.as_ref(), kmin_inc.as_ref(), kmax_inc.as_ref(), kscale_inc.as_ref(), nkv as u32, total0 as u32)
-        .expect("build");
+    build_minmax_f16_bc32_into(
+        &dev,
+        k_arena.as_ref(),
+        kmin_inc.as_ref(),
+        kmax_inc.as_ref(),
+        kscale_inc.as_ref(),
+        nkv as u32,
+        total0 as u32,
+    )
+    .expect("build");
 
     // Incremental refresh: one 32-row step per iteration (matches decode usage;
     // each step touches exactly 1 block here).
     for i in 0..appends {
         let total = total0 + 32 * i;
         let tot_dev = dev
-            .from_cpu(&[f32::from_bits(total as u32)], &Shape::new(vec![1]), DType::F32)
+            .from_cpu(
+                &[f32::from_bits(total as u32)],
+                &Shape::new(vec![1]),
+                DType::F32,
+            )
             .expect("tot");
-        update_minmax_f16_bc32_rows(&dev, k_arena.as_ref(), kmin_inc.as_ref(), kmax_inc.as_ref(), kscale_inc.as_ref(), nkv as u32, tot_dev.as_ref(), 32)
-            .expect("update");
+        update_minmax_f16_bc32_rows(
+            &dev,
+            k_arena.as_ref(),
+            kmin_inc.as_ref(),
+            kmax_inc.as_ref(),
+            kscale_inc.as_ref(),
+            nkv as u32,
+            tot_dev.as_ref(),
+            32,
+        )
+        .expect("update");
     }
 
     // Full rebuild over rows [0, total1) into fresh buffers.
-    let (kmin_ref, kmax_ref, kscale_ref) = (mk_meta(meta_elems), mk_meta(meta_elems), mk_meta(scale_elems));
-    build_minmax_f16_bc32_into(&dev, k_arena.as_ref(), kmin_ref.as_ref(), kmax_ref.as_ref(), kscale_ref.as_ref(), nkv as u32, total1 as u32)
-        .expect("rebuild");
+    let (kmin_ref, kmax_ref, kscale_ref) = (
+        mk_meta(meta_elems),
+        mk_meta(meta_elems),
+        mk_meta(scale_elems),
+    );
+    build_minmax_f16_bc32_into(
+        &dev,
+        k_arena.as_ref(),
+        kmin_ref.as_ref(),
+        kmax_ref.as_ref(),
+        kscale_ref.as_ref(),
+        nkv as u32,
+        total1 as u32,
+    )
+    .expect("rebuild");
 
     let a_min = kmin_inc.to_cpu_vec_f32().expect("rmin");
     let b_min = kmin_ref.to_cpu_vec_f32().expect("rmin2");
@@ -1123,6 +1772,11 @@ fn k8v4_minmax_incremental_matches_rebuild() {
     let diffs: Vec<usize> = (0..a_sc.len())
         .filter(|&i| a_sc[i].to_bits() != b_sc[i].to_bits())
         .collect();
-    assert!(diffs.is_empty(), "k_scale_f16 mismatch at f32 slots {diffs:?}");
-    eprintln!("[k8v4-minmax] incremental == rebuild bitwise (blocks 0..{max_blocks}, {appends} refreshed steps) PASS");
+    assert!(
+        diffs.is_empty(),
+        "k_scale_f16 mismatch at f32 slots {diffs:?}"
+    );
+    eprintln!(
+        "[k8v4-minmax] incremental == rebuild bitwise (blocks 0..{max_blocks}, {appends} refreshed steps) PASS"
+    );
 }

@@ -121,97 +121,99 @@ fn test_tree_attention_gpu_matches_reference() {
         // Read back output
         let out_cpu = out_storage.to_cpu_vec_f32().unwrap();
 
-    // Reconstruct path verification helper
-    let is_ancestor = |j_tree: usize, i_tree: usize| -> bool {
-        if j_tree == i_tree {
-            return true;
-        }
-        let mut curr = i_tree;
-        while curr > 0 {
-            curr = parents_cpu[curr] as usize;
-            if curr == j_tree {
+        // Reconstruct path verification helper
+        let is_ancestor = |j_tree: usize, i_tree: usize| -> bool {
+            if j_tree == i_tree {
                 return true;
             }
-        }
-        false
-    };
+            let mut curr = i_tree;
+            while curr > 0 {
+                curr = parents_cpu[curr] as usize;
+                if curr == j_tree {
+                    return true;
+                }
+            }
+            false
+        };
 
-    // CPU reference tree attention logic
-    let mut want_out = vec![0.0f32; out_shape.elem_count()];
-    let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
+        // CPU reference tree attention logic
+        let mut want_out = vec![0.0f32; out_shape.elem_count()];
+        let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
 
-    for b_idx in 0..batch as usize {
-        for i_tree in 0..(1 + gamma) as usize {
-            for h in 0..num_heads as usize {
-                let kv_head = h / (num_heads as usize / num_kv_heads as usize);
+        for b_idx in 0..batch as usize {
+            for i_tree in 0..(1 + gamma) as usize {
+                for h in 0..num_heads as usize {
+                    let kv_head = h / (num_heads as usize / num_kv_heads as usize);
 
-                let mut scores = Vec::new();
-                let mut max_score = -1e30f32;
+                    let mut scores = Vec::new();
+                    let mut max_score = -1e30f32;
 
-                // Collect valid keys/values for this query tree node i_tree
-                for j in 0..kv_seq_len as usize {
-                    let mut attend = false;
-                    if j < cache_offset as usize {
-                        attend = true;
-                    } else {
-                        let j_tree = j - cache_offset as usize;
-                        if j_tree <= i_tree && is_ancestor(j_tree, i_tree) {
+                    // Collect valid keys/values for this query tree node i_tree
+                    for j in 0..kv_seq_len as usize {
+                        let mut attend = false;
+                        if j < cache_offset as usize {
                             attend = true;
+                        } else {
+                            let j_tree = j - cache_offset as usize;
+                            if j_tree <= i_tree && is_ancestor(j_tree, i_tree) {
+                                attend = true;
+                            }
+                        }
+                        if !attend {
+                            continue;
+                        }
+
+                        let mut dot = 0.0f32;
+                        for d in 0..head_dim as usize {
+                            let q_offset =
+                                ((b_idx * (1 + gamma) as usize + i_tree) * num_heads as usize + h)
+                                    * head_dim as usize
+                                    + d;
+                            let kv_offset = ((b_idx * kv_seq_len as usize + j)
+                                * num_kv_heads as usize
+                                + kv_head)
+                                * head_dim as usize
+                                + d;
+                            dot += q_cpu[q_offset] * k_cpu[kv_offset];
+                        }
+                        let score = dot * inv_sqrt_d;
+                        scores.push((j, score));
+                        if score > max_score {
+                            max_score = score;
                         }
                     }
-                    if !attend {
-                        continue;
+
+                    let mut sum_exp = 0.0f32;
+                    let mut exp_scores = Vec::new();
+                    for &(_, score) in &scores {
+                        let val = (score - max_score).exp();
+                        exp_scores.push(val);
+                        sum_exp += val;
                     }
 
-                    let mut dot = 0.0f32;
                     for d in 0..head_dim as usize {
-                        let q_offset =
+                        let mut val_acc = 0.0f32;
+                        for idx in 0..scores.len() {
+                            let j = scores[idx].0;
+                            let w = exp_scores[idx];
+                            let kv_offset = ((b_idx * kv_seq_len as usize + j)
+                                * num_kv_heads as usize
+                                + kv_head)
+                                * head_dim as usize
+                                + d;
+                            val_acc += w * v_cpu[kv_offset];
+                        }
+                        let out_offset =
                             ((b_idx * (1 + gamma) as usize + i_tree) * num_heads as usize + h)
                                 * head_dim as usize
                                 + d;
-                        let kv_offset = ((b_idx * kv_seq_len as usize + j) * num_kv_heads as usize
-                            + kv_head)
-                            * head_dim as usize
-                            + d;
-                        dot += q_cpu[q_offset] * k_cpu[kv_offset];
+                        want_out[out_offset] = val_acc / sum_exp;
                     }
-                    let score = dot * inv_sqrt_d;
-                    scores.push((j, score));
-                    if score > max_score {
-                        max_score = score;
-                    }
-                }
-
-                let mut sum_exp = 0.0f32;
-                let mut exp_scores = Vec::new();
-                for &(_, score) in &scores {
-                    let val = (score - max_score).exp();
-                    exp_scores.push(val);
-                    sum_exp += val;
-                }
-
-                for d in 0..head_dim as usize {
-                    let mut val_acc = 0.0f32;
-                    for idx in 0..scores.len() {
-                        let j = scores[idx].0;
-                        let w = exp_scores[idx];
-                        let kv_offset = ((b_idx * kv_seq_len as usize + j) * num_kv_heads as usize
-                            + kv_head)
-                            * head_dim as usize
-                            + d;
-                        val_acc += w * v_cpu[kv_offset];
-                    }
-                    let out_offset = ((b_idx * (1 + gamma) as usize + i_tree) * num_heads as usize
-                        + h)
-                        * head_dim as usize
-                        + d;
-                    want_out[out_offset] = val_acc / sum_exp;
                 }
             }
         }
-    }
 
-    // Assert relative error is within tolerance
+        // Assert relative error is within tolerance
         for i in 0..out_cpu.len() {
             let got = out_cpu[i];
             let want = want_out[i];

@@ -8,8 +8,8 @@
 use std::time::Instant;
 
 use grim_backend_rocm::device::util::gpu_test_lock;
-use grim_backend_rocm::kernels::charon::{moe_align_block_size, RoutingAssignment};
-use grim_backend_rocm::{dev_ptr, gpu_test_enabled, RocmDevice, RocmStorage};
+use grim_backend_rocm::kernels::charon::{RoutingAssignment, moe_align_block_size};
+use grim_backend_rocm::{RocmDevice, RocmStorage, dev_ptr, gpu_test_enabled};
 use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 use grim_tensor::{BackendStorage, MemoryOps, Shape};
 
@@ -131,8 +131,14 @@ fn run_charon_vs_wmma_bench(cfg: &BenchConfig) {
     let ti_s = ti_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
     let ei_s = ei_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
     let w_s = w_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_charon_s = out_charon_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_wmma_s = out_wmma_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
+    let out_charon_s = out_charon_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_wmma_s = out_wmma_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
 
     let gw_ptr = dev_ptr(gw_s).unwrap();
     let uw_ptr = dev_ptr(uw_s).unwrap();
@@ -299,12 +305,16 @@ fn run_charon_vs_wmma_bench(cfg: &BenchConfig) {
         "\nResults summary ({} iters, per dispatch):",
         cfg.bench_iters
     );
-    println!("-----------------------------------------------------------------------------------------");
+    println!(
+        "-----------------------------------------------------------------------------------------"
+    );
     println!(
         "{:<36} | {:<16} | {:<16} | {:<14}",
         "Metric", "Charon Resident", "Scythe WMMA GEMM", "Speedup"
     );
-    println!("-----------------------------------------------------------------------------------------");
+    println!(
+        "-----------------------------------------------------------------------------------------"
+    );
     println!(
         "{:<36} | {:>13.2} us | {:>13.2} us | {:>12.2}x ({})",
         "Kernel Latency (Sync Median)",
@@ -331,7 +341,9 @@ fn run_charon_vs_wmma_bench(cfg: &BenchConfig) {
         wmma_tokens_per_sec,
         wmma_tokens_per_sec / charon_tokens_per_sec
     );
-    println!("-----------------------------------------------------------------------------------------\n");
+    println!(
+        "-----------------------------------------------------------------------------------------\n"
+    );
 }
 
 #[test]

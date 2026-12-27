@@ -353,7 +353,10 @@ fn baseline_table_loads_committed_template_from_disk() -> TestResult {
     // Reproducibility metadata (rocm-profiling-perf minimum: result without
     // arch/version is not reproducible).
     assert_eq!(table.arch(), "gfx1036");
-    assert!(!table.rocm_version().is_empty(), "template must record rocm_version");
+    assert!(
+        !table.rocm_version().is_empty(),
+        "template must record rocm_version"
+    );
     assert_eq!(table.batch(), Some(1));
     assert_eq!(table.prefill_decode(), Some("decode"));
     // Placeholder (benches/kv_dequant_perf.rs:5: "92-127 tok/s" on gfx1036);
@@ -371,7 +374,8 @@ fn baseline_table_loads_committed_template_from_disk() -> TestResult {
 #[test]
 fn baseline_table_load_missing_file_is_err_not_panic() -> TestResult {
     let res = BaselineTable::load_baseline(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("benches/baseline/does-not-exist.json"),
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("benches/baseline/does-not-exist.json"),
     );
     assert!(res.is_err(), "missing baseline file must surface as Err");
     Ok(())
@@ -483,6 +487,10 @@ fn per_arch_baseline_files_parse_and_fall_back() -> TestResult {
     }
 
     let fallback = BaselineTable::load_for_arch("gfx9999")?;
-    assert_eq!(fallback.arch(), "gfx1036", "unknown arch uses the default file");
+    assert_eq!(
+        fallback.arch(),
+        "gfx1036",
+        "unknown arch uses the default file"
+    );
     Ok(())
 }

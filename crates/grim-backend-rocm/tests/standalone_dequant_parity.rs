@@ -291,9 +291,7 @@ fn run_iq(
             // at the top of this file). Silently returning here would let the
             // whole `iq_kernels_run_and_report_deviation` test pass vacuously
             // on the very formats it exists to measure.
-            panic!(
-                "CPU oracle unimplemented for {name} — fixture bug, not a skip: {e:?}"
-            );
+            panic!("CPU oracle unimplemented for {name} — fixture bug, not a skip: {e:?}");
         }
     };
     assert_eq!(

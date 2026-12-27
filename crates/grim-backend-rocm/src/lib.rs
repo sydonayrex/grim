@@ -13,6 +13,7 @@ use grim_tensor::dtype::{DType, QuantProvenance};
 pub use grim_tensor::error::Error;
 pub use grim_tensor::error::Result;
 
+pub use device::attention::launch_qsa_topk_select;
 pub use grim_tensor::Storage as DTypeStorage;
 pub use grim_tensor::backend::{BackendDevice, ComputeHandle};
 pub use grim_tensor::{
@@ -20,7 +21,6 @@ pub use grim_tensor::{
     ElementwiseOps, FusionOps, GraphCaptureOps, MemoryOps, OptimizerOps, QuantOps, RecurrentOps,
     SamplingOps,
 };
-pub use device::attention::launch_qsa_topk_select;
 pub use std::ffi::c_void;
 pub use std::sync::Arc;
 

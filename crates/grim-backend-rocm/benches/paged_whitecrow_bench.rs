@@ -64,32 +64,55 @@ fn setup(dev: &RocmDevice, kv_seq_len: u32, whitecrow: bool) -> Setup {
     let q = dev.from_cpu(&q_cpu, &q_shape, DType::F32).unwrap();
 
     let entries: Vec<BlockTableEntry> = (0..max_blocks)
-        .map(|i| BlockTableEntry { block_id: i, page_size: PAGE_SIZE })
+        .map(|i| BlockTableEntry {
+            block_id: i,
+            page_size: PAGE_SIZE,
+        })
         .collect();
     let table_f32: &[f32] =
         unsafe { std::slice::from_raw_parts(entries.as_ptr() as *const f32, entries.len() * 2) };
     let table = dev
-        .from_cpu(table_f32, &Shape::new(vec![1, max_blocks as usize, 2]), DType::F32)
+        .from_cpu(
+            table_f32,
+            &Shape::new(vec![1, max_blocks as usize, 2]),
+            DType::F32,
+        )
         .unwrap();
 
     let (k, v) = if whitecrow {
         let k_packed = grim_quant::quant_whitecrow(&k_cpu).expect("quantize K");
         let v_packed = grim_quant::quant_whitecrow(&v_cpu).expect("quantize V");
         (
-            dev.from_cpu_bytes(&k_packed, &Shape::new(vec![k_packed.len()]), DType::F32).unwrap(),
-            dev.from_cpu_bytes(&v_packed, &Shape::new(vec![v_packed.len()]), DType::F32).unwrap(),
+            dev.from_cpu_bytes(&k_packed, &Shape::new(vec![k_packed.len()]), DType::F32)
+                .unwrap(),
+            dev.from_cpu_bytes(&v_packed, &Shape::new(vec![v_packed.len()]), DType::F32)
+                .unwrap(),
         )
     } else {
         // f32 baseline: [num_pages, page_size, num_kv_heads, head_dim]
-        let kv_shape =
-            Shape::new(vec![max_blocks as usize, PAGE_SIZE as usize, NUM_KV_HEADS as usize, HEAD_DIM as usize]);
+        let kv_shape = Shape::new(vec![
+            max_blocks as usize,
+            PAGE_SIZE as usize,
+            NUM_KV_HEADS as usize,
+            HEAD_DIM as usize,
+        ]);
         (
             dev.from_cpu(&k_cpu, &kv_shape, DType::F32).unwrap(),
             dev.from_cpu(&v_cpu, &kv_shape, DType::F32).unwrap(),
         )
     };
     let out = dev.zeros(&q_shape, DType::F32).unwrap();
-    Setup { q, table, k, v, out, max_blocks, pm: None, pl: None, po: None }
+    Setup {
+        q,
+        table,
+        k,
+        v,
+        out,
+        max_blocks,
+        pm: None,
+        pl: None,
+        po: None,
+    }
 }
 
 fn run_whitecrow(dev: &RocmDevice, s: &mut Setup, kv_seq_len: u32) {
@@ -145,9 +168,21 @@ fn run_f32(dev: &RocmDevice, s: &mut Setup, kv_seq_len: u32) {
 fn run_whitecrow_split(dev: &RocmDevice, s: &mut Setup, kv_seq_len: u32, chunk_len: u32) {
     let n_chunks = (kv_seq_len.div_ceil(chunk_len)) as usize;
     if s.pm.is_none() {
-        s.pm = Some(dev.zeros(&Shape::new(vec![n_chunks * NUM_HEADS as usize]), DType::F32).unwrap());
-        s.pl = Some(dev.zeros(&Shape::new(vec![n_chunks * NUM_HEADS as usize]), DType::F32).unwrap());
-        s.po = Some(dev.zeros(&Shape::new(vec![n_chunks * NUM_HEADS as usize * HEAD_DIM as usize]), DType::F32).unwrap());
+        s.pm = Some(
+            dev.zeros(&Shape::new(vec![n_chunks * NUM_HEADS as usize]), DType::F32)
+                .unwrap(),
+        );
+        s.pl = Some(
+            dev.zeros(&Shape::new(vec![n_chunks * NUM_HEADS as usize]), DType::F32)
+                .unwrap(),
+        );
+        s.po = Some(
+            dev.zeros(
+                &Shape::new(vec![n_chunks * NUM_HEADS as usize * HEAD_DIM as usize]),
+                DType::F32,
+            )
+            .unwrap(),
+        );
     }
     launch_paged_attention_quant_split(
         dev,
@@ -192,13 +227,19 @@ fn bench(dev: &RocmDevice, kv_seq_len: u32, arm: Arm) -> f64 {
 
     let iters = 3u32;
     let t = std::time::Instant::now();
-    for _ in 0..iters { run(); }
+    for _ in 0..iters {
+        run();
+    }
     dev.synchronize();
     t.elapsed().as_secs_f64() * 1e6 / iters as f64
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Arm { F32, WhiteCrow, WhiteCrowSplit }
+enum Arm {
+    F32,
+    WhiteCrow,
+    WhiteCrowSplit,
+}
 
 // 512 tokens per chunk: 128 chunks at 64K ctx (fills a 40-48 CU gfx1201
 // several waves deep) while keeping the partial buffers small.
@@ -226,13 +267,7 @@ fn paged_whitecrow_qk_roofline_m1() {
     );
     eprintln!(
         "{:>8} {:>13} {:>13} {:>9} {:>15} {:>11} {:>11}",
-        "ctx",
-        "whitecrow_us",
-        "f32_us",
-        "wc/f32",
-        "wc_split_us",
-        "split/spd",
-        "WC_us/tok"
+        "ctx", "whitecrow_us", "f32_us", "wc/f32", "wc_split_us", "split/spd", "WC_us/tok"
     );
 
     for &ctx in &contexts {
@@ -241,7 +276,13 @@ fn paged_whitecrow_qk_roofline_m1() {
         let split_us = bench(&dev, ctx, Arm::WhiteCrowSplit);
         eprintln!(
             "{:>8} {:>13.1} {:>13.1} {:>9.2} {:>15.1} {:>10.2}x {:>11.2}",
-            ctx, wc_us, f32_us, wc_us / f32_us, split_us, wc_us / split_us, split_us / ctx as f64
+            ctx,
+            wc_us,
+            f32_us,
+            wc_us / f32_us,
+            split_us,
+            wc_us / split_us,
+            split_us / ctx as f64
         );
     }
 

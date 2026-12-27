@@ -285,6 +285,7 @@ mod source_asm_self_tests {
         // Prism/Bonsai FWHT-1024 kernels live in kernels::fwht.
         assert!(src.contains("grim_fwht_smem_f32"));
         assert!(src.contains("grim_fwht_block_f32"));
+
     }
 
     #[test]

@@ -82,10 +82,7 @@ fn reference_step(
 ) -> Vec<f64> {
     // The op applies the SiLU as it reads the stream (the reference's
     // `ggml_silu` before the q/k/v split), so the reference does too.
-    let conv: Vec<f64> = conv
-        .iter()
-        .map(|&x| silu64(x as f64))
-        .collect();
+    let conv: Vec<f64> = conv.iter().map(|&x| silu64(x as f64)).collect();
     let conv: &[f64] = &conv;
     let key_dim = NK * D;
     let eps = EPS as f64;
@@ -155,11 +152,7 @@ fn reference_step(
 /// documented contract (see `kda_conv_input_diff.rs`): the kernel outputs the
 /// pre-SiLU sum and updates the ring in place. Weights are [channels, ks]
 /// row-major; the ring is [channels, ks-1] with slot 0 = oldest.
-fn conv_oracle_step(
-    x: &[f32],
-    w: &[f32],
-    ring: &mut [f32],
-) -> Vec<f32> {
+fn conv_oracle_step(x: &[f32], w: &[f32], ring: &mut [f32]) -> Vec<f32> {
     let mut out = vec![0.0f32; CHANNELS];
     for c in 0..CHANNELS {
         let mut sum = x[c] * w[c * KS + (KS - 1)];
@@ -205,18 +198,12 @@ fn case(step: usize) -> Case {
     }
 }
 
-fn upload(
-    dev: &Arc<RocmDevice>,
-    data: &[f32],
-) -> Box<dyn BackendStorage> {
+fn upload(dev: &Arc<RocmDevice>, data: &[f32]) -> Box<dyn BackendStorage> {
     dev.from_cpu(data, &Shape::new(vec![data.len()]), DType::F32)
         .expect("from_cpu")
 }
 
-fn from_cpu_bytes_f32(
-    dev: &Arc<RocmDevice>,
-    data: &[f32],
-) -> Box<dyn BackendStorage> {
+fn from_cpu_bytes_f32(dev: &Arc<RocmDevice>, data: &[f32]) -> Box<dyn BackendStorage> {
     let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_ne_bytes()).collect();
     grim_backend_rocm::MemoryOps::from_cpu_bytes(
         dev.as_ref(),
@@ -342,9 +329,7 @@ fn kda_trio_matches_f64_oracle_over_conv_and_state_chain() {
             got[worst_at],
             want[worst_at]
         );
-        eprintln!(
-            "[kda-mega-trio] step {step}: conv Δ={conv_worst:.2e}, KDA Δ={worst:.2e}"
-        );
+        eprintln!("[kda-mega-trio] step {step}: conv Δ={conv_worst:.2e}, KDA Δ={worst:.2e}");
     }
 
     // Convex state must have been carried and written, not recomputed from zero.

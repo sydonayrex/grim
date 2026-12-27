@@ -19,12 +19,7 @@ fn astrum_p12_double_buffered_expert_prefetch_stress_loop_bit_exact() {
         // Seed layer 0 prefetch before layer 0 starts
         let w0_e1 = make_layer_weights(0, 1);
         let w0_e2 = make_layer_weights(0, 2);
-        prefetcher.enqueue_next_layer_prefetch(
-            0,
-            vec![1, 2],
-            &mut staging_ring,
-            &[&w0_e1, &w0_e2],
-        );
+        prefetcher.enqueue_next_layer_prefetch(0, vec![1, 2], &mut staging_ring, &[&w0_e1, &w0_e2]);
 
         for l in 0..num_layers {
             // 1. Sync current layer `l` before consuming its prefetched weights

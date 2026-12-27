@@ -133,8 +133,12 @@ fn reduce_sum_deterministic_across_runs() {
     let dev_storage = dev
         .from_cpu(&cpu_data, &shape, DType::F32)
         .expect("upload tensor to GPU");
-    let r1 = dev.reduce_sum(dev_storage.as_ref()).expect("gpu reduce_sum run 1");
-    let r2 = dev.reduce_sum(dev_storage.as_ref()).expect("gpu reduce_sum run 2");
+    let r1 = dev
+        .reduce_sum(dev_storage.as_ref())
+        .expect("gpu reduce_sum run 1");
+    let r2 = dev
+        .reduce_sum(dev_storage.as_ref())
+        .expect("gpu reduce_sum run 2");
     assert_eq!(
         r1.to_bits(),
         r2.to_bits(),

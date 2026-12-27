@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use grim_backend_rocm::device::util::gpu_test_lock;
 use grim_backend_rocm::kernels::task_ring::TaskRingContext;
-use grim_backend_rocm::task_graph::{arg_role, op, TaskGraphBuilder};
-use grim_backend_rocm::{gpu_test_enabled, RocmDevice, RocmStorage};
+use grim_backend_rocm::task_graph::{TaskGraphBuilder, arg_role, op};
+use grim_backend_rocm::{RocmDevice, RocmStorage, gpu_test_enabled};
 use grim_tensor::dtype::{ArithType, DType, Storage as DTypeStorage};
 use grim_tensor::{BackendStorage, MemoryOps, Shape};
 
@@ -63,16 +63,12 @@ fn run_ab_benchmark_config(cfg: &BenchConfig) {
     let num_pairs = num_tokens * top_k;
     let block_size = cfg.block_size;
 
-    println!(
-        "\n================================================================================"
-    );
+    println!("\n================================================================================");
     println!(
         "MoE A/B Microbenchmark [{}]: tokens={}, hidden={}, inter={}, experts={}, top_k={}",
         cfg.name, num_tokens, hidden, inter, num_experts, top_k
     );
-    println!(
-        "================================================================================"
-    );
+    println!("================================================================================");
 
     // Activations: [num_tokens, hidden]
     let x_data: Vec<f32> = (0..(num_tokens * hidden))
@@ -106,7 +102,11 @@ fn run_ab_benchmark_config(cfg: &BenchConfig) {
         &gate_w_data,
         Shape::new(vec![num_experts, inter, hidden]),
     );
-    let uw_storage = upload_f32(&dev, &up_w_data, Shape::new(vec![num_experts, inter, hidden]));
+    let uw_storage = upload_f32(
+        &dev,
+        &up_w_data,
+        Shape::new(vec![num_experts, inter, hidden]),
+    );
     let dw_storage = upload_f32(
         &dev,
         &down_w_data,
@@ -132,8 +132,14 @@ fn run_ab_benchmark_config(cfg: &BenchConfig) {
     let ti_rocm = ti_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
     let ei_rocm = ei_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
     let w_rocm = w_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_a_rocm = out_a_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
-    let out_b_rocm = out_b_storage.as_any().downcast_ref::<RocmStorage>().unwrap();
+    let out_a_rocm = out_a_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
+    let out_b_rocm = out_b_storage
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .unwrap();
 
     let x_ptr = x_rocm.device_ptr_u64().unwrap();
     let gw_ptr = gw_storage
@@ -161,7 +167,11 @@ fn run_ab_benchmark_config(cfg: &BenchConfig) {
 
     let mut graph_b = TaskGraphBuilder::new();
     let h_in = graph_b.push_arg(x_ptr, (num_tokens * hidden * 4) as u64, arg_role::ACT_IN);
-    let h_out = graph_b.push_arg(out_b_ptr, (num_tokens * hidden * 4) as u64, arg_role::ACT_OUT);
+    let h_out = graph_b.push_arg(
+        out_b_ptr,
+        (num_tokens * hidden * 4) as u64,
+        arg_role::ACT_OUT,
+    );
     let h_gw = graph_b.push_arg(gw_ptr, (gate_w_data.len() * 4) as u64, arg_role::WEIGHT);
     let h_uw = graph_b.push_arg(uw_ptr, (up_w_data.len() * 4) as u64, arg_role::WEIGHT);
     let h_dw = graph_b.push_arg(dw_ptr, (down_w_data.len() * 4) as u64, arg_role::WEIGHT);
@@ -305,9 +315,11 @@ fn run_ab_benchmark_config(cfg: &BenchConfig) {
         )
         .unwrap();
     }
-    let path_a_launch_wall_us = (t_async_a.elapsed().as_nanos() as f64 / 1000.0) / (cfg.bench_iters as f64);
+    let path_a_launch_wall_us =
+        (t_async_a.elapsed().as_nanos() as f64 / 1000.0) / (cfg.bench_iters as f64);
     dev.synchronize();
-    let path_a_total_wall_us = (t_async_a.elapsed().as_nanos() as f64 / 1000.0) / (cfg.bench_iters as f64);
+    let path_a_total_wall_us =
+        (t_async_a.elapsed().as_nanos() as f64 / 1000.0) / (cfg.bench_iters as f64);
     println!("DONE");
 
     // Warmup Path B
@@ -331,9 +343,11 @@ fn run_ab_benchmark_config(cfg: &BenchConfig) {
     for _ in 0..cfg.bench_iters {
         ring_ctx.enqueue_dynamic_moe(&dev, moe_binding).unwrap();
     }
-    let path_b_launch_wall_us = (t_async_b.elapsed().as_nanos() as f64 / 1000.0) / (cfg.bench_iters as f64);
+    let path_b_launch_wall_us =
+        (t_async_b.elapsed().as_nanos() as f64 / 1000.0) / (cfg.bench_iters as f64);
     dev.synchronize();
-    let path_b_total_wall_us = (t_async_b.elapsed().as_nanos() as f64 / 1000.0) / (cfg.bench_iters as f64);
+    let path_b_total_wall_us =
+        (t_async_b.elapsed().as_nanos() as f64 / 1000.0) / (cfg.bench_iters as f64);
     println!("DONE");
 
     path_a_sync_times_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -354,12 +368,16 @@ fn run_ab_benchmark_config(cfg: &BenchConfig) {
         "\nResults summary ({} iters, per dispatch):",
         cfg.bench_iters
     );
-    println!("-----------------------------------------------------------------------------------------");
+    println!(
+        "-----------------------------------------------------------------------------------------"
+    );
     println!(
         "{:<36} | {:<16} | {:<16} | {:<14}",
         "Metric", "Charon Resident", "Scythe Dynamic", "Speedup"
     );
-    println!("-----------------------------------------------------------------------------------------");
+    println!(
+        "-----------------------------------------------------------------------------------------"
+    );
     println!(
         "{:<36} | {:>13.2} us | {:>13.2} us | {:>12.2}x ({})",
         "Kernel Busy Time (Sync Median)",
@@ -410,7 +428,9 @@ fn run_ab_benchmark_config(cfg: &BenchConfig) {
         path_b_tokens_per_sec,
         path_b_tokens_per_sec / path_a_tokens_per_sec
     );
-    println!("-----------------------------------------------------------------------------------------\n");
+    println!(
+        "-----------------------------------------------------------------------------------------\n"
+    );
 }
 
 #[test]

@@ -18,13 +18,22 @@ fn gpu_device() -> Option<RocmDevice> {
 }
 
 fn f32ty() -> DType {
-    DType { arith: ArithType::F32, storage: Storage::Native }
+    DType {
+        arith: ArithType::F32,
+        storage: Storage::Native,
+    }
 }
 fn f16ty() -> DType {
-    DType { arith: ArithType::F16, storage: Storage::Native }
+    DType {
+        arith: ArithType::F16,
+        storage: Storage::Native,
+    }
 }
 fn u8ty() -> DType {
-    DType { arith: ArithType::U8, storage: Storage::Native }
+    DType {
+        arith: ArithType::U8,
+        storage: Storage::Native,
+    }
 }
 fn f32_to_f16_bits(x: f32) -> u16 {
     let bits = x.to_bits();
@@ -113,7 +122,11 @@ fn qsa_gather_q81_bitwise_parity() -> TestResult {
                 let amax = k_orig[base..base + 32]
                     .iter()
                     .fold(0.0f32, |m, v| m.max(v.abs()));
-                let d = if amax / 127.0 > 1e-30 { amax / 127.0 } else { 1e-30 };
+                let d = if amax / 127.0 > 1e-30 {
+                    amax / 127.0
+                } else {
+                    1e-30
+                };
                 let d16 = f32_to_f16_bits(d);
                 let off = r * row_bytes + kh * num_blocks * 36 + blk * 36;
                 arena[off..off + 2].copy_from_slice(&d16.to_le_bytes());
@@ -134,10 +147,7 @@ fn qsa_gather_q81_bitwise_parity() -> TestResult {
     let v_t = MemoryOps::from_cpu_bytes(&dev, &v_arena, &Shape::new(vec![v_arena.len()]), u8ty())?;
     // row_ids are read as `const int*`; the established pattern (i8 arena
     // gate) carries the int bit pattern in an f32 tensor.
-    let ids_bits: Vec<f32> = row_ids
-        .iter()
-        .map(|&v| f32::from_bits(v as u32))
-        .collect();
+    let ids_bits: Vec<f32> = row_ids.iter().map(|&v| f32::from_bits(v as u32)).collect();
     let ids_t = CoreTensorOps::from_cpu(&dev, &ids_bits, &Shape::new(vec![n_ids]), f32ty())?;
     let dst_stride = stride;
     let k_dst = dev.zeros(&Shape::new(vec![n_ids * dst_stride]), f16ty())?;
@@ -176,7 +186,11 @@ fn qsa_gather_q81_bitwise_parity() -> TestResult {
                 let amax = k_orig[base..base + 32]
                     .iter()
                     .fold(0.0f32, |m, v| m.max(v.abs()));
-                let d = if amax / 127.0 > 1e-30 { amax / 127.0 } else { 1e-30 };
+                let d = if amax / 127.0 > 1e-30 {
+                    amax / 127.0
+                } else {
+                    1e-30
+                };
                 let off = arow * row_bytes + kh * num_blocks * 36 + blk * 36;
                 let d16 = u16::from_le_bytes([arena[off], arena[off + 1]]);
                 for e in 0..32 {
@@ -206,7 +220,10 @@ fn qsa_gather_q81_bitwise_parity() -> TestResult {
         "[qsa-gather] bitwise mismatches {bit_mismatch}/{} (K), dequant worst {step_worst:.3e} at {step_worst_at} (bound half-step + fp16)",
         n_ids * stride
     );
-    assert_eq!(bit_mismatch, 0, "gather must be bitwise equal to host dequant");
+    assert_eq!(
+        bit_mismatch, 0,
+        "gather must be bitwise equal to host dequant"
+    );
     Ok(())
 }
 
@@ -229,7 +246,8 @@ fn qsa_index_score_matches_host() -> TestResult {
     for v in q.iter_mut() {
         *v = rng.f32();
     }
-    let keys_t = CoreTensorOps::from_cpu(&dev, &keys, &Shape::new(vec![n_cells, idx_dim]), f32ty())?;
+    let keys_t =
+        CoreTensorOps::from_cpu(&dev, &keys, &Shape::new(vec![n_cells, idx_dim]), f32ty())?;
     let q_t = CoreTensorOps::from_cpu(&dev, &q, &Shape::new(vec![n_idx_h, idx_dim]), f32ty())?;
     let scores = dev.zeros(&Shape::new(vec![n_cells]), f32ty())?;
 
@@ -264,7 +282,10 @@ fn qsa_index_score_matches_host() -> TestResult {
         }
     }
     eprintln!("[qsa-score] worst |host-device| {worst:.3e} at cell {at}");
-    assert!(worst < 1e-4, "score kernel diverges: {worst:.3e} at cell {at}");
+    assert!(
+        worst < 1e-4,
+        "score kernel diverges: {worst:.3e} at cell {at}"
+    );
     Ok(())
 }
 
@@ -343,8 +364,12 @@ fn gathered_dense_attention_equals_masked_softmax() -> TestResult {
     // ── Path B: device gather -> dense softmax over the scratch.
     let k_t = CoreTensorOps::from_cpu(&dev, &k_hist, &Shape::new(vec![kv_len * stride]), f32ty())?;
     let v_t = CoreTensorOps::from_cpu(&dev, &v_hist, &Shape::new(vec![kv_len * stride]), f32ty())?;
-    let ids_bits: Vec<f32> = keep_rows.iter().map(|&v| f32::from_bits(v as u32)).collect();
-    let ids_t = CoreTensorOps::from_cpu(&dev, &ids_bits, &Shape::new(vec![keep_rows.len()]), f32ty())?;
+    let ids_bits: Vec<f32> = keep_rows
+        .iter()
+        .map(|&v| f32::from_bits(v as u32))
+        .collect();
+    let ids_t =
+        CoreTensorOps::from_cpu(&dev, &ids_bits, &Shape::new(vec![keep_rows.len()]), f32ty())?;
     let n_ids = keep_rows.len();
     let k_g = dev.zeros(&Shape::new(vec![n_ids * stride]), f32ty())?;
     let v_g = dev.zeros(&Shape::new(vec![n_ids * stride]), f32ty())?;
@@ -423,7 +448,15 @@ fn qsa_block_topk_matches_hf_reference() -> grim_core::error::Result<()> {
         (vec![1.0, 2.0], 9, 10, 64, "complete_lt_budget"),
         (vec![1.0, 5.0], 7, 8, 4, "exact_boundary_no_tail"),
         (
-            (0..64).map(|i| if i % 7 == 0 { 0.0 } else { ((i * 37) % 19) as f32 }).collect(),
+            (0..64)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        0.0
+                    } else {
+                        ((i * 37) % 19) as f32
+                    }
+                })
+                .collect(),
             258,
             259,
             32,
@@ -458,7 +491,8 @@ fn qsa_block_topk_matches_hf_reference() -> grim_core::error::Result<()> {
         want.dedup();
 
         // Device grim_qsa_block_topk:
-        let sc_t = CoreTensorOps::from_cpu(&dev, &scores, &Shape::new(vec![scores.len()]), f32ty())?;
+        let sc_t =
+            CoreTensorOps::from_cpu(&dev, &scores, &Shape::new(vec![scores.len()]), f32ty())?;
         let out_cells = dev.zeros(&Shape::new(vec![top_k + r + 8]), f32ty())?;
         let out_count = dev.zeros(&Shape::new(vec![1]), f32ty())?;
         grim_backend_rocm::kernels::qkv_attention::launch_qsa_block_topk(
@@ -476,7 +510,10 @@ fn qsa_block_topk_matches_hf_reference() -> grim_core::error::Result<()> {
         let cnt_f32 = out_count.to_cpu_vec_f32()?;
         let n_sel = cnt_f32[0].to_bits() as i32 as usize;
         let cells_f32 = out_cells.to_cpu_vec_f32()?;
-        let got: Vec<i32> = cells_f32[..n_sel].iter().map(|v| v.to_bits() as i32).collect();
+        let got: Vec<i32> = cells_f32[..n_sel]
+            .iter()
+            .map(|v| v.to_bits() as i32)
+            .collect();
         assert_eq!(got, want, "qsa_block_topk mismatch on case '{label}'");
         eprintln!("[qsa-block-topk] case={label}: exact match ({n_sel} cells)");
     }
@@ -521,8 +558,11 @@ fn qsa_indexer_append_pool_matches_host() -> grim_core::error::Result<()> {
     let k_tail = dev.zeros(&Shape::new(vec![r * idx_dim]), f32ty())?;
     let k_pooled = dev.zeros(&Shape::new(vec![n_blocks * idx_dim]), f32ty())?;
     let n_idx_h = 4usize;
-    let q_host: Vec<f32> = (0..n_idx_h * idx_dim).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
-    let q_t = CoreTensorOps::from_cpu(&dev, &q_host, &Shape::new(vec![n_idx_h * idx_dim]), f32ty())?;
+    let q_host: Vec<f32> = (0..n_idx_h * idx_dim)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.05)
+        .collect();
+    let q_t =
+        CoreTensorOps::from_cpu(&dev, &q_host, &Shape::new(vec![n_idx_h * idx_dim]), f32ty())?;
     let scores = dev.zeros(&Shape::new(vec![n_blocks]), f32ty())?;
 
     let d2h_before = grim_backend_rocm::memory::storage::blocking_d2h_count();
@@ -603,7 +643,10 @@ fn qsa_indexer_append_pool_matches_host() -> grim_core::error::Result<()> {
         "[qsa-indexer-pool] mean-only: bitwise mismatches {mean_mismatch}/{}",
         want_mean.len()
     );
-    assert_eq!(mean_mismatch, 0, "device pool mean must be bitwise the host mean");
+    assert_eq!(
+        mean_mismatch, 0,
+        "device pool mean must be bitwise the host mean"
+    );
 
     // The device scores are the host scores over the same pooled rows.
     let got_scores = scores.to_cpu_vec_f32()?;
@@ -620,7 +663,10 @@ fn qsa_indexer_append_pool_matches_host() -> grim_core::error::Result<()> {
         worst_score = worst_score.max((acc - got_scores[b]).abs());
     }
     eprintln!("[qsa-indexer-pool] score rows from device pool: worst |diff| = {worst_score:.3e}");
-    assert!(worst_score < 1e-4, "scores from the device pool diverge: {worst_score:.3e}");
+    assert!(
+        worst_score < 1e-4,
+        "scores from the device pool diverge: {worst_score:.3e}"
+    );
 
     // ── 3. full chain: mean -> RMSNorm -> partial RoPE vs the host reference ─
     let k_tail = dev.zeros(&Shape::new(vec![r * idx_dim]), f32ty())?;
@@ -680,9 +726,16 @@ fn qsa_indexer_append_pool_matches_host() -> grim_core::error::Result<()> {
         want[b * idx_dim..(b + 1) * idx_dim].copy_from_slice(&v);
     }
 
-    let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let worst = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
     eprintln!("[qsa-indexer-pool] 3 blocks x 128 dim (norm+rope): worst |diff| = {worst:.3e}");
-    assert!(worst < 1e-5, "qsa_indexer_append_pool worst diff {worst:.3e} >= 1e-5");
+    assert!(
+        worst < 1e-5,
+        "qsa_indexer_append_pool worst diff {worst:.3e} >= 1e-5"
+    );
     Ok(())
 }
 
@@ -720,15 +773,43 @@ fn qsa_end_to_end_d2d_decode_zero_d2h_parity() -> grim_core::error::Result<()> {
     let mut v_steps = Vec::new();
     let mut ik_steps = Vec::new();
     for pos in 0..n_steps {
-        let kv: Vec<f32> = (0..kv_stride).map(|d| (pos * 100 + d) as f32 * 0.01).collect();
-        let vv: Vec<f32> = (0..kv_stride).map(|d| (pos * 100 + d) as f32 * -0.01).collect();
-        let ik: Vec<f32> = (0..idx_dim).map(|d| (((pos * 29 + d * 13) % 71) as f32 - 35.0) * 0.02).collect();
-        k_steps.push(CoreTensorOps::from_cpu(&dev, &kv, &Shape::new(vec![kv_stride]), f32ty())?);
-        v_steps.push(CoreTensorOps::from_cpu(&dev, &vv, &Shape::new(vec![kv_stride]), f32ty())?);
-        ik_steps.push(CoreTensorOps::from_cpu(&dev, &ik, &Shape::new(vec![idx_dim]), f32ty())?);
+        let kv: Vec<f32> = (0..kv_stride)
+            .map(|d| (pos * 100 + d) as f32 * 0.01)
+            .collect();
+        let vv: Vec<f32> = (0..kv_stride)
+            .map(|d| (pos * 100 + d) as f32 * -0.01)
+            .collect();
+        let ik: Vec<f32> = (0..idx_dim)
+            .map(|d| (((pos * 29 + d * 13) % 71) as f32 - 35.0) * 0.02)
+            .collect();
+        k_steps.push(CoreTensorOps::from_cpu(
+            &dev,
+            &kv,
+            &Shape::new(vec![kv_stride]),
+            f32ty(),
+        )?);
+        v_steps.push(CoreTensorOps::from_cpu(
+            &dev,
+            &vv,
+            &Shape::new(vec![kv_stride]),
+            f32ty(),
+        )?);
+        ik_steps.push(CoreTensorOps::from_cpu(
+            &dev,
+            &ik,
+            &Shape::new(vec![idx_dim]),
+            f32ty(),
+        )?);
     }
-    let iq_host: Vec<f32> = (0..n_idx_h * idx_dim).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
-    let iq = CoreTensorOps::from_cpu(&dev, &iq_host, &Shape::new(vec![n_idx_h * idx_dim]), f32ty())?;
+    let iq_host: Vec<f32> = (0..n_idx_h * idx_dim)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+        .collect();
+    let iq = CoreTensorOps::from_cpu(
+        &dev,
+        &iq_host,
+        &Shape::new(vec![n_idx_h * idx_dim]),
+        f32ty(),
+    )?;
 
     let d2h_before = grim_backend_rocm::memory::storage::blocking_d2h_count();
     for pos in 0..n_steps {
@@ -799,9 +880,15 @@ fn qsa_end_to_end_d2d_decode_zero_d2h_parity() -> grim_core::error::Result<()> {
 
     // Final readback outside the measured decode loop: verify all 10 cells gathered cleanly.
     let cnt = out_count.to_cpu_vec_f32()?[0].to_bits() as i32 as usize;
-    assert_eq!(cnt, n_steps, "at pos=9 with top_k=8, r=4, all 10 cells must be selected");
+    assert_eq!(
+        cnt, n_steps,
+        "at pos=9 with top_k=8, r=4, all 10 cells must be selected"
+    );
     let kg = k_gather.to_cpu_vec_f32()?;
-    assert!((kg[9 * kv_stride] - 9.00).abs() < 1e-5, "gathered K row 9 mismatch");
+    assert!(
+        (kg[9 * kv_stride] - 9.00).abs() < 1e-5,
+        "gathered K row 9 mismatch"
+    );
     eprintln!(
         "[qsa-d2d-e2e] {n_steps} decode steps clean: blocking_d2h_delta=0, selected={cnt} cells"
     );
@@ -886,7 +973,8 @@ fn qsa_prefill_gather_attend_matches_host_oracle() -> TestResult {
     let k_t = CoreTensorOps::from_cpu(&dev, &k, &Shape::new(vec![cap, kv_stride]), f32ty())?;
     let v_t = CoreTensorOps::from_cpu(&dev, &v, &Shape::new(vec![cap, kv_stride]), f32ty())?;
     let sel_bits: Vec<f32> = sel.iter().map(|&x| f32::from_bits(x as u32)).collect();
-    let sel_t = CoreTensorOps::from_cpu(&dev, &sel_bits, &Shape::new(vec![seq * max_sel]), f32ty())?;
+    let sel_t =
+        CoreTensorOps::from_cpu(&dev, &sel_bits, &Shape::new(vec![seq * max_sel]), f32ty())?;
     let seln_bits: Vec<f32> = sel_n.iter().map(|&x| f32::from_bits(x as u32)).collect();
     let seln_t = CoreTensorOps::from_cpu(&dev, &seln_bits, &Shape::new(vec![seq]), f32ty())?;
     let out_t = dev.zeros(&Shape::new(vec![seq * q_stride]), f32ty())?;
@@ -955,7 +1043,11 @@ fn pack_k8_row(row: &[f32]) -> (Vec<u8>, Vec<f32>) {
     let mut deq = Vec::with_capacity(row.len());
     for c in row.chunks(32) {
         let amax = c.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
-        let d = if amax / 127.0 > 1e-30 { amax / 127.0 } else { 1e-30 };
+        let d = if amax / 127.0 > 1e-30 {
+            amax / 127.0
+        } else {
+            1e-30
+        };
         let d16 = f16_bits_to_f32(f32_to_f16_bits(d));
         bytes.extend_from_slice(&f32_to_f16_bits(d).to_le_bytes());
         bytes.extend_from_slice(&[0u8; 2]); // [2..4) pad to 4, as the kernel reads codes at [4+e]
@@ -982,7 +1074,11 @@ fn pack_v4_row(row: &[f32]) -> (Vec<u8>, Vec<f32>) {
         bytes.extend_from_slice(&f32_to_f16_bits(vmin).to_le_bytes());
         let mut nib = [0u8; 16];
         for (e, &x) in c.iter().enumerate() {
-            let q = if d > 1e-30 { ((x - vmin) / d).round_ties_even().clamp(0.0, 15.0) } else { 0.0 };
+            let q = if d > 1e-30 {
+                ((x - vmin) / d).round_ties_even().clamp(0.0, 15.0)
+            } else {
+                0.0
+            };
             if e < 16 {
                 nib[e] = q as u8;
             } else {
@@ -1046,7 +1142,8 @@ fn qsa_prefill_gather_attend_k8v4_matches_f32_source() -> TestResult {
 
     let q_t = CoreTensorOps::from_cpu(&dev, &q, &Shape::new(vec![seq, q_stride]), f32ty())?;
     let sel_bits: Vec<f32> = sel.iter().map(|&x| f32::from_bits(x as u32)).collect();
-    let sel_t = CoreTensorOps::from_cpu(&dev, &sel_bits, &Shape::new(vec![seq * max_sel]), f32ty())?;
+    let sel_t =
+        CoreTensorOps::from_cpu(&dev, &sel_bits, &Shape::new(vec![seq * max_sel]), f32ty())?;
     let seln_bits: Vec<f32> = sel_n.iter().map(|&x| f32::from_bits(x as u32)).collect();
     let seln_t = CoreTensorOps::from_cpu(&dev, &seln_bits, &Shape::new(vec![seq]), f32ty())?;
     let out_ref = dev.zeros(&Shape::new(vec![seq * q_stride]), f32ty())?;
@@ -1098,10 +1195,21 @@ fn qsa_prefill_gather_attend_k8v4_matches_f32_source() -> TestResult {
         read(as_rocm(out_ref.as_ref()).unwrap()),
         read(as_rocm(out_new.as_ref()).unwrap()),
     );
-    let nd = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-    let md = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    let nd = a
+        .iter()
+        .zip(&b)
+        .filter(|(x, y)| x.to_bits() != y.to_bits())
+        .count();
+    let md = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
     eprintln!("[qsa-k8v4-attend] n={} diffs={nd} max|d|={md:.3e}", a.len());
-    assert_eq!(nd, 0, "k8v4 gather-attend != f32 source over the same dequantized values (max {md:.3e})");
+    assert_eq!(
+        nd, 0,
+        "k8v4 gather-attend != f32 source over the same dequantized values (max {md:.3e})"
+    );
 
     // ── Dot4 arm (GRIM_QSA_K8V4_DOT4) ───────────────────────────────────────
     // Packed-int8 Q x K via v_dot4_i32_iu8, the Inkling-2 K8V4 dot technique.
@@ -1139,8 +1247,16 @@ fn qsa_prefill_gather_attend_k8v4_matches_f32_source() -> TestResult {
     let ms_dot4 = time_arm(ITERS);
     let dot = read(out_h);
     unsafe { std::env::remove_var("GRIM_QSA_K8V4_DOT4") };
-    let nd4 = a.iter().zip(&dot).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-    let md4 = a.iter().zip(&dot).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    let nd4 = a
+        .iter()
+        .zip(&dot)
+        .filter(|(x, y)| x.to_bits() != y.to_bits())
+        .count();
+    let md4 = a
+        .iter()
+        .zip(&dot)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max);
     eprintln!(
         "[qsa-k8v4-dot4] n={} diffs={nd4} max|d|={md4:.3e} eps={DOT4_EPS:.0e} \
          scalar={ms_scalar:.4}ms dot4={ms_dot4:.4}ms ratio={:.3}",
@@ -1224,6 +1340,9 @@ fn qsa_index_score_rows_match_the_host_reference() -> TestResult {
         }
     }
     eprintln!("[qsa-idx-rows] rows={rows} cells={n_cells} worst rel diff vs host = {worst:.3e}");
-    assert!(worst < 1e-4, "batched index scores diverge from the host reference: {worst:.3e}");
+    assert!(
+        worst < 1e-4,
+        "batched index scores diverge from the host reference: {worst:.3e}"
+    );
     Ok(())
 }

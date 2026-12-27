@@ -73,8 +73,8 @@ fn q8_1_unpack(bytes: &[u8]) -> Vec<f32> {
 }
 
 #[test]
-fn verify_widths_reach_the_row_sharing_kernel(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn verify_widths_reach_the_row_sharing_kernel()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let Some(dev) = gpu_device() else {
         eprintln!("SKIP: GRIM_GPU_TEST unset");
         return Ok(());
@@ -91,16 +91,31 @@ fn verify_widths_reach_the_row_sharing_kernel(
             .map(|i| (i as f32 * 0.017).sin())
             .collect();
         let q_st = MemoryOps::from_cpu_bytes(
-            &dev, f32_bytes(&q_host), &Shape::new(vec![m, num_heads * head_dim]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            &dev,
+            f32_bytes(&q_host),
+            &Shape::new(vec![m, num_heads * head_dim]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )?;
         let k_st = MemoryOps::from_cpu_bytes(
-            &dev, &k_bytes, &Shape::new(vec![k_bytes.len()]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            &dev,
+            &k_bytes,
+            &Shape::new(vec![k_bytes.len()]),
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )?;
         let v_st = MemoryOps::from_cpu_bytes(
-            &dev, &v_bytes, &Shape::new(vec![v_bytes.len()]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            &dev,
+            &v_bytes,
+            &Shape::new(vec![v_bytes.len()]),
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )?;
 
         grim_backend_rocm::reset_kernel_route_counters();
@@ -127,9 +142,8 @@ fn verify_widths_reach_the_row_sharing_kernel(
             "m={m}: attention output is not finite and nonzero"
         );
 
-        let gqa = grim_backend_rocm::rocm_kernel_route_counter(
-            "grim_qkv_attention_dev_q81_gqa_splitk",
-        );
+        let gqa =
+            grim_backend_rocm::rocm_kernel_route_counter("grim_qkv_attention_dev_q81_gqa_splitk");
         let gqa_mrows = grim_backend_rocm::rocm_kernel_route_counter(
             "grim_qkv_attention_dev_q81_gqa_splitk_mrows",
         );
@@ -139,13 +153,18 @@ fn verify_widths_reach_the_row_sharing_kernel(
             .filter(|(_, c)| *c > 0)
             .map(|(k, c)| format!("{k}x{c}"))
             .collect();
-        eprintln!("[attn-route] m={m} gqa={gqa} gqa_mrows={gqa_mrows} per_row={per_row} routes={routes:?}");
+        eprintln!(
+            "[attn-route] m={m} gqa={gqa} gqa_mrows={gqa_mrows} per_row={per_row} routes={routes:?}"
+        );
         assert_eq!(
             gqa, 0,
             "m={m}: the original split-K kernel is gated to seq_len==1"
         );
         if m == 1 {
-            assert_eq!(gqa_mrows, 0, "m=1 keeps the established eager split-K kernel");
+            assert_eq!(
+                gqa_mrows, 0,
+                "m=1 keeps the established eager split-K kernel"
+            );
         } else {
             assert!(
                 gqa_mrows > 0,
@@ -174,7 +193,14 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
         return Ok(());
     };
     let (num_heads, num_kv_heads, head_dim) = (8usize, 2usize, 256usize);
-    for (m, kv_seq_len) in [(1usize, 64usize), (2, 64), (3, 64), (4, 64), (8, 64), (8, 4096)] {
+    for (m, kv_seq_len) in [
+        (1usize, 64usize),
+        (2, 64),
+        (3, 64),
+        (4, 64),
+        (8, 64),
+        (8, 4096),
+    ] {
         let kv_elems = kv_seq_len * num_kv_heads * head_dim;
         let k_host: Vec<f32> = (0..kv_elems).map(|i| (i as f32 * 0.01).sin()).collect();
         let v_host: Vec<f32> = (0..kv_elems).map(|i| (i as f32 * 0.013).cos()).collect();
@@ -184,16 +210,31 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
             .map(|i| (i as f32 * 0.017).sin())
             .collect();
         let q_st = MemoryOps::from_cpu_bytes(
-            &dev, f32_bytes(&q_host), &Shape::new(vec![m, num_heads * head_dim]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            &dev,
+            f32_bytes(&q_host),
+            &Shape::new(vec![m, num_heads * head_dim]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )?;
         let k_st = MemoryOps::from_cpu_bytes(
-            &dev, &k_bytes, &Shape::new(vec![k_bytes.len()]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            &dev,
+            &k_bytes,
+            &Shape::new(vec![k_bytes.len()]),
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )?;
         let v_st = MemoryOps::from_cpu_bytes(
-            &dev, &v_bytes, &Shape::new(vec![v_bytes.len()]),
-            DType { arith: ArithType::U8, storage: Storage::Native },
+            &dev,
+            &v_bytes,
+            &Shape::new(vec![v_bytes.len()]),
+            DType {
+                arith: ArithType::U8,
+                storage: Storage::Native,
+            },
         )?;
         let out_shape = Shape::new(vec![m, num_heads, head_dim]);
         let run = || -> Result<(Vec<f32>, u64, u64), Box<dyn std::error::Error + Send + Sync>> {
@@ -206,7 +247,12 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
                 // occupy positions prefix..prefix+m-1, which is how the real
                 // caller uses it (0 with kv_seq_len=64 makes the scalar leg's
                 // causal limit abs_i+1 disagree with the gqa leg's by design).
-                num_kv_heads, kv_seq_len, (kv_seq_len - m) as u32, None, &out_shape, false,
+                num_kv_heads,
+                kv_seq_len,
+                (kv_seq_len - m) as u32,
+                None,
+                &out_shape,
+                false,
             )?;
             h.synchronize()?;
             let eager = grim_backend_rocm::rocm_kernel_route_counter(
@@ -243,7 +289,10 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
         // corrected multi-slot kernel instead. Count both entries so a failure
         // names the leg that served the shape.
         if m == 1 {
-            assert!(got_eager > 0, "m=1 default must take the eager split-K kernel");
+            assert!(
+                got_eager > 0,
+                "m=1 default must take the eager split-K kernel"
+            );
         } else {
             assert_eq!(
                 got_eager, 0,
@@ -255,7 +304,8 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
             );
         }
         assert_eq!(
-            want_eager + want_mrows, 0,
+            want_eager + want_mrows,
+            0,
             "per-row oracle must never take split-K"
         );
 
@@ -291,8 +341,7 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
                     }
                 }
                 for d in 0..head_dim {
-                    host_ref[row * num_heads * head_dim + h * head_dim + d] =
-                        (acc[d] / sum) as f32;
+                    host_ref[row * num_heads * head_dim + h * head_dim + d] = (acc[d] / sum) as f32;
                 }
             }
         }
@@ -306,9 +355,15 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
         let want_vs_ref = err(&want, &host_ref);
         let row = |a: &[f32], b: &[f32], r: usize| -> f32 {
             let s = r * num_heads * head_dim..(r + 1) * num_heads * head_dim;
-            a[s.clone()].iter().zip(b[s].iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+            a[s.clone()]
+                .iter()
+                .zip(b[s].iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
         };
-        let per_row: Vec<(f32, f32)> = (0..m).map(|r| (row(&got, &host_ref, r), row(&want, &host_ref, r))).collect();
+        let per_row: Vec<(f32, f32)> = (0..m)
+            .map(|r| (row(&got, &host_ref, r), row(&want, &host_ref, r)))
+            .collect();
         eprintln!(
             "[attn-parity] m={m} splitk_vs_host={got_vs_ref} perrow_vs_host={want_vs_ref} rows(splitk,perrow)={per_row:?}"
         );
@@ -324,7 +379,8 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
         let (policy_want, policy_eager, policy_mrows) =
             grim_core::small_m::with_small_m_policy(&policy_off, run)?;
         assert_eq!(
-            policy_eager + policy_mrows, 0,
+            policy_eager + policy_mrows,
+            0,
             "m={m}: policy attn_splitk=false must not take split-K"
         );
         let policy_diff = policy_want
@@ -367,8 +423,7 @@ fn gqa_splitk_matches_per_row_oracle() -> Result<(), Box<dyn std::error::Error +
 /// Row-sharing timing at a long-context decode shape: m=4, 32k KV rows.
 /// Printed, not asserted - the A/B against the 12-slot mapping is the evidence.
 #[test]
-fn gqa_splitk_row_sharing_timing(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn gqa_splitk_row_sharing_timing() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let Some(dev) = gpu_device() else {
         eprintln!("SKIP: GRIM_GPU_TEST unset");
         return Ok(());
@@ -380,18 +435,35 @@ fn gqa_splitk_row_sharing_timing(
     let v_host: Vec<f32> = (0..kv_elems).map(|i| (i as f32 * 0.013).cos()).collect();
     let k_bytes = q8_1_pack(&k_host);
     let v_bytes = q8_1_pack(&v_host);
-    let q_host: Vec<f32> = (0..m * num_heads * head_dim).map(|i| (i as f32 * 0.017).sin()).collect();
+    let q_host: Vec<f32> = (0..m * num_heads * head_dim)
+        .map(|i| (i as f32 * 0.017).sin())
+        .collect();
     let q_st = MemoryOps::from_cpu_bytes(
-        &dev, f32_bytes(&q_host), &Shape::new(vec![m, num_heads * head_dim]),
-        DType { arith: ArithType::F32, storage: Storage::Native },
+        &dev,
+        f32_bytes(&q_host),
+        &Shape::new(vec![m, num_heads * head_dim]),
+        DType {
+            arith: ArithType::F32,
+            storage: Storage::Native,
+        },
     )?;
     let k_st = MemoryOps::from_cpu_bytes(
-        &dev, &k_bytes, &Shape::new(vec![k_bytes.len()]),
-        DType { arith: ArithType::U8, storage: Storage::Native },
+        &dev,
+        &k_bytes,
+        &Shape::new(vec![k_bytes.len()]),
+        DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        },
     )?;
     let v_st = MemoryOps::from_cpu_bytes(
-        &dev, &v_bytes, &Shape::new(vec![v_bytes.len()]),
-        DType { arith: ArithType::U8, storage: Storage::Native },
+        &dev,
+        &v_bytes,
+        &Shape::new(vec![v_bytes.len()]),
+        DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        },
     )?;
     let out_shape = Shape::new(vec![m, num_heads, head_dim]);
     let time_leg = || -> Result<f64, Box<dyn std::error::Error + Send + Sync>> {
@@ -403,7 +475,12 @@ fn gqa_splitk_row_sharing_timing(
                     as_rocm(q_st.as_ref()).unwrap(),
                     as_rocm(k_st.as_ref()).unwrap(),
                     as_rocm(v_st.as_ref()).unwrap(),
-                    num_kv_heads, kv_seq_len, (kv_seq_len - m) as u32, None, &out_shape, false,
+                    num_kv_heads,
+                    kv_seq_len,
+                    (kv_seq_len - m) as u32,
+                    None,
+                    &out_shape,
+                    false,
                 )?;
                 h.synchronize()?;
             }
@@ -441,8 +518,8 @@ fn gqa_splitk_row_sharing_timing(
 /// is stronger than the 1e-4 oracle bound because the partition and the merge
 /// order of each row are identical to the single-row launch.
 #[test]
-fn gqa_splitk_mrows_bitwise_matches_single_row(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn gqa_splitk_mrows_bitwise_matches_single_row()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let Some(dev) = gpu_device() else {
         eprintln!("SKIP: GRIM_GPU_TEST unset");
         return Ok(());
@@ -454,12 +531,22 @@ fn gqa_splitk_mrows_bitwise_matches_single_row(
     let k_bytes = q8_1_pack(&k_host);
     let v_bytes = q8_1_pack(&v_host);
     let k_st = MemoryOps::from_cpu_bytes(
-        &dev, &k_bytes, &Shape::new(vec![k_bytes.len()]),
-        DType { arith: ArithType::U8, storage: Storage::Native },
+        &dev,
+        &k_bytes,
+        &Shape::new(vec![k_bytes.len()]),
+        DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        },
     )?;
     let v_st = MemoryOps::from_cpu_bytes(
-        &dev, &v_bytes, &Shape::new(vec![v_bytes.len()]),
-        DType { arith: ArithType::U8, storage: Storage::Native },
+        &dev,
+        &v_bytes,
+        &Shape::new(vec![v_bytes.len()]),
+        DType {
+            arith: ArithType::U8,
+            storage: Storage::Native,
+        },
     )?;
     let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
     let k_ptr = as_rocm(k_st.as_ref())?.device_ptr_checked()?;
@@ -470,22 +557,34 @@ fn gqa_splitk_mrows_bitwise_matches_single_row(
             .map(|i| (i as f32 * 0.017).sin())
             .collect();
         let q_st = MemoryOps::from_cpu_bytes(
-            &dev, f32_bytes(&q_host), &Shape::new(vec![m, num_heads * head_dim]),
-            DType { arith: ArithType::F32, storage: Storage::Native },
+            &dev,
+            f32_bytes(&q_host),
+            &Shape::new(vec![m, num_heads * head_dim]),
+            DType {
+                arith: ArithType::F32,
+                storage: Storage::Native,
+            },
         )?;
         grim_backend_rocm::reset_kernel_route_counters();
         let (out, h) = dev.qkv_attention_q81(
             as_rocm(q_st.as_ref())?,
             as_rocm(k_st.as_ref())?,
             as_rocm(v_st.as_ref())?,
-            num_kv_heads, kv_seq_len, (kv_seq_len - m) as u32, None,
-            &Shape::new(vec![m, num_heads, head_dim]), false,
+            num_kv_heads,
+            kv_seq_len,
+            (kv_seq_len - m) as u32,
+            None,
+            &Shape::new(vec![m, num_heads, head_dim]),
+            false,
         )?;
         h.synchronize()?;
         let routed = grim_backend_rocm::rocm_kernel_route_counter(
             "grim_qkv_attention_dev_q81_gqa_splitk_mrows",
         );
-        assert!(routed > 0, "m={m}: the corrected split-K kernel must serve the window");
+        assert!(
+            routed > 0,
+            "m={m}: the corrected split-K kernel must serve the window"
+        );
         let got_raw = as_rocm(out.as_ref())?.copy_to_host()?;
         let got: Vec<f32> = got_raw
             .chunks_exact(4)
@@ -497,13 +596,22 @@ fn gqa_splitk_mrows_bitwise_matches_single_row(
             let kv_r = kv_seq_len - m + 1 + r;
             let row_q_ptr = q_ptr + (r * num_heads * head_dim * 4) as u64;
             let row_out = grim_tensor::CoreTensorOps::zeros(
-                &dev, &Shape::new(vec![num_heads * head_dim]), DType::F32,
+                &dev,
+                &Shape::new(vec![num_heads * head_dim]),
+                DType::F32,
             )?;
             let row_out_ptr = as_rocm(row_out.as_ref())?.device_ptr_checked()?;
             dev.launch_qkv_attention_q81_gqa_splitk_mrows(
-                row_q_ptr, k_ptr, v_ptr, row_out_ptr,
-                num_heads as i32, num_kv_heads as i32, head_dim as i32,
-                1, kv_r as i32, inv_sqrt_d,
+                row_q_ptr,
+                k_ptr,
+                v_ptr,
+                row_out_ptr,
+                num_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                1,
+                kv_r as i32,
+                inv_sqrt_d,
             )?;
             dev.synchronize();
             let want_raw = as_rocm(row_out.as_ref())?.copy_to_host()?;
@@ -527,7 +635,10 @@ fn gqa_splitk_mrows_bitwise_matches_single_row(
                 "[attn-mrows] m={m} row={r} kv={kv_r}: ndiff={ndiff}/{} max_abs={max_abs:.3e} amax={amax:.3e}",
                 got_row.len()
             );
-            assert!(amax > 0.0, "m={m} row={r}: oracle output is all zero - gate would be vacuous");
+            assert!(
+                amax > 0.0,
+                "m={m} row={r}: oracle output is all zero - gate would be vacuous"
+            );
             assert_eq!(
                 ndiff, 0,
                 "m={m} row={r} (kv {kv_r}) is not bitwise equal to the single-row launch \

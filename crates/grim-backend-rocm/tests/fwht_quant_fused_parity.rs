@@ -59,7 +59,13 @@ fn fwht_source_contains_fused_tiled_q80_kernel() {
 fn radiance_oracle_signed_fwht_q80_preserves_inner_product_under_outliers() {
     let n = 1024usize;
     let signs: Vec<i32> = (0..n)
-        .map(|i| if (i * 2654435761usize) & 4 != 0 { -1 } else { 1 })
+        .map(|i| {
+            if (i * 2654435761usize) & 4 != 0 {
+                -1
+            } else {
+                1
+            }
+        })
         .collect();
 
     // Activation with a massive outlier spike at channel 17 (mimics transformer hidden state outlier)
@@ -67,7 +73,11 @@ fn radiance_oracle_signed_fwht_q80_preserves_inner_product_under_outliers() {
     a[17] = 42.0;
     let w: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.031).cos() * 0.4).collect();
 
-    let exact_dot: f64 = a.iter().zip(w.iter()).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
+    let exact_dot: f64 = a
+        .iter()
+        .zip(w.iter())
+        .map(|(&x, &y)| (x as f64) * (y as f64))
+        .sum();
 
     // Rotate both w and a with signed normalized FWHT-1024
     let mut a_rot = a.clone();

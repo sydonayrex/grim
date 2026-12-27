@@ -209,7 +209,10 @@ fn test_nutcracker_gpu_gemm_mutation_is_detected() -> TestResult {
 
     // CPU-only sensitivity proof (device-free): decode the mutated bytes with
     // the reference decoder and run the ground-truth contraction. Must fail.
-    assert!(!b_packed.is_empty(), "packed buffer empty — cannot mutate selector");
+    assert!(
+        !b_packed.is_empty(),
+        "packed buffer empty — cannot mutate selector"
+    );
     let mut b_mutated = b_packed.clone();
     b_mutated[0] ^= 0x03; // flip block-0 selector (low 2 bits)
     let b_dequant_mut = dequant_nutcracker(&b_mutated, k * n)?;
@@ -232,7 +235,8 @@ fn test_nutcracker_gpu_gemm_mutation_is_detected() -> TestResult {
         storage: Storage::FloatPack(FloatPackScheme::NutFp4),
     };
     let run_gpu = |packed: &[u8]| -> TestResult<Vec<f32>> {
-        let b_dev = MemoryOps::from_cpu_bytes(&dev, packed, &Shape::from_slice(&[n, k]), dtype.clone())?;
+        let b_dev =
+            MemoryOps::from_cpu_bytes(&dev, packed, &Shape::from_slice(&[n, k]), dtype.clone())?;
         let (out, handle) = dev.quantized_matmul(
             a_dev.as_ref(),
             b_dev.as_ref(),

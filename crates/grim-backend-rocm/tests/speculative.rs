@@ -187,7 +187,11 @@ fn tree_mask_more_than_32_rows_does_not_panic_or_wrap_shift() -> TestResult {
     assert_eq!(mask.bits.len(), 40);
     // Every representable row keeps its self-bit; no shift panicked.
     for i in 0..32 {
-        assert_ne!(mask.row_bits(i) & (1u32 << i), 0, "row {i} lost its self bit");
+        assert_ne!(
+            mask.row_bits(i) & (1u32 << i),
+            0,
+            "row {i} lost its self bit"
+        );
     }
     Ok(())
 }
