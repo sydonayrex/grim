@@ -7808,6 +7808,62 @@ extern "C" __global__ void __launch_bounds__(128) grim_fp32_gemv_4wave_1row(
     }
 }
 
+// Multi-row (up to 4 rows) 4-wave FP32 GEMV sharing each 16-byte weight load across rows.
+// Uses the exact same `for (int i = tid; i < k4; i += 128)` fmaf chain, warp `__shfl_xor`,
+// and sequential wave sum per row as `grim_fp32_gemv_4wave_1row` (100% bitwise identical).
+extern "C" __global__ void __launch_bounds__(128) grim_fp32_gemv_4wave_rows_r4(
+    const float* __restrict__ act,
+    const float* __restrict__ weight,
+    float* __restrict__ out,
+    int M, int N, int K)
+{
+    typedef float grim_f32_v4 __attribute__((ext_vector_type(4)));
+    __shared__ float smem[4][4];
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int col  = blockIdx.x;
+    const int row_base = blockIdx.y * 4;
+    if (row_base >= M || col >= N) return;
+
+    const bool r1 = (row_base + 1 < M);
+    const bool r2 = (row_base + 2 < M);
+    const bool r3 = (row_base + 3 < M);
+    const int k4 = K >> 2;
+    const grim_f32_v4* w4  = reinterpret_cast<const grim_f32_v4*>(weight + (long long)col * K);
+    const grim_f32_v4* a40 = reinterpret_cast<const grim_f32_v4*>(act + (long long)row_base * K);
+    const grim_f32_v4* a41 = reinterpret_cast<const grim_f32_v4*>(act + (long long)(r1 ? row_base + 1 : row_base) * K);
+    const grim_f32_v4* a42 = reinterpret_cast<const grim_f32_v4*>(act + (long long)(r2 ? row_base + 2 : row_base) * K);
+    const grim_f32_v4* a43 = reinterpret_cast<const grim_f32_v4*>(act + (long long)(r3 ? row_base + 3 : row_base) * K);
+
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int i = tid; i < k4; i += 128) {
+        const grim_f32_v4 wv = w4[i];
+        const grim_f32_v4 v0 = a40[i];
+        s0 = fmaf(v0[0], wv[0], fmaf(v0[1], wv[1], fmaf(v0[2], wv[2], fmaf(v0[3], wv[3], s0))));
+        if (r1) { const grim_f32_v4 v1 = a41[i]; s1 = fmaf(v1[0], wv[0], fmaf(v1[1], wv[1], fmaf(v1[2], wv[2], fmaf(v1[3], wv[3], s1)))); }
+        if (r2) { const grim_f32_v4 v2 = a42[i]; s2 = fmaf(v2[0], wv[0], fmaf(v2[1], wv[1], fmaf(v2[2], wv[2], fmaf(v2[3], wv[3], s2)))); }
+        if (r3) { const grim_f32_v4 v3 = a43[i]; s3 = fmaf(v3[0], wv[0], fmaf(v3[1], wv[1], fmaf(v3[2], wv[2], fmaf(v3[3], wv[3], s3)))); }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s0 += __shfl_xor(s0, off);
+        s1 += __shfl_xor(s1, off);
+        s2 += __shfl_xor(s2, off);
+        s3 += __shfl_xor(s3, off);
+    }
+    if (lane == 0) {
+        smem[wave][0] = s0; smem[wave][1] = s1; smem[wave][2] = s2; smem[wave][3] = s3;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        out[(long long)(row_base + 0) * N + col] = smem[0][0] + smem[1][0] + smem[2][0] + smem[3][0];
+        if (r1) out[(long long)(row_base + 1) * N + col] = smem[0][1] + smem[1][1] + smem[2][1] + smem[3][1];
+        if (r2) out[(long long)(row_base + 2) * N + col] = smem[0][2] + smem[1][2] + smem[2][2] + smem[3][2];
+        if (r3) out[(long long)(row_base + 3) * N + col] = smem[0][3] + smem[1][3] + smem[2][3] + smem[3][3];
+    }
+}
+
 // Bitwise MTP-window router GEMV: 4 activation rows per CTA sharing one weight
 // row load ([M, K] @ [N, K]^T, grid = (N, ceil(M/4))). Every row keeps the
 // exact per-thread fmaf chain, warp xor-reduction and 4-wave smem sum order of
