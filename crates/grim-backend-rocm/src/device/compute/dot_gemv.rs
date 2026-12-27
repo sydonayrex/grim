@@ -7237,6 +7237,18 @@ impl RocmDevice {
         // about M=2..8 vs 2x M=1. For m=2..8 the same kernel with grid.y=m is
         // bitwise by construction; GRIM_MTP_WINDOW_MULTI=1 trades that for the
         // faster multi-row arms.
+        static FP32_ROWS_R4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fp32_rows_r4 = *FP32_ROWS_R4.get_or_init(|| {
+            !matches!(
+                std::env::var("GRIM_FP32_ROWS_R4").as_deref(),
+                Ok("0" | "false" | "off")
+            )
+        });
+        if m >= 2 && m <= 8 && !window_multi && fp32_rows_r4 && k % 4 == 0 {
+            if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
+                return self.launch_fp32_gemv_4wave_rows_r4(act_rocm, weight, out, m, n, k);
+            }
+        }
         if m >= 1 && m <= 8 && (m == 1 || !window_multi) && k % 4 == 0 {
             if let Some(act_rocm) = act.as_any().downcast_ref::<RocmStorage>() {
                 return self.launch_fp32_gemv_proto_for_ab(
@@ -7538,6 +7550,43 @@ impl RocmDevice {
         let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
         self.launch_compute_kernel(
             kernel_name,
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut ap),
+                arg(&mut wp),
+                arg(&mut op),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
+    pub fn launch_fp32_gemv_4wave_rows_r4(
+        &self,
+        act: &RocmStorage,
+        weight: &RocmStorage,
+        out: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act
+            .device_ptr
+            .ok_or_else(|| Error::Backend("grim_fp32_gemv_4wave_rows_r4: act has no ptr".into()))?;
+        let w_ptr = weight
+            .device_ptr
+            .ok_or_else(|| Error::Backend("grim_fp32_gemv_4wave_rows_r4: w has no ptr".into()))?;
+        let o_ptr = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("grim_fp32_gemv_4wave_rows_r4: out has no ptr".into()))?;
+        let grid_dim = HipDim3::new(n as u32, (m as u32).div_ceil(4), 1);
+        let block_dim = HipDim3::new(128, 1, 1);
+        let (mut ap, mut wp, mut op) = (a_ptr, w_ptr, o_ptr);
+        let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
+        self.launch_compute_kernel(
+            "grim_fp32_gemv_4wave_rows_r4",
             grid_dim,
             block_dim,
             &mut [
