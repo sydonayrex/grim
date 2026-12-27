@@ -550,10 +550,6 @@ pub struct DFlash2GpuState {
     pub device: std::sync::Arc<grim_backend_rocm::RocmDevice>,
     /// Reusable explicit non-blocking HIP stream (never created per step).
     pub stream: *mut std::ffi::c_void,
-    /// Explicit non-blocking stream for event-fenced packed decision readback.
-    pub readback_stream: *mut std::ffi::c_void,
-    /// Reusable timing-disabled event for the packed decision readback.
-    pub readback_event: *mut std::ffi::c_void,
     /// Storage format for quantized resident weights (`DType::I8` when Q8-packed).
     pub weight_dtype: grim_tensor::DType,
     /// Active grouped-Q8 group size for resident weights (`0` = per-row scales).
@@ -602,12 +598,10 @@ pub struct DFlash2GpuState {
     pub scratch_sel_cand: Box<dyn grim_tensor::BackendStorage>,
     pub scratch_sel_unary: Box<dyn grim_tensor::BackendStorage>,
     pub scratch_sel_hp: Box<dyn grim_tensor::BackendStorage>,
-    /// Packed `[steps u32 ids | steps f32 conf]` decision buffer; one D2H per draft.
-    pub scratch_sel_decision: Box<dyn grim_tensor::BackendStorage>,
-    /// Persistent 4-byte device scalar for the selector anchor (graph-capturable).
+    pub scratch_sel_out: Box<dyn grim_tensor::BackendStorage>,
+    pub scratch_sel_conf: Box<dyn grim_tensor::BackendStorage>,
+    /// Persistent 4-byte device scalar for the selector anchor.
     pub scratch_sel_anchor: Box<dyn grim_tensor::BackendStorage>,
-    /// Pinned host staging for the packed decision readback.
-    pub decision_host: std::sync::Mutex<grim_backend_rocm::memory::pinned::RocmPinnedBuffer<u8>>,
     /// Preallocated context-tap upload buffer (`[block_size, n_taps * hidden_size]`).
     pub scratch_taps: Box<dyn grim_tensor::BackendStorage>,
     /// Precomputed embed_norm(embed(mask_token_id)) row (`[hidden_size]` f32), device-resident.
@@ -617,13 +611,10 @@ pub struct DFlash2GpuState {
     /// Persistent logits staging buffer `[steps, row_stride]` for graph-captured `topk16`.
     pub tail_logits_buf: std::sync::Mutex<Option<(usize, Box<dyn grim_tensor::BackendStorage>)>>,
     /// Cached `hipGraphExec_t` handles for the fixed-shape draft tail (`topk16` + `selector_hidden`),
-    /// keyed by shape plus every baked device pointer `(steps, row_stride, valid_vocab, k_eff,
-    /// tail_logits_ptr, h_ptr, selector_hidden_ptr, selector_hidden_scales_ptr)`.
-    /// A graph exec bakes its kernel argument pointers at capture; keying on them
-    /// prevents silent replay against a reallocated/stale buffer.
+    /// keyed by `(steps, row_stride, valid_vocab, k_eff)`.
     pub tail_graphs: std::sync::Mutex<
         std::collections::HashMap<
-            (usize, usize, usize, usize, u64, u64, u64, u64),
+            (usize, usize, usize, usize),
             std::sync::Arc<grim_backend_rocm::kernels::dflash2::DFlash2GraphExec>,
         >,
     >,
@@ -636,8 +627,6 @@ pub struct DFlash2GpuState {
     >,
     /// Count of trunk graph capture failures; never latches capture off.
     pub trunk_graph_failures: std::sync::atomic::AtomicU64,
-    /// Count of tail graph capture failures; never latches capture off.
-    pub tail_graph_capture_failures: std::sync::atomic::AtomicU64,
     /// Persistent BF16 activation scratch buffer for GhostRaven W4 projections.
     pub scratch_a_bf16: Box<dyn grim_tensor::BackendStorage>,
 }
@@ -862,12 +851,6 @@ impl DFlash2GpuState {
         let stream = device
             .create_non_blocking_stream()
             .map_err(grim_core::Error::Tensor)?;
-        let readback_stream = device
-            .create_non_blocking_stream()
-            .map_err(grim_core::Error::Tensor)?;
-        let mut readback_event: *mut std::ffi::c_void = std::ptr::null_mut();
-        grim_backend_rocm::kernels::dflash2::create_readback_event(device, &mut readback_event)
-            .map_err(grim_core::Error::Tensor)?;
         Ok(Self {
             device: grim_backend_rocm::RocmDevice::shared(device.ordinal()),
             stream,
@@ -919,15 +902,9 @@ impl DFlash2GpuState {
             scratch_sel_cand: zeros(blk * cfg.selector_topk.max(1))?,
             scratch_sel_unary: zeros(blk * cfg.selector_topk.max(1))?,
             scratch_sel_hp: zeros(blk * cfg.selector_rank.max(1))?,
-            scratch_sel_decision: zeros(2 * blk)?,
+            scratch_sel_out: zeros(blk)?,
+            scratch_sel_conf: zeros(blk)?,
             scratch_sel_anchor: zeros(1)?,
-            decision_host: std::sync::Mutex::new(
-                grim_backend_rocm::memory::pinned::RocmPinnedBuffer::<u8>::alloc_on(
-                    device.ordinal(),
-                    2 * blk * 4,
-                )
-                .map_err(grim_core::Error::Tensor)?,
-            ),
             scratch_taps: zeros(blk * cfg.n_taps * h_dim)?,
             scratch_mask_row: zeros(h_dim)?,
             scratch_kv_len: zeros(1)?,
@@ -935,24 +912,7 @@ impl DFlash2GpuState {
             tail_graphs: std::sync::Mutex::new(std::collections::HashMap::new()),
             trunk_graphs: std::sync::Mutex::new(std::collections::HashMap::new()),
             trunk_graph_failures: std::sync::atomic::AtomicU64::new(0),
-            tail_graph_capture_failures: std::sync::atomic::AtomicU64::new(0),
-            readback_stream,
-            readback_event,
         })
-    }
-}
-
-impl Drop for DFlash2GpuState {
-    fn drop(&mut self) {
-        if !self.readback_event.is_null() {
-            let _guard = grim_backend_rocm::DeviceGuard::set(self.device.ordinal() as i32);
-            unsafe {
-                let _ = grim_backend_rocm::device::handles::hipEventDestroy(self.readback_event);
-            }
-            self.readback_event = std::ptr::null_mut();
-        }
-        self.device.destroy_stream(self.readback_stream);
-        self.readback_stream = std::ptr::null_mut();
     }
 }
 
@@ -1304,64 +1264,6 @@ impl DFlash2Model {
         .map_err(grim_core::Error::Tensor)
     }
 
-    /// One event-fenced packed D2H (`ids | conf`) for the selector decision,
-    /// using persistent pinned host staging and an explicit non-blocking readback
-    /// stream (no `hipStreamSynchronize` on the producer stream).
-    fn read_packed_decision(&self, steps: usize) -> Result<Vec<(u32, f32)>> {
-        let gpu = self
-            .gpu
-            .as_ref()
-            .ok_or_else(|| grim_core::Error::Config("DFlash2Model gpu state not initialized".into()))?;
-        let blk = self.cfg.block_size.max(1);
-        if steps > blk {
-            return Err(grim_core::Error::Config(format!(
-                "DFlash2 read_packed_decision: steps {steps} > block_size {blk}"
-            )));
-        }
-        let decision_ptr = gpu
-            .scratch_sel_decision
-            .device_ptr()
-            .ok_or_else(|| grim_core::Error::Config("DFlash2 scratch_sel_decision missing device_ptr".into()))?;
-        let bytes = 2 * blk * 4;
-        let _dev_guard = grim_backend_rocm::DeviceGuard::set(gpu.device.ordinal() as i32);
-        grim_backend_rocm::kernels::dflash2::fence_stream_to_stream(
-            &gpu.device,
-            gpu.stream,
-            gpu.readback_stream,
-        )
-        .map_err(grim_core::Error::Tensor)?;
-        {
-            let mut host = gpu.decision_host.lock().unwrap_or_else(|e| e.into_inner());
-            let dst = &mut host.as_mut_slice()[..bytes];
-            grim_backend_rocm::kernels::dflash2::download_bytes_async_on_stream(
-                &gpu.device,
-                decision_ptr,
-                dst,
-                gpu.readback_stream.cast(),
-                gpu.readback_event,
-            )
-            .map_err(grim_core::Error::Tensor)?;
-            let mut result = Vec::with_capacity(steps);
-            for s in 0..steps {
-                let tok = u32::from_le_bytes([
-                    dst[s * 4],
-                    dst[s * 4 + 1],
-                    dst[s * 4 + 2],
-                    dst[s * 4 + 3],
-                ]);
-                let off = blk * 4 + s * 4;
-                let conf = f32::from_le_bytes([
-                    dst[off],
-                    dst[off + 1],
-                    dst[off + 2],
-                    dst[off + 3],
-                ]);
-                result.push((tok, conf));
-            }
-            Ok(result)
-        }
-    }
-
     /// Precompute mask_row = embed_norm(embed(mask_token_id)) once on GPU.
     pub fn ensure_mask_row_gpu(&mut self, device: &grim_backend_rocm::RocmDevice, mask_row: &[f32]) -> Result<()> {
         let h_dim = self.cfg.hidden_size;
@@ -1482,18 +1384,15 @@ impl DFlash2Model {
             grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(x_ptr, x_bytes)
                 .map_err(grim_core::Error::Tensor)?;
         }
-        let sc = stream.cast();
         let block_start_pos = self.paged_kv.live_tokens + self.paged_kv.staged_tokens;
         let slot_pos_bytes: Vec<u8> = (0..block)
             .flat_map(|i| ((block_start_pos + i) as i32).to_le_bytes())
             .collect();
         let slot_pos_ptr = gpu.scratch_slot_pos.device_ptr().unwrap_or(0);
         if slot_pos_ptr != 0 {
-            grim_backend_rocm::kernels::dflash2::upload_bytes_async_on_stream(
-                device,
+            grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(
                 slot_pos_ptr,
                 &slot_pos_bytes,
-                sc,
             )
             .map_err(grim_core::Error::Tensor)?;
         }
@@ -1504,26 +1403,25 @@ impl DFlash2Model {
         let kv_len_ptr = gpu.scratch_kv_len.device_ptr().unwrap_or(0);
         let ring_head_ptr = gpu.scratch_ring_head.device_ptr().unwrap_or(0);
         if kv_len_ptr != 0 {
-            grim_backend_rocm::kernels::dflash2::upload_bytes_async_on_stream(
-                device,
-                kv_len_ptr,
-                &(ctx_len as i32).to_le_bytes(),
-                sc,
-            )
-            .map_err(grim_core::Error::Tensor)?;
+            grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(kv_len_ptr, &(ctx_len as i32).to_le_bytes())
+                .map_err(grim_core::Error::Tensor)?;
         }
         if ring_head_ptr != 0 {
-            grim_backend_rocm::kernels::dflash2::upload_bytes_async_on_stream(
-                device,
-                ring_head_ptr,
-                &ring_head.to_le_bytes(),
-                sc,
-            )
-            .map_err(grim_core::Error::Tensor)?;
+            grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(ring_head_ptr, &ring_head.to_le_bytes())
+                .map_err(grim_core::Error::Tensor)?;
         }
+        // Order active/default-stream H2D + `zeros` memsets before trunk
+        // kernels on non-blocking `gpu.stream`.
+        grim_backend_rocm::kernels::dflash2::fence_stream_to_stream(
+            device,
+            device.active_stream(),
+            stream,
+        )
+        .map_err(grim_core::Error::Tensor)?;
         let h_ptr = gpu.scratch_h.device_ptr().unwrap_or(0);
         let c_ptr = gpu.scratch_coef.device_ptr().unwrap_or(0);
         let h2_ptr = gpu.scratch_h2.device_ptr().unwrap_or(0);
+        let sc = stream.cast();
         let k_ptr = gpu.scratch_k.device_ptr().unwrap_or(0);
         let q_ptr = gpu.scratch_q.device_ptr().unwrap_or(0);
         let v_ptr = gpu.scratch_v.device_ptr().unwrap_or(0);
@@ -1705,22 +1603,9 @@ impl DFlash2Model {
                 }
             }
         }
-        // Event-fence `gpu.stream` → the device's active stream instead of
-        // blocking the host with `hipStreamSynchronize`. The consumer's hidden
-        // upload + unembed launch on active_stream are ordered after the trunk
-        // graph and can overlap host-side preparation with trunk GPU work.
-        let active = gpu.device.active_stream();
-        if !active.is_null() && active != sc.cast::<std::ffi::c_void>() {
-            grim_backend_rocm::kernels::dflash2::fence_stream_to_stream(
-                &gpu.device,
-                sc.cast(),
-                active,
-            )
+        // Synchronize non-blocking `gpu.stream` before D2H readback.
+        grim_backend_rocm::kernels::dflash2::sync_stream(sc)
             .map_err(grim_core::Error::Tensor)?;
-        } else {
-            grim_backend_rocm::kernels::dflash2::sync_stream(sc)
-                .map_err(grim_core::Error::Tensor)?;
-        }
         // Final normalized hidden states live in `scratch_o_out`.
         Ok(o_ptr)
     }
@@ -2628,42 +2513,64 @@ impl DFlash2Model {
         let cand_ptr = gpu.scratch_sel_cand.device_ptr().unwrap_or(0);
         let unary_ptr = gpu.scratch_sel_unary.device_ptr().unwrap_or(0);
         let hp_ptr = gpu.scratch_sel_hp.device_ptr().unwrap_or(0);
-        let blk = self.cfg.block_size.max(1);
-        let decision_ptr = gpu.scratch_sel_decision.device_ptr().unwrap_or(0);
+        let out_ptr = gpu.scratch_sel_out.device_ptr().unwrap_or(0);
+        let conf_ptr = gpu.scratch_sel_conf.device_ptr().unwrap_or(0);
         let anchor_ptr = gpu.scratch_sel_anchor.device_ptr().unwrap_or(0);
-        grim_backend_rocm::kernels::dflash2::upload_bytes_async_on_stream(
-            &gpu.device, cand_ptr, &cand_bytes, gpu.stream.cast(),
-        )
-        .map_err(grim_core::Error::Tensor)?;
-        grim_backend_rocm::kernels::dflash2::upload_bytes_async_on_stream(
-            &gpu.device, unary_ptr, unary_bytes, gpu.stream.cast(),
-        )
-        .map_err(grim_core::Error::Tensor)?;
-        grim_backend_rocm::kernels::dflash2::upload_bytes_async_on_stream(
-            &gpu.device, hp_ptr, hp_bytes, gpu.stream.cast(),
-        )
-        .map_err(grim_core::Error::Tensor)?;
-        grim_backend_rocm::kernels::dflash2::upload_bytes_async_on_stream(
-            &gpu.device,
-            anchor_ptr,
-            &anchor.to_le_bytes(),
-            gpu.stream.cast(),
-        )
-        .map_err(grim_core::Error::Tensor)?;
         let dev = gpu.device.as_ref();
+        grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(cand_ptr, &cand_bytes)
+            .map_err(grim_core::Error::Tensor)?;
+        grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(unary_ptr, unary_bytes)
+            .map_err(grim_core::Error::Tensor)?;
+        grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(hp_ptr, hp_bytes)
+            .map_err(grim_core::Error::Tensor)?;
+        grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(anchor_ptr, &anchor.to_le_bytes())
+            .map_err(grim_core::Error::Tensor)?;
+        // H2D (`hipMemcpyHtoD`) and `zeros` (`hipMemsetAsync`) run on the
+        // active/default stream, which does not order against non-blocking
+        // `gpu.stream`; fence before the selector launch.
+        grim_backend_rocm::kernels::dflash2::fence_stream_to_stream(
+            dev,
+            gpu.device.active_stream(),
+            gpu.stream,
+        )
+        .map_err(grim_core::Error::Tensor)?;
         self.gpu_select_on_stream(
             dev,
             cand_ptr,
             unary_ptr,
             hp_ptr,
-            decision_ptr,
-            decision_ptr + (blk * 4) as u64,
+            out_ptr,
+            conf_ptr,
             anchor_ptr,
             steps,
             topk,
             gpu.stream,
         )?;
-        self.read_packed_decision(steps)
+        grim_backend_rocm::kernels::dflash2::sync_stream(gpu.stream.cast())
+            .map_err(grim_core::Error::Tensor)?;
+        let mut out_bytes = vec![0u8; steps * 4];
+        let mut conf_bytes = vec![0u8; steps * 4];
+        grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(out_ptr, &mut out_bytes)
+            .map_err(grim_core::Error::Tensor)?;
+        grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(conf_ptr, &mut conf_bytes)
+            .map_err(grim_core::Error::Tensor)?;
+        let mut result = Vec::with_capacity(steps);
+        for s in 0..steps {
+            let tok = u32::from_le_bytes([
+                out_bytes[s * 4],
+                out_bytes[s * 4 + 1],
+                out_bytes[s * 4 + 2],
+                out_bytes[s * 4 + 3],
+            ]);
+            let conf = f32::from_le_bytes([
+                conf_bytes[s * 4],
+                conf_bytes[s * 4 + 1],
+                conf_bytes[s * 4 + 2],
+                conf_bytes[s * 4 + 3],
+            ]);
+            result.push((tok, conf));
+        }
+        Ok(result)
     }
 
     /// GPU top16 + selector path: logits on GPU, only 56-byte D2H (ids+conf for 7 steps).
@@ -2702,16 +2609,11 @@ impl DFlash2Model {
         let cand_ptr = gpu.scratch_sel_cand.device_ptr().unwrap_or(0);
         let unary_ptr = gpu.scratch_sel_unary.device_ptr().unwrap_or(0);
         let hp_ptr = gpu.scratch_sel_hp.device_ptr().unwrap_or(0);
-        let blk = self.cfg.block_size.max(1);
-        let decision_ptr = gpu.scratch_sel_decision.device_ptr().unwrap_or(0);
+        let out_ptr = gpu.scratch_sel_out.device_ptr().unwrap_or(0);
+        let conf_ptr = gpu.scratch_sel_conf.device_ptr().unwrap_or(0);
         let anchor_ptr = gpu.scratch_sel_anchor.device_ptr().unwrap_or(0);
-        grim_backend_rocm::kernels::dflash2::upload_bytes_async_on_stream(
-            &gpu.device,
-            anchor_ptr,
-            &anchor.to_le_bytes(),
-            sc,
-        )
-        .map_err(grim_core::Error::Tensor)?;
+        grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(anchor_ptr, &anchor.to_le_bytes())
+            .map_err(grim_core::Error::Tensor)?;
         // Copy logits into persistent `tail_logits_buf` so the captured graph address stays fixed.
         let need_elems = steps * row_stride;
         let tail_logits_ptr = {
@@ -2733,13 +2635,6 @@ impl DFlash2Model {
             }
             guard.as_ref().and_then(|(_, b)| b.device_ptr()).unwrap_or(0)
         };
-        grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(
-            tail_logits_ptr,
-            logits_ptr,
-            need_elems * 4,
-            sc,
-        )
-        .map_err(grim_core::Error::Tensor)?;
         // HP projection input: prefer device hidden ptr (zero H2D), else upload CPU slice.
         let h_ptr = if hidden_dev_ptr != 0 {
             hidden_dev_ptr
@@ -2753,23 +2648,30 @@ impl DFlash2Model {
                 .map_err(grim_core::Error::Tensor)?;
             hp_in_ptr
         };
+        // `zeros` (`hipMemsetAsync` on the active stream) and H2D
+        // (`hipMemcpyHtoD` on the default stream) are not implicitly ordered
+        // against non-blocking `gpu.stream`. Fence before the D2D copy and
+        // captured tail so topk16 never reads a just-zeroed logits buffer.
+        grim_backend_rocm::kernels::dflash2::fence_stream_to_stream(
+            &gpu.device,
+            gpu.device.active_stream(),
+            gpu.stream,
+        )
+        .map_err(grim_core::Error::Tensor)?;
+        grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(
+            tail_logits_ptr,
+            logits_ptr,
+            need_elems * 4,
+            sc,
+        )
+        .map_err(grim_core::Error::Tensor)?;
         let _w = self.ensure_weights_loaded()?;
         let gpu = self.gpu.clone().ok_or_else(|| grim_core::Error::Config("DFlash2 gpu state missing".into()))?;
         let sh_pair = (
             gpu.selector_hidden.device_ptr(),
             gpu.q8_row_scales.get("selector_hidden").and_then(|s| s.device_ptr()),
         );
-        let (sh_ptr, sc_sh) = sh_pair;
-        let graph_key = (
-            steps,
-            row_stride,
-            valid_vocab,
-            k_eff,
-            tail_logits_ptr,
-            h_ptr,
-            sh_ptr.unwrap_or(0),
-            sc_sh.unwrap_or(0),
-        );
+        let graph_key = (steps, row_stride, valid_vocab, k_eff);
         let cached_graph = gpu
             .tail_graphs
             .lock()
@@ -2795,60 +2697,20 @@ impl DFlash2Model {
                     );
                 }
             } else {
-                // A/B fallback: event-fenced readback of hidden rows, no stream sync.
+                // A/B fallback: download hidden rows for CPU HP.
                 let mut hb = vec![0u8; steps * h_dim * 4];
-                grim_backend_rocm::kernels::dflash2::fence_stream_to_stream(
-                    &gpu.device,
-                    gpu.stream,
-                    gpu.readback_stream,
-                )
-                .map_err(grim_core::Error::Tensor)?;
-                let mut host = gpu.decision_host.lock().unwrap_or_else(|e| e.into_inner());
-                if hb.len() > host.as_slice().len() {
-                    return Err(grim_core::Error::Config(format!(
-                        "DFlash2 CPU-HP A/B fallback: hidden bytes {} exceed pinned decision bank {}",
-                        hb.len(),
-                        host.as_slice().len()
-                    )));
-                }
-                let dst = &mut host.as_mut_slice()[..hb.len()];
-                grim_backend_rocm::kernels::dflash2::download_bytes_async_on_stream(
-                    &gpu.device,
-                    hidden_dev_ptr,
-                    dst,
-                    gpu.readback_stream.cast(),
-                    gpu.readback_event,
-                )
-                .map_err(grim_core::Error::Tensor)?;
-                hb.copy_from_slice(dst);
-                drop(host);
-                let hv: Vec<f32> = hb
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect();
-                for s in 0..steps {
-                    linear_row(
-                        &hv[s * h_dim..(s + 1) * h_dim],
-                        &w.selector_hidden,
-                        rank,
-                        h_dim,
-                        &mut hp_flat[s * rank..(s + 1) * rank],
-                    );
-                }
+                grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(hidden_dev_ptr, &mut hb).map_err(grim_core::Error::Tensor)?;
+                let hv: Vec<f32> = hb.chunks_exact(4).map(|b| f32::from_le_bytes([b[0],b[1],b[2],b[3]])).collect();
+                for s in 0..steps { linear_row(&hv[s*h_dim..(s+1)*h_dim], &w.selector_hidden, rank, h_dim, &mut hp_flat[s*rank..(s+1)*rank]); }
             }
             let hp_bytes: &[u8] = unsafe { std::slice::from_raw_parts(hp_flat.as_ptr().cast::<u8>(), hp_flat.len()*4) };
-            grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(hp_ptr, hp_bytes).map_err(grim_core::Error::Tensor)?;
-            self.gpu_select_on_stream(
-                dev, cand_ptr, unary_ptr, hp_ptr, decision_ptr, decision_ptr + (blk * 4) as u64,
-                anchor_ptr, steps, k_eff, gpu.stream,
-            )?;
+            grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(hp_ptr, hp_bytes)
+                .map_err(grim_core::Error::Tensor)?;
         } else if let Some(graph) = cached_graph {
             graph.launch_on_stream(sc).map_err(grim_core::Error::Tensor)?;
         } else {
-            // Capture-ready full draft tail: topk16 + selector_hidden GEMM + select.
-            // Anchor and all per-step inputs live in persistent device buffers, so
-            // one captured graph serves every anchor without recapture.
-            let has_sh_weights = gpu.w4_packed.contains_key("selector_hidden") || sc_sh.is_some();
+            // Capture-ready sequence (`topk16` + `selector_hidden` Q8 GEMM).
+            let (sh_ptr, sc_sh) = sh_pair;
             let run_tail = || -> grim_tensor::error::Result<()> {
                 grim_backend_rocm::kernels::dflash2::launch_dflash2_topk16_rows_on_stream(
                     dev,
@@ -2861,47 +2723,44 @@ impl DFlash2Model {
                     k_eff as i32,
                     sc,
                 )?;
-                if has_sh_weights {
-                    let sh_ptr = sh_ptr.ok_or_else(|| grim_tensor::error::Error::Backend(
-                        "DFlash2 selector_hidden device pointer missing".into(),
-                    ))?;
+                if let (Some(sh_ptr), Some(sc_sh)) = (sh_ptr, sc_sh) {
                     launch_dflash2_linear_gemm(
-                        dev, gpu.as_ref(), "selector_hidden", h_ptr, sh_ptr, sc_sh.unwrap_or(0), hp_ptr,
+                        dev, gpu.as_ref(), "selector_hidden", h_ptr, sh_ptr, sc_sh, hp_ptr,
                         steps as i32, h_dim as i32, rank as i32, gpu.stream,
                     )
                     .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
                 }
-                self.gpu_select_on_stream(
-                    dev, cand_ptr, unary_ptr, hp_ptr, decision_ptr, decision_ptr + (blk * 4) as u64,
-                    anchor_ptr, steps, k_eff, gpu.stream,
-                )
-                .map_err(|e| match e {
-                    grim_core::Error::Tensor(te) => te,
-                    other => grim_tensor::error::Error::Backend(other.to_string()),
-                })
+                Ok(())
             };
             // First call runs eagerly to pre-resolve kernels into `resolved_kernel_cache`.
             run_tail().map_err(grim_core::Error::Tensor)?;
-            match grim_backend_rocm::kernels::dflash2::DFlash2GraphExec::capture_on_stream(
+            if let Ok(graph) = grim_backend_rocm::kernels::dflash2::DFlash2GraphExec::capture_on_stream(
                 dev,
                 sc,
                 run_tail,
             ) {
-                Ok(graph) => {
-                    gpu.tail_graphs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(graph_key, std::sync::Arc::new(graph));
-                }
-                Err(e) => {
-                    let n = gpu.tail_graph_capture_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if n == 1 || std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
-                        eprintln!("[dflash2-tail-graph] capture failed block={steps} count={n}: {e}; retrying");
-                    }
-                }
+                gpu.tail_graphs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(graph_key, std::sync::Arc::new(graph));
             }
         }
-        self.read_packed_decision(steps)
+        self.gpu_select_on_stream(dev, cand_ptr, unary_ptr, hp_ptr, out_ptr, conf_ptr, anchor_ptr, steps, k_eff, gpu.stream)?;
+        grim_backend_rocm::kernels::dflash2::sync_stream(gpu.stream.cast())
+            .map_err(grim_core::Error::Tensor)?;
+        let mut out_bytes = vec![0u8; steps * 4];
+        let mut conf_bytes = vec![0u8; steps * 4];
+        grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(out_ptr, &mut out_bytes)
+            .map_err(grim_core::Error::Tensor)?;
+        grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(conf_ptr, &mut conf_bytes)
+            .map_err(grim_core::Error::Tensor)?;
+        let mut result = Vec::with_capacity(steps);
+        for s in 0..steps {
+            let tok = u32::from_le_bytes([out_bytes[s * 4], out_bytes[s * 4 + 1], out_bytes[s * 4 + 2], out_bytes[s * 4 + 3]]);
+            let conf = f32::from_le_bytes([conf_bytes[s * 4], conf_bytes[s * 4 + 1], conf_bytes[s * 4 + 2], conf_bytes[s * 4 + 3]]);
+            result.push((tok, conf));
+        }
+        Ok(result)
     }
 
     /// Low-rank bilinear candidate selector (`selector_{hidden,prev,next}`).
@@ -3563,10 +3422,11 @@ mod tests {
         );
     }
 
-    /// Source guard: the full draft tail (topk16 + selector_hidden + select)
-    /// is captured in one graph, with one packed decision D2H behind an event wait.
+    /// Source guard: the selector tail uses synchronous H2D uploads and a
+    /// stream-synchronized split D2H (BASE behavior). The staged pinned-ring
+    /// async H2D + packed decision readback path was racy on ROCm and removed.
     #[test]
-    fn dflash2_tail_graph_captures_selector_and_uses_one_packed_decision_readback() {
+    fn dflash2_selector_path_has_no_async_packed_decision_readback() {
         let src = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../crates/grim-models/transformer/src/dflash.rs"
@@ -3574,23 +3434,30 @@ mod tests {
         .unwrap();
         let select = &src[src.find("fn select_block_gpu_from_logits").unwrap()..];
         let select = &select[..select.find("pub fn select_block_cpu").unwrap()];
-        let capture = &select[select.find("let run_tail").unwrap()..select.find("self.read_packed_decision(steps)").unwrap()];
         assert!(
-            capture.contains("self.gpu_select_on_stream"),
-            "selector kernel must be inside the captured draft tail"
-        );
-        assert_eq!(
-            select.matches("download_bytes_async_on_stream").count(),
-            1,
-            "expected one packed ids+conf D2H per draft step"
+            !select.contains("upload_bytes_async_on_stream"),
+            "staged async H2D is not ordered against pinned-ring slot reuse"
         );
         assert!(
-            !select.contains("download_bytes_from_ptr"),
-            "no blocking full-stream D2H on the draft selector path"
+            !select.contains("download_bytes_async_on_stream"),
+            "no event-fenced packed decision readback"
         );
         assert!(
-            !select.contains("sync_stream(gpu.stream.cast())"),
-            "use an event-fenced decision readback, not a blocking stream sync"
+            !select.contains("read_packed_decision"),
+            "no packed decision readback helper"
+        );
+        assert!(
+            select.contains("fence_stream_to_stream"),
+            "active/default-stream H2D and zeros memsets must be fenced into non-blocking gpu.stream"
+        );
+        assert!(
+            select.contains("sync_stream(gpu.stream.cast())"),
+            "selector stream must be drained before D2H readback"
+        );
+        let capture = &select[select.find("let run_tail").unwrap()..select.find("// First call runs eagerly").unwrap()];
+        assert!(
+            !capture.contains("self.gpu_select_on_stream"),
+            "selector kernel must stay outside the captured topk16+hidden tail"
         );
     }
 

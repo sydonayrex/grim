@@ -18,7 +18,7 @@
 use grim_core::model::CausalLm;
 use grim_models_transformer::inkling2_loop::{
     INKLING2_ONECARD_KV_CAP, Inkling2Loop, Inkling2Residency, inkling2_onecard_kv_cap_applies,
-    parse_residency,
+    onecard_expert_fit_check, parse_residency,
 };
 use grim_models_transformer::Inkling2LoopConfig;
 use grim_nn::WeightSource;
@@ -73,6 +73,22 @@ fn residency_selector_defaults_to_onecard_and_bounds_kv() {
         ));
         assert!(!inkling2_onecard_kv_cap_applies("models/Qwen4/model.grim"));
     }
+}
+
+/// Onecard residency must refuse a checkpoint whose measured expert banks
+/// exceed gpu0 free VRAM, with holder diagnostics instead of silent host spill.
+#[test]
+fn onecard_expert_fit_check_fails_loudly_on_misfit() {
+    let total = 16 * 1024 * 1024 * 1024u64;
+    let per_layer = 512 * 1024 * 1024u64;
+    let layers = 24usize;
+    // 24 * 512 MiB * 1.10 = 13.2 GiB needed.
+    assert!(onecard_expert_fit_check(0, layers, per_layer, 14 * 1024 * 1024 * 1024, total, &[]).is_ok());
+    let err = onecard_expert_fit_check(0, layers, per_layer, 8 * 1024 * 1024 * 1024, total, &[])
+        .expect_err("larger checkpoint must not fit on one card");
+    let msg = err.to_string();
+    assert!(msg.contains("onecard residency"), "{msg}");
+    assert!(msg.contains("needed") && msg.contains("free"), "{msg}");
 }
 
 /// Top-2 entries of a row: (id, logit) each, best first.

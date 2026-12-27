@@ -2844,60 +2844,6 @@ pub fn upload_bytes_to_ptr(dst_ptr: u64, src: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Async H2D into a preallocated device pointer on an explicit non-blocking
-/// stream, staged through the thread-local pinned ring (no `hipMemcpyHtoD`
-/// blocking sync, no H2D on the null/default stream). Caller must ensure
-/// `src` outlives the enqueue; the pinned ring is safe when each step issues
-/// fewer than 16 staged copies and drains its stream before returning to host.
-pub fn upload_bytes_async_on_stream(
-    device: &RocmDevice,
-    dst_ptr: u64,
-    src: &[u8],
-    stream: HipStream,
-) -> Result<()> {
-    if dst_ptr == 0 || src.is_empty() {
-        return Ok(());
-    }
-    if stream.is_null() {
-        return Err(grim_tensor::error::Error::Backend(
-            "dflash2 upload_bytes_async_on_stream: null stream".into(),
-        ));
-    }
-    if src.len() > 64 * 1024 {
-        return Err(grim_tensor::error::Error::Backend(format!(
-            "dflash2 upload_bytes_async_on_stream: {} bytes exceeds pinned staging ring; use upload_bytes_to_ptr",
-            src.len()
-        )));
-    }
-    let _guard = crate::device::util::DeviceGuard::set(device.ordinal() as i32);
-    let (pinned, staged) = crate::memory::pinned::stage_h2d_pinned(device.ordinal(), src);
-    if !staged {
-        return Err(grim_tensor::error::Error::Backend(
-            "dflash2 upload_bytes_async_on_stream: pinned staging unavailable".into(),
-        ));
-    }
-    // Ring-slot ordering: every staged H2D waits for the previous one before
-    // overwriting a slot, then records the event (same chain as
-    // `RocmDevice::write_i32_scalar`). Without this, an in-flight staged copy
-    // can read a ring slot overwritten by a later step.
-    let _ev = crate::memory::pinned::h2d_stage_order_event(device.ordinal(), stream.cast())?;
-    let err = unsafe {
-        grim_hip_sys::hipMemcpyHtoDAsync(
-            dst_ptr as *mut c_void,
-            pinned as *const c_void,
-            src.len(),
-            stream,
-        )
-    };
-    if err != 0 {
-        return Err(grim_tensor::error::Error::Backend(format!(
-            "dflash2 upload_bytes_async_on_stream failed: {err:?}"
-        )));
-    }
-    crate::memory::pinned::h2d_stage_record(device.ordinal(), stream.cast())?;
-    Ok(())
-}
-
 /// Synchronize an explicit non-blocking HIP stream before reading back device buffers.
 pub fn sync_stream(stream: HipStream) -> Result<()> {
     let err = unsafe { grim_hip_sys::hipStreamSynchronize(stream) };
@@ -2943,63 +2889,6 @@ pub fn fence_stream_to_stream(
     if rc_wait != 0 {
         return Err(grim_tensor::error::Error::Backend(format!(
             "dflash2 fence_stream_to_stream stream wait failed: {rc_wait}"
-        )));
-    }
-    Ok(())
-}
-
-/// Create a reusable timing-disabled HIP event with the calling thread pinned.
-pub fn create_readback_event(device: &RocmDevice, event: &mut *mut c_void) -> Result<()> {
-    let _guard = crate::device::util::DeviceGuard::set(device.ordinal() as i32);
-    const HIP_EVENT_DISABLE_TIMING: u32 = 2;
-    let rc = unsafe { crate::device::handles::hipEventCreateWithFlags(event, HIP_EVENT_DISABLE_TIMING) };
-    if rc != 0 || event.is_null() {
-        return Err(grim_tensor::error::Error::Backend(format!(
-            "dflash2 create_readback_event failed: {rc}"
-        )));
-    }
-    Ok(())
-}
-
-/// Async D2H into pinned host memory on an explicit readback stream, waiting
-/// only on `readback_event` (never on the whole device or the producer stream).
-/// Caller must have fenced `src_stream` → `readback_stream` beforehand.
-pub fn download_bytes_async_on_stream(
-    device: &RocmDevice,
-    src_ptr: u64,
-    dst: &mut [u8],
-    readback_stream: HipStream,
-    readback_event: *mut c_void,
-) -> Result<()> {
-    if src_ptr == 0 || dst.is_empty() || readback_stream.is_null() || readback_event.is_null() {
-        return Err(grim_tensor::error::Error::Backend(
-            "dflash2 download_bytes_async_on_stream: invalid argument".into(),
-        ));
-    }
-    let _guard = crate::device::util::DeviceGuard::set(device.ordinal() as i32);
-    let rc = unsafe {
-        grim_hip_sys::hipMemcpyDtoHAsync(
-            dst.as_mut_ptr().cast::<c_void>(),
-            src_ptr as *mut c_void,
-            dst.len(),
-            readback_stream,
-        )
-    };
-    if rc != 0 {
-        return Err(grim_tensor::error::Error::Backend(format!(
-            "dflash2 hipMemcpyDtoHAsync failed: {rc:?}"
-        )));
-    }
-    let rc_rec = unsafe { crate::device::handles::hipEventRecord(readback_event, readback_stream.cast()) };
-    if rc_rec != 0 {
-        return Err(grim_tensor::error::Error::Backend(format!(
-            "dflash2 readback hipEventRecord failed: {rc_rec}"
-        )));
-    }
-    let rc_wait = unsafe { crate::device::handles::hipEventSynchronize(readback_event) };
-    if rc_wait != 0 {
-        return Err(grim_tensor::error::Error::Backend(format!(
-            "dflash2 readback hipEventSynchronize failed: {rc_wait}"
         )));
     }
     Ok(())

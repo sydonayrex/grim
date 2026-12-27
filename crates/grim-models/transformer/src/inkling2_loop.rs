@@ -3195,6 +3195,7 @@ impl Inkling2Loop {
             free0 / (1 << 20),
             free1 / (1 << 20)
         );
+        let mut onecard_max_layer_bytes = 0u64;
         for i in 0..cfg.num_hidden_layers {
             let ews = root
                 .scoped("layers")
@@ -3213,6 +3214,47 @@ impl Inkling2Loop {
             } else {
                 empty_raw()
             };
+            // Onecard residency promises every expert on the primary card.
+            // Preflight the measured bank footprint before uploading so a
+            // larger checkpoint fails loudly with VRAM evidence instead of
+            // silently spilling to host.
+            let onecard_fit = residency == Inkling2Residency::Onecard
+                || capture_placement_enabled_on(&device);
+            let onecard_ord = match device {
+                Device::Rocm(ord) => Some(ord),
+                _ => None,
+            };
+            if onecard_fit && is_rocm {
+                if let Some(ord) = onecard_ord {
+                    let layer_bytes = (w13.bytes.len()
+                        + w13s.bytes.len()
+                        + w2.bytes.len()
+                        + w2s.bytes.len()) as u64;
+                    onecard_max_layer_bytes = onecard_max_layer_bytes.max(layer_bytes);
+                    let (free_b, _q, total_b) = grim_backend_rocm::vram_info_detailed(ord);
+                    let pdev = grim_backend_rocm::device::util::get_device_pci_bus_id(ord);
+                    let holders = {
+                        let mut cache = vram_holder_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache
+                            .entry(pdev.clone())
+                            .or_insert_with(|| probe_vram_holders_for(pdev.as_deref()))
+                            .clone()
+                    };
+                    onecard_expert_fit_check(
+                        i,
+                        cfg.num_hidden_layers,
+                        onecard_max_layer_bytes,
+                        free_b,
+                        total_b,
+                        &holders,
+                    )
+                    .map_err(|e| {
+                        grim_core::error::Error::Config(format!(
+                            "{e}\nSet GRIM_INKLING2_RESIDENCY=hybrid to allow tiered expert placement."
+                        ))
+                    })?;
+                }
+            }
             let fmt = if w13.shape.get(2).copied().unwrap_or(0) == cfg.hidden_size / 2 {
                 ExpertFormat::NvFp4
             } else {
@@ -3681,6 +3723,16 @@ impl Inkling2Loop {
                     ),
                     Err(e) => e.to_string(),
                 };
+                if onecard_fit {
+                    // Onecard / capture placement promises all experts on gpu0.
+                    // Never silently fall back to host-resident experts.
+                    return Err(grim_core::error::Error::Config(format!(
+                        "onecard residency: expert bank upload FAILED at layer {i} — {}/{} experts banked, {} would spill to host\n[inkling2] {holder_msg}\nSet GRIM_INKLING2_RESIDENCY=hybrid to allow tiered expert placement.",
+                        banked_n,
+                        cfg.n_routed_experts,
+                        cfg.n_routed_experts - banked_n
+                    )));
+                }
                 eprintln!(
                     "[inkling2] WARNING layer {i}: expert bank upload FAILED — {}/{} experts banked, {} host-resident (MoE will spill to system memory)\n[inkling2] {holder_msg}",
                     banked_n,
@@ -10241,6 +10293,27 @@ impl Inkling2Residency {
             Self::Flat => "flat",
         }
     }
+}
+
+/// Measured fit check for onecard residency: all expert banks must fit in
+/// the primary card's free VRAM (with 10% arena headroom). Uses the largest
+/// measured per-layer packed bank size times the number of remaining layers
+/// so a larger checkpoint fails loudly at load instead of silently spilling.
+pub fn onecard_expert_fit_check(
+    layer: usize,
+    num_layers: usize,
+    max_layer_bytes: u64,
+    free_b: u64,
+    total_b: u64,
+    holders: &[VramHolder],
+) -> Result<()> {
+    let remaining = num_layers.saturating_sub(layer) as u64;
+    let need = max_layer_bytes
+        .saturating_mul(remaining)
+        .saturating_mul(11)
+        / 10;
+    vram_preflight(need, free_b, total_b, holders, "onecard expert banks on the primary GPU")
+        .map_err(|e| grim_core::error::Error::Config(format!("onecard residency: {e}")))
 }
 
 /// Parse `GRIM_INKLING2_RESIDENCY` case-insensitively, failing loudly on an
