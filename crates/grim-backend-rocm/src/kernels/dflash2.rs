@@ -59,50 +59,119 @@ extern "C" __global__ void grim_dflash2_select_f32(
     int rank,
     float softcap)
 {
-    // Single-lane deterministic greedy walk per request sequence.
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    // Small shapes (existing kernel parity tests) keep the single-lane walk.
+    if (topk != 16 || rank != 256 || blockDim.x < 512) {
+        if (blockIdx.x != 0 || tid != 0) return;
+        uint32_t prev_tok = *anchor_ptr;
+        for (int s = 0; s < steps; ++s) {
+            const float* hp_row = hp + s * rank;
+            const float* prev_row = prev_cb + (size_t)prev_tok * rank;
 
+            uint32_t best_tok = cand[s * topk];
+            float best_score = -1e30f;
+            float max_s = -1e30f;
+            for (int k = 0; k < topk; ++k) {
+                const uint32_t tok = cand[s * topk + k];
+                const float* next_row = next_cb + (size_t)tok * rank;
+                float edge = 0.0f;
+                for (int r = 0; r < rank; ++r) {
+                    edge += prev_row[r] * next_row[r] * hp_row[r];
+                }
+                const float score = unary[s * topk + k] + edge;
+                if (score > max_s) max_s = score;
+                if (score > best_score) {
+                    best_score = score;
+                    best_tok = tok;
+                }
+            }
+            float sum_e = 0.0f;
+            for (int k = 0; k < topk; ++k) {
+                const uint32_t tok = cand[s * topk + k];
+                const float* next_row = next_cb + (size_t)tok * rank;
+                float edge = 0.0f;
+                for (int r = 0; r < rank; ++r) {
+                    edge += prev_row[r] * next_row[r] * hp_row[r];
+                }
+                const float score = unary[s * topk + k] + edge;
+                sum_e += expf(score - max_s);
+            }
+            float lse = max_s + logf(sum_e);
+            if (softcap > 0.0f) {
+                lse = softcap * tanhf(lse / softcap);
+            }
+            out_tokens[s] = best_tok;
+            out_conf[s] = lse;
+            prev_tok = best_tok;
+        }
+        return;
+    }
+
+    // 16 warps, one per top-16 candidate. Each lane owns a contiguous 8-element
+    // slice of the rank-256 codebook so the reduction in warp 0 adds the 32
+    // lane partials in ascending r order — bitwise identical to the serial walk.
+    __shared__ float sh_edge[16][32];
+    __shared__ float sh_score[16];
+    __shared__ uint32_t sh_prev;
     uint32_t prev_tok = *anchor_ptr;
     for (int s = 0; s < steps; ++s) {
-        const float* hp_row = hp + s * rank;
-        const float* prev_row = prev_cb + (size_t)prev_tok * rank;
+        if (tid == 0) sh_prev = prev_tok;
+        __syncthreads();
+        const float* hp_row = hp + s * 256;
+        const float* prev_row = prev_cb + (size_t)sh_prev * 256;
+        const uint32_t tok = cand[s * 16 + warp];
+        const float* next_row = next_cb + (size_t)tok * 256;
+        const int r0 = lane * 8;
+        float edge = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = r0 + i;
+            edge += prev_row[r] * next_row[r] * hp_row[r];
+        }
+        sh_edge[warp][lane] = edge;
+        __syncthreads();
 
-        uint32_t best_tok = cand[s * topk];
-        float best_score = -1e30f;
-        float max_s = -1e30f;
-        // pass 1: scores and max
-        for (int k = 0; k < topk; ++k) {
-            const uint32_t tok = cand[s * topk + k];
-            const float* next_row = next_cb + (size_t)tok * rank;
-            float edge = 0.0f;
-            for (int r = 0; r < rank; ++r) {
-                edge += prev_row[r] * next_row[r] * hp_row[r];
+        if (warp == 0 && lane < 16) {
+            float e = 0.0f;
+            #pragma unroll
+            for (int l = 0; l < 32; ++l) e += sh_edge[lane][l];
+            sh_score[lane] = unary[s * 16 + lane] + e;
+        }
+        __syncthreads();
+
+        // Fixed-order reduction in warp 0 (identical tie-breaking and exp order
+        // to the serial kernel) keeps ids bitwise and conf deterministic.
+        if (warp == 0 && lane < 16) {
+            float max_s = -1e30f;
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                if (sh_score[k] > max_s) max_s = sh_score[k];
             }
-            const float score = unary[s * topk + k] + edge;
-            if (score > max_s) max_s = score;
-            if (score > best_score) {
-                best_score = score;
-                best_tok = tok;
+            uint32_t best_tok = cand[s * 16];
+            float best_score = -1e30f;
+            float sum_e = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                const float score = sh_score[k];
+                if (score > best_score) {
+                    best_score = score;
+                    best_tok = cand[s * 16 + k];
+                }
+                sum_e += expf(score - max_s);
+            }
+            float lse = max_s + logf(sum_e);
+            if (softcap > 0.0f) {
+                lse = softcap * tanhf(lse / softcap);
+            }
+            if (lane == 0) {
+                out_tokens[s] = best_tok;
+                out_conf[s] = lse;
+                prev_tok = best_tok;
             }
         }
-        float sum_e = 0.0f;
-        for (int k = 0; k < topk; ++k) {
-            const uint32_t tok = cand[s * topk + k];
-            const float* next_row = next_cb + (size_t)tok * rank;
-            float edge = 0.0f;
-            for (int r = 0; r < rank; ++r) {
-                edge += prev_row[r] * next_row[r] * hp_row[r];
-            }
-            const float score = unary[s * topk + k] + edge;
-            sum_e += expf(score - max_s);
-        }
-        float lse = max_s + logf(sum_e);
-        if (softcap > 0.0f) {
-            lse = softcap * tanhf(lse / softcap);
-        }
-        out_tokens[s] = best_tok;
-        out_conf[s] = lse;
-        prev_tok = best_tok;
+        __syncthreads();
     }
 }
 
@@ -1292,6 +1361,68 @@ extern "C" __global__ void grim_dflash2_w4_ghostcrow_nk_row8_f32(
     }
 }
 
+// Parallel k-way merge of the 256 per-thread sorted top-k lists.
+// Every round reduces (value desc, token id asc) across the block, so ties
+// resolve deterministically to the smallest token id.
+__device__ __forceinline__ void grim_dflash2_topk16_merge_f32(
+    const float* __restrict__ sv,
+    const uint32_t* __restrict__ si_,
+    int tid,
+    int nt,
+    int kk,
+    uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_vals,
+    int row)
+{
+    __shared__ float wv[8];
+    __shared__ uint32_t wi[8];
+    __shared__ uint32_t win_id;
+    int head = 0;
+    float cur_v = sv[tid * 16];
+    uint32_t cur_id = si_[tid * 16];
+    const float neg_inf = -3.402823466e+38f;
+    for (int r = 0; r < kk; ++r) {
+        float v = cur_v;
+        uint32_t id = cur_id;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(v, off, 32);
+            const uint32_t oid = __shfl_xor(id, off, 32);
+            if (ov > v || (ov == v && oid < id)) {
+                v = ov; id = oid;
+            }
+        }
+        if ((tid & 31) == 0) {
+            const int wid = tid >> 5;
+            wv[wid] = v; wi[wid] = id;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = wv[0]; uint32_t bid = wi[0];
+            for (int w = 1; w < (nt >> 5); ++w) {
+                if (wv[w] > bv || (wv[w] == bv && wi[w] < bid)) {
+                    bv = wv[w]; bid = wi[w];
+                }
+            }
+            win_id = bid;
+            out_ids[row * kk + r] = bid;
+            out_vals[row * kk + r] = bv;
+        }
+        __syncthreads();
+        if (cur_id == win_id && cur_v > neg_inf) {
+            ++head;
+            if (head < kk) {
+                cur_v = sv[tid * 16 + head];
+                cur_id = si_[tid * 16 + head];
+            } else {
+                cur_v = neg_inf;
+                cur_id = 0u;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" __global__ void grim_dflash2_topk16_rows_f32(
     const float* __restrict__ logits,
     uint32_t* __restrict__ out_ids,
@@ -1319,35 +1450,19 @@ extern "C" __global__ void grim_dflash2_topk16_rows_f32(
         for (int i = 1; i < kk; ++i) { if (lv[i] < minv) { minv = lv[i]; minp = i; } }
         if (v > minv) { lv[minp] = v; li[minp] = (uint32_t)j; }
     }
+    // Sort each thread's local top-k descending so the k-way merge can advance
+    // one head per chunk per round.
+    for (int i = 0; i < kk; ++i) {
+        int best = i;
+        for (int j = i + 1; j < kk; ++j) { if (lv[j] > lv[best]) best = j; }
+        const float tv = lv[i]; lv[i] = lv[best]; lv[best] = tv;
+        const uint32_t ti = li[i]; li[i] = li[best]; li[best] = ti;
+    }
     __shared__ float sv[256 * 16];
     __shared__ uint32_t si_[256 * 16];
     for (int i = 0; i < kk; ++i) { sv[tid * 16 + i] = lv[i]; si_[tid * 16 + i] = li[i]; }
     __syncthreads();
-    if (tid == 0) {
-        float bv[16];
-        uint32_t bi[16];
-        for (int i = 0; i < kk; ++i) { bv[i] = -3.402823466e+38f; bi[i] = 0u; }
-        for (int t = 0; t < nt; ++t) {
-            for (int i = 0; i < kk; ++i) {
-                const float v = sv[t * 16 + i];
-                const uint32_t id = si_[t * 16 + i];
-                int minp = 0;
-                float minv = bv[0];
-                for (int m = 1; m < kk; ++m) { if (bv[m] < minv) { minv = bv[m]; minp = m; } }
-                if (v > minv) { bv[minp] = v; bi[minp] = id; }
-            }
-        }
-        for (int i = 0; i < kk; ++i) {
-            int best = i;
-            for (int j = i + 1; j < kk; ++j) { if (bv[j] > bv[best]) best = j; }
-            const float tv = bv[i]; bv[i] = bv[best]; bv[best] = tv;
-            const uint32_t ti2 = bi[i]; bi[i] = bi[best]; bi[best] = ti2;
-        }
-        for (int i = 0; i < kk; ++i) {
-            out_ids[row * kk + i] = bi[i];
-            out_vals[row * kk + i] = bv[i];
-        }
-    }
+    grim_dflash2_topk16_merge_f32(sv, si_, tid, nt, kk, out_ids, out_vals, row);
 }
 
 extern "C" __global__ void grim_dflash2_window_attn_f32(
@@ -2015,11 +2130,16 @@ pub fn launch_dflash2_select_on_stream(
         arg(&mut rk),
         arg(&mut sf),
     ];
+    let dims = if topk == 16 && rank == 256 {
+        HipDim3::new(512, 1, 1)
+    } else {
+        HipDim3::new(1, 1, 1)
+    };
     launch_on_stream_or_resolve(
         device,
         "grim_dflash2_select_f32",
         HipDim3::new(1, 1, 1),
-        HipDim3::new(1, 1, 1),
+        dims,
         &mut params,
         stream,
     )
