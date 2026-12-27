@@ -3362,9 +3362,15 @@ impl RocmDevice {
         let mut drel_i = d_rel as i32;
         let mut rext = rel_extent as i32;
         let mut isd = 1.0f32 / (head_dim as f32).sqrt();
-        let shared_mem_bytes = max_kv_len * std::mem::size_of::<f32>();
+        let use_wave = head_dim == 128
+            && std::env::var("GRIM_INKLING2_ATTN_WAVE").as_deref() != Ok("0");
+        let (sym, shared_mem_bytes) = if use_wave {
+            ("grim_inkling2_attn_f32_devlen_wave", 0usize)
+        } else {
+            ("grim_inkling2_attn_f32_devlen", max_kv_len * std::mem::size_of::<f32>())
+        };
         let stream = self.launch_compute_kernel_with_solution(
-            "grim_inkling2_attn_f32_devlen",
+            sym,
             crate::HipDim3::new(seq_len as u32, num_heads as u32, 1),
             crate::HipDim3::new(head_dim as u32, 1, 1),
             &mut [
@@ -3783,10 +3789,16 @@ impl RocmDevice {
         let mut rext = rel_extent as i32;
         let mut isd = 1.0f32 / (head_dim as f32).sqrt();
         // Split count from the arena cap (kv-independent partial buffer size).
-        let num_splits: usize = if max_kv_len >= 4096 {
-            16
+        let num_splits: usize = if let Some(v) = std::env::var("GRIM_INKLING2_K8V4_SPLITS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= 1 && n <= 256)
+        {
+            v
+        } else if max_kv_len >= 4096 {
+            64
         } else if max_kv_len >= 1024 {
-            8
+            16
         } else if max_kv_len >= 256 {
             4
         } else {

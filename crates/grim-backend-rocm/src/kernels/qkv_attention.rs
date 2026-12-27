@@ -13104,6 +13104,113 @@ extern "C" __global__ void grim_inkling2_attn_f32(
 // async H2D outside the capture bracket each step) instead of baked kernel
 // params. All other scalars are constant per layer at decode (nq/nkv/hd/
 // window/extent/inv_sqrt_d baked; seq==1).
+// Wave-parallel single-pass online-softmax sliding-window devlen attention (head_dim=128).
+// Replaces the serial tid==0 max/sum/expf loops AND removes the O(max_kv_len) dynamic LDS array.
+// Grid: (seq, nq, 1), Block: 128 (4 wave32s per (qi, h)), static LDS ~2 KB.
+extern "C" __global__ void grim_inkling2_attn_f32_devlen_wave(
+    const float* __restrict__ q,          // [seq, nq, hd]
+    const float* __restrict__ k,          // [kv_len, nkv, hd]
+    const float* __restrict__ v,
+    const float* __restrict__ rel_q,      // nullable [seq, nq, d_rel]
+    const float* __restrict__ rel_proj_t, // nullable [extent, d_rel]
+    const float* __restrict__ sinks,      // nullable [seq, nq]
+    const int* __restrict__ scalars,      // device: [0]=kv_len [1]=cache_offset
+    float* __restrict__ out,              // [seq, nq, hd]
+    int nq, int nkv, int hd, int seq,
+    int window, int d_rel, int extent, float inv_sqrt_d
+) {
+    typedef float grim_f32_v4 __attribute__((ext_vector_type(4)));
+    const int qi = blockIdx.x;
+    const int h = blockIdx.y;
+    if (qi >= seq || h >= nq) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int kv_len = scalars[0];
+    const int cache_offset = scalars[1];
+    const int kvh = h / (nq / nkv);
+    const int q_pos = cache_offset + qi;
+    const int t_start = (window > 0 && q_pos - window + 1 > 0) ? (q_pos - window + 1) : 0;
+    const int t_end = (q_pos + 1 < kv_len) ? (q_pos + 1) : kv_len;
+
+    const grim_f32_v4* q4 = reinterpret_cast<const grim_f32_v4*>(q + ((long long)qi * nq + h) * hd);
+    const grim_f32_v4 qv = q4[lane];
+    const float* rq = (rel_q != nullptr && rel_proj_t != nullptr)
+        ? (rel_q + ((long long)qi * nq + h) * d_rel) : nullptr;
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int t = t_start + wave; t < t_end; t += 4) {
+        const grim_f32_v4* k4 = reinterpret_cast<const grim_f32_v4*>(k + ((long long)t * nkv + kvh) * hd);
+        const grim_f32_v4 kv = k4[lane];
+        float dot = fmaf(qv[0], kv[0], fmaf(qv[1], kv[1], fmaf(qv[2], kv[2], qv[3] * kv[3])));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off);
+        float z = dot * inv_sqrt_d;
+        const int dist = q_pos - t;
+        if (rq != nullptr && dist >= 0 && dist < extent) {
+            const float* rp = rel_proj_t + (long long)dist * d_rel;
+            float rb = 0.0f;
+            for (int dd = lane; dd < d_rel; dd += 32) rb += rq[dd] * rp[dd];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) rb += __shfl_xor(rb, off);
+            z += rb;
+        }
+        const float m_new = (z > m_w) ? z : m_w;
+        const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+        const float beta = expf(z - m_new);
+        const grim_f32_v4* v4 = reinterpret_cast<const grim_f32_v4*>(v + ((long long)t * nkv + kvh) * hd);
+        const grim_f32_v4 vv = v4[lane];
+        a0 = fmaf(beta, vv[0], alpha * a0);
+        a1 = fmaf(beta, vv[1], alpha * a1);
+        a2 = fmaf(beta, vv[2], alpha * a2);
+        a3 = fmaf(beta, vv[3], alpha * a3);
+        l_w = alpha * l_w + beta;
+        m_w = m_new;
+    }
+
+    __shared__ float smem_m[4];
+    __shared__ float smem_l[4];
+    __shared__ float smem_acc[4][128];
+    if (lane == 0) {
+        smem_m[wave] = m_w;
+        smem_l[wave] = l_w;
+    }
+    const int d0 = lane << 2;
+    smem_acc[wave][d0 + 0] = a0;
+    smem_acc[wave][d0 + 1] = a1;
+    smem_acc[wave][d0 + 2] = a2;
+    smem_acc[wave][d0 + 3] = a3;
+    __syncthreads();
+
+    if (wave == 0) {
+        float mg = (sinks != nullptr) ? sinks[(long long)qi * nq + h] : -1e30f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (smem_l[w] > 0.0f && smem_m[w] > mg) mg = smem_m[w];
+        }
+        float lg = (sinks != nullptr) ? expf(sinks[(long long)qi * nq + h] - mg) : 0.0f;
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (smem_l[w] > 0.0f) {
+                const float fac = expf(smem_m[w] - mg);
+                lg += fac * smem_l[w];
+                r0 = fmaf(fac, smem_acc[w][d0 + 0], r0);
+                r1 = fmaf(fac, smem_acc[w][d0 + 1], r1);
+                r2 = fmaf(fac, smem_acc[w][d0 + 2], r2);
+                r3 = fmaf(fac, smem_acc[w][d0 + 3], r3);
+            }
+        }
+        const float inv = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+        grim_f32_v4* o4 = reinterpret_cast<grim_f32_v4*>(out + ((long long)qi * nq + h) * hd);
+        grim_f32_v4 ov = {r0 * inv, r1 * inv, r2 * inv, r3 * inv};
+        o4[lane] = ov;
+    }
+}
+
 extern "C" __global__ void grim_inkling2_attn_f32_devlen(
     const float* __restrict__ q,          // [1, nq, hd]
     const float* __restrict__ k,          // [kv_len, nkv, hd]
