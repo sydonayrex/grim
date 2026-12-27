@@ -2570,7 +2570,7 @@ impl DFlash2Model {
         }
         let rank = self.cfg.selector_rank;
         let h_dim = self.cfg.hidden_size;
-        if hidden_rows.len() < steps * h_dim {
+        if hidden_dev_ptr == 0 && hidden_rows.len() < steps * h_dim {
             return Err(grim_core::Error::Config(format!(
                 "DFlash2 select_block_gpu_from_logits: hidden_rows len {} < {}",
                 hidden_rows.len(),
@@ -2584,14 +2584,6 @@ impl DFlash2Model {
         let hp_ptr = gpu.scratch_sel_hp.device_ptr().unwrap_or(0);
         let out_ptr = gpu.scratch_sel_out.device_ptr().unwrap_or(0);
         let conf_ptr = gpu.scratch_sel_conf.device_ptr().unwrap_or(0);
-        let h_ptr = gpu.scratch_h.device_ptr().unwrap_or(0);
-        // HP projection input: upload exact steps*hidden*4 bytes into persistent `scratch_h`.
-        let hidden_slice = &hidden_rows[..steps * h_dim];
-        let hidden_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(hidden_slice.as_ptr().cast::<u8>(), hidden_slice.len() * 4)
-        };
-        grim_backend_rocm::kernels::dflash2::upload_bytes_to_ptr(h_ptr, hidden_bytes)
-            .map_err(grim_core::Error::Tensor)?;
         // Copy logits into persistent `tail_logits_buf` so the captured graph address stays fixed.
         let need_elems = steps * row_stride;
         let tail_logits_ptr = {
@@ -3363,6 +3355,66 @@ fn apply_softcap(x: f32, softcap: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Source guard: the GPU selector path must never upload `hidden_rows` H2D
+    /// before checking the device-resident `hidden_dev_ptr`.
+    #[test]
+    fn dflash2_hot_path_has_no_redundant_hidden_h2d() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../crates/grim-models/transformer/src/dflash.rs"
+        ))
+        .unwrap();
+        let select = &src[src.find("fn select_block_gpu_from_logits").unwrap()..];
+        let select = &select[..select.find("pub fn select_block_cpu").unwrap()];
+        let dev_check = select
+            .find("if hidden_dev_ptr != 0")
+            .expect("hidden_dev_ptr check");
+        assert!(
+            !select[..dev_check].contains("upload_bytes_to_ptr"),
+            "unconditional hidden_rows H2D before hidden_dev_ptr check"
+        );
+    }
+
+    /// Source guard: the full draft tail (topk16 + selector_hidden + select)
+    /// is captured in one graph, with one packed decision D2H behind an event wait.
+    #[test]
+    fn dflash2_tail_graph_captures_selector_and_uses_one_packed_decision_readback() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../crates/grim-models/transformer/src/dflash.rs"
+        ))
+        .unwrap();
+        let select = &src[src.find("fn select_block_gpu_from_logits").unwrap()..];
+        let select = &select[..select.find("pub fn select_block_cpu").unwrap()];
+        let capture = &select[select.find("let run_tail").unwrap()..select.find("self.gpu_select_on_stream").unwrap()];
+        assert!(
+            capture.contains("launch_dflash2_select_on_stream"),
+            "selector kernel must be inside the captured draft tail"
+        );
+        assert_eq!(
+            select.matches("download_bytes_from_ptr").count(),
+            1,
+            "expected one packed ids+conf D2H per draft step"
+        );
+        assert!(
+            !select.contains("sync_stream(gpu.stream.cast())"),
+            "use an event-fenced decision readback, not a blocking stream sync"
+        );
+    }
+
+    #[test]
+    fn dflash2_trunk_capture_failure_does_not_latch() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../crates/grim-models/transformer/src/dflash.rs"
+        ))
+        .unwrap();
+        assert!(
+            !src.contains("trunk_graph_failures.store(1"),
+            "capture failure must not permanently disable trunk capture"
+        );
+    }
 
     #[test]
     fn w4pack_roundtrip_payloads() {
