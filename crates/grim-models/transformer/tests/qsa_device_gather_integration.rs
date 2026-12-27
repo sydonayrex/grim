@@ -8,7 +8,8 @@ use grim_core::error::Result as GrimResult;
 use grim_tensor::{Device, Shape};
 
 use grim_models_transformer::qwen4exp_flash_next::{
-    qsa_device_gather_attention, qsa_device_gather_attention_arena, Qwen38DevKvArena,
+    qsa_device_gather_attention, qsa_device_gather_attention_arena,
+    qsa_device_select_and_gather_k8v4, qsa_device_select_host_indices, Qwen38DevKvArena,
 };
 use grim_models_transformer::qwen4exp_qsa::{build_top_k_mask, masked_gqa_attention};
 
@@ -362,5 +363,64 @@ fn qsa_arena_gather_matches_host_past_2048_cells() -> GrimResult<()> {
         max_diff <= 1e-4,
         "K8V4 arena gather diverged from host oracle: {max_diff}"
     );
+    Ok(())
+}
+
+/// Device-side QSA topk selection + GhostRaven K8V4 devidx gather-attend
+/// parity past `indexer_top_k` (2048). Runs only on a GPU host.
+///
+/// The device helper asserts that `grim_qsa_topk_select` produces the exact
+/// same cell ids as `select_compression_indices`, then compares the gathered
+/// attention output against `masked_gqa_attention`. The tolerance matches the
+/// other K8V4 parity gates in this file: CPU libm `expf` and ROCm `__expf`
+/// (plus warp-shuffle dot reduction order) are not bit-identical, so bitwise
+/// equality against the host oracle is not achievable for the softmax path.
+#[ignore = "ROCm QSA device-select + gather parity past indexer_top_k"]
+#[test]
+fn qsa_device_select_and_gather_matches_host_beyond_2048() -> GrimResult<()> {
+    let Some(dev) = grim_backend_rocm::gpu_test_enabled()
+        .then(|| grim_backend_rocm::RocmDevice::try_new(0).ok())
+        .flatten()
+    else {
+        return Ok(());
+    };
+    let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+    let (heads, kv_heads, hd, top_k, r) = (16usize, 2usize, 256usize, 2048usize, 4usize);
+    for n_kv in [2044usize, 2052, 4096] {
+        let q = lcg_signed(0x51, heads * hd, 0.25);
+        let k = lcg_signed(0x52, n_kv * kv_heads * hd, 0.25);
+        let v = lcg_signed(0x53, n_kv * kv_heads * hd, 0.25);
+        let sel =
+            qsa_device_select_host_indices(&q, &k, n_kv, kv_heads, hd, 128, 4, top_k, r)?;
+        let mask = build_top_k_mask(n_kv, &sel, None)?;
+        let host = masked_gqa_attention(
+            &q,
+            &k,
+            &v,
+            heads,
+            kv_heads,
+            hd,
+            1,
+            n_kv,
+            n_kv - 1,
+            &mask,
+        )?;
+        let dev_out =
+            qsa_device_select_and_gather_k8v4(&dev, &q, &k, &v, n_kv, heads, kv_heads, hd, top_k)?;
+        assert_eq!(dev_out.len(), host.len());
+        let max_diff = dev_out
+            .iter()
+            .zip(&host)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[Q4-DEV-SELECT-PARITY] n_kv={n_kv} sel={} max_abs_diff={max_diff:.6e}",
+            sel.len()
+        );
+        assert!(
+            max_diff <= 1e-4,
+            "n_kv={n_kv}: device-select gather diverged from host oracle: {max_diff}"
+        );
+    }
     Ok(())
 }

@@ -2638,6 +2638,222 @@ pub fn qsa_device_gather_attention_arena(
     gather_attend_tail(q_rope, k_g.as_ref(), v_g.as_ref(), n_ids, num_heads, num_kv_heads, head_dim)
 }
 
+/// Host-side indexer scores used by the device-select parity test.
+///
+/// Both [`qsa_device_select_host_indices`] and
+/// [`qsa_device_select_and_gather_k8v4`] derive their pooled indexer keys and
+/// queries from the first `idx_dim` channels of `k` and `q`, so the host oracle
+/// and the device-select path see identical scores. `r`, `idx_dim`, `n_idx_h`
+/// are the Qwen4 full-attention indexer geometry (4, 128, 4).
+fn qsa_device_select_block_scores(
+    q: &[f32],
+    k: &[f32],
+    n_kv: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    idx_dim: usize,
+    n_idx_h: usize,
+    r: usize,
+) -> Result<Vec<f32>> {
+    let stride = kv_heads * head_dim;
+    let n_blocks = n_kv / r.max(1);
+    if k.len() < n_kv * stride || q.len() < n_idx_h * idx_dim {
+        return Err(grim_core::error::Error::Shape(
+            "qsa_device_select_block_scores: buffers too short".into(),
+        ));
+    }
+    let mut pooled = vec![0.0f32; n_blocks * idx_dim];
+    for b in 0..n_blocks {
+        for t in b * r..(b + 1) * r {
+            let src = &k[t * stride..t * stride + idx_dim];
+            let dst = &mut pooled[b * idx_dim..(b + 1) * idx_dim];
+            for i in 0..idx_dim {
+                dst[i] += src[i];
+            }
+        }
+        for v in &mut pooled[b * idx_dim..(b + 1) * idx_dim] {
+            *v /= r as f32;
+        }
+    }
+    crate::qwen4exp_qsa::indexer_block_scores(
+        &pooled,
+        &q[..n_idx_h * idx_dim],
+        n_blocks,
+        n_idx_h,
+        idx_dim,
+        1,
+    )
+}
+
+/// Host oracle selection matching the device-select path's score expansion
+/// (complete blocks ranked by score, incomplete tail unconditionally kept).
+pub fn qsa_device_select_host_indices(
+    q: &[f32],
+    k: &[f32],
+    n_kv: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    idx_dim: usize,
+    n_idx_h: usize,
+    top_k: usize,
+    r: usize,
+) -> Result<Vec<usize>> {
+    let r = r.max(1);
+    let scores = qsa_device_select_block_scores(q, k, n_kv, kv_heads, head_dim, idx_dim, n_idx_h, r)?;
+    let blk_of: Vec<i32> = (0..n_kv)
+        .map(|c| if c / r < scores.len() { (c / r) as i32 } else { -1 })
+        .collect();
+    Ok(crate::qwen4exp_qsa::select_compression_indices(
+        &scores,
+        &blk_of,
+        n_kv - 1,
+        n_kv,
+        n_kv,
+        r,
+        top_k,
+    ))
+}
+
+/// Test oracle for the QSA device-select + K8V4 gather-attend chain: uploads
+/// and quantizes `q`/`k`/`v`, produces cell scores on the host from the same
+/// derivation as [`qsa_device_select_host_indices`], runs
+/// `launch_qsa_topk_select` + `launch_ghost_raven_qsa_gather_attend_k8v4_devidx`
+/// on `dev`, and reads back the result only here in the test wrapper.
+///
+/// A mismatch between device-selected ids and the host selection is an explicit
+/// error, never a silent fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_device_select_and_gather_k8v4(
+    dev: &grim_backend_rocm::RocmDevice,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    n_kv: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    top_k: usize,
+) -> Result<Vec<f32>> {
+    let (r, idx_dim, n_idx_h) = (4usize, 128usize, 4usize);
+    use grim_tensor::CoreTensorOps;
+    let kv_stride = kv_heads * head_dim;
+    let q_dim = heads * head_dim;
+    let width = top_k + r - 1;
+    if q.len() < q_dim || k.len() < n_kv * kv_stride || v.len() < n_kv * kv_stride {
+        return Err(grim_core::error::Error::Shape(
+            "qsa_device_select_and_gather_k8v4: buffers too short".into(),
+        ));
+    }
+    let host_sel = qsa_device_select_host_indices(
+        q,
+        k,
+        n_kv,
+        kv_heads,
+        head_dim,
+        idx_dim,
+        n_idx_h,
+        top_k,
+        r,
+    )?;
+    let block_scores =
+        qsa_device_select_block_scores(q, k, n_kv, kv_heads, head_dim, idx_dim, n_idx_h, r)?;
+    let mut cell_scores = vec![0.0f32; n_kv];
+    for (c, s) in cell_scores.iter_mut().enumerate() {
+        let b = c / r;
+        *s = if b < block_scores.len() {
+            block_scores[b]
+        } else {
+            f32::INFINITY
+        };
+    }
+
+    let q_st = dev.from_cpu(q, &Shape::new(vec![q_dim]), grim_tensor::DType::F32)?;
+    let _k_st = dev.from_cpu(k, &Shape::new(vec![n_kv * kv_stride]), grim_tensor::DType::F32)?;
+    let v_st = dev.from_cpu(v, &Shape::new(vec![n_kv * kv_stride]), grim_tensor::DType::F32)?;
+    let cs_st = dev.alloc_f32_uninit(&Shape::new(vec![n_kv]))?;
+    cs_st.write_host_f32(&cell_scores)?;
+    let nblk = head_dim / 32;
+    let k_bytes = n_kv * kv_heads * nblk * 36;
+    let v_bytes = n_kv * kv_heads * nblk * 20;
+    let k8_st = dev.alloc_u8_uninit(k_bytes)?;
+    let v4_st = dev.alloc_u8_uninit(v_bytes)?;
+    let len_st = dev.alloc_u8_uninit(4)?;
+    len_st.write_host_f32(&[0.0])?;
+    let idx_st = dev.alloc_u8_uninit(width * 4)?;
+    let cnt_st = dev.alloc_u8_uninit(4)?;
+    let zeros = vec![0.0f32; (k_bytes.max(v_bytes) / 4).max(width).max(1)];
+    k8_st.write_host_f32(&zeros[..k_bytes / 4])?;
+    v4_st.write_host_f32(&zeros[..v_bytes / 4])?;
+    idx_st.write_host_f32(&vec![f32::from_bits((-1i32) as u32); width])?;
+
+    let ring = grim_backend_rocm::KvRingPolicy::new(n_kv, 0);
+    grim_backend_rocm::launch_kv_append_q81(
+        dev,
+        q_st.as_ref(),
+        &len_st,
+        &k8_st,
+        kv_stride,
+        kv_heads,
+        head_dim,
+        n_kv,
+        1,
+        k_bytes,
+        ring,
+    )
+    .map_err(|e| grim_core::error::Error::Backend(format!("qsa oracle q81 append: {e}")))?;
+    grim_backend_rocm::launch_kv_append_q41(
+        dev,
+        v_st.as_ref(),
+        &len_st,
+        &v4_st,
+        kv_stride,
+        kv_heads,
+        head_dim,
+        n_kv,
+        1,
+        v_bytes,
+        ring,
+    )
+    .map_err(|e| grim_core::error::Error::Backend(format!("qsa oracle q41 append: {e}")))?;
+    grim_backend_rocm::launch_bump_i32_slots(dev, &len_st, n_kv, 1)
+        .map_err(|e| grim_core::error::Error::Backend(format!("qsa oracle len bump: {e}")))?;
+
+    grim_backend_rocm::launch_qsa_topk_select(dev, &cs_st, &idx_st, &cnt_st, 1, n_kv, width)
+        .map_err(|e| grim_core::error::Error::Backend(format!("qsa oracle topk select: {e}")))?;
+    dev.synchronize();
+    let count_bytes = cnt_st.copy_to_host()?;
+    let count = i32::from_le_bytes([count_bytes[0], count_bytes[1], count_bytes[2], count_bytes[3]]);
+    let idx_bytes = idx_st.copy_to_host()?;
+    let dev_sel = idx_bytes
+        .chunks_exact(4)
+        .take(count.max(0) as usize)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
+        .collect::<Vec<usize>>();
+    if dev_sel != host_sel {
+        return Err(grim_core::error::Error::Backend(format!(
+            "qsa device select diverged from host: dev {} ids vs host {} ids (n_kv={n_kv})",
+            dev_sel.len(),
+            host_sel.len()
+        )));
+    }
+
+    let out_ptr = dev.launch_ghost_raven_qsa_gather_attend_k8v4_devidx(
+        q_st.as_ref(),
+        &k8_st,
+        &v4_st,
+        &idx_st,
+        width,
+        &Shape::new(vec![1, q_dim]),
+        heads,
+        kv_heads,
+        head_dim,
+    )?;
+    dev.synchronize();
+    // SAFETY: the launcher's output cell is process-lived and holds q_dim f32s.
+    let out = unsafe { std::slice::from_raw_parts(out_ptr as *const f32, q_dim) }.to_vec();
+    Ok(out)
+}
+
 impl Qwen38FlashNextBlock {
     /// Mutable access to the MoE block (for ExFold projector loading).
     pub fn moe_block_mut(&mut self) -> &mut Qwen38MoeBlock {
@@ -3043,6 +3259,287 @@ impl Qwen38FlashNextBlock {
             top_k: cfg.indexer_top_k,
             compress_ratio: r,
         })
+    }
+
+    /// Full device-side QSA decode chain for `seq_len == 1`:
+    /// `indexer_q` → device RMSNorm/RoPE → `launch_qsa_index_score_rows` →
+    /// cell-score expansion → `launch_qsa_topk_select` →
+    /// `launch_ghost_raven_qsa_gather_attend_k8v4_devidx`.
+    ///
+    /// No host selection readback, no `qsa_masks` allocation, and every kernel
+    /// runs on the device's active (capture-safe) stream. Outside capture the
+    /// indexer pool is primed from `qsa_keys` on first use (a one-time host
+    /// spill) and appended with the host position; under capture the pool is
+    /// advanced by the device-length variant with no host sync.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_device_select_attend(
+        &self,
+        cfg: &Qwen38FlashNextConfig,
+        qcfg: crate::qwen4exp_qsa::QsaIndexConfig,
+        rocm: &grim_backend_rocm::RocmDevice,
+        branch_attn: &Tensor,
+        q_rope: &Tensor,
+        qsa_keys: &[f32],
+        dev_kv: &mut Option<Qwen38DevKvArena>,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        capturing: bool,
+        indexer_q_norm_host: Option<&[f32]>,
+        indexer_k_norm_host: Option<&[f32]>,
+    ) -> Result<Tensor> {
+        let (indexer_q, indexer_k) = match &self.attn {
+            Qwen38Attention::Full {
+                indexer_q: Some(iq),
+                indexer_k: Some(ik),
+                ..
+            } => (iq, ik),
+            _ => {
+                return Err(grim_core::error::Error::Backend(
+                    "qsa device select: layer has no indexer".into(),
+                ));
+            }
+        };
+        let arena = dev_kv.as_mut().ok_or_else(|| {
+            grim_core::error::Error::Backend("qsa device select: no KV arena".into())
+        })?;
+        let n_kv = arena.len;
+        let arena_cap = arena.cap;
+        let r = qcfg.compress_ratio.max(1);
+        let idx_dim = qcfg.idx_dim;
+        let n_idx_h = qcfg.n_idx_h;
+        let n_bid = n_kv / r;
+        let width = cfg.indexer_top_k + r - 1;
+        let rotary_dim = (((head_dim as f32) * cfg.partial_rotary_factor) as usize).min(idx_dim);
+        let out_shape = Shape::new(vec![1, num_heads * head_dim]);
+
+        // Indexer new key (device) + device pool maintenance.
+        let k_new_t = indexer_k.forward(branch_attn)?;
+        let k_new_r = k_new_t
+            .storage()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| grim_core::error::Error::Backend("qsa device select: k_new".into()))?;
+        let len_r = std::sync::Arc::new(
+            arena
+                .len_dev
+                .storage()
+                .as_any()
+                .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                .ok_or_else(|| grim_core::error::Error::Backend("qsa device select: len_dev".into()))?
+                .non_owning_alias(),
+        );
+        if capturing {
+            let pool = arena.indexer_pool(rocm, idx_dim, r, indexer_k_norm_host)?;
+            if pool.capacity_blocks() < arena_cap / r + 1 {
+                return Err(grim_core::error::Error::Backend(
+                    "qsa device select: indexer pool not pre-grown before graph capture".into(),
+                ));
+            }
+            grim_backend_rocm::launch_ghost_raven_qsa_append_pool_devlen(
+                rocm,
+                k_new_r,
+                pool.tail.as_ref(),
+                pool.pooled.as_ref(),
+                pool.norm_w
+                    .as_deref()
+                    .map(|s| s as &dyn grim_tensor::BackendStorage),
+                len_r.as_ref(),
+                r,
+                idx_dim,
+                rotary_dim,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+            )
+            .map_err(|e| grim_core::error::Error::Backend(format!("qsa devlen append pool: {e}")))?;
+        } else {
+            let mirror_rows = qsa_keys.len() / idx_dim.max(1);
+            let pool = arena.indexer_pool(rocm, idx_dim, r, indexer_k_norm_host)?;
+            let needs_prime = pool.appended < mirror_rows;
+            if needs_prime {
+                let layout_m = crate::qwen4exp_qsa_blocks::allocate_blocks_single_seq(
+                    mirror_rows,
+                    crate::qwen4exp_qsa::QsaIndexConfig {
+                        idx_dim,
+                        n_idx_h,
+                        top_k: cfg.indexer_top_k,
+                        compress_ratio: r,
+                    }
+                    .n_blocks(mirror_rows),
+                    r,
+                )?;
+                let primed = pool_norm_rope(
+                    &layout_m,
+                    qsa_keys,
+                    mirror_rows,
+                    idx_dim,
+                    r,
+                    indexer_k_norm_host,
+                    cfg.rms_norm_eps,
+                    rotary_dim,
+                    cfg.rope_theta,
+                )?;
+                pool.prime(rocm, mirror_rows, &primed, qsa_keys)?;
+            }
+            let start = pool.appended;
+            if start + 1 != n_kv {
+                return Err(grim_core::error::Error::Backend(format!(
+                    "qsa device select: device pool at {start} but KV arena has {n_kv} rows \
+                     (non-contiguous history; host selection required)"
+                )));
+            }
+            // Pre-grow the pooled-key buffer to the whole arena capacity so
+            // a later graph capture never has to allocate.
+            pool.ensure_cap(rocm, arena_cap / r + 1)?;
+            grim_backend_rocm::kernels::qkv_attention::launch_qsa_indexer_append_pool(
+                rocm,
+                k_new_r,
+                pool.tail.as_ref(),
+                pool.pooled.as_ref(),
+                pool.norm_w.as_deref(),
+                n_kv - 1,
+                r,
+                idx_dim,
+                rotary_dim,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+            )?;
+            pool.appended += 1;
+        }
+
+        // Size the persistent scratch to the FULL arena capacity: a captured
+        // graph is replayed at growing `len`, so buffers must never need to
+        // grow after capture.
+        let scratch = arena.ensure_select_scratch(
+            rocm,
+            1,
+            arena.cap,
+            arena.cap / r,
+            width,
+            n_idx_h,
+            idx_dim,
+            indexer_q_norm_host,
+        )?;
+        let (scores, cell_scores, idx, count, q_normed, q_raw, q_norm_w) = (
+            std::sync::Arc::clone(&scratch.scores),
+            std::sync::Arc::clone(&scratch.cell_scores),
+            std::sync::Arc::clone(&scratch.idx),
+            std::sync::Arc::clone(&scratch.count),
+            std::sync::Arc::clone(&scratch.q_normed),
+            std::sync::Arc::clone(&scratch.q_raw),
+            scratch.q_norm_w.clone(),
+        );
+        let pooled = arena.idx_pool.as_ref().map(|p| std::sync::Arc::clone(&p.pooled));
+        let len_dev = std::sync::Arc::new(
+            arena
+                .len_dev
+                .storage()
+                .as_any()
+                .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                .ok_or_else(|| grim_core::error::Error::Backend("qsa device select: len_dev".into()))?
+                .non_owning_alias(),
+        );
+        let k_k8 = arena
+            .k_k8
+            .as_ref()
+            .and_then(|t| t.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>())
+            .map(|s| s.non_owning_alias())
+            .ok_or_else(|| grim_core::error::Error::Backend("qsa device select: k_k8".into()))?;
+        let v_v4 = arena
+            .v_v4
+            .as_ref()
+            .and_then(|t| t.storage().as_any().downcast_ref::<grim_backend_rocm::RocmStorage>())
+            .map(|s| s.non_owning_alias())
+            .ok_or_else(|| grim_core::error::Error::Backend("qsa device select: v_v4".into()))?;
+
+        // Raw indexer query → device norm + partial RoPE (position from len_dev).
+        let q_idx_t = indexer_q.forward(branch_attn)?;
+        let q_idx_r = q_idx_t
+            .storage()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| grim_core::error::Error::Backend("qsa device select: q_idx".into()))?;
+        let q_elems = idx_dim * n_idx_h;
+        let q_raw_bytes = q_raw.bytes();
+        if q_raw_bytes < q_elems * 4 || q_normed.bytes() < q_elems * 4 {
+            return Err(grim_core::error::Error::Backend(
+                "qsa device select: q scratch too small".into(),
+            ));
+        }
+        // Copy the raw query onto the persistent staging cell (capture-safe
+        // D2D; no host sync under capture).
+        rocm.launch_memcpy_d2d_offset(&*q_raw, 0, q_idx_r, 0, q_elems * 4)?;
+        grim_backend_rocm::launch_ghost_raven_qsa_norm_rope_q(
+            rocm,
+            &*q_raw,
+            q_norm_w.as_deref().map(|s| s as &dyn grim_tensor::BackendStorage),
+            &*len_dev,
+            &*q_normed,
+            1,
+            n_idx_h,
+            idx_dim,
+            rotary_dim,
+            cfg.rms_norm_eps,
+            cfg.rope_theta,
+        )
+        .map_err(|e| grim_core::error::Error::Backend(format!("qsa norm rope q: {e}")))?;
+
+        let pooled_src = pooled.ok_or_else(|| {
+            grim_core::error::Error::Backend("qsa device select: indexer pool missing".into())
+        })?;
+        grim_backend_rocm::launch_qsa_index_score_rows(
+            rocm,
+            pooled_src.as_ref(),
+            &*q_normed,
+            &*scores,
+            None,
+            1,
+            n_bid,
+            idx_dim,
+            n_idx_h,
+        )
+        .map_err(|e| grim_core::error::Error::Backend(format!("qsa index score rows: {e}")))?;
+        grim_backend_rocm::launch_ghost_raven_qsa_prepare_cell_scores(
+            rocm,
+            &*scores,
+            &*cell_scores,
+            &*idx,
+            &*count,
+            1,
+            n_bid,
+            n_kv,
+            r,
+            width,
+        )
+        .map_err(|e| grim_core::error::Error::Backend(format!("qsa prepare cell scores: {e}")))?;
+        grim_backend_rocm::launch_qsa_topk_select(rocm, &cell_scores, &idx, &count, 1, n_kv, width)
+            .map_err(|e| grim_core::error::Error::Backend(format!("qsa topk select: {e}")))?;
+
+        let q_r = q_rope
+            .storage()
+            .as_any()
+            .downcast_ref::<grim_backend_rocm::RocmStorage>()
+            .ok_or_else(|| grim_core::error::Error::Backend("qsa device select: q_rope".into()))?;
+        rocm.launch_ghost_raven_qsa_gather_attend_k8v4_devidx(
+            q_r,
+            &k_k8,
+            &v_v4,
+            &*idx,
+            width,
+            &out_shape,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        )
+        .map_err(|e| grim_core::error::Error::Backend(format!("qsa gather devidx: {e}")))?;
+        let out_st = rocm.qsa_gather_devidx_out_storage(&out_shape)?;
+        Ok(Tensor::new(
+            std::sync::Arc::new(out_st),
+            out_shape,
+            grim_tensor::DType::F32,
+            grim_tensor::QuantProvenance::default(),
+            q_rope.device().clone(),
+        ))
     }
 
     /// This block's GDN geometry, or [`GdnGeometry::Unknown`](crate::qwen4exp_gdn::GdnGeometry::Unknown)
@@ -3839,13 +4336,49 @@ impl Qwen38FlashNextBlock {
                     && dev_arena_ok
                     && !force_host_fallback
                     && qsa_geom.as_ref().map(|g| kv_len <= g.top_k).unwrap_or(true);
+                let rocm_for_select =
+                    x.device().ordinal().and_then(grim_backend_rocm::RocmDevice::shared_if_alive);
+                let qsa_device_select_path = seq_len == 1
+                    && !qsa_direct_dense
+                    && dev_arena_ok
+                    && !force_host_fallback
+                    && device_gather
+                    && qsa_device_select_enabled()
+                    && qsa_geom.is_some()
+                    && dev_kv
+                        .as_deref()
+                        .and_then(|s| s.as_ref())
+                        .map(|a| a.k_k8.is_some() && a.v_v4.is_some())
+                        .unwrap_or(false)
+                    && rocm_for_select.is_some();
                 // Per-row indexer SELECTIONS. The dense additive mask is only
                 // needed by the host-fallback attention below, so it is built
                 // there and not here (one kv_len-float mask per row is the
-                // largest host allocation on this path).
-                let qsa_masks: Option<Vec<Vec<usize>>> = if qsa_direct_dense {
-                    None
-                } else {
+                // largest host allocation on this path). On the device-select
+                // path the selection stays in device memory and no mask is built.
+                let (qsa_masks, dev_select_out): (Option<Vec<Vec<usize>>>, Option<Tensor>) =
+                    if qsa_device_select_path {
+                        let rocm = rocm_for_select.as_ref().expect("checked");
+                        let qcfg = qsa_geom.expect("checked");
+                        let out = self.qsa_device_select_attend(
+                            cfg,
+                            qcfg,
+                            rocm,
+                            &branch_attn,
+                            &q_rope,
+                            &qsa_keys,
+                            dev_kv.as_deref_mut().expect("checked"),
+                            *num_heads,
+                            *num_kv_heads,
+                            *head_dim,
+                            rocm.is_capturing(),
+                            indexer_q_norm_host.as_deref(),
+                            indexer_k_norm_host.as_deref(),
+                        )?;
+                        (None, Some(out))
+                    } else if qsa_direct_dense {
+                        (None, None)
+                    } else {
                     match qsa_geom {
                         Some(qcfg) => {
                         // GRIM_QSA_STAGE_TIMES=1: per-sub-stage host timings of
@@ -4364,9 +4897,9 @@ impl Qwen38FlashNextBlock {
                             );
                         }
                         let _ = t_last;
-                        Some(row_selections)
+                        (Some(row_selections), None)
                     }
-                    None => None,
+                    None => (None, None),
                 }
                 };
 
@@ -4378,7 +4911,9 @@ impl Qwen38FlashNextBlock {
                         "off"
                     );
                 }
-                let dev_qsa_out: Option<Tensor> = if qsa_direct_dense {
+                let dev_qsa_out: Option<Tensor> = if let Some(t) = dev_select_out {
+                    Some(t)
+                } else if qsa_direct_dense {
                     if let Some(arena) = dev_kv.as_deref().and_then(|s| s.as_ref()) {
                         let ord = x.device().ordinal();
                         let rocm_opt = ord.and_then(grim_backend_rocm::RocmDevice::shared_if_alive);
@@ -5609,6 +6144,47 @@ pub struct Qwen38DevKvArena {
     pub head_dim: usize,
     /// Device QSA indexer pool (T8, `GRIM_QSA_DEVICE_POOL` default on), per layer.
     pub idx_pool: Option<QsaIndexerPool>,
+    /// Persistent device buffers for QSA device-side select + gather-attend.
+    /// `qsa_sel_dev.idx` holds the sorted cell ids consumed directly by
+    /// `launch_ghost_raven_qsa_gather_attend_k8v4_devidx` (no host readback).
+    pub qsa_sel_dev: Option<QsaDeviceSelectScratch>,
+    /// Superseded scratch buffers kept alive so captured graphs never replay
+    /// against freed device memory.
+    retired_scratch: Vec<QsaDeviceSelectScratch>,
+}
+
+/// Persistent device scratch for the device-side QSA indexer → select →
+/// gather-attend chain. All buffers are allocated outside capture and reused on
+/// every decode step and graph replay, so no device allocation or host sync
+/// happens inside a captured graph.
+#[derive(Debug, Clone)]
+pub struct QsaDeviceSelectScratch {
+    /// `[rows, n_bid]` f32 block scores from `launch_qsa_index_score_rows`.
+    pub scores: std::sync::Arc<grim_backend_rocm::RocmStorage>,
+    /// `[rows, cap]` f32 cell scores (incomplete tail = `+inf`).
+    pub cell_scores: std::sync::Arc<grim_backend_rocm::RocmStorage>,
+    /// `[rows, width]` i32 selected cell ids (`-1` = pad).
+    pub idx: std::sync::Arc<grim_backend_rocm::RocmStorage>,
+    /// `[rows]` i32 selected count.
+    pub count: std::sync::Arc<grim_backend_rocm::RocmStorage>,
+    /// `[rows, n_idx_h * idx_dim]` f32 indexer query (normed + rope).
+    pub q_normed: std::sync::Arc<grim_backend_rocm::RocmStorage>,
+    /// `[rows, n_idx_h * idx_dim]` f32 raw indexer query staging.
+    pub q_raw: std::sync::Arc<grim_backend_rocm::RocmStorage>,
+    /// Per-layer device copy of the indexer query norm weights.
+    pub q_norm_w: Option<std::sync::Arc<grim_backend_rocm::RocmStorage>>,
+    pub rows: usize,
+    pub cap: usize,
+    pub n_bid: usize,
+    pub width: usize,
+    pub n_idx_h: usize,
+    pub idx_dim: usize,
+}
+
+/// Whether this arena has the K8V4 KV store and initialized device-selection
+/// scratch needed by the default QSA device path.
+pub fn is_qsa_device_path_available(arena: &Qwen38DevKvArena) -> bool {
+    arena.k_k8.is_some() && arena.v_v4.is_some() && arena.qsa_sel_dev.is_some()
 }
 
 /// Device-resident QSA indexer pool for one full-attention layer (T8).
@@ -5636,6 +6212,11 @@ pub struct QsaIndexerPool {
 }
 
 impl QsaIndexerPool {
+    /// Number of pooled block rows currently allocated.
+    pub fn capacity_blocks(&self) -> usize {
+        self.cap_blocks
+    }
+
     /// Make sure the pooled buffer holds `blocks` block rows, growing (and
     /// copying the used prefix) when the context grew past the allocation.
     fn ensure_cap(&mut self, dev: &grim_backend_rocm::RocmDevice, blocks: usize) -> Result<()> {
@@ -5988,7 +6569,78 @@ impl Qwen38DevKvArena {
             num_kv_heads,
             head_dim,
             idx_pool: None,
+            qsa_sel_dev: None,
+            retired_scratch: Vec::new(),
         })
+    }
+
+    /// Ensure persistent device buffers for the QSA device-select path cover
+    /// `(rows, cap, n_bid, width)`. Allocates only outside capture: capture
+    /// requires the buffers to be pre-warmed by an eager decode step.
+    fn ensure_select_scratch(
+        &mut self,
+        rocm: &grim_backend_rocm::RocmDevice,
+        rows: usize,
+        cap: usize,
+        n_bid: usize,
+        width: usize,
+        n_idx_h: usize,
+        idx_dim: usize,
+        q_norm_w_host: Option<&[f32]>,
+    ) -> Result<&mut QsaDeviceSelectScratch> {
+        let fits = |s: &QsaDeviceSelectScratch| {
+            s.rows >= rows
+                && s.cap >= cap
+                && s.n_bid >= n_bid
+                && s.width >= width
+                && s.n_idx_h == n_idx_h
+                && s.idx_dim == idx_dim
+        };
+        let needs_rebuild = match &self.qsa_sel_dev {
+            Some(s) => !fits(s),
+            None => true,
+        };
+        if needs_rebuild {
+            if rocm.is_capturing() {
+                return Err(grim_core::error::Error::Backend(
+                    "qsa device select scratch not preallocated before graph capture".into(),
+                ));
+            }
+            let q_elems = rows * n_idx_h * idx_dim;
+            let s = QsaDeviceSelectScratch {
+                scores: std::sync::Arc::new(rocm.alloc_f32_uninit(&Shape::new(vec![
+                    rows * n_bid,
+                ]))?),
+                cell_scores: std::sync::Arc::new(rocm.alloc_f32_uninit(&Shape::new(vec![
+                    rows * cap,
+                ]))?),
+                idx: std::sync::Arc::new(rocm.alloc_u8_uninit(rows * width * 4)?),
+                count: std::sync::Arc::new(rocm.alloc_u8_uninit(rows * 4)?),
+                q_normed: std::sync::Arc::new(rocm.alloc_f32_uninit(&Shape::new(vec![q_elems]))?),
+                q_raw: std::sync::Arc::new(rocm.alloc_f32_uninit(&Shape::new(vec![q_elems]))?),
+                q_norm_w: match q_norm_w_host {
+                    Some(w) => {
+                        let st = rocm.alloc_f32_uninit(&Shape::new(vec![idx_dim]))?;
+                        let mut padded = vec![1.0f32; idx_dim];
+                        let n = w.len().min(idx_dim);
+                        padded[..n].copy_from_slice(&w[..n]);
+                        st.write_host_f32(&padded)?;
+                        Some(std::sync::Arc::new(st))
+                    }
+                    None => None,
+                },
+                rows,
+                cap,
+                n_bid,
+                width,
+                n_idx_h,
+                idx_dim,
+            };
+            if let Some(old) = self.qsa_sel_dev.replace(s) {
+                self.retired_scratch.push(old);
+            }
+        }
+        Ok(self.qsa_sel_dev.as_mut().expect("just ensured"))
     }
 
     /// The QSA indexer device pool for this layer, created on first use.
@@ -7614,12 +8266,23 @@ impl Qwen38FlashNext {
                                 return None;
                             }
                         };
-                        if arena.len + 1 >= self.cfg.indexer_top_k || arena.len + 1 >= arena.cap {
+                        if !crate::qwen4exp_qsa_blocks::qsa_graph_len_ok(
+                            arena.len,
+                            arena.cap,
+                            self.cfg.indexer_top_k,
+                            qsa_device_select_enabled(),
+                        ) {
                             if graph_trace {
-                                eprintln!(
-                                    "[qwen4-graph] layer {idx}: arena len {} cap {}",
-                                    arena.len, arena.cap
-                                );
+                                if !qsa_device_select_enabled()
+                                    && arena.len + 1 >= self.cfg.indexer_top_k
+                                {
+                                    eprintln!("[qwen4-graph] layer {idx}: host-qsa-selection");
+                                } else {
+                                    eprintln!(
+                                        "[qwen4-graph] layer {idx}: arena len {} cap {}",
+                                        arena.len, arena.cap
+                                    );
+                                }
                             }
                             return None;
                         }

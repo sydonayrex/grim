@@ -372,7 +372,7 @@ impl RocmStorage {
 
     /// Create a non-owning alias pointing to the same device memory.
     /// Caller must ensure the owning `RocmStorage` outlives all aliases.
-    pub(crate) fn non_owning_alias(&self) -> Self {
+    pub fn non_owning_alias(&self) -> Self {
         Self {
             uid: self.uid,
             device_ptr: self.device_ptr,

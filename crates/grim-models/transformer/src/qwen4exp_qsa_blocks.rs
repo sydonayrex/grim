@@ -473,9 +473,38 @@ pub fn device_pool_active(
     env_on && gpu && arena && !host_fallback && !bounds_check && !capturing && seq_len <= max_rows
 }
 
+/// Whether a full-attention layer's KV arena length allows HIP graph capture.
+///
+/// The old `indexer_top_k` (2048) cliff existed because QSA selection ran on
+/// the host and required a blocking readback that cannot be captured. With
+/// device-side QSA selection as the default, `indexer_top_k` no longer limits
+/// capture; a host-selection kill switch (`GRIM_QSA_DEVICE_SELECT=0`) restores
+/// the old limit so that configuration stays graphable and correct.
+///
+/// Arena capacity still bounds capture because the captured kernels index a
+/// fixed-capacity K8V4 arena.
+pub fn qsa_graph_len_ok(
+    len: usize,
+    cap: usize,
+    indexer_top_k: usize,
+    device_select: bool,
+) -> bool {
+    let next = match len.checked_add(1) {
+        Some(v) => v,
+        None => return false,
+    };
+    if next >= cap {
+        return false;
+    }
+    if !device_select && next >= indexer_top_k {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod device_pool_tests {
-    use super::device_pool_active;
+    use super::{device_pool_active, qsa_graph_len_ok};
 
     /// The device pool skips the host mirror, so it must be off exactly where
     /// the mirror is still consumed (host fallback, bounds check) and where the
@@ -498,5 +527,18 @@ mod device_pool_tests {
         assert!(!device_pool_active(true, false, true, false, false, false, 1, 8));
         assert!(!device_pool_active(true, true, false, false, false, false, 1, 8));
         assert!(!device_pool_active(false, true, true, false, false, false, 1, 8));
+    }
+
+    /// Device selection removes the 2048 graph cliff; host selection keeps it.
+    #[test]
+    fn graph_len_removes_the_2048_cliff_only_with_device_select() {
+        let (top_k, cap) = (2048usize, 4096usize);
+        assert!(!qsa_graph_len_ok(2047, cap, top_k, false));
+        assert!(qsa_graph_len_ok(2047, cap, top_k, true));
+        assert!(qsa_graph_len_ok(2048, cap, top_k, true));
+        assert!(qsa_graph_len_ok(3000, cap, top_k, true));
+        // Capacity is always a hard limit.
+        assert!(!qsa_graph_len_ok(cap - 1, cap, top_k, true));
+        assert!(!qsa_graph_len_ok(cap - 1, cap, top_k, false));
     }
 }

@@ -13,7 +13,10 @@ use grim_tensor::dtype::{DType, QuantProvenance};
 pub use grim_tensor::error::Error;
 pub use grim_tensor::error::Result;
 
-pub use device::attention::launch_qsa_topk_select;
+pub use device::attention::{
+    launch_ghost_raven_qsa_append_pool_devlen, launch_ghost_raven_qsa_norm_rope_q,
+    launch_ghost_raven_qsa_prepare_cell_scores, launch_qsa_topk_select,
+};
 pub use grim_tensor::Storage as DTypeStorage;
 pub use grim_tensor::backend::{BackendDevice, ComputeHandle};
 pub use grim_tensor::{
