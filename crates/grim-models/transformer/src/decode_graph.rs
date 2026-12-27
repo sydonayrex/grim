@@ -12276,17 +12276,12 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         buffers.k_arena.clear();
         buffers.v_arena.clear();
 
-        // Step carve arena: every allocation made inside the capture bracket
-        // (launcher outputs, pooled messages, hidden states) carves from here
-        // (see grim_backend_rocm::memory::storage capture-scratch hook).
-        let scratch = grim_backend_rocm::RocmStorage::alloc_gpu(
-            &grim_tensor::Shape::new(vec![inkling2_step_scratch_bytes()]),
-            grim_tensor::DType::U8,
-            &dev.allocator_handle(),
-            ord,
-        )
-        .map_err(|e| grim_core::error::Error::Backend(format!("inkling2 step scratch: {e}")))?;
-        buffers.inkling_step_scratch = Some(scratch);
+        // Do NOT allocate a duplicate `inkling2_step_scratch_bytes()` arena on
+        // `ord` here: `self.capture_scratch` below allocates one carve arena per
+        // unique device (including `ord`). Every read site of
+        // `buffers.inkling_step_scratch` only queries `.device_ordinal()` with
+        // `.unwrap_or(0)`.
+        buffers.inkling_step_scratch = None;
 
         // Attention scalars: [2] i32 (kv_len, cache_offset) — but routed as the
         // model's own graph-state scalars via attach; this buffers mirror is a
@@ -12305,6 +12300,7 @@ impl DecodeGraphModel for crate::inkling2_loop::Inkling2Loop {
         self.capture_scratch.lock().unwrap().clear();
         for ord in {
             let mut v = layer_devices.clone();
+            v.sort();
             v.dedup();
             v
         } {
