@@ -272,6 +272,23 @@ impl TargetHeadBorrow for Inkling2TargetHead {
         Ok(Some(m.dflash2_unembed_logits_gpu(hidden_rows, rows, dst_stream.cast())?))
     }
 
+    fn unembed_logits_gpu_from_ptr(
+        &self,
+        hidden_ptr: u64,
+        rows: usize,
+        dst_stream: *mut std::ffi::c_void,
+    ) -> Result<Option<(grim_tensor::Tensor, usize)>> {
+        if std::env::var("GRIM_DFLASH2_GPU_UNEMBED_PTR").as_deref() == Ok("0") {
+            return Ok(None);
+        }
+        let m = self
+            .model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::inkling2_loop::Inkling2Loop>()
+            .ok_or_else(|| grim_core::Error::Config("Inkling2TargetHead: target is not Inkling2Loop".into()))?;
+        Ok(Some(m.dflash2_unembed_logits_gpu_from_ptr(hidden_ptr, rows, dst_stream.cast())?))
+    }
+
     fn lm_head_topk(&self, hidden_row: &[f32], topk: usize) -> Result<Vec<(u32, f32)>> {
         let m = self
             .model

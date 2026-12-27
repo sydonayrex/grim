@@ -113,7 +113,7 @@ extern "C" __global__ void grim_dflash2_select_f32(
     // slice of the rank-256 codebook so the reduction in warp 0 adds the 32
     // lane partials in ascending r order — deterministic fixed-order reduction,
     // not IEEE-bitwise identical to the serial walk (conf parity is 1e-5).
-    __shared__ float sh_edge[16][32];
+    __shared__ float sh_edge[16][33];
     __shared__ float sh_score[16];
     __shared__ uint32_t sh_prev;
     uint32_t prev_tok = *anchor_ptr;
@@ -1640,6 +1640,126 @@ extern "C" __global__ void grim_dflash2_window_attn_splitkv_devlen_f32(
     }
 }
 
+// Wave-parallel single-pass online-softmax split-KV window attention for head_dim=128.
+// Grid: (seq_q, num_heads, 1), Block: 128 (4 wave32s per (t, head)).
+// Each lane holds 4 elements of q and acc in VGPRs (zero global writes in the key loop).
+extern "C" __global__ void grim_dflash2_window_attn_splitkv_devlen_wave_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ k_live,
+    const float* __restrict__ v_live,
+    const float* __restrict__ k_blk,
+    const float* __restrict__ v_blk,
+    float* __restrict__ out,
+    int seq_q,
+    int win_cap,
+    const int* __restrict__ ctx_len_dev,
+    const int* __restrict__ ring_head_dev,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim)
+{
+    typedef float grim_f32_v4 __attribute__((ext_vector_type(4)));
+    const int t = blockIdx.x;
+    const int hd = blockIdx.y;
+    if (t >= seq_q || hd >= num_heads) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int ctx_len = ctx_len_dev[0];
+    const int rh = ring_head_dev[0] % win_cap;
+    const int gqa = num_heads / num_kv_heads;
+    const int kvh = hd / gqa;
+    const int q_dim = num_heads * head_dim;
+    const int kv_dim = num_kv_heads * head_dim;
+    const float scale = rsqrtf((float)head_dim);
+    const size_t kv_off4 = ((size_t)kvh * head_dim) >> 2;
+    const size_t k_stride4 = (size_t)(kv_dim >> 2);
+
+    const grim_f32_v4* q4 = reinterpret_cast<const grim_f32_v4*>(q + (size_t)t * q_dim + hd * head_dim);
+    const grim_f32_v4 qv = q4[lane];
+    const grim_f32_v4* kl = reinterpret_cast<const grim_f32_v4*>(k_live) + kv_off4;
+    const grim_f32_v4* vl = reinterpret_cast<const grim_f32_v4*>(v_live) + kv_off4;
+    const grim_f32_v4* kb = reinterpret_cast<const grim_f32_v4*>(k_blk) + kv_off4;
+    const grim_f32_v4* vb = reinterpret_cast<const grim_f32_v4*>(v_blk) + kv_off4;
+
+    int len1 = win_cap - rh;
+    if (len1 > ctx_len) len1 = ctx_len;
+    const int total_kv = ctx_len + seq_q;
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (int s = wave; s < total_kv; s += 4) {
+        const grim_f32_v4* kr;
+        const grim_f32_v4* vr;
+        if (s < len1) {
+            size_t off = (size_t)(rh + s) * k_stride4;
+            kr = kl + off; vr = vl + off;
+        } else if (s < ctx_len) {
+            size_t off = (size_t)(s - len1) * k_stride4;
+            kr = kl + off; vr = vl + off;
+        } else {
+            size_t off = (size_t)(s - ctx_len) * k_stride4;
+            kr = kb + off; vr = vb + off;
+        }
+        const grim_f32_v4 kv = kr[lane];
+        float dot = fmaf(qv[0], kv[0], fmaf(qv[1], kv[1], fmaf(qv[2], kv[2], qv[3] * kv[3])));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off);
+        const float sc = dot * scale;
+        const float m_new = (sc > m_w) ? sc : m_w;
+        const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+        const float beta = expf(sc - m_new);
+        const grim_f32_v4 vv = vr[lane];
+        a0 = fmaf(beta, vv[0], alpha * a0);
+        a1 = fmaf(beta, vv[1], alpha * a1);
+        a2 = fmaf(beta, vv[2], alpha * a2);
+        a3 = fmaf(beta, vv[3], alpha * a3);
+        l_w = alpha * l_w + beta;
+        m_w = m_new;
+    }
+
+    __shared__ float smem_m[4];
+    __shared__ float smem_l[4];
+    __shared__ float smem_acc[4][128];
+    if (lane == 0) {
+        smem_m[wave] = m_w;
+        smem_l[wave] = l_w;
+    }
+    const int d0 = lane << 2;
+    smem_acc[wave][d0 + 0] = a0;
+    smem_acc[wave][d0 + 1] = a1;
+    smem_acc[wave][d0 + 2] = a2;
+    smem_acc[wave][d0 + 3] = a3;
+    __syncthreads();
+
+    if (wave == 0) {
+        float mg = -1e30f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (smem_l[w] > 0.0f && smem_m[w] > mg) mg = smem_m[w];
+        }
+        float lg = 0.0f;
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (smem_l[w] > 0.0f) {
+                const float fac = expf(smem_m[w] - mg);
+                lg += fac * smem_l[w];
+                r0 = fmaf(fac, smem_acc[w][d0 + 0], r0);
+                r1 = fmaf(fac, smem_acc[w][d0 + 1], r1);
+                r2 = fmaf(fac, smem_acc[w][d0 + 2], r2);
+                r3 = fmaf(fac, smem_acc[w][d0 + 3], r3);
+            }
+        }
+        const float inv = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+        grim_f32_v4* o4 = reinterpret_cast<grim_f32_v4*>(out + (size_t)t * q_dim + hd * head_dim);
+        grim_f32_v4 ov = {r0 * inv, r1 * inv, r2 * inv, r3 * inv};
+        o4[lane] = ov;
+    }
+}
+
 extern "C" __global__ void grim_dflash2_window_attn_devlen_f32(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -2022,6 +2142,7 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_f32_to_bf16",
     "grim_dflash2_window_attn_devlen_f32",
     "grim_dflash2_window_attn_splitkv_devlen_f32",
+    "grim_dflash2_window_attn_splitkv_devlen_wave_f32",
     "grim_dflash2_rmsnorm_f32",
     "grim_dflash2_add_inplace_f32",
     "grim_dflash2_argmax_rows_f32",
@@ -3206,9 +3327,24 @@ pub fn launch_dflash2_window_attn_splitkv_devlen_on_stream(
     stream: HipStream,
 ) -> Result<()> {
 
-    let total = (seq_q * num_heads).max(1) as u32;
-    let block = 256u32;
-    let grid = (total + block - 1) / block;
+    let use_wave = head_dim == 128
+        && std::env::var("GRIM_DFLASH2_ATTN_WAVE").as_deref() != Ok("0");
+    let (sym, grid_dim, block_dim) = if use_wave {
+        (
+            "grim_dflash2_window_attn_splitkv_devlen_wave_f32",
+            HipDim3::new(seq_q.max(1) as u32, num_heads.max(1) as u32, 1),
+            HipDim3::new(128, 1, 1),
+        )
+    } else {
+        let total = (seq_q * num_heads).max(1) as u32;
+        let block = 256u32;
+        let grid = (total + block - 1) / block;
+        (
+            "grim_dflash2_window_attn_splitkv_devlen_f32",
+            HipDim3::new(grid, 1, 1),
+            HipDim3::new(block, 1, 1),
+        )
+    };
     let mut qp = q_ptr;
     let mut kl = k_live_ptr;
     let mut vl = v_live_ptr;
@@ -3226,11 +3362,10 @@ pub fn launch_dflash2_window_attn_splitkv_devlen_on_stream(
         arg(&mut qp), arg(&mut kl), arg(&mut vl), arg(&mut kb), arg(&mut vb), arg(&mut op),
         arg(&mut sq), arg(&mut wc), arg(&mut clp), arg(&mut rhp), arg(&mut nh), arg(&mut nkvh), arg(&mut hd),
     ];
-    let sym = "grim_dflash2_window_attn_splitkv_devlen_f32";
     match device.launch_compute_kernel_on_stream(
         sym,
-        HipDim3::new(grid, 1, 1),
-        HipDim3::new(block, 1, 1),
+        grid_dim,
+        block_dim,
         &mut params,
         stream.cast::<c_void>(),
         0,
@@ -3239,8 +3374,8 @@ pub fn launch_dflash2_window_attn_splitkv_devlen_on_stream(
         Err(e) if format!("{e}").contains("not pre-resolved") => device
             .launch_compute_kernel(
                 sym,
-                HipDim3::new(grid, 1, 1),
-                HipDim3::new(block, 1, 1),
+                grid_dim,
+                block_dim,
                 &mut params,
             )
             .map(|_| ()),

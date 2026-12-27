@@ -9527,11 +9527,16 @@ impl Inkling2Loop {
             .map_err(grim_core::Error::Tensor)?;
         let dst_ptr = st.device_ptr().ok_or_else(|| grim_core::Error::Config("dflash2_unembed tmp missing device_ptr".into()))?;
         let bytes = rows * h * 4;
-        grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(dst_ptr, hidden_ptr, bytes, rocm.active_stream().cast())
+        let producer = rocm.active_stream();
+        if !dst_stream.is_null() && dst_stream != producer {
+            let _dev_guard = grim_backend_rocm::DeviceGuard::set(rocm.ordinal() as i32);
+            grim_backend_rocm::kernels::dflash2::fence_stream_to_stream(&rocm, dst_stream, producer)
+                .map_err(grim_core::Error::Tensor)?;
+        }
+        grim_backend_rocm::kernels::dflash2::copy_d2d_bytes_on_stream(dst_ptr, hidden_ptr, bytes, producer.cast())
             .map_err(grim_core::Error::Tensor)?;
         let t = Tensor::new(std::sync::Arc::from(st), shape, grim_tensor::DType::F32, grim_tensor::QuantProvenance::GrimNative, self.device.clone());
         let logits = self.unembed.forward(&t).map_err(grim_core::Error::Tensor)?;
-        let producer = rocm.active_stream();
         if !dst_stream.is_null() && dst_stream != producer {
             let _dev_guard = grim_backend_rocm::DeviceGuard::set(rocm.ordinal() as i32);
             grim_backend_rocm::kernels::dflash2::fence_stream_to_stream(&rocm, producer, dst_stream)

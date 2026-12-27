@@ -1356,6 +1356,7 @@ impl DFlash2Model {
         device: &grim_backend_rocm::RocmDevice,
         x_block: &[f32],
         block: usize,
+        sync_after: bool,
     ) -> Result<u64> {
         let max_blk = self.cfg.block_size.max(1);
         if block == 0 || block > max_blk {
@@ -1603,9 +1604,12 @@ impl DFlash2Model {
                 }
             }
         }
-        // Synchronize non-blocking `gpu.stream` before D2H readback.
-        grim_backend_rocm::kernels::dflash2::sync_stream(sc)
-            .map_err(grim_core::Error::Tensor)?;
+        // Synchronize non-blocking `gpu.stream` only when caller reads back to CPU.
+        // The device-only path orders downstream `unembed` via HIP event fence.
+        if sync_after {
+            grim_backend_rocm::kernels::dflash2::sync_stream(sc)
+                .map_err(grim_core::Error::Tensor)?;
+        }
         // Final normalized hidden states live in `scratch_o_out`.
         Ok(o_ptr)
     }
@@ -1617,7 +1621,7 @@ impl DFlash2Model {
         x_block: &[f32],
         block: usize,
     ) -> Result<u64> {
-        self.forward_block_gpu_inner(device, x_block, block)
+        self.forward_block_gpu_inner(device, x_block, block, false)
     }
 
     /// Run forward block and download normalized hidden rows to CPU.
@@ -1627,7 +1631,7 @@ impl DFlash2Model {
         x_block: &[f32],
         block: usize,
     ) -> Result<Vec<f32>> {
-        let o_ptr = self.forward_block_gpu_inner(device, x_block, block)?;
+        let o_ptr = self.forward_block_gpu_inner(device, x_block, block, true)?;
         let h_dim = self.cfg.hidden_size;
         let mut out_bytes = vec![0u8; block * h_dim * 4];
         grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(o_ptr, &mut out_bytes)
@@ -1940,28 +1944,28 @@ impl DFlash2Model {
         for i in 0..cfg.num_layers {
             layers.push(DFlash2LayerWeights {
                 attn_norm: get_f32(&format!("layers.{i}.attention_norm.weight"))?,
-                attn_conv_proj: Vec::new(),
+                attn_conv_proj: get_f32(&format!("layers.{i}.attention_conv.projected_kernel.weight")).unwrap_or_default(),
                 attn_conv_base: get_f32(&format!("layers.{i}.attention_conv.base_kernel"))?,
-                q_proj: Vec::new(),
-                k_proj: Vec::new(),
-                v_proj: Vec::new(),
-                o_proj: Vec::new(),
+                q_proj: get_f32(&format!("layers.{i}.attention.q_proj.weight")).unwrap_or_default(),
+                k_proj: get_f32(&format!("layers.{i}.attention.k_proj.weight")).unwrap_or_default(),
+                v_proj: get_f32(&format!("layers.{i}.attention.v_proj.weight")).unwrap_or_default(),
+                o_proj: get_f32(&format!("layers.{i}.attention.o_proj.weight")).unwrap_or_default(),
                 q_norm: get_f32(&format!("layers.{i}.attention.q_norm.weight"))?,
                 k_norm: get_f32(&format!("layers.{i}.attention.k_norm.weight"))?,
                 ffn_norm: get_f32(&format!("layers.{i}.ffn_norm.weight"))?,
-                ffn_conv_proj: Vec::new(),
+                ffn_conv_proj: get_f32(&format!("layers.{i}.ffn_conv.projected_kernel.weight")).unwrap_or_default(),
                 ffn_conv_base: get_f32(&format!("layers.{i}.ffn_conv.base_kernel"))?,
-                gate_proj: Vec::new(),
-                up_proj: Vec::new(),
-                down_proj: Vec::new(),
+                gate_proj: get_f32(&format!("layers.{i}.mlp.gate_proj.weight")).unwrap_or_default(),
+                up_proj: get_f32(&format!("layers.{i}.mlp.up_proj.weight")).unwrap_or_default(),
+                down_proj: get_f32(&format!("layers.{i}.mlp.down_proj.weight")).unwrap_or_default(),
             });
         }
 
         let weights = DFlash2Weights {
-            fc: Vec::new(),
+            fc: get_f32("fc.weight").unwrap_or_default(),
             hidden_norm: get_f32("hidden_norm.weight")?,
             norm: get_f32("norm.weight")?,
-            selector_hidden: Vec::new(),
+            selector_hidden: get_f32("candidate_selector.hidden_projection.weight").unwrap_or_default(),
             selector_prev: get_f32("candidate_selector.predecessor_codebook")?,
             selector_next: get_f32("candidate_selector.successor_codebook")?,
             layers,
@@ -2298,31 +2302,51 @@ impl DFlash2Model {
             Ok(())
         }
 
+        let q8_keep_list: Vec<String> = std::env::var("GRIM_DFLASH2_W4PACK_Q8_TENSORS")
+            .unwrap_or_else(|_| {
+                "fc.weight,hidden_projection,projected_kernel,q_proj,k_proj".to_string()
+            })
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let keep_q8 = |name: &str| -> bool {
+            q8_keep_list.iter().any(|pat| name.contains(pat.as_str()))
+        };
+        let push_proj = |name: &str, data: &[f32], rows: usize, cols: usize, toc: &mut serde_json::Value, blob_bytes: &mut Vec<u8>| -> Result<()> {
+            if keep_q8(name) {
+                push_f32(name, data, rows, cols, toc, blob_bytes);
+                Ok(())
+            } else {
+                push_w4(name, data, rows, cols, toc, blob_bytes)
+            }
+        };
+
         push_f32("hidden_norm.weight", &weights.hidden_norm, 1, h, &mut toc, &mut blob_bytes);
         push_f32("norm.weight", &weights.norm, 1, h, &mut toc, &mut blob_bytes);
         push_f32("candidate_selector.predecessor_codebook", &weights.selector_prev, cfg.vocab_size, cfg.selector_rank, &mut toc, &mut blob_bytes);
         push_f32("candidate_selector.successor_codebook", &weights.selector_next, cfg.vocab_size, cfg.selector_rank, &mut toc, &mut blob_bytes);
 
-        // selector_hidden + fc as W4 projections
-        push_w4("candidate_selector.hidden_projection.weight", &weights.selector_hidden, cfg.selector_rank, h, &mut toc, &mut blob_bytes)?;
-        push_w4("fc.weight", &weights.fc, h, cfg.n_taps * h, &mut toc, &mut blob_bytes)?;
+        // Sensitive projections kept as f32 (loaded as per-row Q8); bulk projections packed as g32 W4.
+        push_proj("candidate_selector.hidden_projection.weight", &weights.selector_hidden, cfg.selector_rank, h, &mut toc, &mut blob_bytes)?;
+        push_proj("fc.weight", &weights.fc, h, cfg.n_taps * h, &mut toc, &mut blob_bytes)?;
 
         for (i, lw) in weights.layers.iter().enumerate() {
             push_f32(&format!("layers.{i}.attention_norm.weight"), &lw.attn_norm, 1, h, &mut toc, &mut blob_bytes);
             push_f32(&format!("layers.{i}.attention_conv.base_kernel"), &lw.attn_conv_base, 1, lw.attn_conv_base.len(), &mut toc, &mut blob_bytes);
-            push_w4(&format!("layers.{i}.attention_conv.projected_kernel.weight"), &lw.attn_conv_proj, coef, h, &mut toc, &mut blob_bytes)?;
-            push_w4(&format!("layers.{i}.attention.q_proj.weight"), &lw.q_proj, q, h, &mut toc, &mut blob_bytes)?;
-            push_w4(&format!("layers.{i}.attention.k_proj.weight"), &lw.k_proj, kv, h, &mut toc, &mut blob_bytes)?;
-            push_w4(&format!("layers.{i}.attention.v_proj.weight"), &lw.v_proj, kv, h, &mut toc, &mut blob_bytes)?;
-            push_w4(&format!("layers.{i}.attention.o_proj.weight"), &lw.o_proj, h, q, &mut toc, &mut blob_bytes)?;
+            push_proj(&format!("layers.{i}.attention_conv.projected_kernel.weight"), &lw.attn_conv_proj, coef, h, &mut toc, &mut blob_bytes)?;
+            push_proj(&format!("layers.{i}.attention.q_proj.weight"), &lw.q_proj, q, h, &mut toc, &mut blob_bytes)?;
+            push_proj(&format!("layers.{i}.attention.k_proj.weight"), &lw.k_proj, kv, h, &mut toc, &mut blob_bytes)?;
+            push_proj(&format!("layers.{i}.attention.v_proj.weight"), &lw.v_proj, kv, h, &mut toc, &mut blob_bytes)?;
+            push_proj(&format!("layers.{i}.attention.o_proj.weight"), &lw.o_proj, h, q, &mut toc, &mut blob_bytes)?;
             push_f32(&format!("layers.{i}.attention.q_norm.weight"), &lw.q_norm, 1, lw.q_norm.len(), &mut toc, &mut blob_bytes);
             push_f32(&format!("layers.{i}.attention.k_norm.weight"), &lw.k_norm, 1, lw.k_norm.len(), &mut toc, &mut blob_bytes);
             push_f32(&format!("layers.{i}.ffn_norm.weight"), &lw.ffn_norm, 1, h, &mut toc, &mut blob_bytes);
             push_f32(&format!("layers.{i}.ffn_conv.base_kernel"), &lw.ffn_conv_base, 1, lw.ffn_conv_base.len(), &mut toc, &mut blob_bytes);
-            push_w4(&format!("layers.{i}.ffn_conv.projected_kernel.weight"), &lw.ffn_conv_proj, coef, h, &mut toc, &mut blob_bytes)?;
-            push_w4(&format!("layers.{i}.mlp.gate_proj.weight"), &lw.gate_proj, ff, h, &mut toc, &mut blob_bytes)?;
-            push_w4(&format!("layers.{i}.mlp.up_proj.weight"), &lw.up_proj, ff, h, &mut toc, &mut blob_bytes)?;
-            push_w4(&format!("layers.{i}.mlp.down_proj.weight"), &lw.down_proj, h, ff, &mut toc, &mut blob_bytes)?;
+            push_proj(&format!("layers.{i}.ffn_conv.projected_kernel.weight"), &lw.ffn_conv_proj, coef, h, &mut toc, &mut blob_bytes)?;
+            push_proj(&format!("layers.{i}.mlp.gate_proj.weight"), &lw.gate_proj, ff, h, &mut toc, &mut blob_bytes)?;
+            push_proj(&format!("layers.{i}.mlp.up_proj.weight"), &lw.up_proj, ff, h, &mut toc, &mut blob_bytes)?;
+            push_proj(&format!("layers.{i}.mlp.down_proj.weight"), &lw.down_proj, h, ff, &mut toc, &mut blob_bytes)?;
         }
 
         let toc_bytes = serde_json::to_vec(&toc).map_err(|e| grim_core::Error::Config(format!("w4pack toc: {e}")))?;
@@ -3534,10 +3558,11 @@ mod tests {
         assert!(blobs.contains_key("layers.0.attention.q_proj.weight"));
         let m = DFlash2Model::from_w4pack_path(&path).unwrap();
         let packed = m.packed_w4.as_ref().unwrap();
-        assert!(packed.contains_key("fc.weight"));
-        let (bytes, scale, rows, cols) = packed.get("fc.weight").unwrap();
-        assert_eq!(*rows, h);
-        assert_eq!(*cols, cfg.n_taps * h);
+        assert!(!packed.contains_key("fc.weight"), "fc.weight must stay Q8 in mixed-precision w4pack");
+        assert!(packed.contains_key("layers.0.mlp.gate_proj.weight"), "gate_proj must be g32 W4 packed");
+        let (bytes, scale, rows, cols) = packed.get("layers.0.mlp.gate_proj.weight").unwrap();
+        assert_eq!(*rows, ff);
+        assert_eq!(*cols, h);
         assert_eq!(bytes.len(), rows * cols / 2);
         assert!((*scale) > 0.0);
     }

@@ -11,7 +11,7 @@ fn dflash2_hip_source_has_all_kernels_and_explicit_params() {
     // 34 kernels: the Phase-1 split-KV devlen window-attention kernel
     // (`grim_dflash2_window_attn_splitkv_devlen_f32`) landed on top of the
     // previous 33-symbol set (which already included `window_attn_devlen_f32`).
-    assert_eq!(DFLASH2_KERNELS.len(), 37);
+    assert_eq!(DFLASH2_KERNELS.len(), 38);
     for sym in DFLASH2_KERNELS {
         assert!(
             DFLASH2_HIP_SRC.contains(&format!("extern \"C\" __global__ void {sym}(")),
