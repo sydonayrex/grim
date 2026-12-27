@@ -753,6 +753,11 @@ impl HeatProfile {
         self.counts.get(layer).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// Full count matrix, one row per layer.
+    pub fn counts_matrix(&self) -> &[Vec<u64>] {
+        &self.counts
+    }
+
     /// Expert ids of `layer`, most used first.
     pub fn order(&self, layer: usize) -> &[usize] {
         self.order.get(layer).map(Vec::as_slice).unwrap_or(&[])
@@ -929,6 +934,125 @@ impl HeatProfile {
             Error::Config(format!("heat profile: cannot read {}: {e}", path.display()))
         })?;
         Self::from_json(&text)
+    }
+}
+
+/// Strata `kDecayPerToken`: exponential decay of live expert heat per token.
+pub const HEAT_DECAY_PER_TOKEN: f64 = 0.97857206;
+/// Basalt `kPriorShare`: weight of the static prior heat profile when blending
+/// with live decaying scores.
+pub const HEAT_PRIOR_SHARE: f64 = 0.5;
+/// Radiance `RAD_PLACE_MOVES_PER_STEP`: upper bound on residency swaps/promotions
+/// in one decode step.
+pub const RAD_PLACE_MOVES_PER_STEP: usize = 64;
+/// Inkling loop layers run 3 router passes per token (`loop_num_passes`).
+pub const INKLING2_LOOP_LAYER_PASSES: usize = 3;
+
+/// Decaying expert heat driven by routed-hit counts (one per-step histogram
+/// readback on the GPU grouped path, never a host readback per layer).
+///
+/// Each token applies `score = score * HEAT_DECAY_PER_TOKEN + hits` to every
+/// expert; a loop layer sees `passes = 3` router passes per token, so its
+/// decay factor is `HEAT_DECAY_PER_TOKEN^3`. A static prior heat profile from
+/// `GRIM_MOE_HEAT_PROFILE` is blended with `HEAT_PRIOR_SHARE` on export so a
+/// cold start does not discard measured routing history.
+#[derive(Debug, Clone)]
+pub struct DecayingHeat {
+    layers: usize,
+    experts: usize,
+    decay: f64,
+    prior_share: f64,
+    live: Vec<Vec<f64>>,
+    prior: Option<Vec<Vec<u64>>>,
+}
+
+impl DecayingHeat {
+    pub fn new(layers: usize, experts: usize) -> Self {
+        Self {
+            layers,
+            experts,
+            decay: HEAT_DECAY_PER_TOKEN,
+            prior_share: HEAT_PRIOR_SHARE,
+            live: vec![vec![0.0; experts]; layers],
+            prior: None,
+        }
+    }
+
+    /// Seed from a static prior profile (`--save-heat` / `GRIM_MOE_HEAT_PROFILE`).
+    pub fn with_prior(profile: &HeatProfile) -> Self {
+        let mut h = Self::new(profile.layers(), profile.experts());
+        h.prior = Some(profile.counts_matrix().to_vec());
+        h
+    }
+
+    #[cfg(test)]
+    pub fn with_decay(mut self, decay: f64, prior_share: f64) -> Self {
+        self.decay = decay;
+        self.prior_share = prior_share;
+        self
+    }
+
+    pub fn layers(&self) -> usize {
+        self.layers
+    }
+
+    pub fn experts(&self) -> usize {
+        self.experts
+    }
+
+    /// Blended score for `(layer, expert)`: `prior_share * prior + (1 - prior_share) * live`.
+    pub fn score(&self, layer: usize, expert: usize) -> f64 {
+        let live = self.live.get(layer).and_then(|r| r.get(expert)).copied().unwrap_or(0.0);
+        let prior = self
+            .prior
+            .as_ref()
+            .and_then(|p| p.get(layer))
+            .and_then(|r| r.get(expert))
+            .copied()
+            .unwrap_or(0);
+        self.prior_share * (prior as f64) + (1.0 - self.prior_share) * live
+    }
+
+    /// Record one routed hit with `passes` router applications in this token.
+    pub fn record_hit(&mut self, layer: usize, expert: usize, passes: usize) {
+        if let Some(row) = self.live.get_mut(layer) {
+            if let Some(s) = row.get_mut(expert) {
+                *s = *s * self.decay.powi(passes.max(1) as i32) + 1.0;
+            }
+        }
+    }
+
+    /// Apply one step's per-(layer, expert) delta from `read_route_hist()`.
+    /// `layer_passes[l]` is the number of router passes that layer ran per token
+    /// (3 for loop layers, 1 otherwise). Returns the number of experts hit.
+    pub fn observe_delta(&mut self, delta: &[Vec<u64>], layer_passes: &[usize]) -> usize {
+        let mut hits = 0;
+        for l in 0..self.layers.min(delta.len()) {
+            let passes = layer_passes.get(l).copied().unwrap_or(1).max(1);
+            let decay = self.decay.powi(passes as i32);
+            for e in 0..self.experts.min(delta[l].len()) {
+                let d = delta[l][e];
+                if d > 0 {
+                    if let Some(s) = self.live[l].get_mut(e) {
+                        *s = *s * decay + d as f64;
+                        hits += 1;
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    /// Export the blended decaying heat as a `HeatProfile` for tier planning.
+    pub fn profile(&self, model_id: impl Into<String>, top_k: usize) -> HeatProfile {
+        let counts: Vec<Vec<u64>> = (0..self.layers)
+            .map(|l| {
+                (0..self.experts)
+                    .map(|e| self.score(l, e).round().max(0.0) as u64)
+                    .collect()
+            })
+            .collect();
+        HeatProfile::from_usage_matrix(counts, model_id, top_k, "decaying_route_hist")
     }
 }
 
@@ -1371,6 +1495,33 @@ impl ExpertTierPlan {
     /// Experts per layer covered by the plan.
     pub fn experts(&self) -> usize {
         self.tiers.first().map(Vec::len).unwrap_or(0)
+    }
+
+    /// Total experts placed on the primary card.
+    pub fn primary_count(&self) -> usize {
+        self.tiers
+            .iter()
+            .flat_map(|r| r.iter())
+            .filter(|&&t| t == ExpertPlacementTier::PrimaryGpu)
+            .count()
+    }
+
+    /// Total experts placed on any secondary GPU.
+    pub fn secondary_count(&self) -> usize {
+        self.tiers
+            .iter()
+            .flat_map(|r| r.iter())
+            .filter(|&&t| matches!(t, ExpertPlacementTier::SecondaryGpu(_)))
+            .count()
+    }
+
+    /// Total experts placed in pinned host RAM.
+    pub fn pinned_count(&self) -> usize {
+        self.tiers
+            .iter()
+            .flat_map(|r| r.iter())
+            .filter(|&&t| t == ExpertPlacementTier::PinnedRam)
+            .count()
     }
 }
 
@@ -2582,6 +2733,109 @@ mod tests {
         assert_eq!(plan.card_count(1), 1);
     }
 
+    /// Task 1: on skewed heat (24 layers x 128 experts, top 20% absorb ~91% of
+    /// picks), a heat-ranked plan fills the primary card with the hottest experts
+    /// first, keeps overflow on the secondary card, and serves > 89% of picks.
+    #[test]
+    fn heat_ranked_residency_puts_top_experts_on_primary() {
+        const LAYERS: usize = 24;
+        const EXPERTS: usize = 128;
+        const HOT: usize = EXPERTS / 5;
+        // Permute the hot ids per layer so "first 25 experts" is not a shortcut.
+        let counts: Vec<Vec<u64>> = (0..LAYERS)
+            .map(|l| {
+                (0..EXPERTS)
+                    .map(|e| {
+                        let rank = (e * 37 + l * 13) % EXPERTS;
+                        if rank < HOT { 1000 } else { 24 }
+                    })
+                    .collect()
+            })
+            .collect();
+        let h = heat(&counts.iter().map(Vec::as_slice).collect::<Vec<_>>(), "inkling2-mini", 8);
+        let bm = byte_model(&vec![4 * 1024 * 1024; LAYERS]);
+        let cfg = ExpertTierPlanConfig {
+            card_bytes: 8 * 1024 * 1024 * 1024,
+            host_bytes: None,
+            min_card_per_layer: 8,
+            weighted: true,
+            secondary_gpu: Some(1),
+        };
+        let opts = ExpertTierPlanOptions {
+            secondary_gpu_bytes: Some(2 * 1024 * 1024 * 1024),
+            pinned_ram_bytes: Some(4 * 1024 * 1024 * 1024),
+            ..Default::default()
+        };
+        let plan = plan_expert_tiers_with(&bm, &h, &cfg, &opts).expect("plan");
+        assert!(plan.expected_served_share() > 0.89, "served share: {}", plan.expected_served_share());
+        assert_eq!(plan.primary_count() + plan.secondary_count() + plan.pinned_count(), LAYERS * EXPERTS);
+        assert!(plan.primary_count() > 0 && plan.secondary_count() > 0,
+            "primary={} secondary={}", plan.primary_count(), plan.secondary_count());
+        for l in 0..LAYERS {
+            let min_primary = (0..EXPERTS)
+                .filter(|&e| plan.tier(l, e) == ExpertPlacementTier::PrimaryGpu)
+                .map(|e| h.counts(l)[e])
+                .min()
+                .unwrap_or(0);
+            let max_offcard = (0..EXPERTS)
+                .filter(|&e| plan.tier(l, e) != ExpertPlacementTier::PrimaryGpu)
+                .map(|e| h.counts(l)[e])
+                .max()
+                .unwrap_or(0);
+            assert!(min_primary >= max_offcard,
+                "layer {l}: cold primary {min_primary} below hot off-card {max_offcard}");
+        }
+    }
+
+    /// Task 1: decaying heat with Strata kDecayPerToken, loop layers x3, and
+    /// Basalt kPriorShare=0.5 blends a saved prior with live routed hits.
+    #[test]
+    fn decaying_heat_prioritises_recent_hits_and_blends_prior() {
+        let mut h = DecayingHeat::new(2, 4);
+        // Expert 0 gets one hit per step; expert 1 gets one hit on step 1 only.
+        let d0 = vec![vec![1, 1, 0, 0], vec![1, 0, 0, 0]];
+        let d1 = vec![vec![1, 0, 0, 0], vec![1, 0, 0, 0]];
+        let passes = [INKLING2_LOOP_LAYER_PASSES, 1];
+        assert_eq!(h.observe_delta(&d0, &passes), 3);
+        assert_eq!(h.observe_delta(&d1, &passes), 2);
+        let s0 = h.score(0, 0);
+        let s1 = h.score(0, 1);
+        assert!(s0 > s1 + 0.4, "recent heat s0={s0} stale s1={s1}");
+        // Loop layer (passes=3) decays faster than a single-pass layer.
+        assert!(h.score(0, 1) < h.score(1, 0), "loop decay must be faster");
+        // Prior blend: with no live hits, export returns 0.5 * prior.
+        let prior = heat(&[&[10, 2, 0, 0], &[4, 4, 4, 4]], "m", 2);
+        let mut with_prior = DecayingHeat::with_prior(&prior);
+        assert!((with_prior.score(0, 0) - 5.0).abs() < 1e-9);
+        with_prior.record_hit(0, 2, 1);
+        assert!((with_prior.score(0, 2) - 0.5).abs() < 1e-9);
+        assert_eq!(with_prior.profile("m", 2).counts(0)[0], 5);
+    }
+
+    /// Task 1: `record_hot_hit` updates decaying heat and hysteresis-gated
+    /// promotion on the GPU grouped path's routed hits.
+    #[test]
+    fn record_hot_hit_promotes_after_hysteresis_and_decays() {
+        let cfg = TieredExpertConfig {
+            num_layers: 1,
+            num_experts: 4,
+            primary_gpu_slots: 2,
+            secondary_gpu: Some((1, 2)),
+            pinned_ram_slots: 0,
+            nvme_spill_dir: None,
+            layer_weights: vec![1],
+            promotion_hysteresis: 2,
+        };
+        let mut p = TieredExpertPlacement::new(cfg);
+        let cold = (0..4).find(|&e| p.tier(0, e) != ExpertPlacementTier::PrimaryGpu).unwrap();
+        assert!(!p.record_hot_hit(0, cold, INKLING2_LOOP_LAYER_PASSES));
+        assert!(p.record_hot_hit(0, cold, INKLING2_LOOP_LAYER_PASSES));
+        assert_eq!(p.tier(0, cold), ExpertPlacementTier::PrimaryGpu);
+        assert!(p.decaying_heat().score(0, cold) > 0.9);
+        let d = vec![vec![1, 0, 0, 0]];
+        assert_eq!(p.record_hot_hits(&d, &[INKLING2_LOOP_LAYER_PASSES]), 0);
+    }
+
     /// T3.2: host bytes keep the next-most-used experts off disk, and the
     /// remainder spills to NVMe; a secondary GPU ordinal is honoured.
     #[test]
@@ -3076,6 +3330,8 @@ pub struct TieredExpertPlacement {
     cold_hits: Vec<Vec<u32>>,
     /// Pure routed-pick counts (layer, expert), unaffected by cache admits.
     observed_hits: Vec<Vec<u64>>,
+    /// Decaying heat driven by routed hits on the GPU grouped path.
+    heat: DecayingHeat,
 }
 
 impl TieredExpertPlacement {
@@ -3128,6 +3384,7 @@ impl TieredExpertPlacement {
         Self {
             cold_hits: vec![vec![0u32; cfg.num_experts]; cfg.num_layers],
             observed_hits: vec![vec![0u64; cfg.num_experts]; cfg.num_layers],
+            heat: DecayingHeat::new(cfg.num_layers, cfg.num_experts),
             cfg,
             primary_cache,
             tiers,
@@ -3186,6 +3443,57 @@ impl TieredExpertPlacement {
             }
         }
         true
+    }
+
+    /// Live decaying heat behind [`Self::record_hot_hit`].
+    pub fn decaying_heat(&self) -> &DecayingHeat {
+        &self.heat
+    }
+
+    /// Seed the decaying heat with a static prior profile (kept at
+    /// `HEAT_PRIOR_SHARE` weight when exporting a plan).
+    pub fn set_prior_heat(&mut self, prior: &HeatProfile) {
+        if prior.layers() == self.cfg.num_layers && prior.experts() == self.cfg.num_experts {
+            let mut heat = DecayingHeat::with_prior(prior);
+            // Preserve any live scores accumulated before the prior arrived.
+            for l in 0..self.cfg.num_layers {
+                for e in 0..self.cfg.num_experts {
+                    heat.live[l][e] = self.heat.live[l][e];
+                }
+            }
+            self.heat = heat;
+        }
+    }
+
+    /// Record a routed hit from the GPU grouped path with exponential heat
+    /// decay (`HEAT_DECAY_PER_TOKEN^passes`) and hysteresis-gated promotion.
+    /// `passes` = `INKLING2_LOOP_LAYER_PASSES` (3) for loop layers, 1 otherwise.
+    pub fn record_hot_hit(&mut self, layer: usize, expert: usize, passes: usize) -> bool {
+        self.heat.record_hit(layer, expert, passes);
+        self.record_hit_and_maybe_promote(layer, expert)
+    }
+
+    /// Apply one step's GPU `route_hist` delta (already summed across devices
+    /// by one readback, never one per layer). Updates decaying heat and runs
+    /// hysteresis-gated promotions for at most `RAD_PLACE_MOVES_PER_STEP`
+    /// cold experts. Returns the number of promotions.
+    pub fn record_hot_hits(&mut self, delta: &[Vec<u64>], layer_passes: &[usize]) -> usize {
+        self.heat.observe_delta(delta, layer_passes);
+        let mut promoted = 0;
+        'outer: for l in 0..self.cfg.num_layers.min(delta.len()) {
+            for e in 0..self.cfg.num_experts.min(delta[l].len()) {
+                if delta[l][e] == 0 {
+                    continue;
+                }
+                if self.record_hit_and_maybe_promote(l, e) {
+                    promoted += 1;
+                    if promoted >= RAD_PLACE_MOVES_PER_STEP {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        promoted
     }
 
     /// Install a precomputed tier plan: the tier table becomes the plan's,

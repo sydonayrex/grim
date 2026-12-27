@@ -16,7 +16,10 @@
 //! numerics, not the capture machinery (that is the driver-graph bench arm).
 
 use grim_core::model::CausalLm;
-use grim_models_transformer::inkling2_loop::Inkling2Loop;
+use grim_models_transformer::inkling2_loop::{
+    INKLING2_ONECARD_KV_CAP, Inkling2Loop, Inkling2Residency, inkling2_onecard_kv_cap_applies,
+    parse_residency,
+};
 use grim_models_transformer::Inkling2LoopConfig;
 use grim_nn::WeightSource;
 use grim_tensor::{Device, Shape, Tensor};
@@ -44,6 +47,29 @@ fn pos_tensor(start: usize, n: usize) -> Tensor {
         (start..start + n).map(|i| i as f32).collect(),
         Shape::new(vec![n]),
     )
+}
+
+/// Task 1: residency selector defaults to onecard, accepts hybrid/flat, and
+/// fails loudly on unknown values. Onecard bounds the Inkling-2-Mini KV arena
+/// so decode-graph capture keeps headroom on a single 16 GB card.
+#[test]
+fn residency_selector_defaults_to_onecard_and_bounds_kv() {
+    assert_eq!(parse_residency(None).unwrap(), Inkling2Residency::Onecard);
+    assert_eq!(parse_residency(Some("onecard")).unwrap(), Inkling2Residency::Onecard);
+    assert_eq!(parse_residency(Some("hybrid")).unwrap(), Inkling2Residency::Hybrid);
+    assert_eq!(parse_residency(Some("flat")).unwrap(), Inkling2Residency::Flat);
+    assert!(parse_residency(Some("two-card")).is_err());
+    assert_eq!(INKLING2_ONECARD_KV_CAP, 2048);
+    // Path check is pure; keep it independent of ambient env by checking both
+    // model-name outcomes only when onecard is active.
+    if parse_residency(std::env::var("GRIM_INKLING2_RESIDENCY").ok().as_deref()).unwrap()
+        == Inkling2Residency::Onecard
+    {
+        assert!(inkling2_onecard_kv_cap_applies(
+            "models/Inkling2mini/Inkling-2-Mini-GSQ-RCO.grim"
+        ));
+        assert!(!inkling2_onecard_kv_cap_applies("models/Qwen4/model.grim"));
+    }
 }
 
 /// Top-2 entries of a row: (id, logit) each, best first.

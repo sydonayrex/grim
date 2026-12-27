@@ -2431,6 +2431,21 @@ pub async fn cmd_run(
     }
 
     if matches!(device, Device::Rocm(_)) {
+        // Task 1: default `onecard` residency puts every Inkling-2-Mini layer
+        // and expert on one 16 GB card. Bound the KV arena to leave decode-graph
+        // capture headroom (the unbounded arena otherwise reserves every free
+        // byte and silently falls back to eager decode). Explicit capacities
+        // and contexts always win.
+        if grim_models_transformer::inkling2_loop::inkling2_onecard_kv_cap_applies(&model_path_str)
+            && std::env::var("GRIM_KV_CACHE_LEN").is_err()
+            && std::env::var("GRIM_CONTEXT").is_err()
+        {
+            let cap = grim_models_transformer::inkling2_loop::INKLING2_ONECARD_KV_CAP;
+            eprintln!(
+                "[inkling2] onecard residency: bounding KV arena with GRIM_KV_CACHE_LEN={cap} for decode-graph headroom"
+            );
+            unsafe { std::env::set_var("GRIM_KV_CACHE_LEN", cap.to_string()) };
+        }
         // Captured BEFORE the auto-resolution below writes GRIM_KV_CACHE_LEN:
         // only a capacity the user actually asked for may bound the KV arena
         // (see `arena_ctx_from_explicit_capacity` for the measurement).
