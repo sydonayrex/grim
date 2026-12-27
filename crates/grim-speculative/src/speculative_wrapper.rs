@@ -2379,6 +2379,7 @@ impl SpeculativeCausalLm {
                 // 1. Draft: try zero-cost suffix fast path first during decode.
                 // Suffix matches cost 0 ms on GPU; allow up to `max_depth.min(4)` tokens
                 // instead of clamping to `draft_depth_k` (which may be 1 after a neural miss).
+                let t_draft0 = std::time::Instant::now();
                 let mut draft_tokens: Vec<u32> = Vec::new();
                 let mut used_suffix = false;
                 let no_suffix = matches!(
@@ -2410,6 +2411,14 @@ impl SpeculativeCausalLm {
                 } else if is_decode && draft_depth_k == 0 && std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
                     eprintln!("[dflash2-zero] stage=depth_zero pos={} max_depth={max_depth}", session.current_pos());
                 }
+
+                let draft_ms = t_draft0.elapsed().as_secs_f64() * 1000.0;
+                let t_verify0 = std::time::Instant::now();
+                let mut verify_ms = 0.0f64;
+                let mut accept_ms = 0.0f64;
+                #[allow(unused_assignments)]
+                let mut commit_ms = 0.0f64;
+                let mut t_commit0 = std::time::Instant::now();
 
                 // 2. Multi-row verify when we have draft tokens during decode.
                 if draft_tokens.len() > graph_m_cap.saturating_sub(1) {
@@ -2571,6 +2580,8 @@ impl SpeculativeCausalLm {
                     } else if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
                         eprintln!("[dflash2-zero] stage=verify_to_vec_f32_err m={m}");
                     }
+                    verify_ms = t_verify0.elapsed().as_secs_f64() * 1000.0;
+                    let t_accept0 = std::time::Instant::now();
                     if !emitted.is_empty() {
                         if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
                             eprintln!(
@@ -2584,6 +2595,8 @@ impl SpeculativeCausalLm {
                             .append(&emitted);
                         session.set_emitted_token_ids(emitted);
                     }
+                    accept_ms = t_accept0.elapsed().as_secs_f64() * 1000.0;
+                    t_commit0 = std::time::Instant::now();
                     // Commit or roll back target graph/KV/recurrent state so only
                     // the verified prefix `[anchor, d_1, ..., d_accepted]` survives.
                     let target_pos = base_pos as usize + 1 + accepted;
@@ -2692,6 +2705,12 @@ impl SpeculativeCausalLm {
                     }
                 }
                 let step_ms = step_t0.elapsed().as_secs_f64() * 1e3;
+                if is_decode && proposed > 0 && std::env::var_os("GRIM_MTP_TIMING").is_some() {
+                    commit_ms = t_commit0.elapsed().as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "[dflash2-phase] accepted={accepted} proposed={proposed} graph={used_graph_verify} draft={draft_ms:.2}ms verify={verify_ms:.2}ms accept={accept_ms:.2}ms commit={commit_ms:.2}ms wall={step_ms:.2}ms"
+                    );
+                }
                 if is_decode && proposed > 0 {
                     session.set_last_accepted_tokens(1 + accepted);
                     self.note_step(proposed, accepted, 1 + accepted);
