@@ -787,6 +787,107 @@ pub struct SpeculativeTelemetry {
     pub draft_depth_k: Option<u64>,
 }
 
+/// Persistent device + pinned-host bank for the one argmax decision D2H per
+/// verified round (no per-step `hipHostMalloc` / `zeros` allocations).
+struct VerifyDecisionBank {
+    base: Option<std::sync::Arc<grim_backend_rocm::RocmDevice>>,
+    ids_dev: Option<std::sync::Arc<dyn grim_tensor::BackendStorage>>,
+    ids_host: Option<grim_backend_rocm::memory::pinned::RocmPinnedBuffer<u32>>,
+    /// Count of failed decision readbacks.
+    fallback_reads: std::sync::atomic::AtomicU64,
+}
+
+impl Default for VerifyDecisionBank {
+    fn default() -> Self {
+        Self {
+            base: None,
+            ids_dev: None,
+            ids_host: None,
+            fallback_reads: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl VerifyDecisionBank {
+    fn ensure(&mut self, rocm: &std::sync::Arc<grim_backend_rocm::RocmDevice>, m: usize) -> Result<()> {
+        use grim_tensor::CoreTensorOps as _;
+        if self.base.as_deref().map(|d| d.ordinal()) != Some(rocm.ordinal()) {
+            // Rebind on ordinal change: pinned buffers and HIP events are context-bound.
+            *self = Self::default();
+            self.base = Some(std::sync::Arc::clone(rocm));
+            let cap = m.max(1);
+            self.ids_dev = Some(std::sync::Arc::from(
+                rocm
+                    .zeros(
+                        &grim_tensor::Shape::new(vec![cap]),
+                        grim_tensor::DType::U32,
+                    )
+                    .map_err(|e| grim_core::Error::Tensor(grim_tensor::error::Error::Backend(e.to_string())))?,
+            ));
+            self.ids_host = Some(
+                grim_backend_rocm::memory::pinned::RocmPinnedBuffer::<u32>::alloc_on(
+                    rocm.ordinal(),
+                    cap,
+                )
+                .map_err(|e| grim_core::Error::Tensor(e))?,
+            );
+        }
+        Ok(())
+    }
+
+    /// One small D2H of `m` argmax ids into persistent pinned host memory,
+    /// after draining only the producer stream (no per-step allocation).
+    fn read(
+        &mut self,
+        rocm: &std::sync::Arc<grim_backend_rocm::RocmDevice>,
+        logits_ptr: u64,
+        m: usize,
+        vocab: usize,
+        producer_stream: *mut std::ffi::c_void,
+    ) -> Result<Vec<u32>> {
+        self.ensure(rocm, m)?;
+        let _guard = grim_backend_rocm::DeviceGuard::set(rocm.ordinal() as i32);
+        let ids_dev_ptr = self
+            .ids_dev
+            .as_ref()
+            .and_then(|b| b.device_ptr())
+            .ok_or_else(|| grim_core::Error::Config("verify decision: ids_dev missing device_ptr".into()))?;
+        grim_backend_rocm::kernels::dflash2::launch_dflash2_argmax_rows_on_stream(
+            rocm.as_ref(),
+            logits_ptr,
+            ids_dev_ptr,
+            m as i32,
+            vocab as i32,
+            producer_stream.cast(),
+        )
+        .map_err(grim_core::Error::Tensor)?;
+        let host = self
+            .ids_host
+            .as_mut()
+            .ok_or_else(|| grim_core::Error::Config("verify decision: ids_host missing".into()))?;
+        let dst_bytes = m * 4;
+        if dst_bytes > host.as_slice().len() * 4 {
+            return Err(grim_core::Error::Config(format!(
+                "verify decision: m={m} exceeds pinned bank capacity {}",
+                host.as_slice().len()
+            )));
+        }
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(host.as_mut_slice().as_mut_ptr().cast::<u8>(), dst_bytes)
+        };
+        grim_backend_rocm::kernels::dflash2::sync_stream(producer_stream.cast())
+            .map_err(grim_core::Error::Tensor)?;
+        if let Err(e) =
+            grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(ids_dev_ptr, dst)
+        {
+            self.fallback_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(grim_core::Error::Tensor(e));
+        }
+        Ok(host.as_slice()[..m].to_vec())
+    }
+}
+
 /// The wrapper: holds a target + the chosen strategy + bundle handles.
 pub struct SpeculativeCausalLm {
     target: Box<dyn CausalLm>,
@@ -858,6 +959,8 @@ pub struct SpeculativeCausalLm {
     /// DFlash2 adapter — None unless `strategy == DFlash2`.
     dflash2_adapter: Option<Arc<crate::dflash2_adapter::DFlash2Adapter>>,
     host_decision_reads: std::sync::atomic::AtomicU64,
+    /// Persistent device + pinned-host bank for the one verify decision D2H.
+    verify_decision_bank: Mutex<VerifyDecisionBank>,
     /// GDN/mamba state-history bookkeeper (`mamba_speculative.rs`). When set,
     /// the wrapper records the model's recurrent SSM/conv state before each
     /// draft/verify step (`NativeMtp::gdn_state_snapshot` seam) and rolls it
@@ -1038,6 +1141,7 @@ impl SpeculativeCausalLm {
             spec_stats: Mutex::new(Default::default()),
             greedy_verifier: None,
             host_decision_reads: std::sync::atomic::AtomicU64::new(0),
+            verify_decision_bank: Mutex::new(VerifyDecisionBank::default()),
             gdn_state: None,
         }
     }
@@ -1100,6 +1204,7 @@ impl SpeculativeCausalLm {
             spec_stats: Mutex::new(Default::default()),
             greedy_verifier: None,
             host_decision_reads: std::sync::atomic::AtomicU64::new(0),
+            verify_decision_bank: Mutex::new(VerifyDecisionBank::default()),
             gdn_state: None,
         }
     }
@@ -1139,6 +1244,7 @@ impl SpeculativeCausalLm {
             spec_stats: Mutex::new(Default::default()),
             greedy_verifier: None,
             host_decision_reads: std::sync::atomic::AtomicU64::new(0),
+            verify_decision_bank: Mutex::new(VerifyDecisionBank::default()),
             gdn_state: None,
         }
     }
@@ -1182,6 +1288,7 @@ impl SpeculativeCausalLm {
             spec_stats: Mutex::new(Default::default()),
             greedy_verifier: None,
             host_decision_reads: std::sync::atomic::AtomicU64::new(0),
+            verify_decision_bank: Mutex::new(VerifyDecisionBank::default()),
         }
     }
 
@@ -2326,29 +2433,9 @@ impl SpeculativeCausalLm {
                         .and_then(|v| v.last().copied())
                         .unwrap_or(0.0);
                     let m = 1 + draft_tokens.len();
-                    let mut v_ids = Vec::with_capacity(m);
-                    v_ids.push(anchor as f32);
-                    for &dt in &draft_tokens {
-                        v_ids.push(dt as f32);
-                    }
-                    let v_pos: Vec<f32> = (0..m).map(|i| base_pos + i as f32).collect();
-                    let mk_row = |data: Vec<f32>| -> Result<Tensor> {
-                        let s = Arc::new(grim_backend_cpu::CpuStorage::new(
-                            data,
-                            grim_tensor::Shape::new(vec![1, m]),
-                            grim_tensor::DType::F32,
-                        )) as Arc<dyn grim_tensor::BackendStorage>;
-                        Ok(Tensor::new(
-                            s,
-                            grim_tensor::Shape::new(vec![1, m]),
-                            grim_tensor::DType::F32,
-                            grim_tensor::QuantProvenance::GrimNative,
-                            grim_tensor::Device::Cpu,
-                        ))
-                    };
-                    let v_ids_raw = v_ids.clone();
-                    let _verify_ids = mk_row(v_ids)?;
-                    let _verify_pos = mk_row(v_pos)?;
+                    let mut v_ids_u32 = Vec::with_capacity(m);
+                    v_ids_u32.push(anchor);
+                    v_ids_u32.extend_from_slice(&draft_tokens);
                     // Request all `m` output logit rows so multi-row verify can check
                     // every draft row (Inkling2Loop slices to 1 row otherwise).
                     session.set_full_output_logits(true);
@@ -2368,7 +2455,6 @@ impl SpeculativeCausalLm {
                             ));
                         }
                         let mut g = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut v_ids_u32: Vec<u32> = v_ids_raw.iter().map(|&x| x as u32).collect();
                         let real_seq = v_ids_u32.len();
                         if real_seq > graph_m_cap {
                             return Err(grim_core::Error::Config(format!(
@@ -2418,55 +2504,26 @@ impl SpeculativeCausalLm {
                         Some(&vocab),
                     ) = (v_out.device(), v_out.storage().device_ptr(), v_out.shape().dims().last())
                     {
-                        if vocab > 0 {
-                            let _dev_guard = grim_backend_rocm::DeviceGuard::set(*ord as i32);
-                            let rocm = grim_backend_rocm::RocmDevice::shared(*ord as usize);
-                            let ids_buf = grim_tensor::CoreTensorOps::zeros(
-                                rocm.as_ref(),
-                                &grim_tensor::Shape::new(vec![m]),
-                                grim_tensor::DType::U32,
-                            )
-                            .ok();
-                            if let Some(buf) = ids_buf {
-                                if let Some(out_ptr) = buf.device_ptr() {
-                                    let active_stream = rocm.active_stream().cast();
-                                    let ok = grim_backend_rocm::kernels::dflash2::launch_dflash2_argmax_rows_on_stream(
-                                        rocm.as_ref(),
-                                        logits_ptr,
-                                        out_ptr,
-                                        m as i32,
-                                        vocab as i32,
-                                        active_stream,
-                                    )
-                                    .is_ok();
-                                    if ok {
-                                        // Synchronize only `active_stream` (with DeviceGuard pinned
-                                        // on `*ord`) before reading `out_ptr` or dropping `buf`.
-                                        let _ = grim_backend_rocm::kernels::dflash2::sync_stream(
-                                            active_stream,
-                                        );
-                                        let mut raw = vec![0u8; m * 4];
-                                        if grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(out_ptr, &mut raw).is_ok() {
-                                            Some(
-                                                raw.chunks_exact(4)
-                                                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                                                    .collect(),
-                                            )
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
+                        if vocab == 0 {
+                            return Err(grim_core::Error::Config(
+                                "DFlash2 verify: zero vocab in device logits".into(),
+                            ));
                         }
+                        let rocm = grim_backend_rocm::RocmDevice::shared(*ord as usize);
+                        let producer_stream = rocm.active_stream();
+                        if producer_stream.is_null() {
+                            return Err(grim_core::Error::Config(
+                                "DFlash2 verify: null active stream".into(),
+                            ));
+                        }
+                        let ids = self
+                            .verify_decision_bank
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .read(&rocm, logits_ptr, m, vocab, producer_stream)?;
+                        self.host_decision_reads
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Some(ids)
                     } else {
                         None
                     };
@@ -2596,6 +2653,12 @@ impl SpeculativeCausalLm {
                             }
                         }
                         if !ingested_gpu {
+                            // Device taps failed: materialize the CPU fallback taps
+                            // once before reading them (skipped on the hot path).
+                            if ink.inkling2_dev_taps_only() {
+                                let tap_pos = session.current_pos().saturating_sub(1 + accepted);
+                                ink.inkling2_publish_mn_taps(tap_pos, graph_m_cap);
+                            }
                             if let Some((t_base, ctx_seq, packed)) = ink.inkling2_dflash2_taps_packed() {
                                 let rows = if is_decode { (1 + accepted).min(ctx_seq) } else { ctx_seq };
                                 if rows > 0 && !packed.is_empty() {

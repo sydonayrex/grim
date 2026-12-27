@@ -19859,7 +19859,15 @@ impl crate::inkling2_loop::Inkling2Loop {
             grim_backend_cpu::cpu_tensor(logits_v, grim_tensor::Shape::new(vec![seq, vocab]))
         };
 
-        self.inkling2_publish_mn_taps(pos as usize, seq);
+        if self.inkling2_dev_taps_only() {
+            // Device taps are consumed via `inkling2_dflash2_taps_dev_ptrs`;
+            // skip the 4 redundant blocking tap D2Hs per replay (the GPU replay
+            // is still drained by the verify decision readback).
+            // `GRIM_INKLING2_PUBLISH_TAPS=1` restores the host publish.
+            self.inkling2_publish_taps_meta(pos as usize, seq);
+        } else {
+            self.inkling2_publish_mn_taps(pos as usize, seq);
+        }
         Ok(logits)
     }
 

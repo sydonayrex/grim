@@ -195,6 +195,7 @@ fn dflash2_select_gpu_parity_on_rocm() {
         MemoryOps::from_cpu_bytes(&dev, &out_init, &Shape::new(vec![8]), DType::U8).unwrap();
     let d_conf =
         CoreTensorOps::from_cpu(&dev, &[0.0f32; 2], &Shape::new(vec![2]), DType::F32).unwrap();
+    let d_anchor = CoreTensorOps::from_cpu(&dev, &[0.0f32], &Shape::new(vec![1]), DType::U32).unwrap();
 
     let stream = dev
         .create_non_blocking_stream()
@@ -209,7 +210,7 @@ fn dflash2_select_gpu_parity_on_rocm() {
         d_next.device_ptr().unwrap(),
         d_out.device_ptr().unwrap(),
         d_conf.device_ptr().unwrap(),
-        0,
+        d_anchor.device_ptr().unwrap(),
         2,
         2,
         2,
@@ -377,6 +378,8 @@ fn dflash2_interconnect_acceptance_on_rocm() {
         MemoryOps::from_cpu_bytes(&dev, &[0u8; 4], &Shape::new(vec![4]), DType::U8).unwrap();
     let d_sel_conf =
         CoreTensorOps::from_cpu(&dev, &[0.0f32; 1], &Shape::new(vec![1]), DType::F32).unwrap();
+    let d_anchor =
+        CoreTensorOps::from_cpu(&dev, &[0.0f32], &Shape::new(vec![1]), DType::U32).unwrap();
     launch_dflash2_select_on_stream(
         &dev,
         d_cand.device_ptr().unwrap(),
@@ -386,7 +389,7 @@ fn dflash2_interconnect_acceptance_on_rocm() {
         d_cb.device_ptr().unwrap(),
         d_sel.device_ptr().unwrap(),
         d_sel_conf.device_ptr().unwrap(),
-        0,
+        d_anchor.device_ptr().unwrap(),
         1,
         2,
         2,
