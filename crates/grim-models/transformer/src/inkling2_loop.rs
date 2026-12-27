@@ -8305,11 +8305,9 @@ impl Inkling2Loop {
     }
 
     /// Device-side ordered peer copy for eager/warmup segment crossings.
-    /// The cross-device event-fenced peer-direct variant (`GRIM_INKLING2_CROSS_EVENTS=1`)
-    /// was measured racy on this ROCm stack (1 greedy divergence in 24 paired
-    /// runs, `f2f2a200...`), so the double-`synchronize` producer/consumer drain
-    /// remains the default. `GRIM_INKLING2_CROSS_SYNC=1` forces the default path
-    /// explicitly; HostBounce stays a counted, non-captured fallback.
+    /// The event-fenced `hipMemcpyPeerAsync` variant was measured racy on this
+    /// ROCm stack (1 greedy divergence in 24 paired runs, `f2f2a200...`), so
+    /// only the double-`synchronize` producer/consumer drain remains.
     fn ordered_cross_copy(
         &self,
         src: &grim_backend_rocm::RocmStorage,
@@ -8317,18 +8315,6 @@ impl Inkling2Loop {
         src_ord: usize,
         dst_ord: usize,
     ) -> std::result::Result<(), grim_core::error::Error> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static CROSS_EVENT_FENCES: AtomicU64 = AtomicU64::new(0);
-        static CROSS_PEER_DIRECT: AtomicU64 = AtomicU64::new(0);
-        static CROSS_HOST_BOUNCE: AtomicU64 = AtomicU64::new(0);
-        static CROSS_SYNC_FALLBACK: AtomicU64 = AtomicU64::new(0);
-        static CROSS_SYNC_DEFAULT: AtomicU64 = AtomicU64::new(0);
-        let trace = std::env::var_os("GRIM_INKLING2_CROSS_TRACE").is_some();
-        let events_opt_in = matches!(
-            std::env::var("GRIM_INKLING2_CROSS_EVENTS").ok().as_deref(),
-            Some("1") | Some("true") | Some("on")
-        );
-        let force_sync = std::env::var("GRIM_INKLING2_CROSS_SYNC").ok().as_deref() == Some("1");
         let producer = grim_backend_rocm::RocmDevice::shared(src_ord);
         let consumer = grim_backend_rocm::RocmDevice::shared(dst_ord);
         let bytes = src.bytes().min(dst.bytes());
@@ -8339,87 +8325,13 @@ impl Inkling2Loop {
                 "crossing: null peer copy pointer".into(),
             ));
         }
-        let legacy = |producer: &grim_backend_rocm::RocmDevice,
-                      consumer: &grim_backend_rocm::RocmDevice|
-         -> std::result::Result<(), grim_core::error::Error> {
-            producer.synchronize();
-            let _cg = grim_backend_rocm::device::util::DeviceGuard::set(dst_ord as i32);
-            consumer
-                .copy_via_route(src_ord as i32, dst_ord as i32, sp, dp, bytes)
-                .map_err(|e| grim_core::error::Error::Backend(format!("crossing: {e}")))?;
-            consumer.synchronize();
-            Ok(())
-        };
-        if force_sync || !events_opt_in {
-            CROSS_SYNC_DEFAULT.fetch_add(1, Ordering::Relaxed);
-            return legacy(&producer, &consumer);
-        }
-        if producer.is_capturing() || consumer.is_capturing() {
-            return Err(grim_core::error::Error::Backend(
-                "crossing: event-fenced cross-copy inside capture bracket unsupported".into(),
-            ));
-        }
-        let prod_stream = producer.active_stream();
-        let cons_stream = consumer.active_stream();
-        if prod_stream.is_null() || cons_stream.is_null() {
-            CROSS_SYNC_FALLBACK.fetch_add(1, Ordering::Relaxed);
-            return legacy(&producer, &consumer);
-        }
-        // HIP_GUARD_EXEMPT: hipMemcpyPeerAsync names both device ordinals explicitly.
-        let status = grim_backend_rocm::peer_access::peer_status(src_ord as i32, dst_ord as i32)
-            .map_err(|e| grim_core::error::Error::Backend(format!("crossing: peer_status: {e}")))?;
-        let route = grim_backend_rocm::p2p_route::to_route_link(status, bytes as u64, u64::MAX);
-        if matches!(route, grim_backend_rocm::p2p_route::RouteLink::PeerDirect) {
-            let fence = grim_backend_rocm::kernels::dflash2::fence_cross_device_streams(
-                &producer,
-                prod_stream,
-                &consumer,
-                cons_stream,
-            );
-            let peer = fence
-                .map_err(|e| grim_core::error::Error::Backend(format!("crossing: fence: {e}")))
-                .and_then(|_| {
-                    let _cg = grim_backend_rocm::device::util::DeviceGuard::set(dst_ord as i32);
-                    let rc = unsafe {
-                        grim_backend_rocm::device::handles::hipMemcpyPeerAsync(
-                            dp,
-                            dst_ord as i32,
-                            sp,
-                            src_ord as i32,
-                            bytes,
-                            cons_stream.cast(),
-                        )
-                    };
-                    if rc == 0 {
-                        Ok(())
-                    } else {
-                        Err(grim_core::error::Error::Backend(format!(
-                            "crossing: hipMemcpyPeerAsync {rc}"
-                        )))
-                    }
-                });
-            if peer.is_ok() {
-                CROSS_EVENT_FENCES.fetch_add(1, Ordering::Relaxed);
-                CROSS_PEER_DIRECT.fetch_add(1, Ordering::Relaxed);
-                if trace {
-                    eprintln!(
-                        "[inkling2-cross] event-fenced peer-direct {src_ord}->{dst_ord} {bytes}B"
-                    );
-                }
-                return Ok(());
-            }
-            if trace {
-                eprintln!(
-                    "[inkling2-cross] event-fenced peer-direct failed {src_ord}->{dst_ord}: {:?}; counted fallback",
-                    peer.err()
-                );
-            }
-            CROSS_SYNC_FALLBACK.fetch_add(1, Ordering::Relaxed);
-        }
-        // HostBounce is non-captured only; copy_via_route rejects it during
-        // capture, and we count every explicit fallback here.
-        CROSS_HOST_BOUNCE.fetch_add(1, Ordering::Relaxed);
-        legacy(&producer, &consumer)
+        producer.synchronize();
+        let _cg = grim_backend_rocm::device::util::DeviceGuard::set(dst_ord as i32);
+        consumer
+            .copy_via_route(src_ord as i32, dst_ord as i32, sp, dp, bytes)
+            .map_err(|e| grim_core::error::Error::Backend(format!("crossing: {e}")))?;
+        consumer.synchronize();
+        Ok(())
     }
 
     /// Cross one segment boundary inside a captured decode step. Writes the
@@ -9385,10 +9297,13 @@ impl Inkling2Loop {
 
     /// Update only the `(base_pos, ctx_seq)` metadata of `last_mtp_hiddens`
     /// without copying the tap bytes to the host (zero D2H / zero sync).
+    /// Clears the host tap vectors so no consumer can mistake a previous step's
+    /// taps for this step's; a CPU tap consumer must call
+    /// `inkling2_publish_mn_taps` first, or set `GRIM_INKLING2_PUBLISH_TAPS=1`
+    /// to restore the legacy host publish on every replay.
     pub fn inkling2_publish_taps_meta(&self, pos: usize, seq: usize) {
         if let Ok(mut g) = self.last_mtp_hiddens.lock() {
-            g.0 = pos;
-            g.1 = seq;
+            *g = (pos, seq, Vec::new());
         }
     }
 
@@ -9691,116 +9606,6 @@ impl Inkling2Loop {
             )
         };
         let logits_t = self.unembed.forward(&h_tensor)?;
-        // Device-resident top-K (`GRIM_INKLING2_DEV_TOPK=1`, opt-in only):
-        // replaces the `[rows, vocab]` (~1.6 MB) logits D2H + full-vocab host
-        // scan with one `[rows, topk]` (~256 B) decision readback. Measured
-        // slower on gfx1201 (26.3 vs 27.2 tok/s on the pinned MTP tuple), so
-        // it stays off by default behind this explicit kill-switch with a
-        // readback counter.
-        let vocab = logits_t.shape().dims().last().copied().unwrap_or(0);
-        let valid_vocab = self.cfg.unpadded_vocab_size.min(vocab);
-        let k_dev = topk.min(valid_vocab).min(16);
-        let dev_topk_enabled = matches!(
-            std::env::var("GRIM_INKLING2_DEV_TOPK").ok().as_deref(),
-            Some("1") | Some("true") | Some("on")
-        );
-        if dev_topk_enabled && k_dev > 0 && k_dev == topk {
-            if let (Device::Rocm(ord), Some(logits_ptr)) =
-                (logits_t.device(), logits_t.storage().device_ptr())
-            {
-                struct DevTopkBank {
-                    dev: grim_backend_rocm::RocmStorage,
-                    host: grim_backend_rocm::memory::pinned::RocmPinnedBuffer<u8>,
-                    cap: usize,
-                }
-                static BANKS: std::sync::OnceLock<
-                    std::sync::Mutex<std::collections::HashMap<usize, DevTopkBank>>,
-                > = std::sync::OnceLock::new();
-                static DEV_TOPK_READS: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let rocm = grim_backend_rocm::RocmDevice::shared(*ord as usize);
-                let _dev_guard = grim_backend_rocm::DeviceGuard::set(*ord as i32);
-                let stream = rocm.active_stream().cast();
-                let bytes = rows * k_dev * 8;
-                let banks = BANKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-                let mut map = banks.lock().unwrap_or_else(|e| e.into_inner());
-                let bank = match map.get_mut(ord) {
-                    Some(b) if b.cap >= bytes => b,
-                    _ => {
-                        let dev = grim_backend_rocm::RocmStorage::alloc_gpu(
-                            &Shape::new(vec![bytes.max(1)]),
-                            grim_tensor::DType::U8,
-                            &rocm.allocator_handle(),
-                            *ord as usize,
-                        )
-                        .map_err(|e| grim_core::Error::Tensor(grim_tensor::error::Error::Backend(e.to_string())))?;
-                        let host = grim_backend_rocm::memory::pinned::RocmPinnedBuffer::<u8>::alloc_on(
-                            *ord as usize,
-                            bytes.max(1),
-                        )
-                        .map_err(|e| grim_core::Error::Tensor(e))?;
-                        map.insert(
-                            *ord,
-                            DevTopkBank {
-                                dev,
-                                host,
-                                cap: bytes.max(1),
-                            },
-                        );
-                        map.get_mut(ord).unwrap()
-                    }
-                };
-                let dev_ptr = bank
-                    .dev
-                    .device_ptr_u64()
-                    .ok_or_else(|| grim_core::Error::Config("dflash2 dev-topk: no device ptr".into()))?;
-                grim_backend_rocm::kernels::dflash2::launch_dflash2_topk16_rows_on_stream(
-                    rocm.as_ref(),
-                    logits_ptr,
-                    dev_ptr,
-                    dev_ptr + (rows * k_dev * 4) as u64,
-                    rows as i32,
-                    vocab as i32,
-                    valid_vocab as i32,
-                    k_dev as i32,
-                    stream,
-                )
-                .map_err(grim_core::Error::Tensor)?;
-                grim_backend_rocm::kernels::dflash2::sync_stream(stream)
-                    .map_err(grim_core::Error::Tensor)?;
-                grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(
-                    dev_ptr,
-                    &mut bank.host.as_mut_slice()[..bytes],
-                )
-                .map_err(grim_core::Error::Tensor)?;
-                DEV_TOPK_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let mut results = Vec::with_capacity(rows);
-                for r in 0..rows {
-                    let mut top: Vec<(u32, f32)> = Vec::with_capacity(k_dev);
-                    for k in 0..k_dev {
-                        let id_off = (r * k_dev + k) * 4;
-                        let val_off = rows * k_dev * 4 + id_off;
-                        let h = &bank.host.as_slice()[..bytes];
-                        let tok = u32::from_le_bytes([
-                            h[id_off],
-                            h[id_off + 1],
-                            h[id_off + 2],
-                            h[id_off + 3],
-                        ]);
-                        let val = f32::from_le_bytes([
-                            h[val_off],
-                            h[val_off + 1],
-                            h[val_off + 2],
-                            h[val_off + 3],
-                        ]);
-                        top.push((tok, val));
-                    }
-                    top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                    results.push(top);
-                }
-                return Ok(results);
-            }
-        }
         let logits = logits_t
             .to_vec_f32()
             .map_err(grim_core::Error::Tensor)?;

@@ -793,8 +793,6 @@ struct VerifyDecisionBank {
     base: Option<std::sync::Arc<grim_backend_rocm::RocmDevice>>,
     ids_dev: Option<std::sync::Arc<dyn grim_tensor::BackendStorage>>,
     ids_host: Option<grim_backend_rocm::memory::pinned::RocmPinnedBuffer<u32>>,
-    /// Count of failed decision readbacks.
-    fallback_reads: std::sync::atomic::AtomicU64,
 }
 
 impl Default for VerifyDecisionBank {
@@ -803,7 +801,6 @@ impl Default for VerifyDecisionBank {
             base: None,
             ids_dev: None,
             ids_host: None,
-            fallback_reads: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -877,13 +874,8 @@ impl VerifyDecisionBank {
         };
         grim_backend_rocm::kernels::dflash2::sync_stream(producer_stream.cast())
             .map_err(grim_core::Error::Tensor)?;
-        if let Err(e) =
-            grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(ids_dev_ptr, dst)
-        {
-            self.fallback_reads
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Err(grim_core::Error::Tensor(e));
-        }
+        grim_backend_rocm::kernels::dflash2::download_bytes_from_ptr(ids_dev_ptr, dst)
+            .map_err(grim_core::Error::Tensor)?;
         Ok(host.as_slice()[..m].to_vec())
     }
 }

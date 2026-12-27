@@ -2755,6 +2755,11 @@ pub fn upload_bytes_async_on_stream(
             "dflash2 upload_bytes_async_on_stream: pinned staging unavailable".into(),
         ));
     }
+    // Ring-slot ordering: every staged H2D waits for the previous one before
+    // overwriting a slot, then records the event (same chain as
+    // `RocmDevice::write_i32_scalar`). Without this, an in-flight staged copy
+    // can read a ring slot overwritten by a later step.
+    let _ev = crate::memory::pinned::h2d_stage_order_event(device.ordinal(), stream.cast())?;
     let err = unsafe {
         grim_hip_sys::hipMemcpyHtoDAsync(
             dst_ptr as *mut c_void,
@@ -2768,6 +2773,7 @@ pub fn upload_bytes_async_on_stream(
             "dflash2 upload_bytes_async_on_stream failed: {err:?}"
         )));
     }
+    crate::memory::pinned::h2d_stage_record(device.ordinal(), stream.cast())?;
     Ok(())
 }
 

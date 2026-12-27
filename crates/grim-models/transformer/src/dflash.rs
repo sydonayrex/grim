@@ -617,10 +617,13 @@ pub struct DFlash2GpuState {
     /// Persistent logits staging buffer `[steps, row_stride]` for graph-captured `topk16`.
     pub tail_logits_buf: std::sync::Mutex<Option<(usize, Box<dyn grim_tensor::BackendStorage>)>>,
     /// Cached `hipGraphExec_t` handles for the fixed-shape draft tail (`topk16` + `selector_hidden`),
-    /// keyed by `(steps, row_stride, valid_vocab, k_eff)`.
+    /// keyed by shape plus every baked device pointer `(steps, row_stride, valid_vocab, k_eff,
+    /// tail_logits_ptr, h_ptr, selector_hidden_ptr, selector_hidden_scales_ptr)`.
+    /// A graph exec bakes its kernel argument pointers at capture; keying on them
+    /// prevents silent replay against a reallocated/stale buffer.
     pub tail_graphs: std::sync::Mutex<
         std::collections::HashMap<
-            (usize, usize, usize, usize),
+            (usize, usize, usize, usize, u64, u64, u64, u64),
             std::sync::Arc<grim_backend_rocm::kernels::dflash2::DFlash2GraphExec>,
         >,
     >,
@@ -2756,7 +2759,17 @@ impl DFlash2Model {
             gpu.selector_hidden.device_ptr(),
             gpu.q8_row_scales.get("selector_hidden").and_then(|s| s.device_ptr()),
         );
-        let graph_key = (steps, row_stride, valid_vocab, k_eff);
+        let (sh_ptr, sc_sh) = sh_pair;
+        let graph_key = (
+            steps,
+            row_stride,
+            valid_vocab,
+            k_eff,
+            tail_logits_ptr,
+            h_ptr,
+            sh_ptr.unwrap_or(0),
+            sc_sh.unwrap_or(0),
+        );
         let cached_graph = gpu
             .tail_graphs
             .lock()
@@ -2835,7 +2848,6 @@ impl DFlash2Model {
             // Capture-ready full draft tail: topk16 + selector_hidden GEMM + select.
             // Anchor and all per-step inputs live in persistent device buffers, so
             // one captured graph serves every anchor without recapture.
-            let (sh_ptr, sc_sh) = sh_pair;
             let has_sh_weights = gpu.w4_packed.contains_key("selector_hidden") || sc_sh.is_some();
             let run_tail = || -> grim_tensor::error::Result<()> {
                 grim_backend_rocm::kernels::dflash2::launch_dflash2_topk16_rows_on_stream(

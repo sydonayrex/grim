@@ -195,9 +195,6 @@ pub fn copy_route(
             }
         }
         RouteLink::HostBounce => {
-            static HOST_BOUNCE_FALLBACKS: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
-            HOST_BOUNCE_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let staging = take_staging(stream, len, src_device)?;
             // P1-3: plain `hipMemcpyAsync` executes against the calling thread's CURRENT device, but each leg dereferences a pointer owned by a specific device: the D2H leg reads `src_ptr` (src_device), the H2D leg writes `dst_ptr` (dst_device).
             // Pin each leg to its pointer's owner or the leg silently no-ops / faults on.
