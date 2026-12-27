@@ -808,11 +808,13 @@ impl Default for VerifyDecisionBank {
 impl VerifyDecisionBank {
     fn ensure(&mut self, rocm: &std::sync::Arc<grim_backend_rocm::RocmDevice>, m: usize) -> Result<()> {
         use grim_tensor::CoreTensorOps as _;
-        if self.base.as_deref().map(|d| d.ordinal()) != Some(rocm.ordinal()) {
-            // Rebind on ordinal change: pinned buffers and HIP events are context-bound.
+        let cur_cap = self.ids_host.as_ref().map(|b| b.as_slice().len()).unwrap_or(0);
+        if self.base.as_deref().map(|d| d.ordinal()) != Some(rocm.ordinal()) || cur_cap < m {
+            // Rebind on ordinal change or grow when `m` exceeds the pinned bank capacity:
+            // pinned buffers and HIP events are context-bound.
             *self = Self::default();
             self.base = Some(std::sync::Arc::clone(rocm));
-            let cap = m.max(1);
+            let cap = m.max(dflash2_graph_m_cap()).max(1);
             self.ids_dev = Some(std::sync::Arc::from(
                 rocm
                     .zeros(
