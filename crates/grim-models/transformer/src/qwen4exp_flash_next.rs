@@ -6783,7 +6783,7 @@ impl Qwen38FlashNext {
                 let host_budget = grim_core::memory_certificate::probe_host_ram_budget()
                     .available_bytes
                     .saturating_sub(6u64 << 30);
-                let default_split = if crate::native_mtp::flash_mtp_enabled() { 18 } else { 22 };
+                let default_split = if crate::qwen4_mtp::flash_mtp_gate_env() { 18 } else { 22 };
                 let forced_split: Option<usize> = std::env::var("GRIM_QWEN4_SPLIT_AT")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())

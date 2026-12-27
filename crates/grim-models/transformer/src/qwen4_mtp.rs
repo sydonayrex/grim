@@ -238,8 +238,9 @@ pub struct DraftSlotMark {
     pub pool_appended: Option<usize>,
     /// Recurrent (conv + delta-rule) state before the draft.
     pub cache: Option<crate::qwen4exp_gdn::Qwen38GdnCache>,
-    /// Post-step marks after each draft step `0..steps` so partial accepts
-    /// (`1 <= advanced < depth`) restore the exact committed draft-slot state.
+    /// Post-step marks after each emitted draft (one per emitted token, at most
+    /// `steps`) so partial accepts (`1 <= advanced < depth`) restore the exact
+    /// committed draft-slot state.
     pub steps: Vec<DraftStepMark>,
 }
 
@@ -355,11 +356,17 @@ impl Qwen4MtpProvider {
         Self::load(ws, cfg, tp, base).map(Some)
     }
 
-    /// Number of leading draft rows whose confidence clears `GRIM_MTP_MIN_CONF`.
+    /// Number of draft rows the confidence policy emits: the first draft is
+    /// always emitted, subsequent rows require `>= GRIM_MTP_MIN_CONF`.
     pub fn effective_depth(rows: usize, conf: &[f32]) -> usize {
+        if rows == 0 {
+            return 0;
+        }
         let min_conf = mtp_min_conf();
-        conf.iter()
-            .take(rows)
+        1 + conf
+            .iter()
+            .skip(1)
+            .take(rows - 1)
             .take_while(|&&c| c >= min_conf)
             .count()
     }
@@ -595,9 +602,20 @@ impl Qwen4MtpProvider {
         {
             return Ok(false);
         }
-        let mark = state.draft_slot_mark.take().expect("checked above");
         let slot = self.cfg.num_layers;
         let accepted = accepted_tokens.min(self.depth.max(1));
+        // Validate before consuming the mark: a too-large accepted count must
+        // leave the mark intact for the caller's next rollback attempt.
+        if accepted > 0
+            && !state
+                .draft_slot_mark
+                .as_ref()
+                .map(|m| m.steps.len() >= accepted)
+                .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let mark = state.draft_slot_mark.take().expect("checked above");
         let (qsa_len, k_len, v_len, dev_len, pool_appended, cache) = if accepted == 0 {
             (
                 mark.qsa_len,
