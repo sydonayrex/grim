@@ -245,7 +245,10 @@ impl FamilyParams {
             self.spec_width = truthy(Some(&v));
         }
         if let Some(v) = env("GRIM_QSA_DEVICE_GATHER") {
-            self.qsa_device_gather = truthy(Some(&v));
+            self.qsa_device_gather = !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            );
         }
         if let Some(v) = env("GRIM_ATTN_DETERMINISTIC") {
             self.attn_deterministic_under_mtp = truthy(Some(&v));

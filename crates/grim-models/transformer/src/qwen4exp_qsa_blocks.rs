@@ -447,7 +447,7 @@ pub fn allocate_blocks(cells: &[CellInfo], n_blocks: usize, r: usize) -> Result<
 pub const QSA_DEVICE_POOL_MAX_ROWS: usize = 8;
 
 /// Whether the QSA device indexer pool may serve this call
-/// (`GRIM_QSA_DEVICE_POOL=1`, T8).
+/// (`GRIM_QSA_DEVICE_POOL` default on, T8).
 ///
 /// The device pool appends the indexer keys on the device and feeds the pooled
 /// rows straight to the score kernel, so it does NOT advance the host mirror

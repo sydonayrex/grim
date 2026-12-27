@@ -3755,10 +3755,12 @@ impl Qwen38FlashNextBlock {
                 // token alone. Host-resident f32 for now (a device/quantized
                 // cache is a later optimization).
                 let kv_row = (*num_kv_heads * *head_dim).max(1);
-                let force_host_fallback = matches!(
-                    std::env::var("GRIM_QSA_HOST_FALLBACK").as_deref(),
-                    Ok("1" | "true" | "on")
-                );
+                let device_gather = qsa_device_gather_enabled();
+                let force_host_fallback = !device_gather
+                    || matches!(
+                        std::env::var("GRIM_QSA_HOST_FALLBACK").as_deref(),
+                        Ok("1" | "true" | "on")
+                    );
                 let dev_arena_ok = if write_kv && !x.device().is_cpu() && !force_host_fallback {
                     if let Some(slot) = dev_kv.as_deref_mut() {
                         if slot.is_none() {
@@ -4369,7 +4371,6 @@ impl Qwen38FlashNextBlock {
                 };
 
                 let out_shape = Shape::new(vec![seq_len, *num_heads * *head_dim]);
-                let device_gather = qsa_device_gather_enabled();
                 if !device_gather && std::env::var_os("GRIM_QSA_STAGE_TIMES").is_some() {
                     eprintln!(
                         "[qsa-stage] {:28} {:>9}  configured host fallback (GRIM_QSA_DEVICE_GATHER=0)",
@@ -5606,13 +5607,13 @@ pub struct Qwen38DevKvArena {
     pub row_dim: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
-    /// Device QSA indexer pool (T8, `GRIM_QSA_DEVICE_POOL=1`), per layer.
+    /// Device QSA indexer pool (T8, `GRIM_QSA_DEVICE_POOL` default on), per layer.
     pub idx_pool: Option<QsaIndexerPool>,
 }
 
 /// Device-resident QSA indexer pool for one full-attention layer (T8).
 ///
-/// With `GRIM_QSA_DEVICE_POOL=1` the raw indexer keys stay on the device: each
+/// With `GRIM_QSA_DEVICE_POOL` on (default) the raw indexer keys stay on the device: each
 /// token is appended and, when its block completes, mean-pooled + RMS-normed +
 /// rotated by `grim_qsa_indexer_append_pool`, and the pooled rows feed
 /// `grim_qsa_index_score_rows` directly. The host mirror (`qsa_keys`) is NOT
