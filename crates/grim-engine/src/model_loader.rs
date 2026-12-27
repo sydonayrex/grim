@@ -67,7 +67,7 @@ fn maybe_attach_qwen35_loop_adapter(model: &mut Qwen35) -> Result<()> {
     Ok(())
 }
 
-/// Wraps the trunk in the Qwen4 MTP draft provider when `GRIM_FLASH_MTP` is set.
+/// Wraps the trunk in the Qwen4 MTP draft provider by default (`GRIM_FLASH_MTP=0` disables).
 ///
 /// The provider owns the trunk and implements `CausalLm + MtpDepthProvider`, so
 /// `run.rs` can hand it to the speculative adapter. An explicitly requested

@@ -149,6 +149,7 @@ impl Qwen4MtpHead {
             }
         }
 
+        count_draft_host_copy(token_embedding.device().is_cpu());
         let e_v = e.to_vec_f32()?;
         let hn_v = hn.to_vec_f32()?;
         let mut out = vec![0.0f32; rows * hc * h];
@@ -240,6 +241,63 @@ pub struct DraftSlotMark {
     /// Post-step marks after each draft step `0..steps` so partial accepts
     /// (`1 <= advanced < depth`) restore the exact committed draft-slot state.
     pub steps: Vec<DraftStepMark>,
+}
+
+/// Counts host round-trips of draft-path tensors on device runs (`0` on the D2D route).
+pub static QWEN4_MTP_DRAFT_HOST_COPIES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn count_draft_host_copy(device_is_cpu: bool) {
+    if !device_is_cpu {
+        QWEN4_MTP_DRAFT_HOST_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Truncate draft-slot KV/QSA caches and restore the recurrent state to a marked
+/// snapshot. Only shrinks lengths; the device arena length and pool counter are
+/// restored alongside the host mirrors.
+fn apply_draft_slot_snapshot(
+    state: &mut crate::qwen4exp_flash_next::Qwen38GdnSession,
+    slot: usize,
+    qsa_len: usize,
+    k_len: usize,
+    v_len: usize,
+    dev_len: Option<usize>,
+    pool_appended: Option<usize>,
+    cache: Option<crate::qwen4exp_gdn::Qwen38GdnCache>,
+) {
+    state.qsa_keys[slot].truncate(qsa_len);
+    state.kv_k[slot].truncate(k_len);
+    state.kv_v[slot].truncate(v_len);
+    if let Some(c) = cache {
+        state.caches[slot] = c;
+    }
+    if let Some(arena) = state.dev_kv.get_mut(slot).and_then(|a| a.as_mut()) {
+        if let Some(l) = dev_len {
+            if l <= arena.len {
+                arena.len = l;
+                if let (Some(ord), Some(len_r)) = (
+                    arena.len_dev.device().ordinal(),
+                    arena
+                        .len_dev
+                        .storage()
+                        .as_any()
+                        .downcast_ref::<grim_backend_rocm::RocmStorage>(),
+                ) {
+                    if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                        let _ = rocm.write_i32_scalar(len_r, l as i32);
+                    }
+                }
+            }
+        }
+        if let Some(app) = pool_appended {
+            if let Some(pool) = arena.idx_pool.as_mut() {
+                if app <= pool.appended {
+                    pool.appended = app;
+                }
+            }
+        }
+    }
 }
 
 /// `MtpDepthProvider` adapter over [`Qwen4MtpHead`] for the speculative path.
@@ -513,10 +571,64 @@ impl CausalLm for Qwen4MtpProvider {
     }
 }
 
+impl Qwen4MtpProvider {
+    /// Eager rollback of the draft slot after a verify window: shrink the
+    /// draft KV/QSA/recurrent state back to `accepted_tokens` committed rows.
+    /// Returns `true` when a mark was consumed and state was restored.
+    pub fn rollback_draft_slot_to_accepted(
+        &self,
+        session: &mut dyn SessionT,
+        base_pos: u32,
+        accepted_tokens: usize,
+    ) -> Result<bool> {
+        let Some(state) = session
+            .model_state_mut()
+            .and_then(|s| s.downcast_mut::<crate::qwen4exp_flash_next::Qwen38GdnSession>())
+        else {
+            return Ok(false);
+        };
+        if !state
+            .draft_slot_mark
+            .as_ref()
+            .map(|m| m.pos.saturating_add(1) == base_pos)
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let mark = state.draft_slot_mark.take().expect("checked above");
+        let slot = self.cfg.num_layers;
+        let accepted = accepted_tokens.min(self.depth.max(1));
+        let (qsa_len, k_len, v_len, dev_len, pool_appended, cache) = if accepted == 0 {
+            (
+                mark.qsa_len,
+                mark.k_len,
+                mark.v_len,
+                mark.dev_len,
+                mark.pool_appended,
+                mark.cache,
+            )
+        } else if let Some(sm) = mark.steps.get(accepted - 1) {
+            (
+                sm.qsa_len,
+                sm.k_len,
+                sm.v_len,
+                sm.dev_len,
+                sm.pool_appended,
+                sm.cache.clone(),
+            )
+        } else {
+            return Ok(false);
+        };
+        apply_draft_slot_snapshot(
+            state, slot, qsa_len, k_len, v_len, dev_len, pool_appended, cache,
+        );
+        Ok(true)
+    }
+}
+
 impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
     fn mtp_depth(&self) -> usize {
-        // Decided at load: the draft path serves only the heads that were
-        // loaded (`nextn_layers`), never more than the hard cap.
+        // Decided at load: default-on with `GRIM_FLASH_MTP=0` kill switch; capped at the hard max.
         self.depth
     }
 
@@ -579,6 +691,7 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                     wide.device().clone(),
                 )
             } else {
+                count_draft_host_copy(wide.device().is_cpu());
                 let v = wide.to_vec_f32()?;
                 let t = cpu_tensor(
                     v[(rows - 1) * hc_dim..].to_vec(),
@@ -784,7 +897,32 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                     break;
                 }
             };
-            if conf < min_conf {
+            if step > 0 && conf < min_conf {
+                // `draft_step` already appended a row: restore the pre-step
+                // snapshot so no un-emitted row conditions later drafts and
+                // `mark.steps` stays aligned with emitted tokens.
+                let (qsa_len, k_len, v_len, dev_len, pool_appended, cache) =
+                    match mark.steps.last() {
+                        Some(sm) => (
+                            sm.qsa_len,
+                            sm.k_len,
+                            sm.v_len,
+                            sm.dev_len,
+                            sm.pool_appended,
+                            sm.cache.clone(),
+                        ),
+                        None => (
+                            mark.qsa_len,
+                            mark.k_len,
+                            mark.v_len,
+                            mark.dev_len,
+                            mark.pool_appended,
+                            mark.cache.clone(),
+                        ),
+                    };
+                apply_draft_slot_snapshot(
+                    &mut state, slot, qsa_len, k_len, v_len, dev_len, pool_appended, cache,
+                );
                 break;
             }
             if let Ok(mut c) = self.last_confidence.lock() {
@@ -870,6 +1008,29 @@ mod tests {
     #[test]
     fn depth_requires_flash_mtp() {
         assert_eq!(qwen4_mtp_depth(2, false), 0);
+    }
+
+    #[test]
+    fn draft_slot_snapshot_restores_rejected_rows() {
+        let slot = 2;
+        let mut state = crate::qwen4exp_flash_next::Qwen38GdnSession::default();
+        state.qsa_keys.resize(slot + 1, vec![1.0, 2.0, 3.0]);
+        state.kv_k.resize(slot + 1, vec![4.0, 5.0, 6.0]);
+        state.kv_v.resize(slot + 1, vec![7.0, 8.0, 9.0]);
+        state.caches.resize(slot + 1, Default::default());
+        apply_draft_slot_snapshot(
+            &mut state,
+            slot,
+            2,
+            1,
+            1,
+            None,
+            None,
+            Some(Default::default()),
+        );
+        assert_eq!(state.qsa_keys[slot], vec![1.0, 2.0]);
+        assert_eq!(state.kv_k[slot], vec![4.0]);
+        assert_eq!(state.kv_v[slot], vec![7.0]);
     }
 
     #[test]
