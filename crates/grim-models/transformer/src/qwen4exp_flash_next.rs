@@ -2433,11 +2433,36 @@ pub struct Qwen38FlashNextBlock {
     pub gated_residual_scale: f32,
 }
 
-/// Tier-1 transfer: device-side QSA gather (Q4). Default OFF. When off, the
-/// existing host indexer/masked-softmax oracle is the only path.
+/// Shared env policy for the QSA device paths: default ON, with explicit
+/// `0` / `false` / `off` / `no` opt-out to the host fallback.
+fn env_truthy_default_on(name: &str) -> bool {
+    !matches!(
+        std::env::var(name)
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Tier-1 transfer: device-side QSA gather (Q4). Default ON; set
+/// `GRIM_QSA_DEVICE_GATHER=0` (or `false` / `off` / `no`) for the host
+/// indexer/masked-softmax oracle.
 #[inline]
 pub fn qsa_device_gather_enabled() -> bool {
-    std::env::var("GRIM_QSA_DEVICE_GATHER").ok().as_deref() == Some("1")
+    env_truthy_default_on("GRIM_QSA_DEVICE_GATHER")
+}
+
+/// Device-side QSA top-k select. Default ON; host selection otherwise.
+#[inline]
+pub fn qsa_device_select_enabled() -> bool {
+    env_truthy_default_on("GRIM_QSA_DEVICE_SELECT")
+}
+
+/// Device QSA indexer pool. Default ON; still refuses under capture.
+#[inline]
+pub fn qsa_device_pool_enabled() -> bool {
+    env_truthy_default_on("GRIM_QSA_DEVICE_POOL")
 }
 
 /// Gathers selected K/V rows (`sel`) on ROCm via `launch_kv_gather_f32` and runs
@@ -3850,23 +3875,20 @@ impl Qwen38FlashNextBlock {
                         let rotary_dim =
                             (((*head_dim as f32) * cfg.partial_rotary_factor) as usize)
                                 .min(idx_dim);
-                        // T8 device indexer pool (`GRIM_QSA_DEVICE_POOL=1`):
-                        // keys are appended and pooled on the device and the
-                        // pooled rows feed the score kernel in place, so the
-                        // host mirror (`qsa_keys`) is NOT advanced. The mirror
-                        // is still consumed by the host fallback and the
-                        // bounds check, which is why both force the host path
-                        // (`qwen4exp_qsa_blocks::device_pool_active`).
+                        // T8 device indexer pool (`GRIM_QSA_DEVICE_POOL`, default
+                        // on; `=0` opts out): keys are appended and pooled on the
+                        // device and the pooled rows feed the score kernel in
+                        // place, so the host mirror (`qsa_keys`) is NOT
+                        // advanced. The mirror is still consumed by the host
+                        // fallback and the bounds check, which is why both force
+                        // the host path (`qwen4exp_qsa_blocks::device_pool_active`).
                         let bounds_check = std::env::var_os("GRIM_QSA_BOUNDS_CHECK").is_some();
                         let rocm_opt = branch_attn
                             .device()
                             .ordinal()
                             .and_then(grim_backend_rocm::RocmDevice::shared_if_alive);
                         let pool_active = crate::qwen4exp_qsa_blocks::device_pool_active(
-                            matches!(
-                                std::env::var("GRIM_QSA_DEVICE_POOL").as_deref(),
-                                Ok("1" | "true" | "on")
-                            ),
+                            qsa_device_pool_enabled(),
                             !branch_attn.device().is_cpu(),
                             dev_kv.as_deref().and_then(|s| s.as_ref()).is_some(),
                             force_host_fallback,
@@ -4347,6 +4369,14 @@ impl Qwen38FlashNextBlock {
                 };
 
                 let out_shape = Shape::new(vec![seq_len, *num_heads * *head_dim]);
+                let device_gather = qsa_device_gather_enabled();
+                if !device_gather && std::env::var_os("GRIM_QSA_STAGE_TIMES").is_some() {
+                    eprintln!(
+                        "[qsa-stage] {:28} {:>9}  configured host fallback (GRIM_QSA_DEVICE_GATHER=0)",
+                        "device gather",
+                        "off"
+                    );
+                }
                 let dev_qsa_out: Option<Tensor> = if qsa_direct_dense {
                     if let Some(arena) = dev_kv.as_deref().and_then(|s| s.as_ref()) {
                         let ord = x.device().ordinal();
@@ -4568,6 +4598,7 @@ impl Qwen38FlashNextBlock {
                 } else if seq_len == 1
                     && !x.device().is_cpu()
                     && !force_host_fallback
+                    && device_gather
                 {
                     if let Some(sel) = qsa_masks.as_ref().and_then(|m| m.first()) {
                         if !sel.is_empty() {

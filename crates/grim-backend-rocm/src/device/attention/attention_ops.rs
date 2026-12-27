@@ -5745,8 +5745,9 @@ fn trace_moe_dup(
 
 /// Whether the device-side QSA select is enabled (`GRIM_QSA_DEVICE_SELECT`).
 ///
-/// Default off: the host path in the model layer stays in charge and
-/// [`launch_qsa_topk_select`] is a no-op.
+/// Default on: set `GRIM_QSA_DEVICE_SELECT=0` (or `false` / `off` / `no`) to
+/// keep the host path in the model layer in charge and make
+/// [`launch_qsa_topk_select`] a no-op.
 fn qsa_device_select_enabled() -> bool {
     qsa_device_select_enabled_for(
         crate::device::util::knobs::GRIM_QSA_DEVICE_SELECT
@@ -5755,9 +5756,12 @@ fn qsa_device_select_enabled() -> bool {
     )
 }
 
-/// Opt-in policy: only an explicit truthy value enables the device path.
+/// Default-on policy: an explicit falsy value opts out to the host path.
 fn qsa_device_select_enabled_for(raw: Option<&str>) -> bool {
-    matches!(raw, Some("1" | "true" | "on"))
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
 }
 
 /// Host-side geometry/dispatch decision for [`launch_qsa_topk_select`].
@@ -5839,9 +5843,9 @@ fn qsa_topk_select_geometry(
 /// into `out_idx` (ascending) and per-row counts into `out_count` - the device
 /// buffers the attention mask builder consumes.
 ///
-/// Gated by `GRIM_QSA_DEVICE_SELECT` (default off): with the gate off this is a
-/// no-op and the host path is unchanged. Once the gate is on, a bad geometry is
-/// an error, never a fallback.
+/// Gated by `GRIM_QSA_DEVICE_SELECT` (default on): with `=0` (or `false` /
+/// `off` / `no`) this is a no-op and the host path is unchanged. When enabled,
+/// a bad geometry is an error, never a fallback.
 pub fn launch_qsa_topk_select(
     rocm: &RocmDevice,
     scores: &RocmStorage,
@@ -5947,9 +5951,13 @@ mod qsa_select_geometry_tests {
     }
 
     #[test]
-    fn device_select_is_opt_in() {
-        assert!(!qsa_device_select_enabled_for(None));
+    fn device_select_defaults_on_with_explicit_opt_out() {
+        assert!(qsa_device_select_enabled_for(None));
         assert!(!qsa_device_select_enabled_for(Some("0")));
+        assert!(!qsa_device_select_enabled_for(Some("false")));
+        assert!(!qsa_device_select_enabled_for(Some("off")));
+        assert!(!qsa_device_select_enabled_for(Some("no")));
+        assert!(!qsa_device_select_enabled_for(Some(" OFF ")));
         assert!(qsa_device_select_enabled_for(Some("1")));
         assert!(qsa_device_select_enabled_for(Some("true")));
         assert!(qsa_device_select_enabled_for(Some("on")));

@@ -69,7 +69,9 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_MOE_EXPERT_RUN` | `1` / `true` / `on` enables the expert-run MoE arm (one weight panel per expert run instead of per routed slot; IQ3_S) | off | grim-backend-rocm |
 | `GRIM_MXFP4_FUSED_GEMM` | `1` / `true` forces on; `0` / `false` / `off` / `no` forces off | arch-confirmed (RDNA4 gfx12x, UDNA gfx13x, CDNA4 gfx95x) | grim-backend-rocm |
 | `GRIM_Q4K_REPRO` | `set` (`=1`) enables Q4K repro diag tests | off | grim-backend-rocm |
-| `GRIM_QSA_DEVICE_SELECT` | `1` / `true` enables device-side QSA selection (host selection otherwise) | off | grim-backend-rocm |
+| `GRIM_QSA_DEVICE_GATHER` | `0` / `false` / `off` / `no` forces the host QSA indexer/masked-softmax path | on | grim-models-transformer, grim-core |
+| `GRIM_QSA_DEVICE_POOL` | `0` / `false` / `off` / `no` disables the device QSA indexer pool (still refused under capture) | on | grim-models-transformer |
+| `GRIM_QSA_DEVICE_SELECT` | `0` / `false` / `off` / `no` forces host-side QSA selection (device select otherwise) | on | grim-backend-rocm, grim-models-transformer |
 | `GRIM_Q4K_TILED` | `1` / `true` / `on` enables the tiled Q4K path | off | grim-backend-rocm |
 | `GRIM_RCCL_TOPOLOGY` | `symmetric` / `asymmetric` (test assertion selector) | unset (no assertion) | grim-backend-rocm |
 | `GRIM_ROCM_MANAGED_ALLOCATIONS` | `1` / `true` / `always` forces managed memory; `auto` uses VRAM checks | unset (off) | grim-backend-rocm |

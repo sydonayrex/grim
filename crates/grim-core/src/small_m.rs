@@ -183,7 +183,7 @@ impl Default for FamilyParams {
             mtp_max_verify_width: 8,
             spec_width: false,
             gdn_chunk_min_m: 0,
-            qsa_device_gather: false,
+            qsa_device_gather: true,
             attn_deterministic_under_mtp: true,
             attn_splitk: true,
             moe_prefill_gemm_min_rows: 32,
@@ -652,7 +652,7 @@ mod tests {
             assert_eq!(p.moe_prefill_gemm_min_rows, 32, "{flavor}");
             assert_eq!(p.mtp_max_verify_width, 8, "{flavor}");
             assert!(!p.spec_width, "{flavor}");
-            assert!(!p.qsa_device_gather, "{flavor}");
+            assert!(p.qsa_device_gather, "{flavor}");
         }
     }
 

@@ -145,24 +145,12 @@ fn indexer_keys_accumulate_across_decode_steps() {
 }
 
 #[test]
-fn qsa_device_gather_env_gate_defaults_off_and_enables_on_1() {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+fn qsa_device_gather_defaults_on_and_can_fall_back_to_host() {
     let prev = std::env::var("GRIM_QSA_DEVICE_GATHER").ok();
     unsafe { std::env::remove_var("GRIM_QSA_DEVICE_GATHER") };
-    assert!(
-        !grim_models_transformer::qwen4exp_flash_next::qsa_device_gather_enabled(),
-        "default must be OFF"
-    );
-    unsafe { std::env::set_var("GRIM_QSA_DEVICE_GATHER", "1") };
-    assert!(
-        grim_models_transformer::qwen4exp_flash_next::qsa_device_gather_enabled(),
-        "GRIM_QSA_DEVICE_GATHER=1 must enable"
-    );
-    unsafe {
-        match prev {
-            Some(v) => std::env::set_var("GRIM_QSA_DEVICE_GATHER", v),
-            None => std::env::remove_var("GRIM_QSA_DEVICE_GATHER"),
-        }
-    }
+    assert!(grim_models_transformer::qwen4exp_flash_next::qsa_device_gather_enabled());
+    unsafe { std::env::set_var("GRIM_QSA_DEVICE_GATHER", "false") };
+    assert!(!grim_models_transformer::qwen4exp_flash_next::qsa_device_gather_enabled());
+    match prev { Some(v) => unsafe { std::env::set_var("GRIM_QSA_DEVICE_GATHER", v) },
+                 None => unsafe { std::env::remove_var("GRIM_QSA_DEVICE_GATHER") } }
 }
