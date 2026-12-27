@@ -1460,65 +1460,6 @@ impl RocmDevice {
         Arc::clone(&self.allocator)
     }
 
-    /// Non-owning `BackendStorage` view over mapped coherent pinned host memory
-    /// (`hipHostMallocCoherent | hipHostMallocMapped`), so GPU kernels and D2D
-    /// copies can read it over PCIe without a separate H2D allocation.
-    pub fn mapped_host_storage(
-        &self,
-        dev_ptr: u64,
-        bytes: usize,
-    ) -> Result<Box<dyn BackendStorage>> {
-        if dev_ptr == 0 {
-            return Err(Error::Backend(
-                "mapped_host_storage: null device pointer".into(),
-            ));
-        }
-        Ok(Box::new(crate::memory::storage::RocmStorage::device_view(
-            dev_ptr,
-            bytes,
-            Shape::new(vec![bytes]),
-            grim_tensor::DType::U8,
-            grim_tensor::QuantProvenance::default(),
-            self.ordinal,
-            Arc::clone(&self.allocator),
-        )))
-    }
-
-    /// Non-owning byte-slice view of an existing device or mapped-host storage.
-    /// Owns no memory; the backing allocation must outlive the view.
-    pub fn byte_view(
-        &self,
-        src: &dyn grim_tensor::BackendStorage,
-        byte_offset: usize,
-        bytes: usize,
-        shape: Shape,
-        dtype: grim_tensor::DType,
-    ) -> Result<Box<dyn BackendStorage>> {
-        let base = src
-            .device_ptr()
-            .ok_or_else(|| Error::Backend("byte_view: source lacks a device pointer".into()))?;
-        let src_bytes = crate::as_rocm(src)
-            .map_err(|e| Error::Backend(e.to_string()))?
-            .bytes();
-        let end = byte_offset
-            .checked_add(bytes)
-            .ok_or_else(|| Error::Backend("byte_view: offset overflow".into()))?;
-        if end > src_bytes {
-            return Err(Error::Backend(format!(
-                "byte_view: [{byte_offset}..{end}] exceeds source {src_bytes} bytes"
-            )));
-        }
-        Ok(Box::new(crate::memory::storage::RocmStorage::device_view(
-            base + byte_offset as u64,
-            bytes,
-            shape,
-            dtype,
-            src.provenance(),
-            self.ordinal,
-            Arc::clone(&self.allocator),
-        )))
-    }
-
     /// Number of real `hipModuleLoad` calls since device creation. Cache hits are [see: `module_cache_loads_each_kernel_once`]
     pub fn module_load_stats(&self) -> usize {
         self.module_load_count.load(Ordering::SeqCst)

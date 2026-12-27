@@ -25,8 +25,7 @@ use grim_core::memory_certificate::{
 use grim_core::model::{AdapterHandle, CausalLm, ModalityHint, Model, ModelConfig};
 use grim_core::session::SessionT;
 use grim_memory::moe_budget::{
-    INKLING2_LOOP_LAYER_PASSES, RAD_PLACE_MOVES_PER_STEP, ExpertTierPlanConfig, HeatProfile,
-    expert_placement_budget,
+    INKLING2_LOOP_LAYER_PASSES, ExpertTierPlanConfig, HeatProfile, expert_placement_budget,
 };
 use grim_memory::{ExpertPlacementTier, TieredExpertConfig, TieredExpertPlacement};
 use grim_nn::{Embedding, Linear, WeightSource};
@@ -1491,23 +1490,6 @@ struct LayerGpuExpertBank {
     nvfp4_gpu1: Option<(usize, ContiguousNvFp4Bank)>,
 }
 
-/// Task 1 hybrid overflow: ONE mapped coherent pinned host bank
-/// (`hipHostMallocCoherent | hipHostMallocMapped`) holding packed bytes of
-/// `PinnedRam` experts so the GPU can read them over PCIe, plus ONE GPU staging
-/// bank holding up to `RAD_PLACE_MOVES_PER_STEP` hot experts swapped per step.
-/// Eager only: capture forbids host-resident layers.
-struct MappedPinnedOverflow {
-    /// Owns the mapped pinned allocation (dropped only with `Inkling2Loop`).
-    _host: grim_backend_rocm::RocmPinnedBuffer<u8>,
-    host_storage: Box<dyn grim_tensor::BackendStorage>,
-    gpu_staging: Box<dyn grim_tensor::BackendStorage>,
-    per_expert_bytes: usize,
-    /// (layer, expert) -> byte offset into `host` / `gpu_staging` slot.
-    slots: Vec<((usize, usize), usize)>,
-    /// Hot experts swapped into `gpu_staging` in the last step.
-    hot_views: std::collections::HashMap<(usize, usize), (Device, Linear, Linear)>,
-}
-
 pub struct Inkling2Loop {
     pub cfg: Inkling2LoopConfig,
     pub device: Device,
@@ -1595,10 +1577,6 @@ pub struct Inkling2Loop {
     /// Last cumulative histogram returned by `read_route_hist`, to derive the
     /// per-step delta for decaying heat without a second readback.
     route_hist_last: std::sync::Mutex<Option<Vec<Vec<u64>>>>,
-    /// Active residency policy (one-card default / hybrid / flat).
-    pub residency: Inkling2Residency,
-    /// Mapped pinned host overflow bank + bounded per-step D2D hot swap (hybrid eager only).
-    mapped_overflow: std::sync::Mutex<Option<MappedPinnedOverflow>>,
 }
 
 /// Quantized K8V4 KV entry for a single token's KV heads (used on the 8 full-attention
@@ -1738,14 +1716,24 @@ pub fn p2p_counters() -> P2pCounters {
     }
 }
 
+/// Eager tier-plan mode: usage-weighted tier planning is active only on the
+/// eager ROCm path (`GRIM_INKLING2_CAPTURE_PLACEMENT=0`). Capture placement
+/// keeps whole-layer residency, so capture replay has no tier-plan consumer.
+pub fn eager_tier_plan_mode() -> bool {
+    !capture_placement_enabled()
+        && (residency_mode() == Inkling2Residency::Hybrid
+            || std::env::var("GRIM_MOE_TIER_PLAN").as_deref() == Ok("1"))
+}
+
 /// `GRIM_INKLING2_ROUTE_HIST=1` enables the device-side routing record (C3).
-/// Hybrid residency enables it by default (one readback per step, not per layer);
-/// `GRIM_INKLING2_ROUTE_HIST=0` opts out explicitly.
+/// In eager tier-plan mode it is on by default (one readback per step, not per
+/// layer) to feed decaying heat; elsewhere it is off unless explicitly opted in
+/// for `--save-heat` / histogram tests. `GRIM_INKLING2_ROUTE_HIST=0` opts out.
 pub fn route_hist_enabled() -> bool {
     match std::env::var("GRIM_INKLING2_ROUTE_HIST").ok().as_deref() {
         Some("0" | "false" | "off" | "OFF" | "FALSE") => false,
         Some("1" | "true" | "TRUE" | "on" | "ON") => true,
-        _ => residency_mode() == Inkling2Residency::Hybrid,
+        _ => eager_tier_plan_mode(),
     }
 }
 
@@ -3069,12 +3057,7 @@ impl Inkling2Loop {
                     weighted: true,
                     secondary_gpu: planned_secondary_ord,
                 };
-                let mut opts = grim_memory::moe_budget::ExpertTierPlanOptions::from_env();
-                if residency == Inkling2Residency::Hybrid && opts.pinned_ram_bytes.is_none() {
-                    // Mapped pinned host overflow: bounded to one bank allocation
-                    // (RAD_PLACE_MOVES_PER_STEP hot swaps per step).
-                    opts.pinned_ram_bytes = Some(2 * 1024 * 1024 * 1024);
-                }
+                let opts = grim_memory::moe_budget::ExpertTierPlanOptions::from_env();
                 let before = expert_placement.card_served_share(&heat);
                 match grim_memory::moe_budget::plan_expert_tiers_with(
                     &meta_model,
@@ -3740,93 +3723,6 @@ impl Inkling2Loop {
             expert_fmt.push(fmt);
         }
 
-        // Hybrid eager mapped pinned host overflow (Task 1): one mapped coherent
-        // pinned bank for all `PinnedRam` experts + one GPU staging bank for at
-        // most RAD_PLACE_MOVES_PER_STEP hot swaps per step. Capture forbids
-        // host-resident layers, so this stays eager-only.
-        let mut mapped_overflow = None;
-        if residency == Inkling2Residency::Hybrid && !capture_placement_enabled_on(&device) {
-            let mut pinned: Vec<(usize, usize)> = Vec::new();
-            for l in 0..cfg.num_hidden_layers {
-                for e in 0..cfg.n_routed_experts {
-                    if expert_placement.tier(l, e) == ExpertPlacementTier::PinnedRam
-                        && !expert_w13[l].bytes.is_empty()
-                        && !expert_w2[l].bytes.is_empty()
-                    {
-                        pinned.push((l, e));
-                    }
-                }
-            }
-            if !pinned.is_empty() {
-                let first = pinned[0].0;
-                let bpe13 = expert_w13[first].bytes.len() / cfg.n_routed_experts;
-                let bpe2 = expert_w2[first].bytes.len() / cfg.n_routed_experts;
-                if pinned.iter().any(|&(l, _)| {
-                    expert_w13[l].bytes.len() / cfg.n_routed_experts != bpe13
-                        || expert_w2[l].bytes.len() / cfg.n_routed_experts != bpe2
-                }) {
-                    return Err(grim_core::error::Error::Config(
-                        "inkling2 mapped pinned overflow: pinned experts must share one packed byte size".into(),
-                    ));
-                }
-                let per_expert_bytes = bpe13 + bpe2;
-                let total = pinned.len() * per_expert_bytes;
-                let base_ord = match device {
-                    Device::Rocm(o) => o as usize,
-                    _ => 0,
-                };
-                match grim_backend_rocm::RocmPinnedBuffer::alloc_mapped_on(base_ord, total) {
-                    Ok((mut host, dev_ptr)) => {
-                        for (i, &(l, e)) in pinned.iter().enumerate() {
-                            let off = i * per_expert_bytes;
-                            host.as_mut_slice()[off..off + bpe13].copy_from_slice(
-                                &expert_w13[l].bytes[e * bpe13..(e + 1) * bpe13],
-                            );
-                            host.as_mut_slice()[off + bpe13..off + per_expert_bytes].copy_from_slice(
-                                &expert_w2[l].bytes[e * bpe2..(e + 1) * bpe2],
-                            );
-                        }
-                        use grim_tensor::CoreTensorOps;
-                        let rocm = grim_backend_rocm::RocmDevice::shared(base_ord);
-                        match rocm
-                            .mapped_host_storage(dev_ptr, total)
-                            .and_then(|host_storage| {
-                                let staging = rocm.zeros(
-                                    &Shape::new(vec![
-                                        RAD_PLACE_MOVES_PER_STEP * per_expert_bytes,
-                                    ]),
-                                    grim_tensor::DType::U8,
-                                )?;
-                                Ok((host_storage, staging))
-                            }) {
-                            Ok((host_storage, gpu_staging)) => {
-                                eprintln!(
-                                    "[inkling2] hybrid mapped pinned host overflow: {} experts, {} MiB pinned, {} swaps/step",
-                                    pinned.len(),
-                                    total / (1 << 20),
-                                    RAD_PLACE_MOVES_PER_STEP
-                                );
-                                mapped_overflow = Some(MappedPinnedOverflow {
-                                    _host: host,
-                                    host_storage,
-                                    gpu_staging,
-                                    per_expert_bytes,
-                                    slots: pinned
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, key)| (key, i * per_expert_bytes))
-                                        .collect(),
-                                    hot_views: std::collections::HashMap::new(),
-                                });
-                            }
-                            Err(e) => eprintln!("[inkling2] mapped pinned overflow view failed: {e}"),
-                        }
-                    }
-                    Err(e) => eprintln!("[inkling2] mapped pinned overflow alloc failed: {e}"),
-                }
-            }
-        }
-
         let capture_placement = capture_placement_enabled_on(&device)
             && matches!(device, Device::Rocm(0));
         // T3.2 post-upload check: the metadata byte model planned the tiers.
@@ -4102,8 +3998,6 @@ impl Inkling2Loop {
             dflash2_taps_enabled: std::sync::atomic::AtomicBool::new(false),
             route_hist_dev,
             route_hist_last: std::sync::Mutex::new(None),
-            residency,
-            mapped_overflow: std::sync::Mutex::new(mapped_overflow),
             router_bias,
             router_bias_dev,
             router_bias_dev1,
@@ -4158,10 +4052,10 @@ impl Inkling2Loop {
     }
 
     /// One readback per step (never per layer) of the device-side routing
-    /// histogram written by `moe_gpu`, feeding decaying heat and
-    /// hysteresis-gated promotion on the GPU grouped path. Returns the number
-    /// of promotions in this step.
-    pub fn step_hot_hits(&self) -> grim_tensor::error::Result<usize> {
+    /// histogram written by `moe_gpu`, feeding decaying heat for
+    /// `--save-heat` export and load-time `GRIM_MOE_HEAT_PROFILE` tier plans.
+    /// Returns the number of routed experts observed in this step.
+    pub fn step_decaying_heat(&self) -> grim_tensor::error::Result<usize> {
         let Some(hist) = self.read_route_hist()? else {
             return Ok(0);
         };
@@ -4184,103 +4078,9 @@ impl Inkling2Loop {
         };
         let passes = self.layer_passes();
         let mut p = self.expert_placement.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(p.record_hot_hits(&delta, &passes))
+        Ok(p.decaying_heat_mut().observe_delta(&delta, &passes))
     }
 
-    /// One bounded D2D swap per eager decode step (hybrid only): copy up to
-    /// `RAD_PLACE_MOVES_PER_STEP` hottest `PinnedRam` experts' packed bytes from
-    /// the mapped coherent pinned host bank into the GPU staging bank over PCIe,
-    /// so hot overflow experts execute on GPU instead of host scalar `moe()`.
-    pub fn swap_mapped_overflow(&self) -> grim_tensor::error::Result<usize> {
-        let mut guard = self.mapped_overflow.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ov) = guard.as_mut() else {
-            return Ok(0);
-        };
-        let ord = match self.device {
-            Device::Rocm(o) => o as usize,
-            _ => 0,
-        };
-        use grim_tensor::MemoryOps;
-        let rocm = grim_backend_rocm::RocmDevice::shared(ord);
-        let heat = self
-            .expert_placement
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .decaying_heat()
-            .clone();
-        let mut hot: Vec<(f64, usize, usize, usize)> = ov
-            .slots
-            .iter()
-            .map(|&((l, e), off)| (heat.score(l, e), l, e, off))
-            .collect();
-        hot.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-        let n = hot.len().min(RAD_PLACE_MOVES_PER_STEP);
-        let mut views = std::collections::HashMap::new();
-        for (slot_i, &(_, l, e, host_off)) in hot.iter().enumerate().take(n) {
-            let staging_off = slot_i * ov.per_expert_bytes;
-            let src = rocm.byte_view(
-                ov.host_storage.as_ref(),
-                host_off,
-                ov.per_expert_bytes,
-                Shape::new(vec![ov.per_expert_bytes]),
-                grim_tensor::DType::U8,
-            )?;
-            rocm.copy_bytes_into(
-                ov.gpu_staging.as_ref(),
-                staging_off,
-                src.as_ref(),
-                0,
-                ov.per_expert_bytes,
-            )?;
-            let raw13 = &self.expert_w13[l];
-            let raw2 = &self.expert_w2[l];
-            let bpe13 = raw13.bytes.len() / self.cfg.n_routed_experts.max(1);
-            let bpe2 = raw2.bytes.len() / self.cfg.n_routed_experts.max(1);
-            if bpe13 + bpe2 > ov.per_expert_bytes {
-                continue;
-            }
-            let st13 = rocm.byte_view(
-                ov.gpu_staging.as_ref(),
-                staging_off,
-                bpe13,
-                Shape::new(raw13.shape.clone()),
-                raw13.dtype.clone(),
-            )?;
-            let st2 = rocm.byte_view(
-                ov.gpu_staging.as_ref(),
-                staging_off + bpe13,
-                bpe2,
-                Shape::new(raw2.shape.clone()),
-                raw2.dtype.clone(),
-            )?;
-            let t13 = Tensor::new(
-                std::sync::Arc::from(st13),
-                Shape::new(raw13.shape.clone()),
-                raw13.dtype.clone(),
-                raw13.provenance.clone(),
-                Device::Rocm(ord),
-            );
-            let t2 = Tensor::new(
-                std::sync::Arc::from(st2),
-                Shape::new(raw2.shape.clone()),
-                raw2.dtype.clone(),
-                raw2.provenance.clone(),
-                Device::Rocm(ord),
-            );
-            views.insert(
-                (l, e),
-                (Device::Rocm(ord), Linear::from_tensor(t13, None), Linear::from_tensor(t2, None)),
-            );
-        }
-        ov.hot_views = views;
-        Ok(n)
-    }
-
-    #[inline]
     fn w13_interleaved(&self) -> bool {
         match std::env::var("GRIM_INKLING2_W13_INTERLEAVED").as_deref() {
             Ok("1") => true,
@@ -4334,7 +4134,7 @@ impl Inkling2Loop {
         let plan = if let Ok(mut p) = self.expert_placement.lock() {
             let plan = p.plan_dispatch(layer, &experts);
             for &e in &experts {
-                let _ = p.record_hit_and_maybe_promote(layer, e);
+                p.record_usage(layer, e);
             }
             Some(plan)
         } else {
@@ -4370,14 +4170,6 @@ impl Inkling2Loop {
         let mut gpu0_work: Vec<(usize, f32, &Linear, &Linear)> = Vec::new();
         let mut gpu1_work: Vec<(usize, f32, &Device, &Linear, &Linear)> = Vec::new();
         let mut cpu_work: Vec<(usize, f32)> = Vec::new();
-        // Hybrid mapped pinned overflow: hot experts swapped into the GPU
-        // staging bank this step are served on GPU instead of host scalar `moe()`.
-        let hot_overflow = self
-            .mapped_overflow
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|ov| ov.hot_views.clone()))
-            .unwrap_or_default();
         for e in ordered {
             let w = experts
                 .iter()
@@ -4387,9 +4179,7 @@ impl Inkling2Loop {
             if tail_skip > 0.0 && w < tail_skip {
                 continue;
             }
-            if let Some((_, lin13, lin2)) = hot_overflow.get(&(layer, e)) {
-                gpu0_work.push((e, w, lin13, lin2));
-            } else if let Some(Some((edev, lin13, lin2))) = self
+            if let Some(Some((edev, lin13, lin2))) = self
                 .expert_gpu_banks
                 .get(layer)
                 .and_then(|b| b.experts.get(e))
@@ -4409,10 +4199,15 @@ impl Inkling2Loop {
                               e: usize,
                               lin13: &Linear,
                               lin2: &Linear|
-         -> Option<Vec<f32>> {
+         -> Vec<f32> {
+            macro_rules! fail {
+                ($op:expr, $err:expr) => {
+                    panic!("inkling2 moe l{layer} e{e} on {edev:?}: {}: {}", $op, $err)
+                };
+            }
             let s13 = self.expert_w13_second[layer][e];
             let s2 = self.expert_w2_second[layer][e];
-            let gu_dev = lin13.forward(x_dev).ok()?;
+            let gu_dev = lin13.forward(x_dev).unwrap_or_else(|err| fail!("w13 forward", err));
             let y_dev = if let Device::Rocm(ord) = *edev {
                 let rocm = grim_backend_rocm::RocmDevice::shared(ord as usize);
                 let (h_st, _) = rocm
@@ -4425,7 +4220,7 @@ impl Inkling2Loop {
                         self.cfg.mlp_up_softcap,
                         interleaved_w13,
                     )
-                    .ok()?;
+                    .unwrap_or_else(|err| fail!("swiglu softcap", err));
                 let h_dev = Tensor::new(
                     std::sync::Arc::from(h_st),
                     Shape::new(vec![1, inter]),
@@ -4433,13 +4228,13 @@ impl Inkling2Loop {
                     grim_tensor::QuantProvenance::default(),
                     edev.clone(),
                 );
-                let out_t = lin2.forward(&h_dev).ok()?;
+                let out_t = lin2.forward(&h_dev).unwrap_or_else(|err| fail!("w2 forward", err));
                 rocm.synchronize();
                 out_t
             } else {
-                let gu = gu_dev.to_vec_f32().ok()?;
+                let gu = gu_dev.to_vec_f32().unwrap_or_else(|err| fail!("w13 readback", err));
                 if gu.len() != 2 * inter {
-                    return None;
+                    fail!("w13 width", format!("got {}, expected {}", gu.len(), 2 * inter));
                 }
                 let mut h = vec![0.0f32; inter];
                 for i in 0..inter {
@@ -4455,18 +4250,18 @@ impl Inkling2Loop {
                         * softcap(u, self.cfg.mlp_up_softcap);
                 }
                 let h_cpu = grim_backend_cpu::cpu_tensor(h, Shape::new(vec![1, inter]));
-                lin2.forward(&h_cpu).ok()?
+                lin2.forward(&h_cpu).unwrap_or_else(|err| fail!("w2 forward", err))
             };
-            let mut y = y_dev.to_vec_f32().ok()?;
+            let mut y = y_dev.to_vec_f32().unwrap_or_else(|err| fail!("w2 readback", err));
             if y.len() != hidden {
-                return None;
+                fail!("w2 width", format!("got {}, expected {}", y.len(), hidden));
             }
             if (s2 - 1.0).abs() > 1e-7 {
                 for v in &mut y {
                     *v *= s2;
                 }
             }
-            Some(y)
+            y
         };
 
         // Run GPU 0 and GPU 1 expert groups concurrently (1 activation H2D per GPU).
@@ -4480,10 +4275,9 @@ impl Inkling2Loop {
                     let edev = g1_ref[0].2;
                     let x_dev = grim_nn::modules::move_to_device(&x_cpu, edev).unwrap_or(x_cpu);
                     for &(e, w, dev, lin13, lin2) in g1_ref {
-                        if let Some(y) = run_gpu_expert(&x_dev, dev, e, lin13, lin2) {
-                            for (a, &yv) in acc.iter_mut().zip(&y) {
-                                *a += w * yv;
-                            }
+                        let y = run_gpu_expert(&x_dev, dev, e, lin13, lin2);
+                        for (a, &yv) in acc.iter_mut().zip(&y) {
+                            *a += w * yv;
                         }
                     }
                     acc
@@ -4498,14 +4292,16 @@ impl Inkling2Loop {
                 let x_dev =
                     grim_nn::modules::move_to_device(&x_cpu, &self.device).unwrap_or(x_cpu);
                 for &(e, w, lin13, lin2) in &gpu0_work {
-                    if let Some(y) = run_gpu_expert(&x_dev, &self.device, e, lin13, lin2) {
-                        for (a, &yv) in acc0.iter_mut().zip(&y) {
-                            *a += w * yv;
-                        }
+                    let y = run_gpu_expert(&x_dev, &self.device, e, lin13, lin2);
+                    for (a, &yv) in acc0.iter_mut().zip(&y) {
+                        *a += w * yv;
                     }
                 }
             }
-            let acc1 = h1.and_then(|h| h.join().ok());
+            let acc1 = h1.map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| panic!("inkling2 moe l{layer} gpu1 expert thread panicked"))
+            });
             (acc0, acc1)
         });
 
@@ -7890,19 +7686,13 @@ impl Inkling2Loop {
             self.cfg.final_logit_softcapping,
         )?;
         rocm0.synchronize();
-        // Task 1 (hybrid only): consume the route histogram written by moe_gpu
-        // with ONE host readback per step to update decaying heat and hot-expert
-        // promotion. Never inside capture and never per layer.
-        if self.residency == Inkling2Residency::Hybrid {
-            if !self.route_hist_dev.is_empty() {
-                if let Err(e) = self.step_hot_hits() {
-                    eprintln!("[inkling2] step_hot_hits readback failed: {e}");
-                }
-            }
-            if self.mapped_overflow.lock().is_ok_and(|g| g.is_some()) {
-                if let Err(e) = self.swap_mapped_overflow() {
-                    eprintln!("[inkling2] swap_mapped_overflow failed: {e}");
-                }
+        // Task 1: consume the route histogram written by moe_gpu with ONE host
+        // readback per step to update decaying heat for `--save-heat` export and
+        // load-time `GRIM_MOE_HEAT_PROFILE` tier plans. Never inside capture and
+        // never per layer.
+        if !self.route_hist_dev.is_empty() {
+            if let Err(e) = self.step_decaying_heat() {
+                eprintln!("[inkling2] step_decaying_heat readback failed: {e}");
             }
         }
         // B4 (plans/MTP-audit-im.md), kill-switch `GRIM_INKLING2_DEVLOGITS`:
@@ -8254,14 +8044,20 @@ impl Inkling2Loop {
     }
 
     /// Versioned heat-profile artifact of the observed routing, ready to save
-    /// and feed back into the usage-weighted tier plan.
+    /// and feed back into the usage-weighted tier plan. When the route histogram
+    /// is active, exports decaying heat (blended with any load-time prior).
     pub fn heat_profile(&self) -> HeatProfile {
-        HeatProfile::from_usage_matrix(
-            self.expert_usage_counts(),
-            "inkling2",
-            self.cfg.num_experts_per_tok,
-            "usage_matrix",
-        )
+        let p = self.expert_placement.lock().unwrap_or_else(|e| e.into_inner());
+        if self.route_hist_dev.is_empty() {
+            HeatProfile::from_usage_matrix(
+                p.usage_counts(),
+                "inkling2",
+                self.cfg.num_experts_per_tok,
+                "usage_matrix",
+            )
+        } else {
+            p.decaying_heat().profile("inkling2", self.cfg.num_experts_per_tok)
+        }
     }
 
     /// Per-model expert-bank placement budget as loaded: card tiers by planned
@@ -10419,12 +10215,14 @@ impl Inkling2Residency {
     }
 }
 
-/// Parse `GRIM_INKLING2_RESIDENCY`, failing loudly on an unknown value.
+/// Parse `GRIM_INKLING2_RESIDENCY` case-insensitively, failing loudly on an
+/// unknown value (consistent with `residency_mode`).
 pub fn parse_residency(value: Option<&str>) -> std::result::Result<Inkling2Residency, String> {
-    match value.map(str::trim).unwrap_or("") {
-        "" | "onecard" | "ONECARD" | "1" | "true" | "TRUE" | "on" | "ON" => Ok(Inkling2Residency::Onecard),
-        "hybrid" | "HYBRID" => Ok(Inkling2Residency::Hybrid),
-        "flat" | "FLAT" => Ok(Inkling2Residency::Flat),
+    let lower = value.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "onecard" | "1" | "true" | "on" => Ok(Inkling2Residency::Onecard),
+        "hybrid" => Ok(Inkling2Residency::Hybrid),
+        "flat" => Ok(Inkling2Residency::Flat),
         other => Err(format!(
             "GRIM_INKLING2_RESIDENCY={other:?}: expected onecard | hybrid | flat"
         )),

@@ -55,44 +55,6 @@ impl<T: Copy> RocmPinnedBuffer<T> {
         })
     }
 
-    /// Allocate mapped, coherent pinned host memory for GPU reads over PCIe
-    /// (Task 1 hybrid overflow; Radiance `core/place/heat.h`, Strata
-    /// `ink_hip_hybrid.hpp:395`). Returns the buffer plus its device-accessible
-    /// pointer from `hipHostGetDevicePointer`. One allocation, never a pool.
-    pub fn alloc_mapped_on(ordinal: usize, len: usize) -> Result<(Self, u64)> {
-        let _guard = crate::device::util::DeviceGuard::set(ordinal as i32);
-        if len == 0 {
-            return Ok((
-                RocmPinnedBuffer {
-                    ptr: std::ptr::null_mut(),
-                    len: 0,
-                    _marker: PhantomData,
-                },
-                0,
-            ));
-        }
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        // HIP_GUARD_EXEMPT: hipHostMalloc allocates pinned host memory only — no device
-        // context or kernel launch; mapped+coherent flags expose it to the GPU.
-        let flags = grim_hip_sys::hipHostMallocMapped | grim_hip_sys::hipHostMallocCoherent;
-        check_hip("hipHostMalloc(mapped)", unsafe {
-            crate::hipHostMalloc(&mut ptr, len * std::mem::size_of::<T>(), flags)
-        })?;
-        let mut dev_ptr: *mut c_void = std::ptr::null_mut();
-        // HIP_GUARD_EXEMPT: query the device mapping of the pinned allocation, no compute.
-        check_hip("hipHostGetDevicePointer", unsafe {
-            grim_hip_sys::hipHostGetDevicePointer(&mut dev_ptr, ptr, 0u32) as i32
-        })?;
-        Ok((
-            RocmPinnedBuffer {
-                ptr: ptr as *mut T,
-                len,
-                _marker: PhantomData,
-            },
-            dev_ptr as u64,
-        ))
-    }
-
     /// Allocate pinned memory and copy `slice` into it.
     pub fn from_slice(slice: &[T]) -> Result<Self> {
         let buf = Self::alloc(slice.len())?;

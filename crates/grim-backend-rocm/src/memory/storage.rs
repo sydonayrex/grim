@@ -388,32 +388,6 @@ impl RocmStorage {
         }
     }
 
-    /// Non-owning view over `ptr` (device pointer to GPU VRAM or mapped pinned
-    /// host memory). `Drop` never frees `ptr`; the owner must outlive the view.
-    pub fn device_view(
-        ptr: u64,
-        bytes: usize,
-        shape: Shape,
-        dtype: DType,
-        provenance: QuantProvenance,
-        ordinal: usize,
-        allocator: Arc<RocmCachingAllocator>,
-    ) -> Self {
-        Self {
-            uid: next_storage_uid(),
-            device_ptr: Some(ptr),
-            bytes,
-            shape,
-            dtype,
-            provenance,
-            ordinal,
-            allocator,
-            managed: false,
-            alias: true,
-            released: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
     pub(crate) fn is_released(&self) -> bool {
         self.released.load(Ordering::Acquire)
     }

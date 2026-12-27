@@ -58,6 +58,9 @@ fn residency_selector_defaults_to_onecard_and_bounds_kv() {
     assert_eq!(parse_residency(Some("onecard")).unwrap(), Inkling2Residency::Onecard);
     assert_eq!(parse_residency(Some("hybrid")).unwrap(), Inkling2Residency::Hybrid);
     assert_eq!(parse_residency(Some("flat")).unwrap(), Inkling2Residency::Flat);
+    assert_eq!(parse_residency(Some(" HyBrId ")).unwrap(), Inkling2Residency::Hybrid);
+    assert_eq!(parse_residency(Some("FLAT")).unwrap(), Inkling2Residency::Flat);
+    assert_eq!(parse_residency(Some("Onecard")).unwrap(), Inkling2Residency::Onecard);
     assert!(parse_residency(Some("two-card")).is_err());
     assert_eq!(INKLING2_ONECARD_KV_CAP, 2048);
     // Path check is pure; keep it independent of ambient env by checking both

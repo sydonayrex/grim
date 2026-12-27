@@ -942,9 +942,6 @@ pub const HEAT_DECAY_PER_TOKEN: f64 = 0.97857206;
 /// Basalt `kPriorShare`: weight of the static prior heat profile when blending
 /// with live decaying scores.
 pub const HEAT_PRIOR_SHARE: f64 = 0.5;
-/// Radiance `RAD_PLACE_MOVES_PER_STEP`: upper bound on residency swaps/promotions
-/// in one decode step.
-pub const RAD_PLACE_MOVES_PER_STEP: usize = 64;
 /// Inkling loop layers run 3 router passes per token (`loop_num_passes`).
 pub const INKLING2_LOOP_LAYER_PASSES: usize = 3;
 
@@ -1014,17 +1011,23 @@ impl DecayingHeat {
     }
 
     /// Record one routed hit with `passes` router applications in this token.
+    /// Decay applies to every expert in the layer, including zero-hit experts.
     pub fn record_hit(&mut self, layer: usize, expert: usize, passes: usize) {
         if let Some(row) = self.live.get_mut(layer) {
+            let decay = self.decay.powi(passes.max(1) as i32);
+            for s in row.iter_mut() {
+                *s *= decay;
+            }
             if let Some(s) = row.get_mut(expert) {
-                *s = *s * self.decay.powi(passes.max(1) as i32) + 1.0;
+                *s += 1.0;
             }
         }
     }
 
     /// Apply one step's per-(layer, expert) delta from `read_route_hist()`.
     /// `layer_passes[l]` is the number of router passes that layer ran per token
-    /// (3 for loop layers, 1 otherwise). Returns the number of experts hit.
+    /// (3 for loop layers, 1 otherwise). Every expert decays on every step,
+    /// including zero-hit experts. Returns the number of experts hit.
     pub fn observe_delta(&mut self, delta: &[Vec<u64>], layer_passes: &[usize]) -> usize {
         let mut hits = 0;
         for l in 0..self.layers.min(delta.len()) {
@@ -1032,11 +1035,9 @@ impl DecayingHeat {
             let decay = self.decay.powi(passes as i32);
             for e in 0..self.experts.min(delta[l].len()) {
                 let d = delta[l][e];
+                self.live[l][e] = self.live[l][e] * decay + d as f64;
                 if d > 0 {
-                    if let Some(s) = self.live[l].get_mut(e) {
-                        *s = *s * decay + d as f64;
-                        hits += 1;
-                    }
+                    hits += 1;
                 }
             }
         }
@@ -2812,28 +2813,24 @@ mod tests {
         assert_eq!(with_prior.profile("m", 2).counts(0)[0], 5);
     }
 
-    /// Task 1: `record_hot_hit` updates decaying heat and hysteresis-gated
-    /// promotion on the GPU grouped path's routed hits.
+    /// Task 1: stale hot scores decay even on a zero-hit step with no routed
+    /// deltas; decay applies to every expert before adding the step's hits.
     #[test]
-    fn record_hot_hit_promotes_after_hysteresis_and_decays() {
-        let cfg = TieredExpertConfig {
-            num_layers: 1,
-            num_experts: 4,
-            primary_gpu_slots: 2,
-            secondary_gpu: Some((1, 2)),
-            pinned_ram_slots: 0,
-            nvme_spill_dir: None,
-            layer_weights: vec![1],
-            promotion_hysteresis: 2,
-        };
-        let mut p = TieredExpertPlacement::new(cfg);
-        let cold = (0..4).find(|&e| p.tier(0, e) != ExpertPlacementTier::PrimaryGpu).unwrap();
-        assert!(!p.record_hot_hit(0, cold, INKLING2_LOOP_LAYER_PASSES));
-        assert!(p.record_hot_hit(0, cold, INKLING2_LOOP_LAYER_PASSES));
-        assert_eq!(p.tier(0, cold), ExpertPlacementTier::PrimaryGpu);
-        assert!(p.decaying_heat().score(0, cold) > 0.9);
-        let d = vec![vec![1, 0, 0, 0]];
-        assert_eq!(p.record_hot_hits(&d, &[INKLING2_LOOP_LAYER_PASSES]), 0);
+    fn stale_hot_scores_decay_on_zero_hit_steps() {
+        let mut h = DecayingHeat::new(1, 3);
+        assert_eq!(h.observe_delta(&[vec![4, 0, 0]], &[1]), 1);
+        assert!((h.live[0][0] - 4.0).abs() < 1e-9);
+        assert_eq!(h.observe_delta(&[vec![0, 0, 0]], &[1]), 0);
+        let decayed = h.live[0][0];
+        assert!(
+            (decayed - 4.0 * HEAT_DECAY_PER_TOKEN).abs() < 1e-9,
+            "stale score must decay by HEAT_DECAY_PER_TOKEN: {decayed}"
+        );
+        h.record_hit(0, 2, 1);
+        assert!(
+            (h.live[0][0] - decayed * HEAT_DECAY_PER_TOKEN).abs() < 1e-9,
+            "record_hit must decay zero-hit experts too"
+        );
     }
 
     /// T3.2: host bytes keep the next-most-used experts off disk, and the
@@ -3445,9 +3442,25 @@ impl TieredExpertPlacement {
         true
     }
 
-    /// Live decaying heat behind [`Self::record_hot_hit`].
+    /// Live decaying heat exported for `--save-heat` / load-time tier planning.
     pub fn decaying_heat(&self) -> &DecayingHeat {
         &self.heat
+    }
+
+    /// Mutable decaying heat fed by one per-step route-histogram readback.
+    pub fn decaying_heat_mut(&mut self) -> &mut DecayingHeat {
+        &mut self.heat
+    }
+
+    /// Record one routed pick for `--save-heat` usage counts without mutating
+    /// the load-time tier table.
+    pub fn record_usage(&mut self, layer: usize, expert: usize) {
+        if let Some(row) = self.observed_hits.get_mut(layer) {
+            if let Some(c) = row.get_mut(expert) {
+                *c = c.saturating_add(1);
+            }
+        }
+        let _ = self.primary_cache.lookup(layer, expert);
     }
 
     /// Seed the decaying heat with a static prior profile (kept at
@@ -3463,37 +3476,6 @@ impl TieredExpertPlacement {
             }
             self.heat = heat;
         }
-    }
-
-    /// Record a routed hit from the GPU grouped path with exponential heat
-    /// decay (`HEAT_DECAY_PER_TOKEN^passes`) and hysteresis-gated promotion.
-    /// `passes` = `INKLING2_LOOP_LAYER_PASSES` (3) for loop layers, 1 otherwise.
-    pub fn record_hot_hit(&mut self, layer: usize, expert: usize, passes: usize) -> bool {
-        self.heat.record_hit(layer, expert, passes);
-        self.record_hit_and_maybe_promote(layer, expert)
-    }
-
-    /// Apply one step's GPU `route_hist` delta (already summed across devices
-    /// by one readback, never one per layer). Updates decaying heat and runs
-    /// hysteresis-gated promotions for at most `RAD_PLACE_MOVES_PER_STEP`
-    /// cold experts. Returns the number of promotions.
-    pub fn record_hot_hits(&mut self, delta: &[Vec<u64>], layer_passes: &[usize]) -> usize {
-        self.heat.observe_delta(delta, layer_passes);
-        let mut promoted = 0;
-        'outer: for l in 0..self.cfg.num_layers.min(delta.len()) {
-            for e in 0..self.cfg.num_experts.min(delta[l].len()) {
-                if delta[l][e] == 0 {
-                    continue;
-                }
-                if self.record_hit_and_maybe_promote(l, e) {
-                    promoted += 1;
-                    if promoted >= RAD_PLACE_MOVES_PER_STEP {
-                        break 'outer;
-                    }
-                }
-            }
-        }
-        promoted
     }
 
     /// Install a precomputed tier plan: the tier table becomes the plan's,
