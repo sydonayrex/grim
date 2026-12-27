@@ -77,7 +77,7 @@ fn maybe_wrap_qwen4_mtp(
     ws: &WeightSource<'_>,
     tp: TensorParallelConfig,
 ) -> Result<Box<dyn CausalLm>> {
-    if !grim_models_transformer::native_mtp::flash_mtp_enabled() {
+    if !grim_models_transformer::qwen4_mtp::flash_mtp_gate_env() {
         return Ok(Box::new(model));
     }
     let base = std::sync::Arc::new(model);
@@ -2366,7 +2366,7 @@ pub(crate) fn sf_load_attention_hybrid(
             let mut m = Qwen38FlashNext::load_tp(device.clone(), &ws, qwen38_cfg, tp)?;
             maybe_attach_qwen38_flash_next_loop_adapter(&mut m)?;
             m.load_exfold_projectors();
-            if grim_models_transformer::native_mtp::flash_mtp_enabled() {
+            if grim_models_transformer::qwen4_mtp::flash_mtp_gate_env() {
                 return maybe_wrap_qwen4_mtp(m, &ws, tp);
             }
             if grim_nn::mtp_hc_enabled() {
@@ -4884,11 +4884,6 @@ pub(crate) fn gguf_load_attention_hybrid(ctx: &GgufLoadCtx<'_>) -> Result<Box<dy
             let n_layers = qwen38_cfg.num_layers;
             let mut m = Qwen38FlashNext::load_tp(device.clone(), ws, qwen38_cfg, tp)?;
             m.load_exfold_projectors();
-            // The Qwen4 MTP draft (GRIM_FLASH_MTP) owns the trunk; it takes
-            // precedence over the older MTP-HC wrapper below.
-            if grim_models_transformer::native_mtp::flash_mtp_enabled() {
-                return maybe_wrap_qwen4_mtp(m, ws, tp);
-            }
             // Optional vision tower: it lives in a separate mmproj GGUF, so it
             // is attached only when asked for (`GRIM_MMPROJ=<path>`, or `auto`
             // for the sibling file).
@@ -4907,6 +4902,12 @@ pub(crate) fn gguf_load_attention_hybrid(ctx: &GgufLoadCtx<'_>) -> Result<Box<dy
                 m.attach_vision(&mmproj)?;
             }
             maybe_attach_qwen38_flash_next_loop_adapter(&mut m)?;
+            // The Qwen4 MTP draft (GRIM_FLASH_MTP) owns the trunk; it takes
+            // precedence over the older MTP-HC wrapper below, and the vision
+            // tower / loop adapter stay attached through the wrapper.
+            if grim_models_transformer::qwen4_mtp::flash_mtp_gate_env() {
+                return maybe_wrap_qwen4_mtp(m, ws, tp);
+            }
             if grim_nn::mtp_hc_enabled() {
                 let mtp_ws = ws.scoped("mtp");
                 let blk_ws = ws.scoped("blk").scoped(&n_layers.to_string());

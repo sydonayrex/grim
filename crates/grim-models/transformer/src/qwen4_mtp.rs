@@ -258,21 +258,52 @@ pub struct Qwen4MtpProvider {
     /// Draft depth decided at load time (never re-read from the environment:
     /// the caller may clear `GRIM_FLASH_MTP` after loading).
     pub depth: usize,
+    /// Per draft row top-1 softmax probability from the last prediction call.
+    pub last_confidence: std::sync::Arc<std::sync::Mutex<Vec<f32>>>,
+}
+
+/// Kill-switch semantics for the Qwen4 MTP draft: DEFAULT ON.
+/// `GRIM_FLASH_MTP` set to `0`, `false` or `off` (trimmed, case-insensitive)
+/// is the only way to disable; unset keeps the draft loaded.
+pub fn flash_mtp_gate(flash: Option<&str>) -> bool {
+    !matches!(
+        flash.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+pub fn flash_mtp_gate_env() -> bool {
+    flash_mtp_gate(std::env::var("GRIM_FLASH_MTP").ok().as_deref())
+}
+
+fn mtp_min_conf() -> f32 {
+    std::env::var("GRIM_MTP_MIN_CONF")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.65)
 }
 
 impl Qwen4MtpProvider {
-    /// Loads only when `GRIM_FLASH_MTP` is truthy, so the draft path stays
-    /// opt-in.
+    /// Loads unless the `GRIM_FLASH_MTP` kill-switch is explicitly off.
     pub fn maybe_load(
         ws: &WeightSource<'_>,
         cfg: &Qwen38FlashNextConfig,
         tp: TensorParallelConfig,
         base: std::sync::Arc<crate::qwen4exp_flash_next::Qwen38FlashNext>,
     ) -> Result<Option<Self>> {
-        if !crate::native_mtp::flash_mtp_enabled() {
+        if !flash_mtp_gate_env() {
             return Ok(None);
         }
         Self::load(ws, cfg, tp, base).map(Some)
+    }
+
+    /// Number of leading draft rows whose confidence clears `GRIM_MTP_MIN_CONF`.
+    pub fn effective_depth(rows: usize, conf: &[f32]) -> usize {
+        let min_conf = mtp_min_conf();
+        conf.iter()
+            .take(rows)
+            .take_while(|&&c| c >= min_conf)
+            .count()
     }
 
     /// Loads the MTP head, reusing the trunk's embedding and LM head (zero duplicate VRAM).
@@ -290,12 +321,13 @@ impl Qwen4MtpProvider {
             )));
         }
         let head = Qwen4MtpHead::load(ws, cfg, tp)?;
-        let depth = qwen4_mtp_depth(cfg.nextn_layers, crate::native_mtp::flash_mtp_enabled());
+        let depth = qwen4_mtp_depth(cfg.nextn_layers, flash_mtp_gate_env());
         Ok(Self {
             base,
             head,
             cfg: cfg.clone(),
             depth,
+            last_confidence: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
 }
@@ -310,20 +342,21 @@ fn argmax(v: &[f32]) -> usize {
 
 /// Draft depth the Qwen4 MTP head serves.
 ///
-/// Zero unless `GRIM_FLASH_MTP` is on (the path is opt-in), otherwise the
-/// loaded head count capped by [`crate::native_mtp::MTP_MAX_DRAFT_DEPTH`].
+/// Zero unless `GRIM_FLASH_MTP` is on (default on, kill-switch off), otherwise
+/// the explicit `GRIM_MTP_DEPTH`/`GRIM_MTP_DRAFT_ITERS` override or depth 2,
+/// clamped to [`crate::native_mtp::MTP_MAX_DRAFT_DEPTH`].
 fn qwen4_mtp_depth(nextn_layers: usize, flash_mtp: bool) -> usize {
     if !flash_mtp || nextn_layers == 0 {
         return 0;
     }
-    if let Some(d) = std::env::var("GRIM_MTP_DEPTH")
+    let env_depth = std::env::var("GRIM_MTP_DEPTH")
         .ok()
         .or_else(|| std::env::var("GRIM_MTP_DRAFT_ITERS").ok())
-        .and_then(|v| v.trim().parse::<usize>().ok())
-    {
-        return d.clamp(1, crate::native_mtp::MTP_MAX_DRAFT_DEPTH);
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    match env_depth {
+        Some(d) => d.clamp(1, crate::native_mtp::MTP_MAX_DRAFT_DEPTH),
+        None => 2.min(crate::native_mtp::MTP_MAX_DRAFT_DEPTH),
     }
-    nextn_layers.min(crate::native_mtp::MTP_MAX_DRAFT_DEPTH)
 }
 
 /// Prefill draft-step failures since process start.
@@ -482,9 +515,16 @@ impl CausalLm for Qwen4MtpProvider {
 
 impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
     fn mtp_depth(&self) -> usize {
-        // Decided at load: the draft path is opt-in and serves only the heads
-        // that were loaded (`nextn_layers`), never more than the hard cap.
+        // Decided at load: the draft path serves only the heads that were
+        // loaded (`nextn_layers`), never more than the hard cap.
         self.depth
+    }
+
+    fn last_draft_confidence(&self) -> Vec<f32> {
+        self.last_confidence
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default()
     }
 
     fn predict_mtp_tokens(
@@ -694,6 +734,10 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
         let mut cur_tok = next_id;
         let mut cur_wide = wide_last;
         let mut step_err: Option<Error> = None;
+        if let Ok(mut c) = self.last_confidence.lock() {
+            c.clear();
+        }
+        let min_conf = mtp_min_conf();
         for step in 0..steps {
             let embed = match self.base.embed_single_token(cur_tok) {
                 Ok(e) => e,
@@ -733,6 +777,19 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                     }
                 },
             };
+            let conf = match crate::qwen4exp_flash_next::top1_confidence_on_device(&draft_logits) {
+                Ok(c) => c,
+                Err(e) => {
+                    step_err = Some(e);
+                    break;
+                }
+            };
+            if conf < min_conf {
+                break;
+            }
+            if let Ok(mut c) = self.last_confidence.lock() {
+                c.push(conf);
+            }
             let draft_id = if !draft_logits.device().is_cpu()
                 && crate::qwen4exp_flash_next::qwen4_device_argmax_enabled()
             {
@@ -792,9 +849,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn depth_is_capped_to_loaded_heads_and_the_hard_max() {
-        assert_eq!(qwen4_mtp_depth(8, true), crate::native_mtp::MTP_MAX_DRAFT_DEPTH);
-        assert_eq!(qwen4_mtp_depth(1, true), 1);
+    fn flash_mtp_gate_defaults_on_and_is_a_kill_switch() {
+        assert!(flash_mtp_gate(None));
+        assert!(flash_mtp_gate(Some("1")));
+        assert!(flash_mtp_gate(Some("true")));
+        assert!(!flash_mtp_gate(Some("0")));
+        assert!(!flash_mtp_gate(Some("false")));
+        assert!(!flash_mtp_gate(Some("off")));
+        assert!(!flash_mtp_gate(Some("  OFF ")));
+    }
+
+    #[test]
+    fn depth_defaults_to_two_and_is_capped_to_the_hard_max() {
+        let expected = 2.min(crate::native_mtp::MTP_MAX_DRAFT_DEPTH);
+        assert_eq!(qwen4_mtp_depth(8, true), expected);
+        assert_eq!(qwen4_mtp_depth(1, true), expected);
         assert_eq!(qwen4_mtp_depth(0, true), 0);
     }
 

@@ -269,6 +269,46 @@ impl RocmDevice {
         Ok(res)
     }
 
+    /// Top-1 softmax confidence of one logit row
+    /// (`grim_ghost_raven_top1_conf_f32`): one-block reduction, one 4-byte D2H.
+    pub fn gpu_top1_conf_f32(&self, x_ptr: u64, n: usize) -> Result<f32> {
+        if n == 0 {
+            return Err(Error::Backend("gpu_top1_conf_f32: empty row".into()));
+        }
+        let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let out_buf = RocmStorage::alloc_gpu(
+            &Shape::new(vec![1]),
+            dtype_f32(),
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let out_ptr = dev_ptr(&out_buf)?;
+        let mut x_p = x_ptr;
+        let mut out_p = out_ptr;
+        let mut n_i = n as i32;
+        let stream = self.launch_compute_kernel(
+            "grim_ghost_raven_top1_conf_f32",
+            HipDim3::new(1, 1, 1),
+            HipDim3::new(256, 1, 1),
+            &mut [arg(&mut x_p), arg(&mut out_p), arg(&mut n_i)],
+        )?;
+        let mut res: f32 = 0.0f32;
+        check_hip("gpu_top1_conf_f32 D2H", unsafe {
+            crate::memory::storage::count_blocking_d2h();
+            hipMemcpyAsync(
+                &mut res as *mut f32 as *mut c_void,
+                out_p as *mut c_void,
+                std::mem::size_of::<f32>(),
+                HipMemcpyKind::DeviceToHost,
+                stream,
+            )
+        })?;
+        check_hip("gpu_top1_conf_f32 sync", unsafe {
+            hipStreamSynchronize(stream)
+        })?;
+        Ok(res)
+    }
+
     /// Argmax writing the index into a CALLER-OWNED device buffer (u32), with
     /// no device-to-host copy and no synchronization (chained-MTP path: the
     /// value is consumed by a later async staged copy on the same stream).

@@ -830,6 +830,43 @@ extern "C" __global__ void grim_ghost_raven_rmsnorm_q8_1(
         ((signed char*)(dst + 4))[lane] = qi;
     }
 }
+
+// Top-1 softmax confidence of a single logit row: writes 1/sum(exp(x-max)).
+// One block reduction over the row, one 4-byte D2H (no full-row readback).
+extern "C" __global__ void grim_ghost_raven_top1_conf_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ out_conf,
+    int n)
+{
+    const int tid = threadIdx.x;
+    const int bdim = blockDim.x;
+    float m = -3.402823466e+38f;
+    for (int i = tid; i < n; i += bdim) {
+        const float x = logits[i];
+        if (x > m) m = x;
+    }
+    __shared__ float s_buf[1024];
+    s_buf[tid] = m;
+    __syncthreads();
+    for (int off = bdim >> 1; off > 0; off >>= 1) {
+        if (tid < off) s_buf[tid] = fmaxf(s_buf[tid], s_buf[tid + off]);
+        __syncthreads();
+    }
+    const float mx = s_buf[0];
+    float s = 0.0f;
+    for (int i = tid; i < n; i += bdim) {
+        s += expf(logits[i] - mx);
+    }
+    s_buf[tid] = s;
+    __syncthreads();
+    for (int off = bdim >> 1; off > 0; off >>= 1) {
+        if (tid < off) s_buf[tid] += s_buf[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_conf[0] = (s_buf[0] > 0.0f) ? (1.0f / s_buf[0]) : 0.0f;
+    }
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_RAVEN_HIP_SRC`].
@@ -847,6 +884,7 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_q3_k_bf16dot_nk_row8_f32",
     "grim_ghost_raven_iq4_nl_bf16dot_nk_row8_f32",
     "grim_ghost_raven_rmsnorm_q8_1",
+    "grim_ghost_raven_top1_conf_f32",
 ];
 
 /// Runtime gate for the GhostRaven W4 BF16-dot arm (default ON; `GRIM_GHOST_RAVEN=0|false|off` disables).

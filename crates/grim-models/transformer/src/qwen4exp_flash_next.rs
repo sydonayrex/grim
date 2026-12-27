@@ -105,6 +105,58 @@ pub fn argmax_last_row_on_device(logits: &Tensor) -> Result<u32> {
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+/// Top-1 softmax probability of the last logit row (`[seq_len, vocab]` or
+/// `[vocab]`). On ROCm this runs `grim_ghost_raven_top1_conf_f32` with a
+/// single 4-byte D2H; on CPU it computes the same value directly.
+pub fn top1_confidence_on_device(logits: &Tensor) -> Result<f32> {
+    let dims = logits.shape().dims();
+    let row_len = dims.last().copied().unwrap_or(0);
+    if row_len == 0 {
+        return Err(grim_core::error::Error::Shape(
+            "top1_confidence_on_device: empty logits".into(),
+        ));
+    }
+    if logits.device().is_cpu() {
+        let vals = logits.to_vec_f32()?;
+        if vals.len() < row_len {
+            return Err(grim_core::error::Error::Shape(
+                "top1_confidence_on_device: short logit buffer".into(),
+            ));
+        }
+        let row = &vals[vals.len() - row_len..];
+        let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = row.iter().map(|v| (v - mx).exp()).sum();
+        return Ok(if sum > 0.0 { 1.0 / sum } else { 0.0 });
+    }
+    let last_row = if dims.len() >= 2 && dims[0] > 1 {
+        grim_nn::modules::slice_last_row_2d_on_device(logits)?
+    } else {
+        logits.clone()
+    };
+    let n = last_row.shape().elem_count();
+    let ordinal = last_row.device().ordinal().ok_or_else(|| {
+        grim_core::error::Error::Backend("top1_confidence_on_device: non-GPU tensor".into())
+    })?;
+    let rocm = grim_backend_rocm::RocmDevice::shared_if_alive(ordinal).ok_or_else(|| {
+        grim_core::error::Error::Backend(format!(
+            "top1_confidence_on_device: no live ROCm device {ordinal}"
+        ))
+    })?;
+    let x_r = last_row
+        .storage()
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| {
+            grim_core::error::Error::Backend(
+                "top1_confidence_on_device: logits storage is not RocmStorage".into(),
+            )
+        })?;
+    let x_ptr = x_r.device_ptr_u64().ok_or_else(|| {
+        grim_core::error::Error::Backend("top1_confidence_on_device: invalid device ptr".into())
+    })?;
+    Ok(rocm.gpu_top1_conf_f32(x_ptr, n)?)
+}
+
 /// Per-layer hidden-state probe (`GRIM_LAY_DUMP=1`): prints a full-width FNV
 /// hash of every row and, when `GRIM_LAY_DUMP_DIR` is set, writes each row's
 /// f32 bytes to `{dir}/{tag}_spos{pos}_{phase}{layer}_r{row}.f32`. Used to

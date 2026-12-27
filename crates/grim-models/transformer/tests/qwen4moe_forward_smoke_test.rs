@@ -422,7 +422,7 @@ fn qwen4moe_mtp_provider_drafts_a_token() {
     assert_spec_path(&draft);
     // Delegation is real, not just a bound: the provider serves a session.
     let _ = draft.new_session();
-    assert_eq!(draft.mtp_depth(), 1);
+    assert_eq!(draft.mtp_depth(), 2.min(grim_models_transformer::native_mtp::MTP_MAX_DRAFT_DEPTH));
 
     let mut session = Session::new(Device::Cpu);
     let wide = grim_backend_cpu::cpu_tensor(
