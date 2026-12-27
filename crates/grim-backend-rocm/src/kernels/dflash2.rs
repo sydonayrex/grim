@@ -111,7 +111,8 @@ extern "C" __global__ void grim_dflash2_select_f32(
 
     // 16 warps, one per top-16 candidate. Each lane owns a contiguous 8-element
     // slice of the rank-256 codebook so the reduction in warp 0 adds the 32
-    // lane partials in ascending r order — bitwise identical to the serial walk.
+    // lane partials in ascending r order — deterministic fixed-order reduction,
+    // not IEEE-bitwise identical to the serial walk (conf parity is 1e-5).
     __shared__ float sh_edge[16][32];
     __shared__ float sh_score[16];
     __shared__ uint32_t sh_prev;
@@ -2086,7 +2087,7 @@ pub fn launch_dflash2_conv_on_stream(
     )
 }
 
-/// Launch `grim_dflash2_select_f32` on an explicit stream (single-lane greedy walk).
+/// Launch `grim_dflash2_select_f32` on an explicit stream (16-warp for topk=16/rank=256, single-lane otherwise).
 #[allow(clippy::too_many_arguments)]
 pub fn launch_dflash2_select_on_stream(
     device: &RocmDevice,
