@@ -12463,6 +12463,9 @@ impl Inkling2MtpHead {
                     None
                 }
             }
+        } else if ws.has_tensor("d2t") && ws.scoped("draft_embd").has_tensor("weight") {
+            eprintln!("[neutrino] detected dflash draft head (d2t + draft_embd; skipping DSpark Markov head)");
+            None
         } else {
             eprintln!("[inkling2] WARNING: DSpark GGUF missing joint_proj/markov_w1/markov_w2");
             None
