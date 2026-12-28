@@ -57,7 +57,9 @@ fn gpu_device() -> Option<RocmDevice> {
     if !grim_backend_rocm::gpu_test_enabled() {
         return None;
     }
-    RocmDevice::try_new(0).ok()
+    // `shared(0)` registers the process-wide handle required by
+    // `RocmDevice::shared_if_alive` in `argmax_last_row_on_device`.
+    Some(RocmDevice::shared(0))
 }
 
 fn dev_f32(dev: &RocmDevice, ord: usize, v: &[f32], shape: Vec<usize>) -> GrimResult<Tensor> {
@@ -528,7 +530,9 @@ fn fused_rmsnorm_q8_1_is_bitwise_for_qwen4_widths() -> GrimResult<()> {
         )?;
         let ref_f32 = rmsnorm_cpu(&x, &w, rows, dim, eps);
         let got = storage_to_vec_f32(f32_out)?;
-        assert_bitwise(&got, &ref_f32, &format!("fused rmsnorm f32 rows={rows}"));
+        // Host `1/sqrt` vs HIP `rsqrtf` are not guaranteed bit-identical; strict
+        // bitwise parity is asserted below against the device two-pass oracle.
+        assert_close_diagnostic(&got, &ref_f32, &format!("fused rmsnorm f32 rows={rows}"), 1e-5);
 
         let (ref_f32_dev, _) =
             dev.inkling2_rmsnorm(x_t.storage().as_ref(), Some(w_t.storage().as_ref()), rows, dim, eps)?;
