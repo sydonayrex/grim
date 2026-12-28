@@ -128,10 +128,97 @@ impl NfTable {
         self.entries.get(idx).copied()
     }
 
+    /// Interpret the low 16 bits of entry `idx` as an IEEE-754 `f16` centroid
+    /// (matches `neutrino-2-packed.gguf`'s `nf_table` storage).
+    pub fn centroid_f16(&self, idx: usize) -> Option<f32> {
+        self.entries.get(idx).map(|&bits| {
+            let h = (bits & 0xFFFF) as u16;
+            let sign = ((h >> 15) as u32) << 31;
+            let exp = ((h >> 10) & 0x1F) as i32;
+            let mant = (h & 0x03FF) as u32;
+            let f_bits = if exp == 0 {
+                if mant == 0 {
+                    sign
+                } else {
+                    let mut m = mant;
+                    let mut e = -14i32;
+                    while (m & 0x0400) == 0 {
+                        m <<= 1;
+                        e -= 1;
+                    }
+                    sign | (((e + 127) as u32) << 23) | ((m & 0x03FF) << 13)
+                }
+            } else if exp == 31 {
+                sign | (0xFF << 23) | (mant << 13)
+            } else {
+                sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13)
+            };
+            f32::from_bits(f_bits)
+        })
+    }
+
     /// Interpret the entry at `idx` as an IEEE-754 f32 centroid bit pattern.
     pub fn centroid_f32(&self, idx: usize) -> Option<f32> {
         self.entries.get(idx).map(|&bits| f32::from_bits(bits))
     }
+}
+
+/// Per-expert `(word_offset, rate_bits)` entry from `tb_index` / `nf_tail_index`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TbIndexEntry {
+    pub word_offset: usize,
+    pub bits: u32,
+}
+
+/// Parse little-endian `I32 [2, count]` bytes from `tb_index` or `nf_tail_index`.
+pub fn parse_tb_index(bytes: &[u8]) -> Result<Vec<TbIndexEntry>> {
+    if bytes.len() % 8 != 0 {
+        return Err(Error::Backend(format!(
+            "parse_tb_index: byte length {} is not a multiple of 8",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 8);
+    for pair in bytes.chunks_exact(8) {
+        let off = u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]) as usize;
+        let bits = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
+        out.push(TbIndexEntry {
+            word_offset: off,
+            bits,
+        });
+    }
+    Ok(out)
+}
+
+/// Apply the block-orthogonal rotation matrix `rot_q` (`[q_dim, q_dim]` row-major)
+/// across `row` in chunks of `q_dim` (e.g. `q_dim = 9` or `q_dim = 3`).
+pub fn apply_nf_rot_q(row: &mut [f32], rot_q: &[f32], q_dim: usize) -> Result<()> {
+    if q_dim == 0 || rot_q.len() != q_dim * q_dim {
+        return Err(Error::Backend(format!(
+            "apply_nf_rot_q: expected rot_q len {} for q_dim={q_dim}, got {}",
+            q_dim * q_dim,
+            rot_q.len()
+        )));
+    }
+    if row.len() % q_dim != 0 {
+        return Err(Error::Backend(format!(
+            "apply_nf_rot_q: row len {} is not divisible by q_dim={q_dim}",
+            row.len()
+        )));
+    }
+    let mut tmp = vec![0.0f32; q_dim];
+    for chunk in row.chunks_exact_mut(q_dim) {
+        for r in 0..q_dim {
+            let mut acc = 0.0f32;
+            let qr = &rot_q[r * q_dim..(r + 1) * q_dim];
+            for c in 0..q_dim {
+                acc += qr[c] * chunk[c];
+            }
+            tmp[r] = acc;
+        }
+        chunk.copy_from_slice(&tmp);
+    }
+    Ok(())
 }
 
 /// Returns true if a GGUF tensor-name list belongs to a Neutrino-2 packed
@@ -314,5 +401,31 @@ mod tests {
 
         let mut row = [1.0f32; 4];
         assert!(apply_nf_rot_sign(&mut row, &[1.0, -1.0]).is_err());
+
+        // Real fp16 table entry from neutrino-2-packed.gguf: 43176 (0xA8A8)
+        let mut tbl_bytes = vec![0u8; NEUTRINO_NF_TABLE_LEN * 4];
+        tbl_bytes[0..4].copy_from_slice(&43176u32.to_le_bytes());
+        let tbl = NfTable::from_le_bytes(&tbl_bytes).expect("valid");
+        let c0 = tbl.centroid_f16(0).expect("f16 centroid");
+        assert!(c0.is_finite() && c0 < 0.0, "expected finite negative f16, got {c0}");
+
+        // tb_index parsing
+        let mut idx_bytes = Vec::new();
+        for (o, b) in [(0u32, 4u32), (165888u32, 6u32)] {
+            idx_bytes.extend_from_slice(&o.to_le_bytes());
+            idx_bytes.extend_from_slice(&b.to_le_bytes());
+        }
+        let entries = parse_tb_index(&idx_bytes).expect("tb_index");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], TbIndexEntry { word_offset: 0, bits: 4 });
+        assert_eq!(entries[1], TbIndexEntry { word_offset: 165888, bits: 6 });
+
+        // apply_nf_rot_q with 3x3 identity-like swap preserves norm
+        let q3 = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let mut r6 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        apply_nf_rot_q(&mut r6, &q3, 3).expect("rot_q");
+        assert!((r6[0] - 2.0).abs() < 1e-6);
+        assert!((r6[1] + 1.0).abs() < 1e-6);
+        assert!((r6[2] - 3.0).abs() < 1e-6);
     }
 }
