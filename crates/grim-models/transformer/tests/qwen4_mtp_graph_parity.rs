@@ -487,8 +487,9 @@ fn mid_window_reject_restores_base_row_state() -> CoreResult<()> {
         // Rewind to pre-window, then run a captured M=3 verify and reject rows 1..2.
         hooks.restore_recurrent(sess.model_state_mut().expect("model state"), pre.as_ref())?;
         sess.set_pos(pos as usize);
-        let mut graph_slot: Option<Box<dyn std::any::Any + Send>> =
-            Some(Box::new(Qwen4MtpVerifyGraph::new(3)));
+        let mut graph_slot: Option<Box<dyn std::any::Any + Send>> = Some(Box::new(
+            Qwen4MtpVerifyGraph::new(3, provider.cfg.num_layers),
+        ));
         let window = [base_tok, 0u32, 0u32];
         let logits = provider
             .forward_verify_graph(&mut graph_slot, sess.as_mut(), &window, pos, 3)?
@@ -502,6 +503,39 @@ fn mid_window_reject_restores_base_row_state() -> CoreResult<()> {
         assert_eq!(got.1, baseline.1, "draft slot qsa/k/v lengths must match baseline");
         assert_eq!(got.2, baseline.2, "draft slot device KV length must match baseline");
         assert_eq!(got.3, baseline.3, "draft slot device KV length scalar must match baseline");
+
+        // F1 regression: M=3 with accepted_count=1 must restore S1 (state
+        // after draft token 1), not S2 (state after the LAST draft step).
+        // Build an independent S1 baseline from an M=2 (depth 1) window.
+        hooks.restore_recurrent(sess.model_state_mut().expect("model state"), pre.as_ref())?;
+        sess.set_pos(pos as usize);
+        let mut m2_graph: Option<Box<dyn std::any::Any + Send>> = Some(Box::new(
+            Qwen4MtpVerifyGraph::new(2, provider.cfg.num_layers),
+        ));
+        let window2 = [base_tok, 0u32];
+        let logits2 = provider
+            .forward_verify_graph(&mut m2_graph, sess.as_mut(), &window2, pos, 2)?
+            .expect("M=2 verify graph logits");
+        assert_eq!(logits2.shape().dims(), &vec![2, provider.cfg.vocab_size]);
+        let s1_baseline = snapshot_states(sess.as_mut())?;
+
+        hooks.restore_recurrent(sess.model_state_mut().expect("model state"), pre.as_ref())?;
+        sess.set_pos(pos as usize);
+        let mut m3_graph: Option<Box<dyn std::any::Any + Send>> = Some(Box::new(
+            Qwen4MtpVerifyGraph::new(3, provider.cfg.num_layers),
+        ));
+        let _ = provider
+            .forward_verify_graph(&mut m3_graph, sess.as_mut(), &window, pos, 3)?
+            .expect("M=3 verify graph logits");
+        assert!(
+            provider.restore_verify_graph_row(&mut m3_graph, sess.as_mut(), 1)?,
+            "accepted_count=1 rollback must restore the S1 checkpoint"
+        );
+        let got_s1 = snapshot_states(sess.as_mut())?;
+        assert_eq!(got_s1.0, s1_baseline.0, "M=3 accepted_count=1 GDN state must equal S1 bitwise");
+        assert_eq!(got_s1.1, s1_baseline.1, "draft slot qsa/k/v lengths must equal S1");
+        assert_eq!(got_s1.2, s1_baseline.2, "draft slot device KV length must equal S1");
+        assert_eq!(got_s1.3, s1_baseline.3, "draft slot device KV scalar must equal S1");
         Ok(())
     })
 }

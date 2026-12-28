@@ -277,6 +277,53 @@ pub fn qwen4_verify_captured_m(actual_m: usize) -> Result<usize> {
     }
 }
 
+/// Fail-closed gate for staging the same pre-window QSA tail ring for every
+/// verify row. That staging is exact only on the device-QSA pool/dense path,
+/// where the host `qsa_keys` mirror does not advance inside the window.
+/// Host-QSA selection appends raw indexer keys to `qsa_keys` per row, so a
+/// constant staged tail would corrupt rollback; refuse the verify graph.
+pub fn verify_graph_qsa_tail_staging_ok(
+    st: &crate::qwen4exp_flash_next::Qwen38GdnSession,
+    cfg: &Qwen38FlashNextConfig,
+    draft_slot: usize,
+) -> Result<()> {
+    use crate::qwen4exp_flash_next as fl;
+    if !fl::qsa_enabled() {
+        return Ok(());
+    }
+    let device_pool_path = fl::qsa_device_gather_enabled()
+        && !fl::qsa_host_fallback_enabled()
+        && fl::qsa_device_select_enabled()
+        && fl::qsa_device_pool_enabled();
+    if !device_pool_path {
+        return Err(Error::Config(
+            "Qwen4 MTP verify graph: constant QSA tail staging requires the device-QSA pool path; \
+             host-QSA selection is active (GRIM_QSA_HOST_FALLBACK / GRIM_QSA_DEVICE_GATHER / \
+             GRIM_QSA_DEVICE_SELECT / GRIM_QSA_DEVICE_POOL)"
+                .into(),
+        ));
+    }
+    // Runtime predicate: when the draft-slot KV history exceeds `indexer_top_k`,
+    // QSA cannot take the dense path (`qsa_direct_dense`). It then requires the
+    // device K8V4 indexer pool; without it that layer falls into host selection
+    // and appends raw keys to `qsa_keys`, invalidating the constant staged tail.
+    let arena = st.dev_kv.get(draft_slot).and_then(|a| a.as_ref());
+    let kv_len = arena.map(|a| a.len).unwrap_or_else(|| {
+        st.kv_k
+            .get(draft_slot)
+            .map_or(0, |v| v.len() / (cfg.num_kv_heads * cfg.head_dim).max(1))
+    });
+    let k8v4 = arena.map_or(false, |a| a.k_k8.is_some() && a.v_v4.is_some());
+    if kv_len > cfg.indexer_top_k && !k8v4 {
+        return Err(Error::Session(format!(
+            "Qwen4 MTP verify graph: draft slot {draft_slot} has kv_len={kv_len} > indexer_top_k={} \
+             without the device-QSA K8V4 pool; host-QSA selection would append QSA keys under capture",
+            cfg.indexer_top_k
+        )));
+    }
+    Ok(())
+}
+
 /// Device checkpoint of `conv_state`/`ssm_state` for every verify row of one
 /// fixed-shape MTP graph, plus the QSA tail ring and per-row `DraftSlotMark`
 /// needed to restore the draft slot on a rejected window.
@@ -385,10 +432,21 @@ impl Qwen38GdnRollbackBuf {
         Ok(())
     }
 
+    /// Resets per-window checkpoint/metadata bookkeeping BEFORE any capture.
+    /// Without this reset a shorter subsequent window could accept stale
+    /// checkpoints left by a previous window.
+    pub fn begin_window(&mut self) {
+        self.rows_saved = 0;
+        for tail in &mut self.qsa_tails {
+            tail.clear();
+        }
+        self.draft_slot_marks.fill(DraftSlotMark::default());
+    }
+
     /// Commits host-staged per-row QSA tail rings and `DraftSlotMark` snapshots
-    /// outside any HIP capture bracket. `rows_saved` advances only after every
-    /// row's metadata has been stored (which happens after the device checkpoints
-    /// were captured or replayed).
+    /// outside any HIP capture bracket. `rows_saved` is driven by
+    /// [`Self::commit_checkpoint_rows`] from the checkpoint rows actually
+    /// written by the captured device program, not by host metadata presence.
     pub fn commit_window_metadata(
         &mut self,
         metadata: Vec<(Vec<f32>, DraftSlotMark)>,
@@ -404,7 +462,19 @@ impl Qwen38GdnRollbackBuf {
             self.qsa_tails[row] = tail;
             self.draft_slot_marks[row] = mark;
         }
-        self.rows_saved = self.rows_saved.max(n);
+        Ok(())
+    }
+
+    /// Records how many leading device checkpoint rows are live after a
+    /// capture/replay. Monotonic within one window; reset by [`Self::begin_window`].
+    pub fn commit_checkpoint_rows(&mut self, rows: usize) -> Result<()> {
+        if rows > self.captured_m {
+            return Err(Error::Config(format!(
+                "Qwen38GdnRollbackBuf::commit_checkpoint_rows: {rows} rows > captured_m {}",
+                self.captured_m
+            )));
+        }
+        self.rows_saved = self.rows_saved.max(rows);
         Ok(())
     }
 
@@ -531,11 +601,11 @@ pub struct Qwen4MtpVerifyGraph {
 }
 
 impl Qwen4MtpVerifyGraph {
-    pub fn new(captured_m: usize) -> Self {
+    pub fn new(captured_m: usize, draft_layer: usize) -> Self {
+        let mut verify = crate::qwen4exp_decode_graph::VerifyGraphState::new(captured_m);
+        verify.set_draft_layer(draft_layer);
         Self {
-            verify: Arc::new(Mutex::new(
-                crate::qwen4exp_decode_graph::VerifyGraphState::new(captured_m),
-            )),
+            verify: Arc::new(Mutex::new(verify)),
             captured_m,
             pre_snapshot: None,
             pre_qsa_tail: Vec::new(),
@@ -913,18 +983,23 @@ impl CausalLm for Qwen4MtpProvider {
                     let graph_active =
                         crate::qwen4exp_decode_graph::active_verify_graph().is_some();
                     let draft_seed = if graph_active {
-                        self.head.draft_step_graph(
-                            &embed_pre,
-                            &wide_pre,
-                            &pos_u32[..pre_len],
-                            &self.cfg,
-                            &mut state.caches[slot],
-                            state.device_caches.get_mut(slot),
-                            Some(&mut state.decode_graph),
-                            &mut state.qsa_keys[slot],
-                            &mut state.kv_k[slot],
-                            &mut state.kv_v[slot],
-                            state.dev_kv.get_mut(slot),
+                        crate::qwen4exp_decode_graph::with_verify_gdn_role(
+                            crate::qwen4exp_decode_graph::VerifyGdnRole::PrefillSeed,
+                            || {
+                                self.head.draft_step_graph(
+                                    &embed_pre,
+                                    &wide_pre,
+                                    &pos_u32[..pre_len],
+                                    &self.cfg,
+                                    &mut state.caches[slot],
+                                    state.device_caches.get_mut(slot),
+                                    Some(&mut state.decode_graph),
+                                    &mut state.qsa_keys[slot],
+                                    &mut state.kv_k[slot],
+                                    &mut state.kv_v[slot],
+                                    state.dev_kv.get_mut(slot),
+                                )
+                            },
                         )
                     } else {
                         self.head.draft_step(
@@ -1070,9 +1145,11 @@ impl Qwen4MtpProvider {
                 "Qwen4 MTP verify graph: nested graph capture is forbidden".into(),
             ));
         }
-
         if graph_slot.is_none() {
-            *graph_slot = Some(Box::new(Qwen4MtpVerifyGraph::new(captured)));
+            *graph_slot = Some(Box::new(Qwen4MtpVerifyGraph::new(
+                captured,
+                self.cfg.num_layers,
+            )));
         }
         let g = check_verify_graph_slot_shape(graph_slot, captured)?;
 
@@ -1093,6 +1170,10 @@ impl Qwen4MtpProvider {
                 .and_then(|s| s.downcast_ref::<crate::qwen4exp_flash_next::Qwen38GdnSession>())
                 .ok_or_else(|| Error::Session("Qwen4 MTP verify graph: not a Qwen4 session".into()))?;
             let draft_slot = self.cfg.num_layers;
+            // Fail closed when host-QSA selection is active: the staged per-row
+            // QSA tail ring is a constant pre-window mirror, exact only when the
+            // device-QSA pool/dense path keeps the host mirror unchanged.
+            verify_graph_qsa_tail_staging_ok(st, &self.cfg, draft_slot)?;
             (
                 st.qsa_keys.get(draft_slot).cloned().unwrap_or_default(),
                 st.draft_slot_mark.clone(),
@@ -1170,7 +1251,7 @@ impl Qwen4MtpProvider {
             if !layers.contains(&(ord, draft_layer)) {
                 layers.push((ord, draft_layer));
             }
-            verify.validate_window_checkpoints(captured, &layers)?;
+            verify.validate_window_checkpoints(captured, &layers, draft_layer)?;
         }
         g.rows_saved = captured;
         // The graph adopts session state; the wrapper assumes the graph does not
@@ -1625,18 +1706,23 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                 }
             };
             let draft = if graph_active {
-                self.head.draft_step_graph(
-                    &embed,
-                    &cur_wide,
-                    &[pos + step as u32],
-                    &self.cfg,
-                    &mut state.caches[slot],
-                    state.device_caches.get_mut(slot),
-                    Some(&mut state.decode_graph),
-                    &mut state.qsa_keys[slot],
-                    &mut state.kv_k[slot],
-                    &mut state.kv_v[slot],
-                    state.dev_kv.get_mut(slot),
+                crate::qwen4exp_decode_graph::with_verify_gdn_role(
+                    crate::qwen4exp_decode_graph::VerifyGdnRole::DraftStep,
+                    || {
+                        self.head.draft_step_graph(
+                            &embed,
+                            &cur_wide,
+                            &[pos + step as u32],
+                            &self.cfg,
+                            &mut state.caches[slot],
+                            state.device_caches.get_mut(slot),
+                            Some(&mut state.decode_graph),
+                            &mut state.qsa_keys[slot],
+                            &mut state.kv_k[slot],
+                            &mut state.kv_v[slot],
+                            state.dev_kv.get_mut(slot),
+                        )
+                    },
                 )
             } else {
                 self.head.draft_step(
@@ -1851,7 +1937,7 @@ mod tests {
             "device tap buffers require a live ROCm device"
         );
         let mut slot: Option<Box<dyn std::any::Any + Send>> =
-            Some(Box::new(Qwen4MtpVerifyGraph::new(2)));
+            Some(Box::new(Qwen4MtpVerifyGraph::new(2, 40)));
         assert_eq!(
             check_verify_graph_slot_shape(&mut slot, 2)
                 .expect("M=2 slot matches M=2 window")
@@ -1882,6 +1968,9 @@ mod tests {
         ];
         rb.commit_window_metadata(metadata.clone())
             .expect("commit staged rows");
+        assert_eq!(rb.rows_saved, 0, "host metadata alone must not mark checkpoints live");
+        assert!(rb.row_metadata(0).is_err(), "no checkpoint rows are live yet");
+        rb.commit_checkpoint_rows(2).expect("commit device checkpoint rows");
         assert_eq!(rb.rows_saved, 2);
         assert_eq!(rb.row_metadata(0).expect("row 0").0, &[1.0, 2.0]);
         assert_eq!(rb.row_metadata(1).expect("row 1").1.pos, 12);
@@ -1890,86 +1979,189 @@ mod tests {
             rb.commit_window_metadata(vec![metadata[0].clone(); 3]).is_err(),
             "too many metadata rows must fail closed"
         );
+        assert!(
+            rb.commit_checkpoint_rows(3).is_err(),
+            "checkpoint count above captured_m must fail closed"
+        );
         assert_eq!(rb.rows_saved, 2, "a rejected commit must not advance rows_saved");
+        rb.begin_window();
+        assert_eq!(rb.rows_saved, 0, "a new window must discard stale checkpoint counts");
+        assert!(rb.row_metadata(0).is_err(), "a new window must clear stale metadata");
     }
 
-    /// Non-GPU proof that draft-slot rollback uses the one-row-shifted
-    /// checkpoint index (the prefill draft seed runs `captured_m - 1` rows
-    /// while trunk layers run `captured_m`).
+    /// Non-GPU proof of the F1 fix: drives the exact captured row/checkpoint
+    /// programs produced by `VerifyGraphState::next_verify_gdn_plan` (the same
+    /// plans consumed by `capture_or_replay_verify_gdn_step`'s HIP capture loop)
+    /// over an M=3 verify window, using a deterministic order-sensitive
+    /// recurrence in place of the GDN kernel. No fabricated checkpoint vectors.
     ///
-    /// Simulates the eager `predict_mtp_tokens_after_forward` truncation after
-    /// a partial accept and checks that the captured checkpoint row selected by
-    /// `verify_rollback_row` (plus `verify_kv_row_advance`) lands on the exact
-    /// same draft-slot state.
+    /// For M=3 with `accepted_count=1`, `verify_rollback_row(1, true) = Some(0)`
+    /// must restore S1 (state after draft token 1), NOT S2 (state after the
+    /// last draft step).
     #[test]
-    fn draft_slot_rollback_row_is_shifted_relative_to_trunk_rows() {
-        for captured_m in [2usize, 3] {
-            let depth = captured_m - 1;
-            // Pre-window draft-slot QSA/KV host mirror: 2 prompt rows.
-            let pre_qsa = 2usize;
-            let pre_kv = 3usize;
-            let pre_pos = 10u32;
-            let pre_mark = DraftSlotMark {
-                pos: pre_pos,
-                qsa_len: pre_qsa,
-                k_len: pre_kv,
-                v_len: pre_kv,
-                dev_len: Some(7),
-                pool_appended: Some(9),
-                cache: None,
-                steps: (0..depth)
-                    .map(|s| DraftStepMark {
-                        qsa_len: pre_qsa,
-                        k_len: pre_kv + s + 1,
-                        v_len: pre_kv + s + 1,
-                        dev_len: Some(7 + s + 1),
-                        pool_appended: Some(9 + s + 1),
-                        cache: None,
-                    })
-                    .collect(),
-            };
-            // Captured checkpoint `rows[r]` holds the state after `r + 1`
-            // draft rows; pre-window state is `rows[None]`.
-            let draft_checkpoints = |r: Option<usize>| -> (usize, usize, usize, usize) {
-                match r {
-                    None => (pre_qsa, pre_kv, 7, 9),
-                    Some(r) => {
-                        let sm = &pre_mark.steps[r];
-                        (sm.qsa_len, sm.k_len, sm.dev_len.unwrap(), sm.pool_appended.unwrap())
-                    }
+    fn verify_gdn_capture_program_m3_draft_rollback_restores_s1() {
+        use crate::qwen4exp_decode_graph::{VerifyGdnPlan, VerifyGdnRole};
+        let captured_m = 3usize;
+        let draft_layer = 40usize;
+        let mut state = crate::qwen4exp_decode_graph::VerifyGraphState::new(captured_m);
+        state.set_draft_layer(draft_layer);
+        state
+            .stage_window_metadata(captured_m, &[], &DraftSlotMark::default())
+            .expect("stage per-window metadata");
+
+        // Order-sensitive scalar recurrence standing in for the device GDN step.
+        let step_state = |s: f32, input: f32| 0.5 * s + input;
+        // Draft slot inputs: 2 prefill-seed rows then 2 drafted-token rows.
+        let draft_inputs = [10.0f32, 20.0, 100.0, 200.0];
+        let mut live = 1.0f32; // pre-window draft state S0
+        let mut checkpoints: Vec<Option<f32>> = vec![None; captured_m];
+        let mut rows_saved = 0usize;
+        let mut graph_slots = Vec::new();
+
+        let mut run_program = |plan: &VerifyGdnPlan, live: &mut f32| {
+            for &row in &plan.rows {
+                *live = step_state(*live, draft_inputs[row.input_row]);
+                if let Some(cp) = row.checkpoint_row {
+                    checkpoints[cp] = Some(*live);
+                    rows_saved = rows_saved.max(cp + 1);
                 }
-            };
-
-            for accepted_count in 0..depth {
-                // Eager post-reject truncation: `session.current_pos() - 1` is
-                // `pre_mark.pos + accepted_count`, and `mark.steps[accepted - 1]`
-                // (or the base mark for zero accepts) supplies the lengths.
-                let pos_after_accept = pre_pos + accepted_count as u32;
-                assert_eq!(pos_after_accept, pre_mark.pos.saturating_add(accepted_count as u32));
-                let eager = if accepted_count == 0 {
-                    (pre_qsa, pre_kv, 7, 9)
-                } else {
-                    let sm = &pre_mark.steps[accepted_count - 1];
-                    (sm.qsa_len, sm.k_len, sm.dev_len.unwrap(), sm.pool_appended.unwrap())
-                };
-
-                let draft_row = verify_rollback_row(accepted_count, true);
-                let trunk_row = verify_rollback_row(accepted_count, false);
-                assert_eq!(trunk_row, Some(accepted_count));
-                assert_eq!(
-                    draft_row,
-                    accepted_count.checked_sub(1),
-                    "M={captured_m} accepted={accepted_count}: draft slot is shifted by one row"
-                );
-                assert_eq!(
-                    draft_checkpoints(draft_row),
-                    eager,
-                    "M={captured_m} accepted={accepted_count}: restored draft-slot state must match eager truncation"
-                );
-                assert_eq!(verify_kv_row_advance(accepted_count, true), accepted_count);
-                assert_eq!(verify_kv_row_advance(accepted_count, false), accepted_count + 1);
             }
+            if let Some(rewind) = plan.rewind_row {
+                *live = checkpoints[rewind].expect("rewind checkpoint exists");
+            }
+        };
+
+        // Prefill draft seed: exactly captured_m - 1 real rows, no padding and
+        // no draft-step checkpoint overwrites.
+        let (k_seed, plan_seed) = state
+            .next_verify_gdn_plan(0, draft_layer, VerifyGdnRole::PrefillSeed, 2)
+            .expect("prefill seed program");
+        assert_eq!(plan_seed.rows.len(), 2);
+        assert!(plan_seed.rows.iter().all(|r| r.checkpoint_row.is_none()));
+        assert_eq!(plan_seed.rewind_row, None);
+        graph_slots.push(k_seed.verify_slot);
+        run_program(&plan_seed, &mut live);
+
+        // Draft step 0 records cumulative checkpoint row 0 = S1.
+        let (k0, p0) = state
+            .next_verify_gdn_plan(0, draft_layer, VerifyGdnRole::DraftStep, 1)
+            .expect("draft step 0 program");
+        assert_eq!(p0.rows.len(), 1);
+        assert_eq!(p0.rows[0].checkpoint_row, Some(0));
+        assert_eq!(p0.rewind_row, None);
+        run_program(&p0, &mut live);
+        let s1 = live;
+        graph_slots.push(k0.verify_slot);
+
+        // Draft step 1 records cumulative checkpoint row 1 = S2 (no overwrite
+        // of row 0).
+        let (k1, p1) = state
+            .next_verify_gdn_plan(0, draft_layer, VerifyGdnRole::DraftStep, 1)
+            .expect("draft step 1 program");
+        assert_eq!(p1.rows.len(), 1);
+        assert_eq!(p1.rows[0].checkpoint_row, Some(1));
+        run_program(&p1, &mut live);
+        let s2 = live;
+        assert_ne!(s1, s2, "two drafted tokens must advance the draft slot");
+        graph_slots.push(k1.verify_slot);
+        assert_eq!(
+            rows_saved,
+            captured_m - 1,
+            "cumulative checkpoint rows cover every draft step"
+        );
+        assert_eq!(
+            graph_slots,
+            vec![1, 2, 3],
+            "prefill seed and each draft step need distinct HIP capture slots"
+        );
+
+        // M=3 accepted_count=1: restore S1, never S2.
+        let rollback_row = verify_rollback_row(1, true).expect("S1 checkpoint row");
+        assert_eq!(rollback_row, 0);
+        assert_eq!(checkpoints[rollback_row], Some(s1));
+        assert_ne!(
+            checkpoints[rollback_row],
+            Some(s2),
+            "checkpoint row 0 must not hold state after the last draft step"
+        );
+        assert_eq!(verify_kv_row_advance(1, true), 1);
+        assert_eq!(verify_rollback_row(0, true), None, "zero accepts keep pre-window S0");
+
+        // Trunk layers still run captured_m rows with checkpoints 0..captured_m.
+        let (_kt, pt) = state
+            .next_verify_gdn_plan(0, 0, VerifyGdnRole::Trunk, 3)
+            .expect("trunk program");
+        assert_eq!(pt.rows.len(), captured_m);
+        assert_eq!(
+            pt.rows.iter().map(|r| r.checkpoint_row).collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(2)]
+        );
+        assert_eq!(verify_rollback_row(1, false), Some(1));
+        assert_eq!(verify_kv_row_advance(1, false), 2);
+        let (_kt2, pt2) = state
+            .next_verify_gdn_plan(0, 1, VerifyGdnRole::Trunk, 1)
+            .expect("padded trunk program");
+        assert_eq!(pt2.rows.len(), captured_m);
+        assert_eq!(pt2.rewind_row, Some(0));
+        // Wrong roles, shapes and exhausted draft steps fail closed.
+        assert!(state.next_verify_gdn_plan(0, draft_layer, VerifyGdnRole::Trunk, 1).is_err());
+        assert!(state.next_verify_gdn_plan(0, 0, VerifyGdnRole::DraftStep, 1).is_err());
+        assert!(state.next_verify_gdn_plan(0, draft_layer, VerifyGdnRole::DraftStep, 1).is_err());
+    }
+
+    /// F2 fail-closed gate: constant QSA tail staging is allowed only on the
+    /// device-QSA pool path; host-QSA selection must reject the verify graph.
+    #[test]
+    fn verify_graph_qsa_tail_gate_rejects_host_selection() {
+        fn with_env<T>(k: &str, v: &str, f: impl FnOnce() -> T) -> T {
+            temp_env::with_var(k, Some(v), f)
         }
+        // Opt-out of QSA (dense) is always safe: the host mirror never changes.
+        let st = crate::qwen4exp_flash_next::Qwen38GdnSession::default();
+        let cfg = Qwen38FlashNextConfig::default();
+        let gate = || verify_graph_qsa_tail_staging_ok(&st, &cfg, cfg.num_layers);
+        assert!(with_env("GRIM_QWEN38_QSA", "0", || gate().is_ok()));
+        for (key, value, label) in [
+            ("GRIM_QSA_HOST_FALLBACK", "1", "host fallback"),
+            ("GRIM_QSA_DEVICE_GATHER", "0", "host gather"),
+            ("GRIM_QSA_DEVICE_SELECT", "0", "host select"),
+            ("GRIM_QSA_DEVICE_POOL", "0", "no device pool"),
+        ] {
+            let ok = with_env("GRIM_QWEN38_QSA", "1", || {
+                with_env(key, value, || gate().is_ok())
+            });
+            assert!(!ok, "{label} must fail closed under verify graph");
+        }
+        // Runtime predicate: with kv_len > indexer_top_k and no device K8V4
+        // pool, host-QSA selection would append keys under capture -> fail closed.
+        let mut long_st = crate::qwen4exp_flash_next::Qwen38GdnSession::default();
+        long_st.kv_k.resize(cfg.num_layers + 1, Vec::new());
+        long_st.kv_k[cfg.num_layers] = vec![0.0f32; (cfg.indexer_top_k + 1) * cfg.num_kv_heads * cfg.head_dim];
+        let long_gate = || verify_graph_qsa_tail_staging_ok(&long_st, &cfg, cfg.num_layers);
+        let runtime_reject = [
+            ("GRIM_QSA_HOST_FALLBACK", "0"),
+            ("GRIM_QSA_DEVICE_GATHER", "1"),
+            ("GRIM_QSA_DEVICE_SELECT", "1"),
+            ("GRIM_QSA_DEVICE_POOL", "1"),
+        ]
+        .into_iter()
+        .fold(Ok(()), |acc, (k, v)| {
+            acc.and_then(|()| temp_env::with_var(k, Some(v), long_gate))
+        });
+        assert!(runtime_reject.is_err(), "runtime host-QSA selection must fail closed");
+        // Default device-QSA environment allows the constant-tail staging for
+        // short contexts where no host selection can occur.
+        let defaults_ok = [
+            ("GRIM_QSA_HOST_FALLBACK", "0"),
+            ("GRIM_QSA_DEVICE_GATHER", "1"),
+            ("GRIM_QSA_DEVICE_SELECT", "1"),
+            ("GRIM_QSA_DEVICE_POOL", "1"),
+        ]
+        .into_iter()
+        .fold(Ok(()), |acc, (k, v)| {
+            acc.and_then(|()| temp_env::with_var(k, Some(v), gate))
+        });
+        assert!(defaults_ok.is_ok(), "device-QSA pool path must be allowed");
     }
 
     /// Host-side analogue of `mid_window_reject_restores_base_row_state`:
