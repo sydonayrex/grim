@@ -136,6 +136,14 @@ pub enum Arm {
     Dot4MoeGrouped = 24,
     /// Fused gate+up grouped `dot4` MoE GEMV (`grim_dot4_iq3s_q81_moe_gate_up`).
     Dot4MoeGateUp = 25,
+    /// Qwen4 GhostRaven pointer-table grouped MoE GEMV
+    /// (`grim_ghost_raven_qwen4_{iq4nl,q3k}_q81_moe_grouped`); `fmt` carries
+    /// the `kq_native_fmt_id` (`8 = IQ4_NL`, `9 = Q3_K`).
+    GhostRavenQwen4MoeGrouped = 26,
+    /// Qwen4 GhostCrow fused gate+up pointer-table grouped MoE GEMV
+    /// (`grim_ghost_crow_qwen4_iq4nl_pair_q81_moe_grouped`); `fmt` carries the
+    /// `kq_native_fmt_id` (`8 = IQ4_NL`).
+    GhostCrowQwen4GateUpPair = 27,
 }
 
 impl Arm {
@@ -175,6 +183,8 @@ impl Arm {
             23 => Arm::Inkling2MoeHelper,
             24 => Arm::Dot4MoeGrouped,
             25 => Arm::Dot4MoeGateUp,
+            26 => Arm::GhostRavenQwen4MoeGrouped,
+            27 => Arm::GhostCrowQwen4GateUpPair,
             _ => Arm::Unspecified,
         }
     }
@@ -262,6 +272,10 @@ pub enum Launcher {
     Dot4MoeGroupedBatched = 25,
     /// `launch_dot4_moe_gate_up_grouped_batched` (fused gate+up grouped dot4 MoE GEMV).
     Dot4MoeGateUpGroupedBatched = 26,
+    /// `launch_ghost_raven_qwen4_moe_grouped` (Qwen4 pointer-table grouped MoE GEMV).
+    GhostRavenQwen4MoeGrouped = 27,
+    /// `launch_ghost_crow_qwen4_gate_up_pair` (Qwen4 fused gate+up pointer-table MoE GEMV).
+    GhostCrowQwen4GateUpPair = 28,
 }
 
 impl Launcher {
@@ -299,6 +313,8 @@ impl Launcher {
             | Launcher::Inkling2MoeScatterAdd => Arm::Inkling2MoeHelper,
             Launcher::Dot4MoeGroupedBatched => Arm::Dot4MoeGrouped,
             Launcher::Dot4MoeGateUpGroupedBatched => Arm::Dot4MoeGateUp,
+            Launcher::GhostRavenQwen4MoeGrouped => Arm::GhostRavenQwen4MoeGrouped,
+            Launcher::GhostCrowQwen4GateUpPair => Arm::GhostCrowQwen4GateUpPair,
         }
     }
 }
@@ -307,8 +323,9 @@ impl Launcher {
 ///
 /// K-quant expert arms pack the two bank formats into one `u16`:
 /// [`kq`]`(gate, down)` where each byte is a `kq_native_fmt_id` value
-/// (0=IQ3S, 1=Q4K, 2=IQ3XXS, 3=IQ2S, 4=IQ2XS, 5=IQ2XXS, 6=IQ1M, 7=IQ4XS) or
-/// [`KQ_UNKNOWN`] when the launcher does not receive that bank's format.
+/// (0=IQ3S, 1=Q4K, 2=IQ3XXS, 3=IQ2S, 4=IQ2XS, 5=IQ2XXS, 6=IQ1M, 7=IQ4XS,
+/// 8=IQ4NL, 9=Q3K) or [`KQ_UNKNOWN`] when the launcher does not receive that
+/// bank's format.
 ///
 /// `7 = IQ4XS` is the grouped IQ4_XS MoE GEMV
 /// (`grim_dot4_iq4xs_q81_moe_grouped`, registered at `fmt == 7` in
@@ -1337,9 +1354,33 @@ mod tests {
             Arm::BitwiseM1,
             Arm::Dot4MoeGrouped,
             Arm::Dot4MoeGateUp,
+            Arm::GhostRavenQwen4MoeGrouped,
+            Arm::GhostCrowQwen4GateUpPair,
         ] {
             assert_eq!(Arm::from_u16(arm.as_u16()), arm);
         }
         assert_eq!(Arm::from_u16(u16::MAX), Arm::Unspecified);
+    }
+
+    /// Qwen4 GhostRaven/GhostCrow launchers have distinct arm identities and
+    /// declared arms (never aliased onto the dot4 grouped launchers).
+    #[test]
+    fn qwen4_ghost_launchers_have_distinct_arms() {
+        assert_eq!(
+            Launcher::GhostRavenQwen4MoeGrouped.expected_arm(),
+            Arm::GhostRavenQwen4MoeGrouped
+        );
+        assert_eq!(
+            Launcher::GhostCrowQwen4GateUpPair.expected_arm(),
+            Arm::GhostCrowQwen4GateUpPair
+        );
+        assert_ne!(
+            Launcher::GhostRavenQwen4MoeGrouped.expected_arm(),
+            Launcher::Dot4MoeGroupedBatched.expected_arm()
+        );
+        assert_ne!(
+            Launcher::GhostCrowQwen4GateUpPair.expected_arm(),
+            Launcher::Dot4MoeGateUpGroupedBatched.expected_arm()
+        );
     }
 }

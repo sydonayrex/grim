@@ -22,7 +22,8 @@ use grim_nn::moe::ExpertBank;
 use grim_nn::Linear;
 use grim_models_transformer::qwen4exp_moe_device::{
     expert_major_prefill, route_and_dispatch_fused_kq_multi_row, route_and_dispatch_fused_kq_native,
-    route_and_dispatch_prefill_gemm, route_row_host, Qwen38FusedKqBank,
+    route_and_dispatch_prefill_gemm, route_row_host, Qwen38FusedKqBank, QWEN4_KQ_FMT_IQ4NL,
+    QWEN4_KQ_FMT_Q3K,
 };
 use grim_tensor::dtype::{ArithType, DType, KQuantScheme, Storage};
 use grim_tensor::{CoreTensorOps, Device, Shape, Tensor};
@@ -179,6 +180,98 @@ fn device_bank_iq4xs(
             .collect(),
         down: (0..n_exp)
             .map(|e| dev_linear_iq4xs(dev, ord, hidden, inter, bank_seed(seed_base, e, 2)))
+            .collect(),
+    }
+}
+
+/// KQuant dtype for a Qwen4 GhostRaven-supported scheme.
+fn kquant_dtype(scheme: KQuantScheme) -> DType {
+    DType {
+        arith: ArithType::F32,
+        storage: Storage::KQuant(scheme),
+    }
+}
+
+/// Device bank for IQ4_NL / Q3_K: real `grim_quant` encoded blocks, uploaded
+/// verbatim (the ROCm uploader does not repack these two schemes).
+fn dev_linear_qwen4_ghost(
+    dev: &RocmDevice,
+    ord: usize,
+    n: usize,
+    k: usize,
+    seed: usize,
+    scheme: KQuantScheme,
+) -> Linear {
+    let w = lcg_vec(seed as u64, n * k);
+    let bytes = match scheme {
+        KQuantScheme::IQ4NL => grim_quant::quant_iq4nl(&w).expect("quant_iq4nl"),
+        KQuantScheme::Q3K => grim_quant::quant_q3k(&w).expect("quant_q3k"),
+        other => panic!("unsupported Qwen4 GhostRaven scheme {other:?}"),
+    };
+    let dt = kquant_dtype(scheme);
+    let st = RocmStorage::copy_from_host_raw_bytes(
+        &bytes,
+        &Shape::new(vec![n, k]),
+        dt.clone(),
+        &dev.allocator_handle(),
+        ord,
+    )
+    .unwrap();
+    let t = Tensor::new(
+        std::sync::Arc::from(st),
+        Shape::new(vec![n, k]),
+        dt,
+        grim_tensor::dtype::QuantProvenance::default(),
+        Device::Rocm(ord),
+    );
+    Linear::from_tensor(t, None)
+}
+
+fn device_bank_qwen4_ghost(
+    dev: &RocmDevice,
+    ord: usize,
+    n_exp: usize,
+    hidden: usize,
+    inter: usize,
+    seed_base: usize,
+    scheme: KQuantScheme,
+) -> ExpertBank {
+    ExpertBank {
+        gate: (0..n_exp)
+            .map(|e| {
+                dev_linear_qwen4_ghost(
+                    dev,
+                    ord,
+                    inter,
+                    hidden,
+                    bank_seed(seed_base, e, 0),
+                    scheme,
+                )
+            })
+            .collect(),
+        up: (0..n_exp)
+            .map(|e| {
+                dev_linear_qwen4_ghost(
+                    dev,
+                    ord,
+                    inter,
+                    hidden,
+                    bank_seed(seed_base, e, 1),
+                    scheme,
+                )
+            })
+            .collect(),
+        down: (0..n_exp)
+            .map(|e| {
+                dev_linear_qwen4_ghost(
+                    dev,
+                    ord,
+                    hidden,
+                    inter,
+                    bank_seed(seed_base, e, 2),
+                    scheme,
+                )
+            })
             .collect(),
     }
 }
@@ -1216,6 +1309,85 @@ fn moe_prefill_gemm_window_sweep() -> GrimResult<()> {
             free0.saturating_sub(free1) / (1 << 20),
             ledger.report(),
         );
+    }
+    Ok(())
+}
+
+/// Routing-level bitwise parity for `GRIM_QWEN4_GHOST_RAVEN=1` vs `0` around
+/// `route_and_dispatch_fused_kq_multi_row` (rows > 1) on both Qwen4
+/// GhostRaven formats (IQ4_NL and Q3_K). The only env difference between the
+/// two calls is the GhostRaven toggle; every other overriding arm is pinned
+/// off, and assertions are bitwise (`to_bits()`).
+///
+/// RUN (GPU):
+///   GRIM_GPU_TEST=1 GRIM_RUN_GPU_TEST=1 cargo test --release \
+///     -p grim-models-transformer --test qwen4exp_moe_device \
+///     qwen4_ghost_raven_routing_matches_dot4_mirror_bitwise -- --ignored --nocapture
+#[ignore = "GPU: Qwen4 GhostRaven env A/B routing parity"]
+#[test]
+fn qwen4_ghost_raven_routing_matches_dot4_mirror_bitwise() -> GrimResult<()> {
+    let Some(dev) = gpu_device() else { return Ok(()) };
+    let _lock = take_gpu_test_lock_logged();
+    let ord = 0usize;
+    let (hidden, inter, n_exp, top_k, rows) = (256usize, 256usize, 4usize, 2usize, 4usize);
+    let (scale, norm_topk) = (2.5f32, true);
+    // Keep other MoE arms out of the A/B so only GRIM_QWEN4_GHOST_RAVEN differs.
+    let _pair = EnvGuard::set("GRIM_QWEN4_PAIR", "0");
+    let _whitecrow = EnvGuard::set("GRIM_MOE_WHITECROW_QWEN4", "0");
+    let _whiteraven = EnvGuard::set("GRIM_MOE_WHITERAVEN_QWEN4", "0");
+    let _forestraven = EnvGuard::set("GRIM_MOE_FORESTRAVEN_QWEN4", "0");
+    let _greyrook = EnvGuard::set("GRIM_MOE_GREYROOK_QWEN4", "0");
+
+    let x = dev_f32(&dev, ord, &lcg_vec(101, rows * hidden), vec![rows, hidden]);
+    let logits = dev_f32(&dev, ord, &lcg_vec(103, rows * n_exp), vec![rows, n_exp]);
+
+    for (scheme, kq_fmt, name) in [
+        (KQuantScheme::IQ4NL, QWEN4_KQ_FMT_IQ4NL, "IQ4_NL"),
+        (KQuantScheme::Q3K, QWEN4_KQ_FMT_Q3K, "Q3_K"),
+    ] {
+        let bank = device_bank_qwen4_ghost(&dev, ord, n_exp, hidden, inter, 700, scheme);
+        let fused = Qwen38FusedKqBank::try_build(&bank).expect("fused Qwen4 GhostRaven bank");
+        assert_eq!(fused.gate_fmt(), kq_fmt, "{name}: gate kq fmt");
+        assert_eq!(fused.down_fmt(), kq_fmt, "{name}: down kq fmt");
+
+        let dot4 = temp_env::with_var(
+            "GRIM_QWEN4_GHOST_RAVEN",
+            Some("0"),
+            || -> GrimResult<Vec<f32>> {
+                route_and_dispatch_fused_kq_multi_row(
+                    &x, &logits, &fused, n_exp, top_k, scale, norm_topk,
+                )?
+                .to_vec_f32()
+                .map_err(Into::into)
+            },
+        )?;
+        let ghost = temp_env::with_var(
+            "GRIM_QWEN4_GHOST_RAVEN",
+            Some("1"),
+            || -> GrimResult<Vec<f32>> {
+                route_and_dispatch_fused_kq_multi_row(
+                    &x, &logits, &fused, n_exp, top_k, scale, norm_topk,
+                )?
+                .to_vec_f32()
+                .map_err(Into::into)
+            },
+        )?;
+        assert_eq!(ghost.len(), dot4.len(), "{name}: length mismatch");
+        let mismatch = ghost
+            .iter()
+            .zip(dot4.iter())
+            .enumerate()
+            .find(|(_, (a, b))| a.to_bits() != b.to_bits());
+        assert!(
+            mismatch.is_none(),
+            "{name}: first bitwise mismatch at index {} ({:e} vs {:e}, bits {:08x} vs {:08x})",
+            mismatch.unwrap().0,
+            mismatch.unwrap().1 .0,
+            mismatch.unwrap().1 .1,
+            mismatch.unwrap().1 .0.to_bits(),
+            mismatch.unwrap().1 .1.to_bits()
+        );
+        eprintln!("[qwen4-ghost-routing] {name}: bitwise parity green ({} elements)", ghost.len());
     }
     Ok(())
 }

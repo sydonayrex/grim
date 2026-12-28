@@ -4324,6 +4324,18 @@ impl RocmDevice {
         )
     }
 
+    /// Map a Qwen4 GhostRaven/GhostCrow kernel format id to the
+    /// `kq_native_fmt_id` recorded by the MoE arm ring (`7 = IQ4_NL -> 8`,
+    /// `3 = Q3_K -> 9`). Unknown ids are recorded as `KQ_UNKNOWN` rather than
+    /// silently aliasing another format.
+    fn qwen4_ghost_kq_fmt_id(fmt: i32) -> u8 {
+        match fmt {
+            7 => 8,
+            3 => 9,
+            _ => moe_arm::fmt::KQ_UNKNOWN,
+        }
+    }
+
     /// GhostRaven Qwen4 grouped MoE `dot4` GEMV over the per-expert pointer
     /// table (`B_ptrs[e]`), using the same 8-argument ABI and grid as
     /// [`Self::launch_dot4_moe_grouped_batched`].
@@ -4382,9 +4394,9 @@ impl RocmDevice {
         let grid = HipDim3::new(n.div_ceil(4) as u32, total_slots as u32, 1);
         let block = HipDim3::new(32, 1, 1);
         moe_arm::note_arm(
-            moe_arm::Launcher::Dot4MoeGroupedBatched,
-            moe_arm::Arm::Dot4MoeGrouped,
-            moe_arm::fmt::kq(moe_arm::fmt::KQ_UNKNOWN, moe_arm::fmt::KQ_UNKNOWN),
+            moe_arm::Launcher::GhostRavenQwen4MoeGrouped,
+            moe_arm::Arm::GhostRavenQwen4MoeGrouped,
+            moe_arm::fmt::kq(Self::qwen4_ghost_kq_fmt_id(fmt), moe_arm::fmt::KQ_UNKNOWN),
             total_slots,
         );
         self.launch_compute_kernel(
@@ -4467,9 +4479,9 @@ impl RocmDevice {
         let grid = HipDim3::new(n.div_ceil(4) as u32, total_slots as u32, 1);
         let block = HipDim3::new(32, 1, 1);
         moe_arm::note_arm(
-            moe_arm::Launcher::Dot4MoeGateUpGroupedBatched,
-            moe_arm::Arm::Dot4MoeGateUp,
-            moe_arm::fmt::kq(moe_arm::fmt::KQ_UNKNOWN, moe_arm::fmt::KQ_UNKNOWN),
+            moe_arm::Launcher::GhostCrowQwen4GateUpPair,
+            moe_arm::Arm::GhostCrowQwen4GateUpPair,
+            moe_arm::fmt::kq(Self::qwen4_ghost_kq_fmt_id(fmt), moe_arm::fmt::KQ_UNKNOWN),
             total_slots,
         );
         self.launch_compute_kernel(
