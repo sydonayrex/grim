@@ -10499,16 +10499,53 @@ pub fn loop_on_primary_enabled() -> bool {
     }
 }
 
+/// Adaptive tail-layer spill count: keeps as many post-loop layers on GPU0 as
+/// safely fit alongside `capture_scratch` (384 MiB), slack (64 MiB), and the
+/// projected `k8v4` KV arena for `kv_cap` (~14 MiB / 1k tokens on GPU0).
+/// An explicit numeric `GRIM_INKLING2_TAIL_SPILL` always wins.
+pub fn adaptive_tail_spill(post_layers: usize, kv_cap: usize, gpu0_free_mb: u64) -> usize {
+    let max_spill = post_layers.saturating_sub(1);
+    if max_spill == 0 {
+        return 0;
+    }
+    // Projected GPU0 KV footprint for `k8v4` (measured 14 MiB / 1k tokens).
+    let kv_mb = ((kv_cap as u64).saturating_mul(14)) / 1024;
+    let extra_spill = if kv_cap <= 8192 {
+        0usize
+    } else {
+        // Each spilled tail layer frees ~40-250 MiB depending on MoE/dense;
+        // scale smoothly with projected KV footprint beyond 8k.
+        ((kv_mb.saturating_sub(112)) / 256) as usize
+    };
+    // Low free VRAM on GPU0 before upload adds conservative extra spill.
+    let pressure_spill = if gpu0_free_mb > 0 && gpu0_free_mb < 12_000 {
+        ((12_000 - gpu0_free_mb) / 512) as usize
+    } else {
+        0usize
+    };
+    5usize.saturating_add(extra_spill).saturating_add(pressure_spill).min(max_spill)
+}
+
 pub fn tail_spill_count(cfg: &Inkling2LoopConfig) -> usize {
     let post_layers = cfg.num_hidden_layers.saturating_sub(cfg.loop_layer_index_end);
     if residency_mode() == Inkling2Residency::Onecard {
         return 0;
     }
-    std::env::var("GRIM_INKLING2_TAIL_SPILL")
+    match std::env::var("GRIM_INKLING2_TAIL_SPILL").ok().as_deref() {
+        Some(v) if !v.is_empty() && !v.eq_ignore_ascii_case("auto") => {
+            if let Ok(n) = v.parse::<usize>() {
+                return n.min(post_layers);
+            }
+        }
+        _ => {}
+    }
+    let kv_cap = std::env::var("GRIM_KV_CACHE_LEN")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(post_layers.saturating_sub(1))
-        .min(post_layers)
+        .filter(|&n| n >= 64)
+        .unwrap_or(4096);
+    let gpu0_free_mb = grim_backend_rocm::vram_info_detailed(0).0 / (1024 * 1024);
+    adaptive_tail_spill(post_layers, kv_cap, gpu0_free_mb).min(post_layers)
 }
 
 pub fn layer_is_on_secondary(cfg: &Inkling2LoopConfig, phys_layer: usize) -> bool {
