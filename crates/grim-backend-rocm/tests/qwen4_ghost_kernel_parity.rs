@@ -205,8 +205,9 @@ fn grouped_parity(iq4nl: bool) -> Result<()> {
     let up = make_bank(&dev, n_exp, inter, hidden, iq4nl, 0x5678);
     let down = make_bank(&dev, n_exp, hidden, inter, iq4nl, 0x9abc);
     let (block_elems, block_bytes) = if iq4nl { (32usize, 18usize) } else { (256usize, 110usize) };
-    assert_eq!(gate.row_bytes, (inter / block_elems) * block_bytes);
-    assert_eq!(down.row_bytes, (hidden / block_elems) * block_bytes);
+    // gate/up pack rows of `hidden` weights; down packs rows of `inter` weights.
+    assert_eq!(gate.row_bytes, (hidden / block_elems) * block_bytes);
+    assert_eq!(down.row_bytes, (inter / block_elems) * block_bytes);
 
     let x = dev_f32(&dev, &lcg(7, rows * hidden), vec![rows, hidden]);
     let x_q81 = dev_zeros(&dev, vec![rows * (hidden / 32) * 36], u8_dt());
@@ -745,8 +746,8 @@ fn host_dequant_oracle_parity(iq4nl: bool) -> Result<()> {
     let up = make_bank(&dev, n_exp, inter, hidden, iq4nl, 0x1357);
     let down = make_bank(&dev, n_exp, hidden, inter, iq4nl, 0x8642);
     let (block_elems, block_bytes) = if iq4nl { (32usize, 18usize) } else { (256usize, 110usize) };
-    assert_eq!(gate.row_bytes, (inter / block_elems) * block_bytes);
-    assert_eq!(down.row_bytes, (hidden / block_elems) * block_bytes);
+    assert_eq!(gate.row_bytes, (hidden / block_elems) * block_bytes);
+    assert_eq!(down.row_bytes, (inter / block_elems) * block_bytes);
     verify_host_dequant(&gate.blobs_host, gate.row_bytes, inter, hidden, iq4nl);
     verify_host_dequant(&up.blobs_host, up.row_bytes, inter, hidden, iq4nl);
     verify_host_dequant(&down.blobs_host, down.row_bytes, hidden, inter, iq4nl);
