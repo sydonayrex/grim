@@ -1308,7 +1308,16 @@ impl Qwen4MtpProvider {
                 "Qwen4 MTP verify graph: nested graph capture is forbidden".into(),
             ));
         }
-        if graph_slot.is_none() {
+        if graph_slot.is_none()
+            || !graph_slot
+                .as_ref()
+                .and_then(|b| b.downcast_ref::<Qwen4MtpVerifyGraph>())
+                .map(|g| g.captured_m == captured)
+                .unwrap_or(false)
+        {
+            // Each fixed shape M=2 / M=3 has its own capture keys inside
+            // `VerifyGraphState`, so switching width re-initializes the slot
+            // instead of failing the whole decode run.
             *graph_slot = Some(Box::new(Qwen4MtpVerifyGraph::new(
                 captured,
                 self.cfg.num_layers,
