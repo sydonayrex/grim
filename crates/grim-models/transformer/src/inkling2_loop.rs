@@ -8087,7 +8087,32 @@ impl Inkling2Loop {
             }
             if arena_opt.is_none() {
                 let (nkv, hd) = (self.cfg.num_key_value_heads, self.cfg.head_dim);
-                arena_opt = Inkling2GpuKvArena::new(dev_ord, false, true, nkv, hd, kv_cap);
+                let (ls, le, np) = (
+                    self.cfg.loop_layer_index_start,
+                    self.cfg.loop_layer_index_end,
+                    self.cfg.loop_num_passes,
+                );
+                let loop_len = le.saturating_sub(ls);
+                let phys_layer = if slot_i < ls || loop_len == 0 {
+                    slot_i
+                } else if slot_i < ls + loop_len * np {
+                    ls + ((slot_i - ls) % loop_len)
+                } else {
+                    le + (slot_i - ls - loop_len * np)
+                };
+                let is_full = self
+                    .layers
+                    .get(phys_layer)
+                    .map(|l| l.is_full)
+                    .unwrap_or(false);
+                let (use_k8v4, arena_f32) = inkling2_resolve_kv_arena_mode(is_full)
+                    .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
+                let slot_cap = if is_full {
+                    kv_cap
+                } else {
+                    kv_cap.min(self.cfg.sliding_window_size.max(1024) + 64)
+                };
+                arena_opt = Inkling2GpuKvArena::new(dev_ord, use_k8v4, arena_f32, nkv, hd, slot_cap);
             }
             // Re-seed the four sconv rings on the slot's device (P2P, outside capture).
             for buf in [
