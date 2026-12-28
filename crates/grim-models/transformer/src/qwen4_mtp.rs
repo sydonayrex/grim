@@ -701,12 +701,26 @@ pub fn verify_rollback_row(accepted_count: usize, is_draft_slot: bool) -> Option
 }
 
 /// Advance applied to a layer's pre-window device KV arena after restoring to
-/// `accepted_count` accepted draft rows. Both trunk layers and the draft slot
-/// commit the base row (the draft slot's `PrefillSeed` always stages the base
-/// row's draft-slot KV entry) plus every accepted draft row.
+/// `accepted_count` accepted draft rows. Trunk layers commit the base row plus
+/// every accepted draft row (`accepted_count + 1`).
+///
+/// The MTP draft slot never commits the base row itself: its `PrefillSeed`
+/// stages `captured_m - 1` speculative rows, and eager's post-window redraft
+/// plus `DraftSlotMark` truncation leaves the draft slot cursor at
+/// `accepted_count + captured_m - 2` rows past the pre-window length. Graph
+/// rollback must reproduce that exact cursor or `predict_mtp_tokens_after_forward`
+/// sees an off-by-one arena and diverges on the next verify window.
 #[inline]
-pub fn verify_kv_row_advance(accepted_count: usize, _is_draft_slot: bool) -> usize {
-    accepted_count + 1
+pub fn verify_kv_row_advance(
+    accepted_count: usize,
+    is_draft_slot: bool,
+    captured_m: usize,
+) -> usize {
+    if is_draft_slot {
+        accepted_count + captured_m.saturating_sub(2)
+    } else {
+        accepted_count + 1
+    }
 }
 
 /// Type-erased per-window state held in `MtpProviderAdapter`'s graph slot for
@@ -1077,8 +1091,22 @@ impl CausalLm for Qwen4MtpProvider {
                 let hc_dim = self.cfg.hc_count * self.cfg.hidden_size;
                 let wide_rows = wide.shape().elem_count() / hc_dim.max(1);
                 if wide_rows == seq_len {
-                    let ids_u32 = input_ids.to_vec_u32()?;
-                    let pos_u32 = positions.to_vec_u32()?;
+                    // Both CPU and ROCm tensors carry token ids and positions as
+                    // f32 values here. `RocmStorage::to_cpu_vec_u32` reinterprets
+                    // raw f32 bits as u32 (CPU storage casts numerically), so a
+                    // device-resident `positions` inside a verify graph would
+                    // hand PrefillSeed garbage RoPE positions and diverge from
+                    // the eager path. Cast through f32 on both backends.
+                    let ids_u32: Vec<u32> = input_ids
+                        .to_vec_f32()?
+                        .into_iter()
+                        .map(|v| v as u32)
+                        .collect();
+                    let pos_u32: Vec<u32> = positions
+                        .to_vec_f32()?
+                        .into_iter()
+                        .map(|v| v as u32)
+                        .collect();
                     let pre_len = seq_len - 1;
                     let embed_pre = self.base.embed_token_ids(&ids_u32[1..seq_len])?;
                     let wide_v = wide.to_vec_f32()?;
@@ -1508,7 +1536,7 @@ impl Qwen4MtpProvider {
         // Pre-validate EVERY checkpoint before mutating live state: a missing
         // layer checkpoint or row metadata must fail closed with Err, never
         // leave a half-restored recurrent/KV state behind.
-        let (checkpoint_rows, draft_row_meta) = {
+        let (checkpoint_rows, draft_qsa_tail) = {
             let verify = g.verify.lock().unwrap_or_else(|e| e.into_inner());
             let mut checkpoint_rows = Vec::new();
             for (li, dc_opt) in st.device_caches.iter().enumerate() {
@@ -1531,8 +1559,8 @@ impl Qwen4MtpProvider {
                 checkpoint_rows.push((li, row));
             }
             // A full-attention draft slot has no GDN checkpoint; its QSA tail
-            // and DraftSlotMark fall back to the pre-window snapshot below.
-            let draft_row_meta = if st.device_caches.get(slot).and_then(|c| c.as_ref()).is_some() {
+            // falls back to the pre-window snapshot below.
+            let draft_qsa_tail = if st.device_caches.get(slot).and_then(|c| c.as_ref()).is_some() {
                 let draft_vwb = verify
                     .width_buf(ord, slot, g.captured_m)
                     .ok_or_else(|| {
@@ -1540,12 +1568,12 @@ impl Qwen4MtpProvider {
                             "Qwen4 MTP verify graph rollback: missing draft slot {slot} checkpoint"
                         ))
                     })?;
-                let (tail, mark) = draft_vwb.rollback.row_metadata(accepted_count)?;
-                (tail.to_vec(), mark.clone())
+                let (tail, _mark) = draft_vwb.rollback.row_metadata(accepted_count)?;
+                tail.to_vec()
             } else {
-                (Vec::new(), DraftSlotMark::default())
+                Vec::new()
             };
-            (checkpoint_rows, draft_row_meta)
+            (checkpoint_rows, draft_qsa_tail)
         };
         for (li, arena_opt) in st.dev_kv.iter().enumerate() {
             if arena_opt.is_some()
@@ -1562,7 +1590,7 @@ impl Qwen4MtpProvider {
         // then replay the committed row's captured conv/ssm checkpoint on each
         // trunk layer and, for >= 1 accepted draft, on the draft slot at its
         // one-row-shifted checkpoint index.
-        hooks.restore_recurrent(state_any, g.pre_snapshot.as_ref().expect("validated above"))?;
+        hooks.restore_recurrent(state_any, g.pre_snapshot.as_deref().expect("validated above"))?;
         let st = state_any
             .downcast_mut::<crate::qwen4exp_flash_next::Qwen38GdnSession>()
             .expect("downcast validated above");
@@ -1581,24 +1609,56 @@ impl Qwen4MtpProvider {
                 .restore_row(&rocm, &dc.conv_state, &dc.ssm_state, row)?;
         }
 
-        // Restore the captured QSA tail ring and draft-slot mark for the
-        // committed row, then re-expose the window's device KV rows.
+        // Replay the committed row's PLE dilated-conv history and n-gram
+        // context exactly as the eager `commit_window_rows` fast path does.
+        // `hooks.restore_recurrent` above rewinds both to pre-window; leaving
+        // them there makes the next window's PLE inputs diverge bitwise.
+        for p in st.ple_conv_dev.iter_mut().flatten() {
+            let Some(ord) = p.device().ordinal() else { continue };
+            if !crate::qwen4exp_flash_next::ple_base_row::restore_row(ord, accepted_count, p)? {
+                return Err(Error::Session(format!(
+                    "Qwen4 MTP verify graph rollback: no PLE row for accepted_count={accepted_count}"
+                )));
+            }
+        }
+        if let Some(ng) = st
+            .ngram_window_rows
+            .get(accepted_count)
+            .filter(|v| !v.is_empty())
+        {
+            st.ngram_ctx = ng.clone();
+        } else if accepted_count == 0 && !st.ngram_base_row.is_empty() {
+            st.ngram_ctx = st.ngram_base_row.clone();
+        }
+        if accepted_count > 0 {
+            if let Some(h) = st
+                .window_row_hidden
+                .get(accepted_count)
+                .and_then(|o| o.clone())
+            {
+                st.window_base_hidden = Some(h);
+            }
+        }
+
+        // Restore the captured QSA tail ring for the committed row, then
+        // re-expose the window's device KV rows.
         if st.qsa_keys.len() <= slot {
             st.qsa_keys.resize(slot + 1, Vec::new());
         }
-        st.qsa_keys[slot] = if draft_row_meta.0.is_empty() {
+        st.qsa_keys[slot] = if draft_qsa_tail.is_empty() {
             g.pre_qsa_tail.clone()
         } else {
-            draft_row_meta.0
+            draft_qsa_tail
         };
-        st.draft_slot_mark = if draft_row_meta.1.is_empty() {
-            g.pre_draft_slot_mark.clone()
-        } else {
-            Some(draft_row_meta.1)
-        };
+        // `Qwen4MtpProvider::forward` clears `draft_slot_mark` when PrefillSeed
+        // advances the draft slot to the verify window's prompt frontier. Eager
+        // rollback therefore leaves no mark for `predict_mtp_tokens_after_forward`
+        // to consume on redraft; re-installing a staged mark here would trigger
+        // a spurious draft-slot truncation and desync the KV/QSA cursor.
+        st.draft_slot_mark = None;
         for (li, arena_opt) in st.dev_kv.iter_mut().enumerate() {
             let Some(arena) = arena_opt.as_mut() else { continue };
-            let adv = verify_kv_row_advance(accepted_count, li == slot);
+            let adv = verify_kv_row_advance(accepted_count, li == slot, g.captured_m);
             let pre_len = g.pre_dev_kv_lens.get(li).copied().flatten();
             if let Some(base) = pre_len {
                 arena.len = base.saturating_add(adv);
@@ -2252,9 +2312,10 @@ mod tests {
             Some(s2),
             "checkpoint row 0 must not hold state after the last draft step"
         );
-        assert_eq!(verify_kv_row_advance(0, true), 1, "base row commits a draft-slot KV entry");
-        assert_eq!(verify_kv_row_advance(1, true), 2, "base row + 1 accepted draft");
-        assert_eq!(verify_kv_row_advance(2, true), 3, "base row + 2 accepted drafts");
+        assert_eq!(verify_kv_row_advance(0, true, 3), 1, "M=3 zero accepts keep one draft-slot row");
+        assert_eq!(verify_kv_row_advance(1, true, 3), 2, "M=3 one accepted draft");
+        assert_eq!(verify_kv_row_advance(2, true, 3), 3, "M=3 two accepted drafts");
+        assert_eq!(verify_kv_row_advance(0, true, 2), 0, "M=2 zero accepts keep zero draft-slot rows");
         assert_eq!(verify_rollback_row(0, true), None, "zero accepts keep pre-window S0");
 
         // Trunk layers still run captured_m rows with checkpoints 0..captured_m.
@@ -2267,7 +2328,7 @@ mod tests {
             vec![Some(0), Some(1), Some(2)]
         );
         assert_eq!(verify_rollback_row(1, false), Some(1));
-        assert_eq!(verify_kv_row_advance(1, false), 2);
+        assert_eq!(verify_kv_row_advance(1, false, 3), 2);
         let (_kt2, pt2) = state
             .next_verify_gdn_plan(0, 1, VerifyGdnRole::Trunk, 1)
             .expect("padded trunk program");

@@ -362,12 +362,21 @@ fn qwen4_mtp_graph_matches_eager_m2_and_m3() -> CoreResult<()> {
         let provider = with_env("GRIM_MTP_DEPTH", &depth, load_qwen4_mtp_provider)?
             .expect("Qwen4MtpProvider loaded at the requested depth");
         let prompt = fixed_prompt_ids(24);
-        let eager = with_env("GRIM_MTP_VERIFY_GRAPH", "0", || {
-            run_mtp_tokens(&provider, &prompt, 16)
-        })?;
-        let graph = with_env("GRIM_MTP_VERIFY_GRAPH", "1", || {
-            run_mtp_tokens(&provider, &prompt, 16)
-        })?;
+        // Pin the adaptive depth floor and disable the may-verify gate so a
+        // timing difference between the eager and captured arms cannot send one
+        // down a plain step and the other through an MTP verify window. This
+        // gate compares model state and logits, not scheduler timing.
+        let run_pinned = |graph: &str| {
+            with_env("GRIM_MTP_VERIFY_GRAPH", graph, || {
+                with_env("GRIM_SPEC_MIN_DEPTH", "1", || {
+                    with_env("GRIM_SPEC_MAY_VERIFY", "0", || {
+                        run_mtp_tokens(&provider, &prompt, 16)
+                    })
+                })
+            })
+        };
+        let eager = run_pinned("0")?;
+        let graph = run_pinned("1")?;
         assert_eq!(eager.len(), graph.len(), "M={m}: step count");
         for (step, (e, g)) in eager.iter().zip(&graph).enumerate() {
             assert_eq!(e.0, g.0, "M={m} step={step}: accepted count");

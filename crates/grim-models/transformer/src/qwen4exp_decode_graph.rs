@@ -433,7 +433,14 @@ impl VerifyGraphState {
                 mark.dev_len = pre_mark.dev_len.map(|v| v.saturating_add(row));
                 mark.pool_appended = pre_mark.pool_appended.map(|v| v.saturating_add(row));
             }
-            mark.steps = pre_mark.steps[..pre_mark.steps.len().min(row)].to_vec();
+            // Keep the pre-window step snapshots intact: on a partial accept
+            // eager's `predict_mtp_tokens_after_forward` consumes the PREVIOUS
+            // redraft's `DraftSlotMark` (its `steps` are not replaced by the
+            // verify window), using `steps[advanced - 1]` when `advanced <
+            // depth` to truncate the draft-slot KV/QSA mirrors. Truncating
+            // `mark.steps` to `row` here leaves row 0 with no step snapshot and
+            // makes graph rollback restore a one-row-short draft-slot cursor.
+            mark.steps = pre_mark.steps.clone();
             staged.push((pre_qsa_tail.to_vec(), mark));
         }
         self.row_metadata = staged;
