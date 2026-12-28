@@ -2143,10 +2143,11 @@ fn inkling2_resolve_kv_arena_mode(is_full: bool) -> grim_tensor::error::Result<(
         None | Some("") | Some("auto") | Some("AUTO") | Some("k8v4") | Some("K8V4") => {
             Ok((is_full, !is_full))
         }
+        Some("kv4") | Some("KV4") => Ok((is_full, !is_full)),
         Some("f32") | Some("F32") => Ok((false, true)),
         Some("f16") | Some("F16") => Ok((false, false)),
         Some(other) => Err(grim_tensor::error::Error::Backend(format!(
-            "inkling2: unsupported GRIM_KV_ARENA={other:?}; supported values are k8v4, f32, f16"
+            "inkling2: unsupported GRIM_KV_ARENA={other:?}; supported values are k8v4, kv4, f32, f16"
         ))),
     }
 }

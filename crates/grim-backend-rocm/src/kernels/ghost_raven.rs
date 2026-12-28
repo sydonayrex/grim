@@ -1629,6 +1629,104 @@ extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_tb_moe_groupe
     }
     C[(size_t)k_idx * rows + r] = acc * sc;
 }
+// GhostRaven KV4 devlen attention kernel (4-bit symmetric K + 4-bit symmetric V,
+// 20 B per 32 elements: 4-byte f32 scale + 16 packed nibble bytes).
+// Single-pass online softmax per (token, q_head) with 1 thread per head lane.
+extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_attn_kv4_devlen(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_kv4,
+    const unsigned char* __restrict__ v_kv4,
+    const int* __restrict__ kv_len_dev,
+    float* __restrict__ out,
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    float attn_scale)
+{
+    const int hq = blockIdx.x;
+    const int t = blockIdx.y;
+    if (hq >= n_q_heads) return;
+    const int group = n_q_heads / n_kv_heads;
+    const int hkv = hq / group;
+    const int kv_len = *kv_len_dev;
+    const int nblk = head_dim / 32;
+    const size_t kv_row_bytes = (size_t)n_kv_heads * (size_t)nblk * 20;
+    const size_t kv_head_off = (size_t)hkv * (size_t)nblk * 20;
+    const float* q_ptr = q + ((size_t)t * n_q_heads + hq) * head_dim;
+    float* o_ptr = out + ((size_t)t * n_q_heads + hq) * head_dim;
+
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        o_ptr[d] = 0.0f;
+    }
+    if (kv_len <= 0) return;
+
+    __shared__ float s_score;
+    __shared__ float s_m;
+    __shared__ float s_l;
+    __shared__ float s_alpha;
+    if (threadIdx.x == 0) {
+        s_m = -1e30f;
+        s_l = 0.0f;
+    }
+    __syncthreads();
+
+    for (int pos = 0; pos < kv_len; ++pos) {
+        const unsigned char* k_head = k_kv4 + (size_t)pos * kv_row_bytes + kv_head_off;
+        const unsigned char* v_head = v_kv4 + (size_t)pos * kv_row_bytes + kv_head_off;
+        float dot = 0.0f;
+        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            const int blk = d >> 5;
+            const int in_b = d & 31;
+            const unsigned char* kb = k_head + blk * 20;
+            const float ks = *(const float*)kb;
+            const unsigned char byte = kb[4 + (in_b >> 1)];
+            const int qn = (in_b & 1) ? ((byte >> 4) & 0x0F) : (byte & 0x0F);
+            const float kv = (float)(qn - 8) * ks;
+            dot = fmaf(q_ptr[d], kv, dot);
+        }
+        // Warp + block reduction (up to 4 warps).
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor(dot, off);
+        }
+        __shared__ float warp_sums[4];
+        if ((threadIdx.x & 31) == 0) {
+            warp_sums[threadIdx.x >> 5] = dot;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float total = 0.0f;
+            const int nw = (blockDim.x + 31) >> 5;
+            for (int w = 0; w < nw; ++w) total += warp_sums[w];
+            const float sc = total * attn_scale;
+            const float m_new = sc > s_m ? sc : s_m;
+            const float alpha = __expf(s_m - m_new);
+            const float p = __expf(sc - m_new);
+            s_m = m_new;
+            s_alpha = alpha;
+            s_score = p;
+            s_l = s_l * alpha + p;
+        }
+        __syncthreads();
+        const float alpha = s_alpha;
+        const float p = s_score;
+        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+            const int blk = d >> 5;
+            const int in_b = d & 31;
+            const unsigned char* vb = v_head + blk * 20;
+            const float vs = *(const float*)vb;
+            const unsigned char byte = vb[4 + (in_b >> 1)];
+            const int qn = (in_b & 1) ? ((byte >> 4) & 0x0F) : (byte & 0x0F);
+            const float vv = (float)(qn - 8) * vs;
+            o_ptr[d] = fmaf(p, vv, o_ptr[d] * alpha);
+        }
+        __syncthreads();
+    }
+    const float inv_l = s_l > 0.0f ? (1.0f / s_l) : 0.0f;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        o_ptr[d] *= inv_l;
+    }
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_RAVEN_HIP_SRC`].
@@ -1657,6 +1755,7 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_qwen4_q3k_q81_moe_grouped",
     "grim_dot4_qwen4_q3k_q81_moe_grouped",
     "grim_ghost_raven_tb_moe_grouped",
+    "grim_ghost_raven_attn_kv4_devlen",
 ];
 
 /// Runtime gate for the GhostRaven W4 BF16-dot arm (default ON; `GRIM_GHOST_RAVEN=0|false|off` disables).
@@ -1693,6 +1792,66 @@ pub fn ghost_raven_ideal_for(m: usize, k: usize, fmt: GhostQuantFormat) -> bool 
         | GhostQuantFormat::Q5K
         | GhostQuantFormat::Q6K
         | GhostQuantFormat::Q3K => k % 256 == 0,
+    }
+}
+
+/// Launch `grim_ghost_raven_attn_kv4_devlen` (GhostRaven symmetric KV4 attention,
+/// 20 B per 32 elements for both K and V).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_attn_kv4_devlen_on_stream(
+    device: &RocmDevice,
+    q_ptr: u64,
+    k_kv4_ptr: u64,
+    v_kv4_ptr: u64,
+    kv_len_dev_ptr: u64,
+    out_ptr: u64,
+    seq: i32,
+    n_q_heads: i32,
+    n_kv_heads: i32,
+    head_dim: i32,
+    attn_scale: f32,
+    stream: HipStream,
+) -> Result<()> {
+    let block = 128u32;
+    let grid = HipDim3::new(n_q_heads.max(1) as u32, seq.max(1) as u32, 1);
+    let mut qp = q_ptr;
+    let mut kp = k_kv4_ptr;
+    let mut vp = v_kv4_ptr;
+    let mut lp = kv_len_dev_ptr;
+    let mut op = out_ptr;
+    let mut nq = n_q_heads;
+    let mut nkv = n_kv_heads;
+    let mut hd = head_dim;
+    let mut sc = attn_scale;
+    let mut params = [
+        arg(&mut qp),
+        arg(&mut kp),
+        arg(&mut vp),
+        arg(&mut lp),
+        arg(&mut op),
+        arg(&mut nq),
+        arg(&mut nkv),
+        arg(&mut hd),
+        arg(&mut sc),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_attn_kv4_devlen",
+        grid,
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_attn_kv4_devlen",
+                grid,
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
     }
 }
 
