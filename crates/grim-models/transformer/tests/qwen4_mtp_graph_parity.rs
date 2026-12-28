@@ -36,15 +36,15 @@ fn lcg_signed(seed: u64, n: usize, scale: f32) -> Vec<f32> {
 fn device_select_removes_the_graph_cliff_at_2048_and_beyond() {
     // Qwen4 full-attention geometry: cap 4096, indexer_top_k 2048.
     let (cap, top_k) = (4096usize, 2048usize);
-    assert!(qsa_graph_len_ok(2047, cap, top_k, true));
-    assert!(qsa_graph_len_ok(2048, cap, top_k, true));
-    assert!(qsa_graph_len_ok(2052, cap, top_k, true));
-    assert!(qsa_graph_len_ok(4094, cap, top_k, true));
+    assert!(qsa_graph_len_ok(2047, cap, top_k, true, 1));
+    assert!(qsa_graph_len_ok(2048, cap, top_k, true, 1));
+    assert!(qsa_graph_len_ok(2052, cap, top_k, true, 1));
+    assert!(qsa_graph_len_ok(4094, cap, top_k, true, 1));
     // Host fallback still refuses past indexer_top_k.
-    assert!(!qsa_graph_len_ok(2047, cap, top_k, false));
-    assert!(qsa_graph_len_ok(100, cap, top_k, false));
+    assert!(!qsa_graph_len_ok(2047, cap, top_k, false, 1));
+    assert!(qsa_graph_len_ok(100, cap, top_k, false, 1));
     // Arena capacity is unconditional.
-    assert!(!qsa_graph_len_ok(4095, cap, top_k, true));
+    assert!(!qsa_graph_len_ok(4095, cap, top_k, true, 1));
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn mtp_capture_safe_chain_parity_past_2048() -> GrimResult<()> {
         .map(|i| 0.8f32 + 0.4f32 * (i as f32) / (idx_dim as f32))
         .collect();
     for (n_kv, seq_len) in [(2048usize, 2usize), (2052, 2), (4096, 2)] {
-        assert!(qsa_graph_len_ok(n_kv, 8192, top_k, true));
+        assert!(qsa_graph_len_ok(n_kv, 8192, top_k, true, seq_len));
         let q = lcg_signed(0x81, seq_len * heads * hd, 0.25);
         let k = lcg_signed(0x82, n_kv * kv_heads * hd, 0.25);
         let v = lcg_signed(0x83, n_kv * kv_heads * hd, 0.25);
@@ -169,7 +169,7 @@ fn mtp_graph_device_select_parity_past_2048() -> GrimResult<()> {
     let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
     let (heads, kv_heads, hd, top_k, r) = (24usize, 2usize, 256usize, 2048usize, 4usize);
     for n_kv in [2048usize, 2052, 4096] {
-        assert!(qsa_graph_len_ok(n_kv, 8192, top_k, true));
+        assert!(qsa_graph_len_ok(n_kv, 8192, top_k, true, 1));
         let q = lcg_signed(0x61, heads * hd, 0.25);
         let k = lcg_signed(0x62, n_kv * kv_heads * hd, 0.25);
         let v = lcg_signed(0x63, n_kv * kv_heads * hd, 0.25);
