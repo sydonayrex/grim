@@ -11,6 +11,7 @@ use grim_models_transformer::qwen4exp_qsa::{
 };
 use grim_models_transformer::qwen4exp_flash_next::{
     qsa_device_select_and_gather_k8v4, qsa_device_select_host_indices,
+    qsa_device_select_predicate,
 };
 use grim_models_transformer::qwen4exp_qsa_blocks::qsa_graph_len_ok;
 
@@ -86,6 +87,74 @@ fn block_level_selection_width_matches_host_block_budget_plus_tail() {
         }
     }
     assert_eq!(sel, expected);
+}
+
+#[test]
+fn graph_eligibility_requires_the_full_device_qsa_predicate() {
+    // All prerequisites met (seq_len=1 and MTP seq_len=2).
+    assert!(qsa_device_select_predicate(true, false, true, true, true, true, true, 1));
+    assert!(qsa_device_select_predicate(true, false, true, true, true, true, true, 2));
+    // Any missing prerequisite routes decode to host selection (blocking D2H),
+    // so graph capture must refuse it.
+    assert!(!qsa_device_select_predicate(false, false, true, true, true, true, true, 1));
+    assert!(!qsa_device_select_predicate(true, true, true, true, true, true, true, 1));
+    assert!(!qsa_device_select_predicate(true, false, false, true, true, true, true, 1));
+    assert!(!qsa_device_select_predicate(true, false, true, false, true, true, true, 1));
+    assert!(!qsa_device_select_predicate(true, false, true, true, false, true, true, 1));
+    assert!(!qsa_device_select_predicate(true, false, true, true, true, false, true, 1));
+    assert!(!qsa_device_select_predicate(true, false, true, true, true, true, false, 1));
+    assert!(!qsa_device_select_predicate(true, false, true, true, true, true, true, 0));
+    assert!(!qsa_device_select_predicate(true, false, true, true, true, true, true, 9));
+}
+
+#[path = "common/qsa_device_chain_oracle.rs"]
+mod qsa_device_chain_oracle;
+
+#[ignore = "ROCm MTP capture-safe chain parity (seq_len=2) past the 2048 QSA cliff"]
+#[test]
+fn mtp_capture_safe_chain_parity_past_2048() -> GrimResult<()> {
+    let Some(dev) = grim_backend_rocm::gpu_test_enabled()
+        .then(|| grim_backend_rocm::RocmDevice::try_new(0).ok())
+        .flatten()
+    else {
+        return Ok(());
+    };
+    let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+    let (heads, kv_heads, hd, top_k, r, idx_dim, n_idx_h, rotary_dim, eps, theta) =
+        (24usize, 2usize, 256usize, 2048usize, 4usize, 128usize, 4usize, 64usize, 1e-6f32, 10000.0f32);
+    let norm_w: Vec<f32> = (0..idx_dim)
+        .map(|i| 0.8f32 + 0.4f32 * (i as f32) / (idx_dim as f32))
+        .collect();
+    for (n_kv, seq_len) in [(2048usize, 2usize), (2052, 2), (4096, 2)] {
+        assert!(qsa_graph_len_ok(n_kv, 8192, top_k, true));
+        let q = lcg_signed(0x81, seq_len * heads * hd, 0.25);
+        let k = lcg_signed(0x82, n_kv * kv_heads * hd, 0.25);
+        let v = lcg_signed(0x83, n_kv * kv_heads * hd, 0.25);
+        let keys_idx = lcg_signed(0x84, n_kv * idx_dim, 0.125);
+        let q_idx = lcg_signed(0x85, seq_len * n_idx_h * idx_dim, 0.125);
+        qsa_device_chain_oracle::qsa_device_chain_parity(
+            &dev,
+            &q,
+            &k,
+            &v,
+            &keys_idx,
+            &q_idx,
+            &norm_w,
+            n_kv,
+            seq_len,
+            heads,
+            kv_heads,
+            hd,
+            top_k,
+            r,
+            idx_dim,
+            n_idx_h,
+            rotary_dim,
+            eps,
+            theta,
+        )?;
+    }
+    Ok(())
 }
 
 #[ignore = "ROCm MTP graph parity past the 2048 QSA cliff; run with GRIM_GPU_TEST=1"]

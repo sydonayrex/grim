@@ -5994,7 +5994,7 @@ fn qsa_gather_devidx_geometry(
         ));
     }
     let (rows, out_dim) = (out_shape.dims()[0], out_shape.dims()[1]);
-    let q_per_kv = num_heads
+    let _q_per_kv = num_heads
         .checked_div(num_kv_heads)
         .filter(|&q| num_heads % num_kv_heads == 0 && q > 0 && q <= 32)
         .ok_or_else(|| {
@@ -6018,6 +6018,11 @@ fn qsa_gather_devidx_geometry(
     if rows == 0 {
         return Ok(None);
     }
+    if rows > QSA_DEVICE_SELECT_MAX_SEQ_LEN {
+        return Err(Error::Shape(format!(
+            "qsa gather devidx: rows {rows} exceeds capture-safe cap {QSA_DEVICE_SELECT_MAX_SEQ_LEN}"
+        )));
+    }
     let need_q = rows
         .checked_mul(q_dim)
         .and_then(|v| v.checked_mul(4))
@@ -6026,6 +6031,12 @@ fn qsa_gather_devidx_geometry(
     if id_stride < n_idx {
         return Err(Error::Shape(format!(
             "qsa gather devidx: id_stride {id_stride} < n_idx {n_idx}"
+        )));
+    }
+    // Kernel holds the scores and cell ids in fixed 4096-entry shared arrays.
+    if n_idx > 4096 {
+        return Err(Error::Shape(format!(
+            "qsa gather devidx: n_idx {n_idx} exceeds kernel cap 4096"
         )));
     }
     let need_idx = rows
@@ -6059,16 +6070,21 @@ fn qsa_gather_devidx_geometry(
             .map_err(|_| Error::Shape(format!("qsa gather devidx: {what} {v} exceeds i32")))
     };
     let _ = (need_out, i32d(n_idx, "n_idx")?);
-    let block = (32 * q_per_kv) as u32;
     Ok(Some((
-        (u32d(rows, "grid.x")?, u32d(num_kv_heads, "grid.y")?, 1),
-        (block, 1, 1),
+        (u32d(rows, "grid.x")?, u32d(num_heads, "grid.y")?, 1),
+        (256, 1, 1),
     )))
 }
 
+/// Maximum `seq_len` of the capture-safe device-QSA decode chain. Persistent
+/// capture scratch/output buffers are sized for this on the first eager call so
+/// capture/replay never allocates (MTP uses `seq_len = 2`).
+pub const QSA_DEVICE_SELECT_MAX_SEQ_LEN: usize = 8;
+
 /// Persistent per-device output cell for the device-select gather-attend
 /// launcher. The returned device pointer stays valid for the process life,
-/// which is required for HIP graph capture/replay.
+/// which is required for HIP graph capture/replay. Allocations are fail-closed
+/// inside capture.
 fn qsa_gather_devidx_out_cell(
     owner: &RocmDevice,
     elems: usize,
@@ -6084,6 +6100,11 @@ fn qsa_gather_devidx_out_cell(
         .ok_or_else(|| Error::Shape("qsa gather devidx: out bytes overflow".into()))?;
     let cells = guard.entry(owner.ordinal).or_default();
     if !cells.iter().any(|s| s.bytes >= need_bytes) {
+        if owner.is_capturing() {
+            return Err(Error::Backend(
+                "qsa gather devidx: output cell not preallocated before graph capture".into(),
+            ));
+        }
         cells.push(RocmStorage::alloc_gpu(
             &Shape::new(vec![elems]),
             DType::F32,
@@ -6102,9 +6123,20 @@ impl RocmDevice {
     /// Persistent output storage backing
     /// [`Self::launch_ghost_raven_qsa_gather_attend_k8v4_devidx`]. Returned as a
     /// non-owning alias so callers can wrap it in a `Tensor` without risking a
-    /// double-free (the owner lives for the process duration).
+    /// double-free (the owner lives for the process duration). Pre-sized for
+    /// `QSA_DEVICE_SELECT_MAX_SEQ_LEN` rows on first eager allocation.
     pub fn qsa_gather_devidx_out_storage(&self, out_shape: &Shape) -> Result<RocmStorage> {
-        qsa_gather_devidx_out_cell(self, out_shape.dims()[0] * out_shape.dims()[1])
+        let rows = out_shape.dims()[0];
+        if rows > QSA_DEVICE_SELECT_MAX_SEQ_LEN {
+            return Err(Error::Shape(format!(
+                "qsa gather devidx: out_shape rows {rows} exceeds {QSA_DEVICE_SELECT_MAX_SEQ_LEN}"
+            )));
+        }
+        let elems = rows
+            .checked_mul(out_shape.dims()[1])
+            .ok_or_else(|| Error::Shape("qsa gather devidx: out_shape overflow".into()))?
+            .max(QSA_DEVICE_SELECT_MAX_SEQ_LEN.saturating_mul(out_shape.dims()[1]));
+        qsa_gather_devidx_out_cell(self, elems)
     }
 
     /// Launch `grim_ghost_raven_qsa_gather_attend_k8v4_devidx` on this device's
@@ -6148,7 +6180,7 @@ impl RocmDevice {
         else {
             return Ok(std::ptr::null_mut());
         };
-        let out = qsa_gather_devidx_out_cell(self, out_shape.dims()[0] * out_shape.dims()[1])?;
+        let out = self.qsa_gather_devidx_out_storage(out_shape)?;
         let mut qp = q_s.device_ptr.ok_or_else(|| {
             Error::Backend("qsa gather devidx: q has no device ptr".into())
         })?;
@@ -6245,6 +6277,11 @@ pub fn launch_ghost_raven_qsa_append_pool_devlen(
             "qsa append pool devlen: bad seq_len={seq_len} r={r} idx_dim={idx_dim}"
         )));
     }
+    if rotary_dim == 0 || rotary_dim > idx_dim || rotary_dim % 2 != 0 {
+        return Err(Error::Shape(format!(
+            "qsa append pool devlen: rotary_dim {rotary_dim} must be even and <= idx_dim {idx_dim}"
+        )));
+    }
     let ptr = |t: &dyn BackendStorage, what: &str| -> Result<u64> {
         as_rocm(t)?
             .device_ptr
@@ -6305,6 +6342,11 @@ pub fn launch_ghost_raven_qsa_norm_rope_q(
     if rows == 0 || n_idx_h == 0 || idx_dim == 0 || idx_dim > 256 {
         return Err(Error::Shape(format!(
             "qsa norm rope q: bad rows={rows} n_idx_h={n_idx_h} idx_dim={idx_dim}"
+        )));
+    }
+    if rotary_dim == 0 || rotary_dim > idx_dim || rotary_dim % 2 != 0 {
+        return Err(Error::Shape(format!(
+            "qsa norm rope q: rotary_dim {rotary_dim} must be even and <= idx_dim {idx_dim}"
         )));
     }
     let ptr = |t: &dyn BackendStorage, what: &str| -> Result<u64> {
@@ -6426,6 +6468,14 @@ pub fn launch_ghost_raven_qsa_index_score_devlen(
     )
 }
 
+/// Kernel caps of `grim_ghost_raven_qsa_block_topk_devlen`: at most 512 picked
+/// blocks (`s_sel_blocks[512]`) and at most 16384 scanned complete blocks
+/// (`picked[512]` u32 bits). `score_stride` is the launch-time upper bound on
+/// `complete = n_kv / r`, which is read from `len_dev` at replay time.
+fn qsa_block_topk_caps_ok(score_stride: usize, top_k: usize, r: usize) -> bool {
+    r > 0 && top_k / r <= 512 && score_stride <= 16384
+}
+
 /// Launch `grim_ghost_raven_qsa_block_topk_devlen` on the active explicit
 /// stream: exact `select_compression_indices` block-level top-k + tail, reading
 /// `q_pos` from `len_dev` and `-1`-padding the `[seq_len, width]` output slots.
@@ -6446,6 +6496,13 @@ pub fn launch_ghost_raven_qsa_block_topk_devlen(
         return Err(Error::Shape(format!(
             "qsa block topk devlen: bad geometry seq_len={seq_len} score_stride={score_stride} \
              width={width} top_k={top_k} r={r}"
+        )));
+    }
+    if !qsa_block_topk_caps_ok(score_stride, top_k, r) {
+        return Err(Error::Shape(format!(
+            "qsa block topk devlen: top_k/r={} > 512 or complete bound score_stride={score_stride} > 16384 \
+             (silent truncation is not permitted)",
+            top_k / r.max(1)
         )));
     }
     let need_scores = seq_len
@@ -6521,10 +6578,11 @@ mod qsa_gather_devidx_geometry_tests {
     }
 
     #[test]
-    fn qwen4_decode_geometry_is_one_block_per_kv_head() {
-        // Qwen4 full attention: 24 query heads / 2 KV heads = 12 warps.
-        assert_eq!(geom(1, 2051, 24, 2, 256).unwrap(), Some(((1, 2, 1), (384, 1, 1))));
-        assert_eq!(geom(2, 2051, 16, 2, 256).unwrap(), Some(((2, 2, 1), (256, 1, 1))));
+    fn qwen4_decode_geometry_is_one_block_per_query_head() {
+        // One 256-thread block per (row, head): sequential dot/softmax aligned
+        // with the host oracle, one output channel per thread.
+        assert_eq!(geom(1, 2051, 24, 2, 256).unwrap(), Some(((1, 24, 1), (256, 1, 1))));
+        assert_eq!(geom(2, 2051, 16, 2, 256).unwrap(), Some(((2, 16, 1), (256, 1, 1))));
     }
 
     #[test]
@@ -6537,12 +6595,23 @@ mod qsa_gather_devidx_geometry_tests {
         assert!(geom(1, 64, 24, 0, 256).is_err());
         assert!(geom(1, 64, 17, 2, 256).is_err());
         assert!(geom(1, 64, 24, 2, 512).is_err());
+        assert!(geom(1, 4097, 16, 2, 256).is_err());
+        assert!(geom(9, 64, 16, 2, 256).is_err());
         assert!(geom(1, 64, 24, 2, 17).is_err());
         let err = qsa_gather_devidx_geometry(
             &Shape::new(vec![2, 16 * 256]), 64, 32, 16, 2, 256,
             2 * 16 * 256 * 4, 2 * 8 * 36, 2 * 8 * 20, 2 * 32 * 4,
         ).unwrap_err().to_string();
         assert!(err.contains("id_stride"), "{err}");
+    }
+
+    #[test]
+    fn block_topk_caps_reject_silent_truncation() {
+        // Qwen4 block_budget = 2048/4 = 512, score_stride <= 16384.
+        assert!(qsa_block_topk_caps_ok(16384, 2048, 4));
+        assert!(!qsa_block_topk_caps_ok(16384, 2052, 4)); // 513 blocks
+        assert!(!qsa_block_topk_caps_ok(16385, 2048, 4)); // > 16384 complete
+        assert!(!qsa_block_topk_caps_ok(1024, 2048, 0));
     }
 }
 

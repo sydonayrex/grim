@@ -362,3 +362,55 @@ fn qsa_device_select_and_gather_matches_host_beyond_2048() -> GrimResult<()> {
     }
     Ok(())
 }
+
+#[path = "common/qsa_device_chain_oracle.rs"]
+mod qsa_device_chain_oracle;
+
+/// Full capture-safe device-QSA chain (append+pool, norm+RoPE Q, scores,
+/// exact block top-k, K8V4 gather) against the host oracle, including
+/// `seq_len > 1` MTP-style multi-row decode. Runs only on a GPU host.
+#[ignore = "ROCm full capture-safe QSA chain parity for seq_len 1/2/4 past 2048"]
+#[test]
+fn qsa_capture_safe_chain_matches_host_for_multi_row_decode() -> GrimResult<()> {
+    let Some(dev) = grim_backend_rocm::gpu_test_enabled()
+        .then(|| grim_backend_rocm::RocmDevice::try_new(0).ok())
+        .flatten()
+    else {
+        return Ok(());
+    };
+    let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+    let (heads, kv_heads, hd, top_k, r, idx_dim, n_idx_h, rotary_dim, eps, theta) =
+        (16usize, 2usize, 256usize, 2048usize, 4usize, 128usize, 4usize, 64usize, 1e-6f32, 10000.0f32);
+    let norm_w: Vec<f32> = (0..idx_dim)
+        .map(|i| 0.8f32 + 0.4f32 * (i as f32) / (idx_dim as f32))
+        .collect();
+    for (n_kv, seq_len) in [(2052usize, 1usize), (2052, 2), (2052, 4), (4096, 2)] {
+        let q = lcg_signed(0x71, seq_len * heads * hd, 0.25);
+        let k = lcg_signed(0x72, n_kv * kv_heads * hd, 0.25);
+        let v = lcg_signed(0x73, n_kv * kv_heads * hd, 0.25);
+        let keys_idx = lcg_signed(0x74, n_kv * idx_dim, 0.125);
+        let q_idx = lcg_signed(0x75, seq_len * n_idx_h * idx_dim, 0.125);
+        qsa_device_chain_oracle::qsa_device_chain_parity(
+            &dev,
+            &q,
+            &k,
+            &v,
+            &keys_idx,
+            &q_idx,
+            &norm_w,
+            n_kv,
+            seq_len,
+            heads,
+            kv_heads,
+            hd,
+            top_k,
+            r,
+            idx_dim,
+            n_idx_h,
+            rotary_dim,
+            eps,
+            theta,
+        )?;
+    }
+    Ok(())
+}

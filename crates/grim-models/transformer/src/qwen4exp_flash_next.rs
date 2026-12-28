@@ -2459,6 +2459,24 @@ pub fn qsa_device_select_enabled() -> bool {
     env_truthy_default_on("GRIM_QSA_DEVICE_SELECT")
 }
 
+/// Sparse QSA attention enabled (`GRIM_QWEN38_QSA`). Default ON.
+#[inline]
+pub fn qsa_enabled() -> bool {
+    std::env::var("GRIM_QWEN38_QSA")
+        .ok()
+        .map(|v| !matches!(v.as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true)
+}
+
+/// Whether `GRIM_QSA_HOST_FALLBACK` forces the host indexer/selection path.
+#[inline]
+pub fn qsa_host_fallback_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_QSA_HOST_FALLBACK").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
 /// Device QSA indexer pool. Default ON; still refuses under capture.
 #[inline]
 pub fn qsa_device_pool_enabled() -> bool {
@@ -3298,7 +3316,7 @@ impl Qwen38FlashNextBlock {
         indexer_q_norm_host: Option<&[f32]>,
         indexer_k_norm_host: Option<&[f32]>,
     ) -> Result<Tensor> {
-        if seq_len == 0 || seq_len > 8 {
+        if seq_len == 0 || seq_len > grim_backend_rocm::QSA_DEVICE_SELECT_MAX_SEQ_LEN {
             return Err(grim_core::error::Error::Backend(format!(
                 "qsa device select: unsupported seq_len={seq_len}"
             )));
@@ -3326,12 +3344,18 @@ impl Qwen38FlashNextBlock {
         let max_blocks = arena_cap / r + 1;
         let score_stride = max_blocks;
         let width = cfg.indexer_top_k + r - 1;
+        if cfg.indexer_top_k / r > 512 || width > 4096 {
+            return Err(grim_core::error::Error::Backend(format!(
+                "qsa device select: top_k/r={} > 512 or width={width} > 4096 exceeds kernel caps",
+                cfg.indexer_top_k / r
+            )));
+        }
         let rotary_dim = (((head_dim as f32) * cfg.partial_rotary_factor) as usize).min(idx_dim);
         let out_shape = Shape::new(vec![seq_len, num_heads * head_dim]);
 
         // Capture guard FIRST: no allocation, H2D, or JIT may happen inside a
         // capture bracket. Everything the chain touches must be preallocated
-        // by an eager decode step.
+        // by an eager decode step, sized for the maximum capture seq_len.
         if capturing {
             let pool_ok = arena
                 .idx_pool
@@ -3342,7 +3366,7 @@ impl Qwen38FlashNextBlock {
                 .qsa_sel_dev
                 .as_ref()
                 .map(|s| {
-                    s.rows >= seq_len
+                    s.rows >= grim_backend_rocm::QSA_DEVICE_SELECT_MAX_SEQ_LEN
                         && s.cap >= arena_cap
                         && s.score_stride >= score_stride
                         && s.width >= width
@@ -3442,7 +3466,7 @@ impl Qwen38FlashNextBlock {
         // grow after capture.
         let scratch = arena.ensure_select_scratch(
             rocm,
-            seq_len,
+            grim_backend_rocm::QSA_DEVICE_SELECT_MAX_SEQ_LEN,
             arena.cap,
             score_stride,
             width,
@@ -4279,11 +4303,7 @@ impl Qwen38FlashNextBlock {
                 // cache is a later optimization).
                 let kv_row = (*num_kv_heads * *head_dim).max(1);
                 let device_gather = qsa_device_gather_enabled();
-                let force_host_fallback = !device_gather
-                    || matches!(
-                        std::env::var("GRIM_QSA_HOST_FALLBACK").as_deref(),
-                        Ok("1" | "true" | "on")
-                    );
+                let force_host_fallback = !device_gather || qsa_host_fallback_enabled();
                 let dev_arena_ok = if write_kv && !x.device().is_cpu() && !force_host_fallback {
                     if let Some(slot) = dev_kv.as_deref_mut() {
                         if slot.is_none() {
@@ -4346,11 +4366,7 @@ impl Qwen38FlashNextBlock {
                 // across the bus once per token per sparse layer, which is a
                 // real cost. Set GRIM_QWEN38_QSA=0 to force dense and measure
                 // the difference; the indexer weights stay loaded either way.
-                let qsa_enabled = std::env::var("GRIM_QWEN38_QSA")
-                    .ok()
-                    .map(|v| !matches!(v.as_str(), "0" | "false" | "off" | "no"))
-                    .unwrap_or(true);
-                let qsa_geom = if qsa_enabled {
+                let qsa_geom = if qsa_enabled() {
                     self.qsa_geometry(cfg)
                 } else {
                     None
@@ -4408,6 +4424,19 @@ impl Qwen38FlashNextBlock {
                     } else {
                     match qsa_geom {
                         Some(qcfg) => {
+                        // Host QSA selection performs a blocking D2H readback
+                        // (`select_compression_indices` + `qsa_masks`), which is
+                        // illegal inside HIP graph capture. Fail closed instead
+                        // of recording partial host work into a graph.
+                        if rocm_for_select
+                            .as_ref()
+                            .map(|d| d.is_capturing())
+                            .unwrap_or(false)
+                        {
+                            return Err(grim_core::error::Error::Backend(
+                                "qsa host selection readback is not permitted inside HIP graph capture".into(),
+                            ));
+                        }
                         // GRIM_QSA_STAGE_TIMES=1: per-sub-stage host timings of
                         // the indexer/selection path (it dominates long-context
                         // decode: 125 ms per layer per step at 10k rows).
@@ -6210,6 +6239,51 @@ pub struct QsaDeviceSelectScratch {
 /// scratch needed by the default QSA device path.
 pub fn is_qsa_device_path_available(arena: &Qwen38DevKvArena) -> bool {
     arena.k_k8.is_some() && arena.v_v4.is_some() && arena.qsa_sel_dev.is_some()
+}
+
+/// Pure form of the full capture-safe device-QSA predicate: graph eligibility
+/// must require every prerequisite of the decode path, because any missing one
+/// routes decode to host selection (a blocking readback that cannot be
+/// captured).
+pub fn qsa_device_select_predicate(
+    device_gather: bool,
+    host_fallback: bool,
+    device_select: bool,
+    qsa_enabled: bool,
+    qsa_geom: bool,
+    dev_path_ready: bool,
+    indexer_pool: bool,
+    seq_len: usize,
+) -> bool {
+    seq_len > 0
+        && seq_len <= grim_backend_rocm::QSA_DEVICE_SELECT_MAX_SEQ_LEN
+        && device_gather
+        && !host_fallback
+        && device_select
+        && qsa_enabled
+        && qsa_geom
+        && dev_path_ready
+        && indexer_pool
+}
+
+/// Full device-QSA eligibility for one full-attention layer's HIP graph
+/// capture: the same predicate the decode path uses to avoid host selection.
+pub fn qsa_device_select_graph_ok(
+    layer: &Qwen38FlashNextBlock,
+    cfg: &Qwen38FlashNextConfig,
+    arena: &Qwen38DevKvArena,
+    seq_len: usize,
+) -> bool {
+    qsa_device_select_predicate(
+        qsa_device_gather_enabled(),
+        qsa_host_fallback_enabled(),
+        qsa_device_select_enabled(),
+        qsa_enabled(),
+        layer.qsa_geometry(cfg).is_some(),
+        is_qsa_device_path_available(arena),
+        arena.idx_pool.is_some(),
+        seq_len,
+    )
 }
 
 /// Device-resident QSA indexer pool for one full-attention layer (T8).
@@ -8288,14 +8362,20 @@ impl Qwen38FlashNext {
                                 return None;
                             }
                         };
+                        let device_select_ok = qsa_device_select_graph_ok(
+                            layer,
+                            &self.cfg,
+                            arena,
+                            seq_len,
+                        );
                         if !crate::qwen4exp_qsa_blocks::qsa_graph_len_ok(
                             arena.len,
                             arena.cap,
                             self.cfg.indexer_top_k,
-                            qsa_device_select_enabled(),
+                            device_select_ok,
                         ) {
                             if graph_trace {
-                                if !qsa_device_select_enabled()
+                                if !device_select_ok
                                     && arena.len + 1 >= self.cfg.indexer_top_k
                                 {
                                     eprintln!("[qwen4-graph] layer {idx}: host-qsa-selection");

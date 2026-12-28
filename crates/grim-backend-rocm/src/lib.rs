@@ -14,9 +14,9 @@ pub use grim_tensor::error::Error;
 pub use grim_tensor::error::Result;
 
 pub use device::attention::{
-    launch_ghost_raven_qsa_append_pool_devlen, launch_ghost_raven_qsa_block_topk_devlen,
-    launch_ghost_raven_qsa_index_score_devlen, launch_ghost_raven_qsa_norm_rope_q,
-    launch_qsa_topk_select,
+    QSA_DEVICE_SELECT_MAX_SEQ_LEN, launch_ghost_raven_qsa_append_pool_devlen,
+    launch_ghost_raven_qsa_block_topk_devlen, launch_ghost_raven_qsa_index_score_devlen,
+    launch_ghost_raven_qsa_norm_rope_q, launch_qsa_topk_select,
 };
 pub use grim_tensor::Storage as DTypeStorage;
 pub use grim_tensor::backend::{BackendDevice, ComputeHandle};

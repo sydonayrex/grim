@@ -890,89 +890,102 @@ extern "C" __global__ void grim_ghost_raven_top1_conf_f32(
 // K8V4 layout (per KV head, per 32-element block):
 //   K: 36 B = [fp16 d][2 B pad][32 int8 codes]
 //   V: 20 B = [fp16 d][fp16 min][16 B u4 nibbles, low/high]
-// The dequantization and online-softmax order match
-// `grim_qsa_prefill_gather_attend_k8v4`. `ids` is `[seq_len, id_stride]` with
-// `-1` padding beyond the selected count, so `id_stride` is a fixed
-// launch-time width across graph replays.
+//
+// Arithmetic order is intentionally identical to the host oracle
+// `qwen4exp_qsa::masked_gqa_attention` so the bitwise `to_bits()` parity gates
+// hold: sequential dot over `d = 0..head_dim`, `dot * scale + 0.0f`, ordered
+// max, `expf` + sequential denominator sum, `p /= sum`, then sequential V
+// accumulation over cells for each output channel. `ids` is `[seq_len,
+// id_stride]` with `-1` padding beyond the selected count, so `id_stride` is a
+// fixed launch-time width across graph replays. `n_ids <= 4096` (launcher
+// checked). One block per (row, head), 256 threads (one output channel each).
 extern "C" __global__ void grim_ghost_raven_qsa_gather_attend_k8v4_devidx(
     const float* __restrict__ q, const uint8_t* __restrict__ k8, const uint8_t* __restrict__ v4,
     const int32_t* __restrict__ ids, int n_ids, float* __restrict__ out,
     int num_heads, int num_kv_heads, int head_dim, float scale, int id_stride)
 {
     const int row = blockIdx.x;
-    const int kvh = blockIdx.y;
-    const int q_per_kv = num_heads / num_kv_heads;
-    const int wid = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    if (wid >= q_per_kv) return;
-    const int h = kvh * q_per_kv + wid;
+    const int h = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int kvh = h / (num_heads / num_kv_heads);
     const int nblk = head_dim >> 5;
     const long long k_row_bytes = (long long)num_kv_heads * nblk * 36;
     const long long v_row_bytes = (long long)num_kv_heads * nblk * 20;
     const long long q_stride = (long long)num_heads * head_dim;
+    const long long out_off = (long long)row * q_stride + (long long)h * head_dim;
     const int32_t* __restrict__ row_ids = ids + (long long)row * id_stride;
+    const float* __restrict__ q_row = q + out_off;
 
-    float qv[8];
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        const int d = lane * 8 + e;
-        qv[e] = (d < head_dim)
-            ? q[(long long)row * q_stride + (long long)h * head_dim + d]
-            : 0.0f;
-    }
+    __shared__ float s_p[4096];
+    __shared__ int s_cells[4096];
+    __shared__ int s_n_valid;
 
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float m = -3.402823466e+38f;
-    float l = 0.0f;
-    for (int i = 0; i < n_ids; ++i) {
-        const int cell = row_ids[i];
-        if (cell < 0) continue;
-        float dot = 0.0f;
-        float vv[8];
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const int d = lane * 8 + e;
-            if (d < head_dim) {
-                const int blk = d >> 5;
-                const int de = d & 31;
-                const uint8_t* kb = k8 + (long long)cell * k_row_bytes
-                                  + (long long)kvh * nblk * 36 + blk * 36;
+    if (tid == 0) {
+        int n_valid = 0;
+        for (int i = 0; i < n_ids; ++i) {
+            const int cell = row_ids[i];
+            if (cell < 0) continue;
+            float dot = 0.0f;
+            const uint8_t* kb0 = k8 + (long long)cell * k_row_bytes
+                                   + (long long)kvh * nblk * 36;
+            for (int d = 0; d < head_dim; ++d) {
+                const uint8_t* kb = kb0 + (d >> 5) * 36;
                 const float kd = grim_ghost_raven_f16_to_f32(
                     *reinterpret_cast<const uint16_t*>(kb));
-                const float kv = kd * (float)((signed char)kb[4 + de]);
-                dot += qv[e] * kv;
-                const uint8_t* vb = v4 + (long long)cell * v_row_bytes
-                                  + (long long)kvh * nblk * 20 + blk * 20;
-                const float vd = grim_ghost_raven_f16_to_f32(
-                    *reinterpret_cast<const uint16_t*>(vb));
-                const float vm = grim_ghost_raven_f16_to_f32(
-                    *reinterpret_cast<const uint16_t*>(vb + 2));
-                const int nib = (de < 16)
-                    ? (int)(vb[4 + de] & 0xF)
-                    : (int)(vb[4 + (de - 16)] >> 4);
-                vv[e] = vd * (float)nib + vm;
-            } else {
-                vv[e] = 0.0f;
+                const float kv = kd * (float)((signed char)kb[4 + (d & 31)]);
+                dot += q_row[d] * kv;
             }
+            s_p[n_valid] = dot * scale + 0.0f;
+            s_cells[n_valid] = cell;
+            ++n_valid;
         }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off);
-        dot *= scale;
-        const float m_new = fmaxf(m, dot);
-        const float alpha = expf(m - m_new);
-        const float p = expf(dot - m_new);
-        l = l * alpha + p;
-        m = m_new;
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) acc[e] = acc[e] * alpha + p * vv[e];
+        s_n_valid = n_valid;
     }
-    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-        const int d = lane * 8 + e;
-        if (d < head_dim) {
-            out[(long long)row * q_stride + (long long)h * head_dim + d] = acc[e] * inv_l;
+    __syncthreads();
+    if (s_n_valid == 0) {
+        if (tid < head_dim) out[out_off + tid] = 0.0f;
+        return;
+    }
+    if (tid == 0) {
+        float mx = -3.402823466e+38f;
+        for (int i = 0; i < s_n_valid; ++i) {
+            const float s = s_p[i];
+            if (s > mx) mx = s;
         }
+        float sum = 0.0f;
+        for (int i = 0; i < s_n_valid; ++i) {
+            const float p = expf(s_p[i] - mx);
+            s_p[i] = p;
+            sum += p;
+        }
+        if (sum > 0.0f) {
+            for (int i = 0; i < s_n_valid; ++i) s_p[i] /= sum;
+        } else {
+            s_n_valid = 0;
+        }
+    }
+    __syncthreads();
+    if (s_n_valid == 0) {
+        if (tid < head_dim) out[out_off + tid] = 0.0f;
+        return;
+    }
+    for (int d = tid; d < head_dim; d += 256) {
+        const int blk = d >> 5;
+        const int de = d & 31;
+        float acc = 0.0f;
+        for (int i = 0; i < s_n_valid; ++i) {
+            const uint8_t* vb = v4 + (long long)s_cells[i] * v_row_bytes
+                                  + (long long)kvh * nblk * 20 + blk * 20;
+            const float vd = grim_ghost_raven_f16_to_f32(
+                *reinterpret_cast<const uint16_t*>(vb));
+            const float vm = grim_ghost_raven_f16_to_f32(
+                *reinterpret_cast<const uint16_t*>(vb + 2));
+            const int nib = (de < 16)
+                ? (int)(vb[4 + de] & 0xF)
+                : (int)(vb[4 + (de - 16)] >> 4);
+            acc += s_p[i] * (vd * (float)nib + vm);
+        }
+        out[out_off + d] = acc;
     }
 }
 
