@@ -2395,7 +2395,13 @@ pub fn route_and_dispatch_fused_kq_multi_row_with_q81(
             all_tok: dev.alloc_f32_uninit(&Shape::new(vec![total_slots]))?,
             all_exp: dev.alloc_f32_uninit(&Shape::new(vec![total_slots]))?,
             all_w: dev.alloc_f32_uninit(&Shape::new(vec![total_slots]))?,
-            all_x_q81: dev.alloc_u8_uninit(rows * x_q81_row_bytes)?,
+            all_x_q81: if x_q81_in.is_none() {
+                dev.alloc_u8_uninit(rows * x_q81_row_bytes)?
+            } else {
+                // The caller supplies fused Q8_1 input bytes; keep a 1-byte placeholder
+                // so the scratch struct still owns a valid device handle.
+                dev.alloc_u8_uninit(1)?
+            },
             gate_r: dev.alloc_f32_uninit(&Shape::new(vec![total_slots, fused.inter]))?,
             up_r: dev.alloc_f32_uninit(&Shape::new(vec![total_slots, fused.inter]))?,
             act_q81_r: dev.alloc_u8_uninit(total_slots * (fused.inter / 32) * 36)?,

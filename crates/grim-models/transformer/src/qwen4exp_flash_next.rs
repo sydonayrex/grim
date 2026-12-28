@@ -2334,8 +2334,8 @@ impl Qwen38MoeBlock {
             // `grim_fp32_gemv_4wave_4rows_mtp`, whose per-row reduction order
             // is bitwise identical to M standalone M=1 launches. Only the
             // unbiased F32 ROCm gate can take this arm; setting
-            // `GRIM_QWEN4_ROUTER_PER_ROW=1` restores the legacy per-row
-            // `Linear::forward` for A/B.
+            // `GRIM_QWEN4_ROUTER_PER_ROW=0` (or false/off/no) restores the
+            // legacy per-row `Linear::forward` for A/B.
             let router_batched = self.router_4row_policy(x, seq_len, num_exp, hidden_dim)
                 && self.router_4row_rocm_storage(x);
             let base = if router_batched {
@@ -3211,9 +3211,11 @@ fn qwen4_block_norm(
     rows: usize,
     dim: usize,
     eps: f32,
+    multi_row_q81_consumer: bool,
 ) -> Result<(Tensor, Option<RocmStorage>)> {
     if qwen4_fused_norm_enabled()
         && rows > 0
+        && (rows == 1 || multi_row_q81_consumer)
         && rows <= 8
         && dim > 0
         && dim % 32 == 0
@@ -4193,6 +4195,7 @@ impl Qwen38FlashNextBlock {
                     seq_len,
                     cfg.hidden_size,
                     cfg.rms_norm_eps,
+                    false,
                 )?;
                 (normed.clone(), normed, q81)
             } else {
@@ -5932,6 +5935,7 @@ impl Qwen38FlashNextBlock {
                     seq_len,
                     cfg.hidden_size,
                     cfg.rms_norm_eps,
+                    true,
                 )?;
                 (normed.clone(), normed, q81)
             } else {
