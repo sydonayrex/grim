@@ -12269,6 +12269,14 @@ struct Inkling2MtpKvCache {
     k_ctx: Vec<Vec<f32>>, // [n_layers][cached_len * nkv * hd]
     v_ctx: Vec<Vec<f32>>, // [n_layers][cached_len * nkv * hd]
     cached_len: usize,
+    /// Persistent device-resident context KV buffers (`[dev_cap, nkv*hd]`).
+    k_ctx_dev: Vec<Option<Box<dyn grim_tensor::BackendStorage>>>,
+    v_ctx_dev: Vec<Option<Box<dyn grim_tensor::BackendStorage>>>,
+    /// Persistent device-resident draft self-KV buffers (`[max_depth, nkv*hd]`).
+    k_self_dev: Vec<Option<Box<dyn grim_tensor::BackendStorage>>>,
+    v_self_dev: Vec<Option<Box<dyn grim_tensor::BackendStorage>>>,
+    dev_cap: usize,
+    self_cap: usize,
 }
 
 fn apply_rope_neox_f32(buf: &mut [f32], seq: usize, n_heads: usize, hd: usize, pos_start: usize, theta: f32) {
@@ -12443,6 +12451,12 @@ impl Inkling2MtpHead {
                 k_ctx: vec![Vec::new(); n_layers],
                 v_ctx: vec![Vec::new(); n_layers],
                 cached_len: 0,
+                k_ctx_dev: (0..n_layers).map(|_| None).collect(),
+                v_ctx_dev: (0..n_layers).map(|_| None).collect(),
+                k_self_dev: (0..n_layers).map(|_| None).collect(),
+                v_self_dev: (0..n_layers).map(|_| None).collect(),
+                dev_cap: 0,
+                self_cap: 0,
             }),
         })
     }
@@ -12636,6 +12650,12 @@ impl Inkling2MtpHead {
                 k_ctx: vec![Vec::new(); n_layers],
                 v_ctx: vec![Vec::new(); n_layers],
                 cached_len: 0,
+                k_ctx_dev: (0..n_layers).map(|_| None).collect(),
+                v_ctx_dev: (0..n_layers).map(|_| None).collect(),
+                k_self_dev: (0..n_layers).map(|_| None).collect(),
+                v_self_dev: (0..n_layers).map(|_| None).collect(),
+                dev_cap: 0,
+                self_cap: 0,
             }),
         })
     }
@@ -12943,6 +12963,83 @@ impl Inkling2MtpHead {
         } else {
             None
         };
+        // Persistent `k_ctx_dev`/`v_ctx_dev` (incremental append of `ctx_seq` rows only)
+        // + persistent `k_self_dev`/`v_self_dev` for split-KV wave attention on `rocm:0`.
+        let need_dev_kv = base_pos + ctx_seq;
+        let use_dev_kv = if let Some(rocm) = &rocm_opt {
+            use grim_tensor::{CoreTensorOps, MemoryOps};
+            let need_realloc = kv.dev_cap < need_dev_kv
+                || kv.self_cap < depth
+                || kv.k_ctx_dev.len() != self.layers.len()
+                || kv.k_ctx_dev.iter().any(|o| o.is_none());
+            if need_realloc {
+                let new_cap = need_dev_kv.next_power_of_two().max(1024);
+                let new_self = depth.max(8);
+                let mut ok = true;
+                let mut new_k = Vec::with_capacity(self.layers.len());
+                let mut new_v = Vec::with_capacity(self.layers.len());
+                let mut new_ks = Vec::with_capacity(self.layers.len());
+                let mut new_vs = Vec::with_capacity(self.layers.len());
+                for li in 0..self.layers.len() {
+                    let total_rows = kv.k_ctx[li].len() / kv_row;
+                    match (
+                        rocm.zeros(&Shape::new(vec![new_cap, kv_row]), grim_tensor::DType::F32),
+                        rocm.zeros(&Shape::new(vec![new_cap, kv_row]), grim_tensor::DType::F32),
+                        rocm.zeros(&Shape::new(vec![new_self, kv_row]), grim_tensor::DType::F32),
+                        rocm.zeros(&Shape::new(vec![new_self, kv_row]), grim_tensor::DType::F32),
+                    ) {
+                        (Ok(kb), Ok(vb), Ok(ksb), Ok(vsb)) => {
+                            if total_rows > 0 {
+                                if let (Ok(ku), Ok(vu)) = (
+                                    rocm.from_cpu(&kv.k_ctx[li], &Shape::new(vec![total_rows, kv_row]), grim_tensor::DType::F32),
+                                    rocm.from_cpu(&kv.v_ctx[li], &Shape::new(vec![total_rows, kv_row]), grim_tensor::DType::F32),
+                                ) {
+                                    let bytes = total_rows * kv_row * 4;
+                                    let _ = rocm.copy_bytes_into(kb.as_ref(), 0, ku.as_ref(), 0, bytes);
+                                    let _ = rocm.copy_bytes_into(vb.as_ref(), 0, vu.as_ref(), 0, bytes);
+                                }
+                            }
+                            new_k.push(Some(kb));
+                            new_v.push(Some(vb));
+                            new_ks.push(Some(ksb));
+                            new_vs.push(Some(vsb));
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    kv.k_ctx_dev = new_k;
+                    kv.v_ctx_dev = new_v;
+                    kv.k_self_dev = new_ks;
+                    kv.v_self_dev = new_vs;
+                    kv.dev_cap = new_cap;
+                    kv.self_cap = new_self;
+                }
+                ok
+            } else {
+                let off_bytes = base_pos * kv_row * 4;
+                let row_bytes = ctx_seq * kv_row * 4;
+                for li in 0..self.layers.len() {
+                    if let (Some(kb), Some(vb)) = (kv.k_ctx_dev[li].as_ref(), kv.v_ctx_dev[li].as_ref()) {
+                        let ks = &kv.k_ctx[li][base_pos * kv_row..(base_pos + ctx_seq) * kv_row];
+                        let vs = &kv.v_ctx[li][base_pos * kv_row..(base_pos + ctx_seq) * kv_row];
+                        if let (Ok(ku), Ok(vu)) = (
+                            rocm.from_cpu(ks, &Shape::new(vec![ctx_seq, kv_row]), grim_tensor::DType::F32),
+                            rocm.from_cpu(vs, &Shape::new(vec![ctx_seq, kv_row]), grim_tensor::DType::F32),
+                        ) {
+                            let _ = rocm.copy_bytes_into(kb.as_ref(), off_bytes, ku.as_ref(), 0, row_bytes);
+                            let _ = rocm.copy_bytes_into(vb.as_ref(), off_bytes, vu.as_ref(), 0, row_bytes);
+                        }
+                    }
+                }
+                true
+            }
+        } else {
+            false
+        };
 
         for step in 0..depth {
             let (emb_raw, t2d_hit) = if let (Some(de), Some(t2d)) = (&self.draft_embd, &self.t2d) {
@@ -12966,7 +13063,13 @@ impl Inkling2MtpHead {
 
             let cur_pos = draft_pos + step;
             let (draft_id, next_state) = if let Some(rocm) = &rocm_opt {
+                use grim_tensor::{CoreTensorOps, MemoryOps};
                 let x_dev = self.draft_upload(&x, 1, h)?;
+                let pos_dev = rocm.from_cpu(&[f32::from_bits(cur_pos as u32)], &Shape::new(vec![1]), grim_tensor::DType::F32)?;
+                let pos_ptr = pos_dev.device_ptr().unwrap_or(0);
+                let ring_head_dev = rocm.from_cpu(&[f32::from_bits(0u32)], &Shape::new(vec![1]), grim_tensor::DType::F32)?;
+                let ring_head_ptr = ring_head_dev.device_ptr().unwrap_or(0);
+                let stream = rocm.active_stream().cast();
                 for (li, layer) in self.layers.iter().enumerate() {
                     let w_in = self.draft_norm_weight_tensor(&format!("in{li}"), &layer.input_norm)?;
                     let xn = rocm.inkling2_rmsnorm(x_dev.storage().as_ref(), Some(w_in.storage().as_ref()), 1, h, eps)?;
@@ -12978,54 +13081,98 @@ impl Inkling2MtpHead {
                     let w_kn = self.draft_norm_weight_tensor(&format!("kn{li}"), &layer.k_norm)?;
                     let qn = rocm.inkling2_rmsnorm(q_dev.storage().as_ref(), Some(w_qn.storage().as_ref()), nh, hd, eps)?;
                     let kn = rocm.inkling2_rmsnorm(k_dev.storage().as_ref(), Some(w_kn.storage().as_ref()), nkv, hd, eps)?;
-                    let mut q = self.draft_to_host(&self.wrap_box(qn.0, nh, hd));
-                    let mut ks = self.draft_to_host(&self.wrap_box(kn.0, nkv, hd));
-                    let v_self = self.draft_to_host(&v_dev);
-                    apply_rope_neox_f32(&mut q, 1, nh, hd, cur_pos, theta);
-                    apply_rope_neox_f32(&mut ks, 1, nkv, hd, cur_pos, theta);
-                    self_k[li].extend_from_slice(&ks);
-                    self_v[li].extend_from_slice(&v_self);
-
-                    let total_ctx = kv.k_ctx[li].len() / kv_row;
-                    let win = windows.get(li).copied().unwrap_or(1024);
-                    let ctx_t0 = total_ctx.saturating_sub(win);
-                    let n_self = step + 1;
-                    let kc_all = &kv.k_ctx[li];
-                    let vc_all = &kv.v_ctx[li];
-
-                    let mut attn = vec![0.0f32; nh * hd];
-                    for head in 0..nh {
-                        let kv_h = head / groups;
-                        let qh = &q[head * hd..(head + 1) * hd];
-                        let mut scores = Vec::with_capacity(total_ctx - ctx_t0 + n_self);
-                        let mut best = f32::NEG_INFINITY;
-                        for t in ctx_t0..total_ctx {
-                            let khc = &kc_all[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
-                            let zc = scale * qh.iter().zip(khc).map(|(a, b)| a * b).sum::<f32>();
-                            if zc > best { best = zc; }
-                            scores.push((true, t, zc));
-                        }
-                        for t in 0..n_self {
-                            let kh = &self_k[li][t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
-                            let z = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
-                            if z > best { best = z; }
-                            scores.push((false, t, z));
-                        }
-                        let exps: Vec<f32> = scores.iter().map(|(_, _, z)| (z - best).exp()).collect();
-                        let inv = 1.0 / exps.iter().sum::<f32>().max(1e-12);
-                        for ((is_ctx, t, _), &e) in scores.iter().zip(&exps) {
-                            let w = e * inv;
-                            let vh = if *is_ctx {
-                                &vc_all[*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
-                            } else {
-                                &self_v[li][*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
-                            };
-                            for d in 0..hd {
-                                attn[head * hd + d] += w * vh[d];
+                    let attn_t = if use_dev_kv {
+                        let kb = kv.k_ctx_dev[li].as_ref().unwrap();
+                        let vb = kv.v_ctx_dev[li].as_ref().unwrap();
+                        let ksb = kv.k_self_dev[li].as_ref().unwrap();
+                        let vsb = kv.v_self_dev[li].as_ref().unwrap();
+                        let total_ctx = base_pos + ctx_seq;
+                        let win = windows.get(li).copied().unwrap_or(1024);
+                        let ctx_t0 = total_ctx.saturating_sub(win);
+                        let ctx_len = (total_ctx - ctx_t0) as u32;
+                        let ctx_len_dev = rocm.from_cpu(&[f32::from_bits(ctx_len)], &Shape::new(vec![1]), grim_tensor::DType::F32)?;
+                        let q_rope = rocm.zeros(&Shape::new(vec![nh, hd]), grim_tensor::DType::F32)?;
+                        let k_rope = rocm.zeros(&Shape::new(vec![nkv, hd]), grim_tensor::DType::F32)?;
+                        let attn_out = rocm.zeros(&Shape::new(vec![1, nh * hd]), grim_tensor::DType::F32)?;
+                        grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream(
+                            rocm, qn.0.device_ptr().unwrap_or(0), pos_ptr, q_rope.device_ptr().unwrap_or(0),
+                            1, nh as i32, hd as i32, theta, stream,
+                        )?;
+                        grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream(
+                            rocm, kn.0.device_ptr().unwrap_or(0), pos_ptr, k_rope.device_ptr().unwrap_or(0),
+                            1, nkv as i32, hd as i32, theta, stream,
+                        )?;
+                        let self_off = step * kv_row * 4;
+                        let kv_bytes = kv_row * 4;
+                        rocm.copy_bytes_into(ksb.as_ref(), self_off, k_rope.as_ref(), 0, kv_bytes)?;
+                        rocm.copy_bytes_into(vsb.as_ref(), self_off, v_dev.storage().as_ref(), 0, kv_bytes)?;
+                        let base_off_bytes = (ctx_t0 * kv_row * 4) as u64;
+                        grim_backend_rocm::kernels::dflash2::launch_dflash2_window_attn_splitkv_devlen_on_stream(
+                            rocm,
+                            q_rope.device_ptr().unwrap_or(0),
+                            kb.device_ptr().unwrap_or(0) + base_off_bytes,
+                            vb.device_ptr().unwrap_or(0) + base_off_bytes,
+                            ksb.device_ptr().unwrap_or(0),
+                            vsb.device_ptr().unwrap_or(0),
+                            attn_out.device_ptr().unwrap_or(0),
+                            1,
+                            win.max(1) as i32,
+                            ctx_len_dev.device_ptr().unwrap_or(0),
+                            ring_head_ptr,
+                            nh as i32,
+                            nkv as i32,
+                            hd as i32,
+                            stream,
+                        )?;
+                        self.wrap_box(attn_out, 1, nh * hd)
+                    } else {
+                        let mut q = self.draft_to_host(&self.wrap_box(qn.0, nh, hd));
+                        let mut ks = self.draft_to_host(&self.wrap_box(kn.0, nkv, hd));
+                        let v_self = self.draft_to_host(&v_dev);
+                        apply_rope_neox_f32(&mut q, 1, nh, hd, cur_pos, theta);
+                        apply_rope_neox_f32(&mut ks, 1, nkv, hd, cur_pos, theta);
+                        self_k[li].extend_from_slice(&ks);
+                        self_v[li].extend_from_slice(&v_self);
+                        let total_ctx = kv.k_ctx[li].len() / kv_row;
+                        let win = windows.get(li).copied().unwrap_or(1024);
+                        let ctx_t0 = total_ctx.saturating_sub(win);
+                        let n_self = step + 1;
+                        let kc_all = &kv.k_ctx[li];
+                        let vc_all = &kv.v_ctx[li];
+                        let mut attn = vec![0.0f32; nh * hd];
+                        for head in 0..nh {
+                            let kv_h = head / groups;
+                            let qh = &q[head * hd..(head + 1) * hd];
+                            let mut scores = Vec::with_capacity(total_ctx - ctx_t0 + n_self);
+                            let mut best = f32::NEG_INFINITY;
+                            for t in ctx_t0..total_ctx {
+                                let khc = &kc_all[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                                let zc = scale * qh.iter().zip(khc).map(|(a, b)| a * b).sum::<f32>();
+                                if zc > best { best = zc; }
+                                scores.push((true, t, zc));
+                            }
+                            for t in 0..n_self {
+                                let kh = &self_k[li][t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                                let z = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
+                                if z > best { best = z; }
+                                scores.push((false, t, z));
+                            }
+                            let exps: Vec<f32> = scores.iter().map(|(_, _, z)| (z - best).exp()).collect();
+                            let inv = 1.0 / exps.iter().sum::<f32>().max(1e-12);
+                            for ((is_ctx, t, _), &e) in scores.iter().zip(&exps) {
+                                let w = e * inv;
+                                let vh = if *is_ctx {
+                                    &vc_all[*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                                } else {
+                                    &self_v[li][*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                                };
+                                for d in 0..hd {
+                                    attn[head * hd + d] += w * vh[d];
+                                }
                             }
                         }
-                    }
-                    let attn_t = self.draft_upload(&attn, 1, nh * hd)?;
+                        self.draft_upload(&attn, 1, nh * hd)?
+                    };
                     let o_dev = layer.o_proj.forward(&attn_t)?;
                     let w_pa = self.draft_norm_weight_tensor(&format!("pa{li}"), &layer.post_attn_norm)?;
                     let mn = rocm.inkling2_add_rmsnorm(x_dev.storage().as_ref(), o_dev.storage().as_ref(), Some(w_pa.storage().as_ref()), 1, h, eps)?;

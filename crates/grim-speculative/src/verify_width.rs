@@ -49,6 +49,10 @@ impl Default for WidthConfig {
 #[derive(Debug, Clone)]
 pub struct WidthController {
     config: WidthConfig,
+    /// Cap on verify width for short contexts (`context_len <= 64`). Default 1
+    /// ("short context: no speculation"); raised by `GRIM_SPEC_WIDTH_SHORT_CAP`
+    /// for unclamped short-context A/B experiments.
+    short_cap: usize,
     accept_ema: f64,
     steps: u64,
     /// Per-width measured verify latency EMA in ms (index = verify width `k`, 1..=8).
@@ -59,6 +63,7 @@ impl WidthController {
     pub fn new(config: WidthConfig) -> Self {
         Self {
             config,
+            short_cap: 3.min(config.max_k),
             accept_ema: 0.75,
             steps: 0,
             verify_ms_ema: [None; 9],
@@ -88,7 +93,17 @@ impl WidthController {
                 config.draft_cost_ms = parts[2];
             }
         }
-        Some(Self::new(config))
+        let mut wc = Self::new(config);
+        if let Ok(v) = std::env::var("GRIM_SPEC_WIDTH_SHORT_CAP") {
+            let v = v.trim();
+            wc.short_cap = if v.eq_ignore_ascii_case("unclamped") {
+                wc.config.max_k
+            } else {
+                v.parse::<usize>().unwrap_or(1)
+            }
+            .clamp(1, wc.config.max_k);
+        }
+        Some(wc)
     }
 
     pub fn config(&self) -> &WidthConfig {
@@ -141,7 +156,7 @@ impl WidthController {
     /// a wider budget, capped by the measured max.
     pub fn choose(&self, confidence: &[f32], proposed: usize, context_len: usize) -> usize {
         let cap = if context_len <= 64 {
-            1
+            self.short_cap
         } else if context_len >= 2048 {
             self.config.max_k + 1
         } else {
@@ -220,6 +235,19 @@ mod tests {
         assert_eq!(c.choose(&[1.0; 8], 3, 16), 1); // short context: no speculation
         assert!(c.choose(&[1.0; 16], 16, 4096) <= 9); // long context: max_k + 1
         assert_eq!(c.choose(&[], 0, 128), 0);
+    }
+
+    #[test]
+    fn short_context_cap_is_overrideable() {
+        let mut c = WidthController::new(WidthConfig {
+            max_k: 8,
+            ..Default::default()
+        });
+        assert_eq!(c.choose(&[1.0; 8], 3, 16), 1);
+        c.short_cap = 2;
+        assert_eq!(c.choose(&[1.0; 8], 3, 16), 2);
+        c.short_cap = 8;
+        assert_eq!(c.choose(&[1.0; 8], 3, 16), 3);
     }
 
     #[test]
