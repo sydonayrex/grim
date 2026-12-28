@@ -59,7 +59,8 @@ fn gpu_device() -> Option<RocmDevice> {
     }
     // `shared(0)` registers the process-wide handle required by
     // `RocmDevice::shared_if_alive` in `argmax_last_row_on_device`.
-    Some(RocmDevice::shared(0))
+    let _ = RocmDevice::shared(0);
+    RocmDevice::try_new(0).ok()
 }
 
 fn dev_f32(dev: &RocmDevice, ord: usize, v: &[f32], shape: Vec<usize>) -> GrimResult<Tensor> {
