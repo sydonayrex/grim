@@ -1994,12 +1994,48 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                     }
                 },
             };
-            let conf = match crate::qwen4exp_flash_next::top1_confidence_on_device(&draft_logits) {
-                Ok(c) => c,
-                Err(e) => {
-                    step_err = Some(e);
-                    break;
+            // Tier 2: on ROCm with device argmax enabled, fuse argmax + top-1
+            // confidence into ONE kernel launch and ONE 8-byte D2H round-trip.
+            // On CPU / flag-off, keep the existing host-argmax + confidence path.
+            let fused = !draft_logits.device().is_cpu()
+                && matches!(draft_logits.device(), Device::Rocm(_))
+                && crate::qwen4exp_flash_next::qwen4_device_argmax_enabled()
+                && !matches!(
+                    std::env::var("GRIM_MTP_FUSED_ARGMAX_CONF").ok().as_deref(),
+                    Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+                );
+            let (conf, draft_id) = if fused {
+                match crate::qwen4exp_flash_next::argmax_and_conf_last_row_on_device(&draft_logits)
+                {
+                    Ok((id, c)) => (c, id),
+                    Err(e) => {
+                        step_err = Some(e);
+                        break;
+                    }
                 }
+            } else {
+                let conf = match crate::qwen4exp_flash_next::top1_confidence_on_device(&draft_logits)
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        step_err = Some(e);
+                        break;
+                    }
+                };
+                let row_len = draft_logits
+                    .shape()
+                    .dims()
+                    .last()
+                    .copied()
+                    .unwrap_or(vocab);
+                let draft_id = match draft_logits.to_vec_f32() {
+                    Ok(logits) => argmax(&logits[logits.len().saturating_sub(row_len)..]) as u32,
+                    Err(e) => {
+                        step_err = Some(Error::Tensor(e));
+                        break;
+                    }
+                };
+                (conf, draft_id)
             };
             if step > 0 && conf < min_conf {
                 // `draft_step` already appended a row: restore the pre-step
@@ -2032,31 +2068,6 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
             if let Ok(mut c) = self.last_confidence.lock() {
                 c.push(conf);
             }
-            let draft_id = if !draft_logits.device().is_cpu()
-                && crate::qwen4exp_flash_next::qwen4_device_argmax_enabled()
-            {
-                match crate::qwen4exp_flash_next::argmax_last_row_on_device(&draft_logits) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        step_err = Some(e);
-                        break;
-                    }
-                }
-            } else {
-                let row_len = draft_logits
-                    .shape()
-                    .dims()
-                    .last()
-                    .copied()
-                    .unwrap_or(vocab);
-                match draft_logits.to_vec_f32() {
-                    Ok(logits) => argmax(&logits[logits.len().saturating_sub(row_len)..]) as u32,
-                    Err(e) => {
-                        step_err = Some(Error::Tensor(e));
-                        break;
-                    }
-                }
-            };
             drafts.push(draft_id);
             mark.steps.push(DraftStepMark {
                 qsa_len: state.qsa_keys[slot].len(),

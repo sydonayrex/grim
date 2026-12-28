@@ -309,6 +309,64 @@ impl RocmDevice {
         Ok(res)
     }
 
+    /// Tier-2 fused MTP draft-step `(argmax_id, top1_softmax_confidence)` of one
+    /// f32 logit row: ONE `grim_ghost_raven_argmax_top1_conf_f32` launch on a
+    /// persistent cached 8-byte device buffer (`[u32 id, f32 conf]`), ONE 8-byte
+    /// blocking D2H and ONE stream sync. No per-call GPU allocation.
+    pub fn gpu_argmax_and_top1_conf_f32(&self, x_ptr: u64, n: usize) -> Result<(u32, f32)> {
+        if n == 0 {
+            return Err(Error::Backend("gpu_argmax_and_top1_conf_f32: empty row".into()));
+        }
+        let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let mut out_guard = self
+            .argmax_top1_conf_out_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if out_guard.is_none() {
+            *out_guard = Some(RocmStorage::alloc_gpu(
+                &Shape::new(vec![2usize]),
+                dtype_f32(),
+                &self.allocator,
+                self.ordinal,
+            )?);
+        }
+        let out_buf = out_guard
+            .as_ref()
+            .ok_or_else(|| Error::Backend("gpu_argmax_and_top1_conf_f32: out buf is None".into()))?;
+        let out_ptr = dev_ptr(out_buf)?;
+        let mut x_p = x_ptr;
+        let mut out_id_p = out_ptr;
+        let mut out_conf_p = out_ptr + 4;
+        let mut n_i = n as i32;
+        let stream = self.launch_compute_kernel(
+            "grim_ghost_raven_argmax_top1_conf_f32",
+            HipDim3::new(1, 1, 1),
+            HipDim3::new(256, 1, 1),
+            &mut [
+                arg(&mut x_p),
+                arg(&mut out_id_p),
+                arg(&mut out_conf_p),
+                arg(&mut n_i),
+            ],
+        )?;
+        let mut res = [0u32; 2];
+        check_hip("gpu_argmax_and_top1_conf_f32 D2H", unsafe {
+            // BLOCKING D2H: an async copy the host then waits on is a host round-trip (see `blocking_d2h_count`).
+            crate::memory::storage::count_blocking_d2h();
+            hipMemcpyAsync(
+                res.as_mut_ptr() as *mut c_void,
+                out_id_p as *mut c_void,
+                std::mem::size_of::<[u32; 2]>(),
+                HipMemcpyKind::DeviceToHost,
+                stream,
+            )
+        })?;
+        check_hip("gpu_argmax_and_top1_conf_f32 sync", unsafe {
+            hipStreamSynchronize(stream)
+        })?;
+        Ok((res[0], f32::from_bits(res[1])))
+    }
+
     /// Argmax writing the index into a CALLER-OWNED device buffer (u32), with
     /// no device-to-host copy and no synchronization (chained-MTP path: the
     /// value is consumed by a later async staged copy on the same stream).

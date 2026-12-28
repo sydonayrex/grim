@@ -883,6 +883,73 @@ extern "C" __global__ void grim_ghost_raven_top1_conf_f32(
     }
 }
 
+// Fused Tier-2 MTP draft-step argmax + top-1 softmax confidence of one logit
+// row: ONE kernel launch and ONE 8-byte D2H of `[argmax_id: u32, conf: f32]`.
+// `mx` uses the exact `grim_ghost_raven_top1_conf_f32` max + expf reduction
+// order (bitwise-identical confidence), and argmax uses the exact
+// `grim_argmax_stage1`/`stage2` rule (NaN never selected, first index wins ties).
+// One 256-thread block, grid-stride loops handle any vocab width.
+extern "C" __global__ void grim_ghost_raven_argmax_top1_conf_f32(
+    const float* __restrict__ logits,
+    unsigned int* __restrict__ out_id,
+    float* __restrict__ out_conf,
+    int n)
+{
+    const int tid = threadIdx.x;
+    const int bdim = blockDim.x;
+    float m = -3.402823466e+38f;
+    float best_val = -1e38f;
+    int best_idx = -1;
+    for (int i = tid; i < n; i += bdim) {
+        const float x = logits[i];
+        if (x > m) m = x;
+        if (x == x && (best_idx == -1 || x > best_val)) {
+            best_val = x;
+            best_idx = i;
+        }
+    }
+    __shared__ float s_m[1024];
+    __shared__ float s_bv[1024];
+    __shared__ int s_bi[1024];
+    s_m[tid] = m;
+    s_bv[tid] = best_val;
+    s_bi[tid] = best_idx;
+    __syncthreads();
+    for (int off = bdim >> 1; off > 0; off >>= 1) {
+        if (tid < off) {
+            s_m[tid] = fmaxf(s_m[tid], s_m[tid + off]);
+            const int oi = s_bi[tid + off];
+            const int ti = s_bi[tid];
+            if (oi != -1) {
+                if (ti == -1) {
+                    s_bi[tid] = oi;
+                    s_bv[tid] = s_bv[tid + off];
+                } else if (s_bv[tid + off] > s_bv[tid]
+                           || (s_bv[tid + off] == s_bv[tid] && oi < ti)) {
+                    s_bi[tid] = oi;
+                    s_bv[tid] = s_bv[tid + off];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const float mx = s_m[0];
+    float s = 0.0f;
+    for (int i = tid; i < n; i += bdim) {
+        s += expf(logits[i] - mx);
+    }
+    s_m[tid] = s;
+    __syncthreads();
+    for (int off = bdim >> 1; off > 0; off >>= 1) {
+        if (tid < off) s_m[tid] += s_m[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_id[0] = (s_bi[0] >= 0) ? (unsigned int)s_bi[0] : 0u;
+        out_conf[0] = (s_m[0] > 0.0f) ? (1.0f / s_m[0]) : 0.0f;
+    }
+}
+
 // QSA device-select gather-attend over the K8V4 arena, consuming cell ids
 // written by `grim_ghost_raven_qsa_block_topk_devlen` directly from device
 // memory (no host selection readback, no f32 K/V gather buffer).
@@ -1890,6 +1957,7 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_iq4_nl_bf16dot_nk_row8_f32",
     "grim_ghost_raven_rmsnorm_q8_1",
     "grim_ghost_raven_top1_conf_f32",
+    "grim_ghost_raven_argmax_top1_conf_f32",
     "grim_ghost_raven_qsa_gather_attend_k8v4_devidx",
     "grim_ghost_raven_qsa_index_score_devlen",
     "grim_ghost_raven_qsa_block_topk_devlen",

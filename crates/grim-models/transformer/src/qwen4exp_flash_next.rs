@@ -386,6 +386,51 @@ pub fn top1_confidence_on_device(logits: &Tensor) -> Result<f32> {
     Ok(rocm.gpu_top1_conf_f32(x_ptr, n)?)
 }
 
+/// Tier-2 fused MTP draft-step argmax + top-1 softmax confidence for the last
+/// row of `logits` (`[seq_len, vocab]` or `[vocab]`). Uses ONE
+/// `grim_ghost_raven_argmax_top1_conf_f32` launch on a persistent 8-byte GPU
+/// output buffer and ONE 8-byte D2H, replacing the separate
+/// `top1_confidence_on_device` + `argmax_last_row_on_device` round-trips.
+/// Tie-breaking (first index wins, NaN never selected) and softmax confidence
+/// arithmetic are bitwise identical to the separate pair.
+pub fn argmax_and_conf_last_row_on_device(logits: &Tensor) -> Result<(u32, f32)> {
+    let dims = logits.shape().dims();
+    let last_row = if dims.len() >= 2 && dims[0] > 1 {
+        grim_nn::modules::slice_last_row_2d_on_device(logits)?
+    } else {
+        logits.clone()
+    };
+    let n = last_row.shape().elem_count();
+    if n == 0 {
+        return Err(grim_core::error::Error::Shape(
+            "argmax_and_conf_last_row_on_device: empty logits".into(),
+        ));
+    }
+    let ordinal = last_row.device().ordinal().ok_or_else(|| {
+        grim_core::error::Error::Backend("argmax_and_conf_last_row_on_device: non-GPU tensor".into())
+    })?;
+    let rocm = grim_backend_rocm::RocmDevice::shared_if_alive(ordinal).ok_or_else(|| {
+        grim_core::error::Error::Backend(format!(
+            "argmax_and_conf_last_row_on_device: no live ROCm device {ordinal}"
+        ))
+    })?;
+    let x_r = last_row
+        .storage()
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| {
+            grim_core::error::Error::Backend(
+                "argmax_and_conf_last_row_on_device: logits storage is not RocmStorage".into(),
+            )
+        })?;
+    let x_ptr = x_r.device_ptr_u64().ok_or_else(|| {
+        grim_core::error::Error::Backend(
+            "argmax_and_conf_last_row_on_device: invalid device ptr".into(),
+        )
+    })?;
+    Ok(rocm.gpu_argmax_and_top1_conf_f32(x_ptr, n)?)
+}
+
 /// Per-layer hidden-state probe (`GRIM_LAY_DUMP=1`): prints a full-width FNV
 /// hash of every row and, when `GRIM_LAY_DUMP_DIR` is set, writes each row's
 /// f32 bytes to `{dir}/{tag}_spos{pos}_{phase}{layer}_r{row}.f32`. Used to
