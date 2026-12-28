@@ -31,14 +31,14 @@ pub struct NeutrinoTbExpertBank {
     pub gu_tb_data: Box<dyn BackendStorage>,
     pub gu_tb_index: Box<dyn BackendStorage>,
     pub gu_tb_scale: Box<dyn BackendStorage>,
-    pub gu_rot_sign: Vec<f32>,
-    pub gu_rot_q: Vec<f32>,
+    pub gu_rot_sign_dev: Box<dyn BackendStorage>,
+    pub gu_rot_q_dev: Box<dyn BackendStorage>,
     pub gu_q_dim: usize,
     pub dn_tb_data: Box<dyn BackendStorage>,
     pub dn_tb_index: Box<dyn BackendStorage>,
     pub dn_tb_scale: Box<dyn BackendStorage>,
-    pub dn_rot_sign: Vec<f32>,
-    pub dn_rot_q: Vec<f32>,
+    pub dn_rot_sign_dev: Box<dyn BackendStorage>,
+    pub dn_rot_q_dev: Box<dyn BackendStorage>,
     pub dn_q_dim: usize,
     pub gu_rows: usize,
     pub gu_cols: usize,
@@ -678,24 +678,79 @@ pub fn load_neutrino_tb_bank(
     let dn_rot_q = load_neutrino_f32(ws, &format!("{pfx_dn}.tb_rot_q"))?;
     let dn_q_dim = (dn_rot_q.len() as f64).sqrt().round() as usize;
 
+    let gu_rot_sign_dev = rocm
+        .from_cpu(&gu_rot_sign, &Shape::new(vec![gu_rot_sign.len()]), DType::F32)
+        .map_err(|e| Error::Config(format!("neutrino2: gu_rot_sign GPU upload: {e}")))?;
+    let gu_rot_q_dev = rocm
+        .from_cpu(&gu_rot_q, &Shape::new(vec![gu_rot_q.len()]), DType::F32)
+        .map_err(|e| Error::Config(format!("neutrino2: gu_rot_q GPU upload: {e}")))?;
+    let dn_rot_sign_dev = rocm
+        .from_cpu(&dn_rot_sign, &Shape::new(vec![dn_rot_sign.len()]), DType::F32)
+        .map_err(|e| Error::Config(format!("neutrino2: dn_rot_sign GPU upload: {e}")))?;
+    let dn_rot_q_dev = rocm
+        .from_cpu(&dn_rot_q, &Shape::new(vec![dn_rot_q.len()]), DType::F32)
+        .map_err(|e| Error::Config(format!("neutrino2: dn_rot_q GPU upload: {e}")))?;
+
     Ok(NeutrinoTbExpertBank {
         gu_tb_data: upload_raw_bytes_as_f32_buf(&rocm, &gu_data_raw.bytes)?,
         gu_tb_index: upload_raw_bytes_as_f32_buf(&rocm, &gu_idx_raw.bytes)?,
         gu_tb_scale: upload_raw_bytes_as_f32_buf(&rocm, &gu_scale_raw.bytes)?,
-        gu_rot_sign,
-        gu_rot_q,
+        gu_rot_sign_dev,
+        gu_rot_q_dev,
         gu_q_dim,
         dn_tb_data: upload_raw_bytes_as_f32_buf(&rocm, &dn_data_raw.bytes)?,
         dn_tb_index: upload_raw_bytes_as_f32_buf(&rocm, &dn_idx_raw.bytes)?,
         dn_tb_scale: upload_raw_bytes_as_f32_buf(&rocm, &dn_scale_raw.bytes)?,
-        dn_rot_sign,
-        dn_rot_q,
+        dn_rot_sign_dev,
+        dn_rot_q_dev,
         dn_q_dim,
         gu_rows,
         gu_cols,
         dn_rows,
         dn_cols,
     })
+}
+
+/// Dispatch on-device Neutrino-2 `R^T x` rotation (`diag(s)` + Hadamard + `Q`)
+/// with optional `repeat_k` broadcast. Zero host sync; HIP graph-capturable.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_neutrino_rot_t(
+    rocm: &grim_backend_rocm::RocmDevice,
+    bank: &NeutrinoTbExpertBank,
+    src: &dyn BackendStorage,
+    dst: &dyn BackendStorage,
+    n_rows: i32,
+    repeat_k: i32,
+    is_down: bool,
+) -> Result<()> {
+    let (rot_sign, rot_q, cols, q_dim) = if is_down {
+        (
+            bank.dn_rot_sign_dev.as_ref(),
+            bank.dn_rot_q_dev.as_ref(),
+            bank.dn_cols as i32,
+            bank.dn_q_dim as i32,
+        )
+    } else {
+        (
+            bank.gu_rot_sign_dev.as_ref(),
+            bank.gu_rot_q_dev.as_ref(),
+            bank.gu_cols as i32,
+            bank.gu_q_dim as i32,
+        )
+    };
+    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_neutrino_rot_t_on_stream(
+        rocm,
+        src.device_ptr().unwrap_or(0),
+        rot_sign.device_ptr().unwrap_or(0),
+        rot_q.device_ptr().unwrap_or(0),
+        dst.device_ptr().unwrap_or(0),
+        n_rows,
+        cols,
+        q_dim,
+        repeat_k,
+        rocm.active_stream().cast(),
+    )
+    .map_err(|e| Error::Config(format!("neutrino2: rot_t launch failed: {e}")))
 }
 
 /// Dispatch Neutrino-2 `tb_data` grouped MoE GEMV on the active ROCm stream.

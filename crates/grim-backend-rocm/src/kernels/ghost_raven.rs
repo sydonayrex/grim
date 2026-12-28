@@ -1763,6 +1763,65 @@ extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_attn_kv4_devl
     }
 }
 
+extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_neutrino_rot_t(
+    const float* __restrict__ src,
+    const float* __restrict__ rot_sign,
+    const float* __restrict__ rot_q,
+    float* __restrict__ dst,
+    int cols,
+    int q_dim,
+    int repeat_k)
+{
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int h_dim = cols / q_dim;
+    __shared__ float s_buf[2304];
+    const float* x_row = src + (size_t)row * cols;
+    for (int i = tid; i < cols; i += blockDim.x) {
+        s_buf[i] = x_row[i] * rot_sign[i];
+    }
+    __syncthreads();
+
+    const float inv_sqrt_h = rsqrtf((float)h_dim);
+    for (int b = 0; b < q_dim; ++b) {
+        float* blk = s_buf + b * h_dim;
+        for (int step = 1; step < h_dim; step <<= 1) {
+            if (tid < (h_dim >> 1)) {
+                const int pair = tid / step;
+                const int off = tid % step;
+                const int i0 = pair * (step << 1) + off;
+                const int i1 = i0 + step;
+                const float a = blk[i0];
+                const float bv = blk[i1];
+                blk[i0] = a + bv;
+                blk[i1] = a - bv;
+            }
+            __syncthreads();
+        }
+        for (int i = tid; i < h_dim; i += blockDim.x) {
+            blk[i] *= inv_sqrt_h;
+        }
+        __syncthreads();
+    }
+
+    for (int j = tid; j < h_dim; j += blockDim.x) {
+        float v[16];
+        for (int c = 0; c < q_dim; ++c) {
+            v[c] = s_buf[c * h_dim + j];
+        }
+        for (int r = 0; r < q_dim; ++r) {
+            float acc = 0.0f;
+            const float* qr = rot_q + r * q_dim;
+            for (int c = 0; c < q_dim; ++c) {
+                acc = fmaf(qr[c], v[c], acc);
+            }
+            for (int rep = 0; rep < repeat_k; ++rep) {
+                dst[((size_t)row * repeat_k + rep) * cols + r * h_dim + j] = acc;
+            }
+        }
+    }
+}
+
 // GhostRaven KV4 symmetric quantize+append (20 B per 32 elements:
 // 4-byte f32 scale + 16 packed nibble bytes, q in [0, 15] -> (q - 8) * scale).
 extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_kv4_append_devlen(
@@ -1833,6 +1892,7 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_tb_moe_grouped",
     "grim_ghost_raven_attn_kv4_devlen",
     "grim_ghost_raven_kv4_append_devlen",
+    "grim_ghost_raven_neutrino_rot_t",
 ];
 
 /// Runtime gate for the GhostRaven W4 BF16-dot arm (default ON; `GRIM_GHOST_RAVEN=0|false|off` disables).
@@ -1869,6 +1929,61 @@ pub fn ghost_raven_ideal_for(m: usize, k: usize, fmt: GhostQuantFormat) -> bool 
         | GhostQuantFormat::Q5K
         | GhostQuantFormat::Q6K
         | GhostQuantFormat::Q3K => k % 256 == 0,
+    }
+}
+
+/// Launch `grim_ghost_raven_neutrino_rot_t` (on-device Neutrino-2 `R^T x`
+/// rotation: `diag(s)` + normalized Hadamard `H` + `Q`, with optional `repeat_k`
+/// broadcast so `tb_moe` runs zero-host-sync and is HIP graph-capturable).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_neutrino_rot_t_on_stream(
+    device: &RocmDevice,
+    src_ptr: u64,
+    rot_sign_ptr: u64,
+    rot_q_ptr: u64,
+    dst_ptr: u64,
+    n_rows: i32,
+    cols: i32,
+    q_dim: i32,
+    repeat_k: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let grid = HipDim3::new(n_rows.max(1) as u32, 1, 1);
+    let block = HipDim3::new(256, 1, 1);
+    let mut sp = src_ptr;
+    let mut rsn = rot_sign_ptr;
+    let mut rq = rot_q_ptr;
+    let mut dp = dst_ptr;
+    let mut cc = cols;
+    let mut qd = q_dim;
+    let mut rk = repeat_k.max(1);
+    let mut params = [
+        arg(&mut sp),
+        arg(&mut rsn),
+        arg(&mut rq),
+        arg(&mut dp),
+        arg(&mut cc),
+        arg(&mut qd),
+        arg(&mut rk),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_neutrino_rot_t",
+        grid,
+        block,
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_neutrino_rot_t",
+                grid,
+                block,
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
     }
 }
 

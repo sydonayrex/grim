@@ -7014,43 +7014,49 @@ impl Inkling2Loop {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         // Neutrino-2 native GhostRaven trellis (`tb_data`) MoE fast path:
-        // runs directly from `layer.neutrino_tb` + `self.trellis_codebook_dev`
-        // for both prefill (`seq > 1`) and decode (`seq == 1`).
+        // 100% on-device (GPU `R^T` rotation + `tb_moe` + `swiglu` + reduce),
+        // zero host sync, HIP decode-graph capturable.
         if let (Some(ntb), Some(cb)) = (&self.layers[layer_idx].neutrino_tb, &self.trellis_codebook_dev) {
             use grim_tensor::{CoreTensorOps, MemoryOps};
             let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
-            let x_host = x_dev.to_cpu_vec_f32()?;
+            let x_tok = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+            let a_rot_dev = rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
             let gu_dev = rocm0.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
+            let h_rot_dev = rocm0.zeros(&Shape::new(vec![k_top, inter]), grim_tensor::DType::F32)?;
             let out_rows = rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
             let ids_tok = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::U32)?;
             let wts_tok = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::F32)?;
             let out_tok = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-            let mut a_rot_buf = vec![0.0f32; k_top * hidden];
             for s in 0..seq {
-                let mut x_rot = x_host[s * hidden..(s + 1) * hidden].to_vec();
-                crate::neutrino2_loader::rotate_input_row(
-                    &mut x_rot,
-                    &ntb.gu_rot_sign,
-                    &ntb.gu_rot_q,
-                    ntb.gu_q_dim,
+                let x_src: &dyn grim_tensor::BackendStorage = if seq == 1 {
+                    x_dev
+                } else {
+                    rocm0.copy_bytes_into(x_tok.as_ref(), 0, x_dev, s * hidden * 4, hidden * 4)?;
+                    x_tok.as_ref()
+                };
+                let (ids_src, wts_src): (&dyn grim_tensor::BackendStorage, &dyn grim_tensor::BackendStorage) = if seq == 1 {
+                    (ids_dev.as_ref(), wts_dev.as_ref())
+                } else {
+                    rocm0.copy_bytes_into(ids_tok.as_ref(), 0, ids_dev.as_ref(), s * k_top * 4, k_top * 4)?;
+                    rocm0.copy_bytes_into(wts_tok.as_ref(), 0, wts_dev.as_ref(), s * k_top * 4, k_top * 4)?;
+                    (ids_tok.as_ref(), wts_tok.as_ref())
+                };
+                crate::neutrino2_loader::dispatch_neutrino_rot_t(
+                    &rocm0,
+                    ntb,
+                    x_src,
+                    a_rot_dev.as_ref(),
+                    1,
+                    k_top as i32,
+                    false,
                 )
                 .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-                for k_i in 0..k_top {
-                    a_rot_buf[k_i * hidden..(k_i + 1) * hidden].copy_from_slice(&x_rot);
-                }
-                let a_rot_dev = rocm0.from_cpu(
-                    &a_rot_buf,
-                    &Shape::new(vec![k_top, hidden]),
-                    grim_tensor::DType::F32,
-                )?;
-                rocm0.copy_bytes_into(ids_tok.as_ref(), 0, ids_dev.as_ref(), s * k_top * 4, k_top * 4)?;
-                rocm0.copy_bytes_into(wts_tok.as_ref(), 0, wts_dev.as_ref(), s * k_top * 4, k_top * 4)?;
                 crate::neutrino2_loader::dispatch_neutrino_tb_moe(
                     &rocm0,
                     ntb,
                     cb.as_ref(),
                     a_rot_dev.as_ref(),
-                    ids_tok.as_ref(),
+                    ids_src,
                     gu_dev.as_ref(),
                     k_top as i32,
                     false,
@@ -7065,43 +7071,45 @@ impl Inkling2Loop {
                     self.cfg.mlp_up_softcap,
                     false,
                 )?;
-                let mut h_rot = h_dev.to_cpu_vec_f32()?;
-                for k_i in 0..k_top {
-                    crate::neutrino2_loader::rotate_input_row(
-                        &mut h_rot[k_i * inter..(k_i + 1) * inter],
-                        &ntb.dn_rot_sign,
-                        &ntb.dn_rot_q,
-                        ntb.dn_q_dim,
-                    )
-                    .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-                }
-                let h_rot_dev = rocm0.from_cpu(
-                    &h_rot,
-                    &Shape::new(vec![k_top, inter]),
-                    grim_tensor::DType::F32,
-                )?;
+                crate::neutrino2_loader::dispatch_neutrino_rot_t(
+                    &rocm0,
+                    ntb,
+                    h_dev.as_ref(),
+                    h_rot_dev.as_ref(),
+                    k_top as i32,
+                    1,
+                    true,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
                 crate::neutrino2_loader::dispatch_neutrino_tb_moe(
                     &rocm0,
                     ntb,
                     cb.as_ref(),
                     h_rot_dev.as_ref(),
-                    ids_tok.as_ref(),
+                    ids_src,
                     out_rows.as_ref(),
                     k_top as i32,
                     true,
                 )
                 .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                let out_dst: &dyn grim_tensor::BackendStorage = if seq == 1 {
+                    out0_dev.as_ref()
+                } else {
+                    out_tok.as_ref()
+                };
                 rocm0.launch_moe_rows_reduce_w(
                     grim_backend_rocm::as_rocm(out_rows.as_ref())
                         .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
-                    grim_backend_rocm::as_rocm(wts_tok.as_ref())
+                    grim_backend_rocm::as_rocm(wts_src)
                         .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
-                    grim_backend_rocm::as_rocm(out_tok.as_ref())
+                    grim_backend_rocm::as_rocm(out_dst)
                         .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
                     hidden,
                     k_top,
                 )?;
-                rocm0.copy_bytes_into(out0_dev.as_ref(), s * hidden * 4, out_tok.as_ref(), 0, hidden * 4)?;
+                if seq > 1 {
+                    rocm0.copy_bytes_into(out0_dev.as_ref(), s * hidden * 4, out_tok.as_ref(), 0, hidden * 4)?;
+                }
             }
             return Ok(out0_dev);
         }
@@ -9215,11 +9223,6 @@ impl Inkling2Loop {
         // HIP rejects (hipErrorStreamCaptureImplicit) and the whole step falls
         // back to eager. Fail here, with the layer list, instead of after a
         // 200 s prefill.
-        if self.trellis_codebook_dev.is_some() {
-            return Err(grim_core::error::Error::Backend(
-                "inkling2 graph: neutrino-2 tb_moe uses host R^T rotation (falling back to eager decode)".into(),
-            ));
-        }
         let host_layers: Vec<usize> = (0..self.cfg.num_hidden_layers)
             .filter(|&i| self.expert_w13.get(i).is_some_and(|t| !t.bytes.is_empty()))
             .collect();
