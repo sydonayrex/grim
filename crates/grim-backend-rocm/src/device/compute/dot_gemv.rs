@@ -4524,6 +4524,11 @@ impl RocmDevice {
                 "launch_ghost_crow_qwen4_w4_g32_pair: requires GRIM_QWEN4_PAIR=1".into(),
             ));
         }
+        if m == 0 || m > 8 {
+            return Err(Error::Backend(format!(
+                "launch_ghost_crow_qwen4_w4_g32_pair: kernel supports M in 1..=8, got M={m}"
+            )));
+        }
         if k % 32 != 0 {
             return Err(Error::Backend(format!(
                 "launch_ghost_crow_qwen4_w4_g32_pair: W4 group-32 requires K % 32 == 0, got K={k}"
