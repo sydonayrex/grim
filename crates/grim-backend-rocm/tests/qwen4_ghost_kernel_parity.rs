@@ -340,8 +340,9 @@ fn w4_g32_pair_oracle(a: &[f32], qg: &[u32], qu: &[u32], sg: &[f32], su: &[f32],
     let mut og = vec![0.0f32; m * n];
     let mut ou = vec![0.0f32; m * n];
     for col in 0..n {
-        let mut acc_g = [0.0f32; 32];
-        let mut acc_u = [0.0f32; 32];
+        // One accumulator per output row r (kernel keeps `acc_g[8]` / `acc_u[8]`).
+        let mut acc_g = [[0.0f32; 32]; 8];
+        let mut acc_u = [[0.0f32; 32]; 8];
         for lane in 0..32usize {
             let mut u = lane;
             while u < k_u32 {
@@ -362,22 +363,24 @@ fn w4_g32_pair_oracle(a: &[f32], qg: &[u32], qu: &[u32], sg: &[f32], su: &[f32],
                 for r in 0..m.min(8) {
                     let ar = &a[r * k + i0..r * k + i0 + 8];
                     for t in 0..8 {
-                        acc_g[lane] = ar[t].mul_add(gv[t], acc_g[lane]);
-                        acc_u[lane] = ar[t].mul_add(uv[t], acc_u[lane]);
+                        acc_g[r][lane] = ar[t].mul_add(gv[t], acc_g[r][lane]);
+                        acc_u[r][lane] = ar[t].mul_add(uv[t], acc_u[r][lane]);
                     }
                 }
                 u += 32;
             }
+        }
+        // `__shfl_down(16,8,4,2,1)` runs once AFTER every lane has accumulated
+        // its own `u = lane; u += 32` slice (not per lane), for each row r.
+        for r in 0..m.min(8) {
             for off in [16usize, 8, 4, 2, 1] {
-                if lane + off < 32 {
-                    acc_g[lane] += acc_g[lane + off];
-                    acc_u[lane] += acc_u[lane + off];
+                for lane in 0..(32 - off) {
+                    acc_g[r][lane] += acc_g[r][lane + off];
+                    acc_u[r][lane] += acc_u[r][lane + off];
                 }
             }
-        }
-        for r in 0..m.min(8) {
-            og[r * n + col] = acc_g[0];
-            ou[r * n + col] = acc_u[0];
+            og[r * n + col] = acc_g[r][0];
+            ou[r * n + col] = acc_u[r][0];
         }
     }
     (og, ou)
@@ -638,7 +641,9 @@ fn host_iq4nl_grouped(
                             pos = sdot4_i32(a4[w], kv4_iq4nl(qw & 0x0F0F0F0F), pos);
                             pos = sdot4_i32(a4[w + 4], kv4_iq4nl((qw >> 4) & 0x0F0F0F0F), pos);
                         }
-                        acc[j][lane] += d_w * d_a * (pos as f32);
+                        // hiprtc contracts `facc += d_w * d_a * (float)pos`
+                        // into a single V_FMA (fused final mul + add).
+                        acc[j][lane] = (d_w * d_a).mul_add(pos as f32, acc[j][lane]);
                     }
                 }
             }
@@ -717,8 +722,10 @@ fn host_q3k_grouped(
                         }
                         let sc0 = sc[2 * sub] as f32;
                         let sc1 = sc[2 * sub + 1] as f32;
-                        acc[j][lane] +=
-                            (d * d_a) * (sc0 * (pos0 as f32) + sc1 * (pos1 as f32));
+                        // hiprtc contracts `facc += d * d_a * (...)` into a
+                        // single V_FMA (fused final mul + add).
+                        acc[j][lane] = (d * d_a)
+                            .mul_add(sc0 * (pos0 as f32) + sc1 * (pos1 as f32), acc[j][lane]);
                     }
                 }
             }
