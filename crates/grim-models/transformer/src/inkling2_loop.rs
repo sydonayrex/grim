@@ -1381,6 +1381,190 @@ struct ContiguousIq4nlBank {
     w2_layout: BankLayout,
 }
 
+/// Opt-in flag for Radiance/Strata-style pointer-table indirection (`GRIM_INKLING2_EXPERT_PTRS=1`).
+#[allow(dead_code)]
+fn expert_ptrs_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_INKLING2_EXPERT_PTRS").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "on" | "ON")
+    )
+}
+
+/// Radiance/Strata-style per-layer device pointer table (`w13_ptrs[e]`, `w2_ptrs[e]`).
+/// Lets a captured graph keep fixed table pointers while individual experts are
+/// promoted/demoted between `rocm:0` hot slots and `rocm:1` cold peer storage
+/// between replays with zero graph recapture.
+#[allow(dead_code)]
+struct ExpertPtrTable {
+    w13_ptrs_dev: Box<dyn grim_tensor::BackendStorage>,
+    w2_ptrs_dev: Box<dyn grim_tensor::BackendStorage>,
+    host_w13_ptrs: Vec<u64>,
+    host_w2_ptrs: Vec<u64>,
+    /// Maps each `rocm:0` hot slot index -> global expert ID currently resident there.
+    slot_owner: Vec<Option<usize>>,
+    ordinal: usize,
+}
+
+#[allow(dead_code)]
+impl ExpertPtrTable {
+    fn alloc(ordinal: usize, n_exp: usize, hot_slots: usize) -> Option<Self> {
+        use grim_tensor::CoreTensorOps;
+        let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
+        let bytes = n_exp.checked_mul(8)?;
+        let w13_ptrs_dev = rocm
+            .zeros(&Shape::new(vec![bytes]), grim_tensor::DType::U8)
+            .ok()?;
+        let w2_ptrs_dev = rocm
+            .zeros(&Shape::new(vec![bytes]), grim_tensor::DType::U8)
+            .ok()?;
+        Some(Self {
+            w13_ptrs_dev,
+            w2_ptrs_dev,
+            host_w13_ptrs: vec![0u64; n_exp],
+            host_w2_ptrs: vec![0u64; n_exp],
+            slot_owner: vec![None; hot_slots],
+            ordinal,
+        })
+    }
+
+    fn set_expert_ptrs(&mut self, expert_id: usize, w13_ptr: u64, w2_ptr: u64) {
+        if let Some(p) = self.host_w13_ptrs.get_mut(expert_id) {
+            *p = w13_ptr;
+        }
+        if let Some(p) = self.host_w2_ptrs.get_mut(expert_id) {
+            *p = w2_ptr;
+        }
+    }
+
+    fn sync_table_to_device(&self) -> grim_tensor::error::Result<()> {
+        use grim_tensor::MemoryOps;
+        let rocm = grim_backend_rocm::RocmDevice::shared(self.ordinal);
+        let w13_bytes: Vec<u8> = self
+            .host_w13_ptrs
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let w2_bytes: Vec<u8> = self
+            .host_w2_ptrs
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        if let (Some(dst13), Some(dst2)) = (
+            self.w13_ptrs_dev.device_ptr(),
+            self.w2_ptrs_dev.device_ptr(),
+        ) {
+            let src13 = rocm.from_cpu_bytes(&w13_bytes, &Shape::new(vec![w13_bytes.len()]), grim_tensor::DType::U8)?;
+            let src2 = rocm.from_cpu_bytes(&w2_bytes, &Shape::new(vec![w2_bytes.len()]), grim_tensor::DType::U8)?;
+            if let (Some(sp13), Some(sp2)) = (src13.device_ptr(), src2.device_ptr()) {
+                rocm.copy_via_direct_if_possible(self.ordinal as i32, self.ordinal as i32, sp13 as *const std::ffi::c_void, dst13 as *mut std::ffi::c_void, w13_bytes.len())
+                    .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                rocm.copy_via_direct_if_possible(self.ordinal as i32, self.ordinal as i32, sp2 as *const std::ffi::c_void, dst2 as *mut std::ffi::c_void, w2_bytes.len())
+                    .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Build a pointer table over an existing `(gpu0, gpu1)` bank pair,
+    /// pointing hot experts at `gpu0` VRAM and cold experts at `gpu1`'s
+    /// peer-mapped address. Enables P2P access once (outside capture).
+    fn from_contiguous_banks(
+        ordinal: usize,
+        n_exp: usize,
+        bpe13: usize,
+        bpe2: usize,
+        g0_map: &[i32],
+        g0_w13_base: u64,
+        g0_w2_base: u64,
+        g1_map: &[i32],
+        g1_w13_base: u64,
+        g1_w2_base: u64,
+    ) -> grim_tensor::error::Result<Option<Self>> {
+        if g1_w13_base != 0 {
+            let _ = grim_backend_rocm::peer_access::enable_peer_access(ordinal as i32, 1);
+        }
+        let hot_slots = g0_map.iter().filter(|&&v| v >= 0).count();
+        let Some(mut tbl) = Self::alloc(ordinal, n_exp, hot_slots) else {
+            return Ok(None);
+        };
+        for e in 0..n_exp {
+            if let Some(&slot) = g0_map.get(e) {
+                if slot >= 0 {
+                    let s = slot as usize;
+                    tbl.set_expert_ptrs(
+                        e,
+                        g0_w13_base + (s * bpe13) as u64,
+                        g0_w2_base + (s * bpe2) as u64,
+                    );
+                    if let Some(owner) = tbl.slot_owner.get_mut(s) {
+                        *owner = Some(e);
+                    }
+                    continue;
+                }
+            }
+            if let Some(&slot) = g1_map.get(e) {
+                if slot >= 0 && g1_w13_base != 0 && g1_w2_base != 0 {
+                    let s = slot as usize;
+                    tbl.set_expert_ptrs(
+                        e,
+                        g1_w13_base + (s * bpe13) as u64,
+                        g1_w2_base + (s * bpe2) as u64,
+                    );
+                }
+            }
+        }
+        tbl.sync_table_to_device()?;
+        Ok(Some(tbl))
+    }
+
+    fn w13_ptrs_rocm(&self) -> Option<&grim_backend_rocm::RocmStorage> {
+        inkling2_rocm_storage(self.w13_ptrs_dev.as_ref())
+    }
+
+    fn w2_ptrs_rocm(&self) -> Option<&grim_backend_rocm::RocmStorage> {
+        inkling2_rocm_storage(self.w2_ptrs_dev.as_ref())
+    }
+
+    /// Rebalance hot/cold expert pointers between replays using a per-expert
+    /// hit-count histogram (`heat`). Swaps the coldest resident `rocm:0` slot
+    /// with the hottest cold expert when its heat exceeds `min_delta`.
+    #[allow(dead_code)]
+    fn maybe_rebalance_from_heat(&mut self, heat: &[u64], min_delta: u64) -> grim_tensor::error::Result<usize> {
+        if self.slot_owner.is_empty() || heat.len() < self.host_w13_ptrs.len() {
+            return Ok(0);
+        }
+        let mut resident = vec![false; self.host_w13_ptrs.len()];
+        for opt in &self.slot_owner {
+            if let Some(e) = *opt {
+                if let Some(r) = resident.get_mut(e) {
+                    *r = true;
+                }
+            }
+        }
+        let coldest = self
+            .slot_owner
+            .iter()
+            .enumerate()
+            .filter_map(|(s, opt)| opt.map(|e| (s, e, heat[e])))
+            .min_by_key(|&(_, _, h)| h);
+        let hottest_cold = (0..self.host_w13_ptrs.len())
+            .filter(|&e| !resident[e] && self.host_w13_ptrs[e] != 0)
+            .map(|e| (e, heat[e]))
+            .max_by_key(|&(_, h)| h);
+        let (Some((slot_idx, cold_e, cold_h)), Some((hot_e, hot_h))) = (coldest, hottest_cold) else {
+            return Ok(0);
+        };
+        if hot_h <= cold_h.saturating_add(min_delta) {
+            return Ok(0);
+        }
+        self.host_w13_ptrs.swap(cold_e, hot_e);
+        self.host_w2_ptrs.swap(cold_e, hot_e);
+        self.slot_owner[slot_idx] = Some(hot_e);
+        self.sync_table_to_device()?;
+        Ok(1)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BankLayout {
     Iq1S,
@@ -1488,6 +1672,8 @@ struct LayerGpuExpertBank {
     iq4nl_gpu1: Option<(usize, ContiguousIq4nlBank)>,
     nvfp4_gpu0: Option<ContiguousNvFp4Bank>,
     nvfp4_gpu1: Option<(usize, ContiguousNvFp4Bank)>,
+    #[allow(dead_code)]
+    expert_ptrs: Option<ExpertPtrTable>,
 }
 
 pub struct Inkling2Loop {
@@ -3323,11 +3509,28 @@ impl Inkling2Loop {
             let n_exp = cfg.n_routed_experts;
             if reserve_mb > 0 && has_gpu1 && n_exp > 0 && !layer_is_on_secondary(&cfg, i) {
                 let bpe = ((w13.bytes.len() + w2.bytes.len()) / n_exp).max(1) as u64;
-                let keep = ((g0_expert_budget / bpe) as usize).min(n_exp);
+                let mut keep = ((g0_expert_budget / bpe) as usize).min(n_exp);
+                // HIP graph capture is per-device: inside a capture bracket,
+                // cross-device bank reads fail (`fence_cross_device_streams`).
+                // Snap partial splits to whole-layer boundaries when graph
+                // capture placement is active so every captured segment stays
+                // single-device.
+                if capture_placement_enabled_on(&device) && keep < n_exp {
+                    keep = 0;
+                }
                 g0_expert_budget = g0_expert_budget.saturating_sub(keep as u64 * bpe);
+                // Preserve heat-ranked placement from `apply_plan(&plan)`:
+                // prioritize experts already assigned to `PrimaryGpu` before
+                // pulling any remaining slots onto GPU0.
+                let mut order: Vec<usize> = (0..n_exp).collect();
+                order.sort_by_key(|&e| {
+                    let is_primary =
+                        expert_placement.tier(i, e) == ExpertPlacementTier::PrimaryGpu;
+                    (!is_primary, e)
+                });
                 let mut kept = 0usize;
                 let mut spilled = 0usize;
-                for e in 0..n_exp {
+                for e in order {
                     if kept < keep {
                         expert_placement.set_tier(i, e, ExpertPlacementTier::PrimaryGpu);
                         kept += 1;
@@ -3353,6 +3556,7 @@ impl Inkling2Loop {
             let mut iq4nl_gpu1: Option<(usize, ContiguousIq4nlBank)> = None;
             let mut nvfp4_gpu0: Option<ContiguousNvFp4Bank> = None;
             let mut nvfp4_gpu1: Option<(usize, ContiguousNvFp4Bank)> = None;
+            let mut expert_ptrs: Option<ExpertPtrTable> = None;
             let mut all_on_gpu = false;
             let is_mxfp8_two_plane = fmt == ExpertFormat::MxFp8
                 && matches!(w13.dtype.storage, grim_tensor::Storage::Native)
@@ -3444,6 +3648,31 @@ impl Inkling2Loop {
                     if g1_cnt > 0 {
                         iq4nl_gpu1 = upload_bank(ord1, g1_w13, g1_w2, &g1_map).map(|b| (ord1, b));
                         if iq4nl_gpu1.is_none() { all_on_gpu = false; }
+                    }
+                }
+                if expert_ptrs_enabled() && (iq4nl_gpu0.is_some() || iq4nl_gpu1.is_some()) {
+                    let ord0 = match device { Device::Rocm(o) => o as usize, _ => 0 };
+                    let (g0_w13_b, g0_w2_b) = iq4nl_gpu0
+                        .as_ref()
+                        .map(|b| (b.w13_bank.device_ptr().unwrap_or(0), b.w2_bank.device_ptr().unwrap_or(0)))
+                        .unwrap_or((0, 0));
+                    let (g1_w13_b, g1_w2_b) = iq4nl_gpu1
+                        .as_ref()
+                        .map(|(_, b)| (b.w13_bank.device_ptr().unwrap_or(0), b.w2_bank.device_ptr().unwrap_or(0)))
+                        .unwrap_or((0, 0));
+                    if let Ok(tbl) = ExpertPtrTable::from_contiguous_banks(
+                        ord0,
+                        cfg.n_routed_experts,
+                        bpe13,
+                        bpe2,
+                        &g0_map,
+                        g0_w13_b,
+                        g0_w2_b,
+                        &g1_map,
+                        g1_w13_b,
+                        g1_w2_b,
+                    ) {
+                        expert_ptrs = tbl;
                     }
                 }
             } else if fmt == ExpertFormat::NvFp4
@@ -3715,6 +3944,7 @@ impl Inkling2Loop {
                 iq4nl_gpu1,
                 nvfp4_gpu0,
                 nvfp4_gpu1,
+                expert_ptrs,
             });
 
             // Drop host RawTensor bytes immediately when every expert in this layer is in GPU VRAM.
@@ -6486,6 +6716,76 @@ impl Inkling2Loop {
                     let total_k = seq * k_top;
                     let gu_all = rocm0.zeros(&Shape::new(vec![total_k, 2 * inter]), grim_tensor::DType::F32)?;
                     let rows_all = rocm0.zeros(&Shape::new(vec![total_k, hidden]), grim_tensor::DType::F32)?;
+                    if expert_ptrs_enabled() {
+                        if let Some(pt) = bank.expert_ptrs.as_ref() {
+                            if let (
+                                Some(w13_ptrs),
+                                Some(w2_ptrs),
+                                Some(x_q81_r),
+                                Some(ids_r),
+                                Some(gu_r),
+                                Some(rows_r),
+                            ) = (
+                                pt.w13_ptrs_rocm(),
+                                pt.w2_ptrs_rocm(),
+                                inkling2_rocm_storage(x_q81_all),
+                                inkling2_rocm_storage(ids_dev.as_ref()),
+                                inkling2_rocm_storage(gu_all.as_ref()),
+                                inkling2_rocm_storage(rows_all.as_ref()),
+                            ) {
+                                rocm0
+                                    .launch_ghost_raven_qwen4_moe_grouped(
+                                        7,
+                                        x_q81_r,
+                                        w13_ptrs,
+                                        ids_r,
+                                        gu_r,
+                                        seq,
+                                        k_top,
+                                        2 * inter,
+                                        hidden,
+                                        true,
+                                    )
+                                    .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                                let h_q81 = rocm0.inkling2_moe_swiglu_softcap_q8_1(
+                                    gu_all.as_ref(),
+                                    total_k,
+                                    inter,
+                                    1.0,
+                                    self.cfg.mlp_gate_softcap,
+                                    self.cfg.mlp_up_softcap,
+                                    interleaved_w13,
+                                )?;
+                                if let Some(act_q81_r) = inkling2_rocm_storage(h_q81.as_ref()) {
+                                    rocm0
+                                        .launch_ghost_raven_qwen4_moe_grouped(
+                                            7,
+                                            act_q81_r,
+                                            w2_ptrs,
+                                            ids_r,
+                                            rows_r,
+                                            seq,
+                                            k_top,
+                                            hidden,
+                                            inter,
+                                            false,
+                                        )
+                                        .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                                    rocm0.launch_moe_rows_reduce_w_batched(
+                                        rows_r,
+                                        grim_backend_rocm::as_rocm(wts_dev.as_ref())
+                                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                                        grim_backend_rocm::as_rocm(out0_dev.as_ref())
+                                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                                        hidden,
+                                        k_top,
+                                        seq,
+                                    )?;
+                                    return Ok(out0_dev);
+                                }
+                            }
+                        }
+                    }
                     let run_grouped_rows_batched = |rocm: &grim_backend_rocm::RocmDevice,
                                                     cb: &ContiguousIq4nlBank,
                                                     x_all: &dyn grim_tensor::BackendStorage,
@@ -10497,20 +10797,28 @@ pub fn adaptive_tail_spill(post_layers: usize, kv_cap: usize, gpu0_free_mb: u64)
     }
     // Projected GPU0 KV footprint for `k8v4` (measured 14 MiB / 1k tokens).
     let kv_mb = ((kv_cap as u64).saturating_mul(14)) / 1024;
-    let extra_spill = if kv_cap <= 8192 {
-        0usize
+    // Scale from 0 (at 2k/4k when GPU0 has headroom) up to `max_spill` as
+    // context grows or GPU0 free VRAM drops.
+    let base_spill = if kv_cap <= 8192 {
+        2usize
     } else {
-        // Each spilled tail layer frees ~40-250 MiB depending on MoE/dense;
-        // scale smoothly with projected KV footprint beyond 8k.
-        ((kv_mb.saturating_sub(112)) / 256) as usize
+        // Each spilled tail layer frees ~200-250 MiB; scale smoothly with
+        // projected KV footprint beyond 8k.
+        2usize.saturating_add(((kv_mb.saturating_sub(112)) / 256) as usize)
     };
-    // Low free VRAM on GPU0 before upload adds conservative extra spill.
     let pressure_spill = if gpu0_free_mb > 0 && gpu0_free_mb < 12_000 {
         ((12_000 - gpu0_free_mb) / 512) as usize
     } else {
         0usize
     };
-    5usize.saturating_add(extra_spill).saturating_add(pressure_spill).min(max_spill)
+    let chosen = base_spill.saturating_add(pressure_spill).min(max_spill);
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "[inkling2] adaptive_tail_spill: chose {chosen}/{max_spill} (post_layers={post_layers}, kv_cap={kv_cap}, kv_mb={kv_mb}, gpu0_free_mb={gpu0_free_mb})"
+        );
+    }
+    chosen
 }
 
 pub fn tail_spill_count(cfg: &Inkling2LoopConfig) -> usize {

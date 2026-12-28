@@ -6339,7 +6339,7 @@ pub fn dflash2_graph_m_cap() -> usize {
 
 fn parse_dflash2_graph_m_cap(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(4)
+        .unwrap_or(5)
         .clamp(2, 8)
 }
 
