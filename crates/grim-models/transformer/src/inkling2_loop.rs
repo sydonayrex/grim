@@ -1949,6 +1949,22 @@ where
 
 /// Graph capture with a K8V4 arena: default ON so every model uses K8V4
 /// apples-to-apples without requiring an env var. Set
+/// Resolve `GRIM_KV_ARENA` into `(is_k8v4, is_f32)` for `Inkling2GpuKvArena`.
+/// Fails loudly on unsupported formats (e.g. `kv4`) instead of silently
+/// falling back to F32/F16.
+fn inkling2_resolve_kv_arena_mode(is_full: bool) -> grim_tensor::error::Result<(bool, bool)> {
+    match std::env::var("GRIM_KV_ARENA").ok().as_deref() {
+        None | Some("") | Some("auto") | Some("AUTO") | Some("k8v4") | Some("K8V4") => {
+            Ok((is_full, !is_full))
+        }
+        Some("f32") | Some("F32") => Ok((false, true)),
+        Some("f16") | Some("F16") => Ok((false, false)),
+        Some(other) => Err(grim_tensor::error::Error::Backend(format!(
+            "inkling2: unsupported GRIM_KV_ARENA={other:?}; supported values are k8v4, f32, f16"
+        ))),
+    }
+}
+
 /// `GRIM_INKLING2_K8V4_CAPTURE=0` to opt out.
 fn k8v4_capture_enabled() -> bool {
     !matches!(
@@ -5757,8 +5773,7 @@ impl Inkling2Loop {
         // k8v4 is the DEFAULT for the Inkling full-attention KV arena
         // (owner request 2026-12-19); f32/f16 remain available via
         // GRIM_KV_ARENA=f32|f16.
-        let use_k8v4 = layer.is_full
-            && !matches!(std::env::var("GRIM_KV_ARENA").as_deref(), Ok("f32" | "F32" | "f16" | "F16"));
+        let (use_k8v4, arena_f32) = inkling2_resolve_kv_arena_mode(layer.is_full)?;
         let arena_ord = if let Some(ord) = slot.capture_ord {
             ord
         } else if capturing {
@@ -5783,8 +5798,6 @@ impl Inkling2Loop {
                     .unwrap_or(seq.max(4096))
                     .max(seq)
             };
-            let arena_f32 = !use_k8v4
-                && std::env::var("GRIM_KV_ARENA").as_deref() != Ok("f16");
             slot.gpu_kv = Inkling2GpuKvArena::new(arena_ord, use_k8v4, arena_f32, nkv, hd, init_cap);
         }
         let arena = slot.gpu_kv.as_mut().ok_or_else(|| grim_tensor::error::Error::Backend("gpu_kv alloc failed".into()))?;
