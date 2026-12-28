@@ -1,0 +1,318 @@
+//! Neutrino-2 (`inkling2_loop`) NF3/NF4/NF5 + TCQ1..TCQ2 format metadata and
+//! CPU reference helpers.
+//!
+//! `models/neutrino/neutrino-2-packed.gguf` stores `Inkling2ForCausalLM` weights
+//! with Fermion Research's packed normal-float format (`nf_table`, `nf_q3`,
+//! `nf_q4`, `nf_rot_sign`, `nf_rot_q`, `nf_tail*`) and trellis-coded MoE
+//! experts (`tcq1_row_fp16` .. `tcq2_row_fp16`).
+
+use grim_tensor::error::{Error, Result};
+
+/// Expected element count of the global `nf_table` (`I32 [1347]`) tensor in
+/// `neutrino-2-packed.gguf`.
+pub const NEUTRINO_NF_TABLE_LEN: usize = 1347;
+
+/// Quantization format tags appearing in `Neutrino-2-ninferall-v4.conversion.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NeutrinoFormat {
+    Fp32,
+    Fp16,
+    Bf16,
+    Int8,
+    Int32,
+    GgufQ8_0,
+    Nf3G128Fp16,
+    Nf4G128Fp16,
+    Nf5G64Fp16,
+    Tcq1RowFp16,
+    Tcq1_25RowFp16,
+    Tcq1_5RowFp16,
+    Tcq1_75RowFp16,
+    Tcq2RowFp16,
+}
+
+impl NeutrinoFormat {
+    /// Parse a format string from the Neutrino-2 conversion manifest.
+    pub fn from_manifest_name(name: &str) -> Option<Self> {
+        match name {
+            "fp32" => Some(Self::Fp32),
+            "fp16" => Some(Self::Fp16),
+            "bf16" => Some(Self::Bf16),
+            "int8" => Some(Self::Int8),
+            "int32" => Some(Self::Int32),
+            "gguf_q8_0" => Some(Self::GgufQ8_0),
+            "nf3_g128_fp16" => Some(Self::Nf3G128Fp16),
+            "nf4_g128_fp16" => Some(Self::Nf4G128Fp16),
+            "nf5_g64_fp16" => Some(Self::Nf5G64Fp16),
+            "tcq1_row_fp16" => Some(Self::Tcq1RowFp16),
+            "tcq1_25_row_fp16" => Some(Self::Tcq1_25RowFp16),
+            "tcq1_5_row_fp16" => Some(Self::Tcq1_5RowFp16),
+            "tcq1_75_row_fp16" => Some(Self::Tcq1_75RowFp16),
+            "tcq2_row_fp16" => Some(Self::Tcq2RowFp16),
+            _ => None,
+        }
+    }
+
+    /// True for trellis-coded MoE expert formats (`tcq1..tcq2`).
+    pub fn is_tcq(self) -> bool {
+        matches!(
+            self,
+            Self::Tcq1RowFp16
+                | Self::Tcq1_25RowFp16
+                | Self::Tcq1_5RowFp16
+                | Self::Tcq1_75RowFp16
+                | Self::Tcq2RowFp16
+        )
+    }
+
+    /// True for NormalFloat group-scaled formats (`nf3/nf4/nf5`).
+    pub fn is_nf(self) -> bool {
+        matches!(
+            self,
+            Self::Nf3G128Fp16 | Self::Nf4G128Fp16 | Self::Nf5G64Fp16
+        )
+    }
+
+    /// Nominal bits per weight for the format.
+    pub fn bits_per_weight(self) -> f32 {
+        match self {
+            Self::Fp32 | Self::Int32 => 32.0,
+            Self::Fp16 | Self::Bf16 => 16.0,
+            Self::Int8 | Self::GgufQ8_0 => 8.0,
+            Self::Nf5G64Fp16 => 5.0,
+            Self::Nf4G128Fp16 => 4.0,
+            Self::Nf3G128Fp16 => 3.0,
+            Self::Tcq2RowFp16 => 2.0,
+            Self::Tcq1_75RowFp16 => 1.75,
+            Self::Tcq1_5RowFp16 => 1.5,
+            Self::Tcq1_25RowFp16 => 1.25,
+            Self::Tcq1RowFp16 => 1.0,
+        }
+    }
+}
+
+/// Global centroid lookup table (`nf_table`, `I32 [1347]`, ~5.4 KB — fits in
+/// LDS/constant memory on RDNA4 GPUs for GhostRaven on-the-fly dequant).
+#[derive(Debug, Clone)]
+pub struct NfTable {
+    entries: Vec<u32>,
+}
+
+impl NfTable {
+    /// Parse little-endian `I32` bytes into an [`NfTable`], checking the
+    /// expected length (`1347` entries = `5388` bytes).
+    pub fn from_le_bytes(bytes: &[u8]) -> Result<Self> {
+        let expect_bytes = NEUTRINO_NF_TABLE_LEN * 4;
+        if bytes.len() != expect_bytes {
+            return Err(Error::Backend(format!(
+                "neutrino nf_table: expected {expect_bytes} bytes ({NEUTRINO_NF_TABLE_LEN} i32), got {}",
+                bytes.len()
+            )));
+        }
+        let entries = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok(Self { entries })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn raw(&self, idx: usize) -> Option<u32> {
+        self.entries.get(idx).copied()
+    }
+
+    /// Interpret the entry at `idx` as an IEEE-754 f32 centroid bit pattern.
+    pub fn centroid_f32(&self, idx: usize) -> Option<f32> {
+        self.entries.get(idx).map(|&bits| f32::from_bits(bits))
+    }
+}
+
+/// Returns true if a GGUF tensor-name list belongs to a Neutrino-2 packed
+/// checkpoint (`nf_table` plus at least one `nf_q3`/`nf_q4` tensor).
+pub fn is_neutrino_packed_gguf<'a>(tensor_names: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut has_table = false;
+    let mut has_nf = false;
+    for name in tensor_names {
+        if name == "nf_table" {
+            has_table = true;
+        } else if name.ends_with(".nf_q4")
+            || name.ends_with(".nf_q3")
+            || name.ends_with(".nf_data")
+            || name.ends_with(".tb_data")
+        {
+            has_nf = true;
+        }
+        if has_table && has_nf {
+            return true;
+        }
+    }
+    false
+}
+
+/// Unpack a group of 4-bit codes from packed `u32` words (8 nibbles per word,
+/// little-endian) and scale by `scale` using a 16-entry centroid slice.
+pub fn decode_nf4_group(words: &[u32], codebook16: &[f32; 16], scale: f32, out: &mut [f32]) -> Result<()> {
+    if !scale.is_finite() {
+        return Err(Error::Backend("decode_nf4_group: non-finite scale".into()));
+    }
+    let need = words
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| Error::Backend("decode_nf4_group: length overflow".into()))?;
+    if out.len() < need {
+        return Err(Error::Backend(format!(
+            "decode_nf4_group: output buffer too small (need {need}, got {})",
+            out.len()
+        )));
+    }
+    for (wi, &word) in words.iter().enumerate() {
+        for nib in 0..8 {
+            let code = ((word >> (nib * 4)) & 0x0F) as usize;
+            out[wi * 8 + nib] = codebook16[code] * scale;
+        }
+    }
+    Ok(())
+}
+
+/// Unpack a group of 3-bit codes from packed `u32` words (10 codes per 32-bit
+/// word; top 2 bits ignored) and scale by `scale` using an 8-entry centroid slice.
+pub fn decode_nf3_group(words: &[u32], codebook8: &[f32; 8], scale: f32, out: &mut [f32]) -> Result<()> {
+    if !scale.is_finite() {
+        return Err(Error::Backend("decode_nf3_group: non-finite scale".into()));
+    }
+    let need = words
+        .len()
+        .checked_mul(10)
+        .ok_or_else(|| Error::Backend("decode_nf3_group: length overflow".into()))?;
+    if out.len() < need {
+        return Err(Error::Backend(format!(
+            "decode_nf3_group: output buffer too small (need {need}, got {})",
+            out.len()
+        )));
+    }
+    for (wi, &word) in words.iter().enumerate() {
+        for k in 0..10 {
+            let code = ((word >> (k * 3)) & 0x07) as usize;
+            out[wi * 10 + k] = codebook8[code] * scale;
+        }
+    }
+    Ok(())
+}
+
+/// Apply the per-element sign flip (`rot_sign`) to a row in place.
+pub fn apply_nf_rot_sign(row: &mut [f32], rot_sign: &[f32]) -> Result<()> {
+    if row.len() != rot_sign.len() {
+        return Err(Error::Backend(format!(
+            "apply_nf_rot_sign: length mismatch (row={}, rot_sign={})",
+            row.len(),
+            rot_sign.len()
+        )));
+    }
+    for (v, &s) in row.iter_mut().zip(rot_sign.iter()) {
+        *v *= s;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_formats_roundtrip() {
+        assert_eq!(
+            NeutrinoFormat::from_manifest_name("nf4_g128_fp16"),
+            Some(NeutrinoFormat::Nf4G128Fp16)
+        );
+        assert!(NeutrinoFormat::Nf4G128Fp16.is_nf());
+        assert!(!NeutrinoFormat::Nf4G128Fp16.is_tcq());
+        assert_eq!(
+            NeutrinoFormat::from_manifest_name("tcq1_25_row_fp16"),
+            Some(NeutrinoFormat::Tcq1_25RowFp16)
+        );
+        assert!(NeutrinoFormat::Tcq1_25RowFp16.is_tcq());
+        assert!((NeutrinoFormat::Tcq1_25RowFp16.bits_per_weight() - 1.25).abs() < 1e-6);
+        assert_eq!(NeutrinoFormat::from_manifest_name("unknown_fmt"), None);
+    }
+
+    #[test]
+    fn nf_table_parses_exact_len_and_rejects_wrong_len() {
+        let mut bytes = Vec::with_capacity(NEUTRINO_NF_TABLE_LEN * 4);
+        for i in 0..NEUTRINO_NF_TABLE_LEN {
+            bytes.extend_from_slice(&(i as f32).to_bits().to_le_bytes());
+        }
+        let tbl = NfTable::from_le_bytes(&bytes).expect("valid nf_table");
+        assert_eq!(tbl.len(), NEUTRINO_NF_TABLE_LEN);
+        assert_eq!(tbl.centroid_f32(42), Some(42.0));
+        assert!(NfTable::from_le_bytes(&bytes[..bytes.len() - 4]).is_err());
+    }
+
+    #[test]
+    fn detects_neutrino_packed_gguf() {
+        assert!(is_neutrino_packed_gguf(["nf_table", "output.nf_q4", "token_embd.weight"]));
+        assert!(is_neutrino_packed_gguf(["nf_table", "output.nf_q3"]));
+        assert!(!is_neutrino_packed_gguf(["token_embd.weight", "output.weight"]));
+        assert!(!is_neutrino_packed_gguf(["nf_table"]));
+    }
+
+    #[test]
+    fn decode_nf4_and_nf3_groups_and_rot_sign() {
+        let cb16: [f32; 16] = std::array::from_fn(|i| i as f32 - 7.5);
+        let word4: u32 = 0x7654_3210;
+        let mut out4 = [0.0f32; 8];
+        decode_nf4_group(&[word4], &cb16, 2.0, &mut out4).expect("nf4 decode");
+        for i in 0..8 {
+            assert!((out4[i] - cb16[i] * 2.0).abs() < 1e-6);
+        }
+
+        let cb8: [f32; 8] = std::array::from_fn(|i| i as f32 - 3.5);
+        let mut word3: u32 = 0;
+        for k in 0..10 {
+            word3 |= ((k % 8) as u32) << (k * 3);
+        }
+        let mut out3 = [0.0f32; 10];
+        decode_nf3_group(&[word3], &cb8, 0.5, &mut out3).expect("nf3 decode");
+        for k in 0..10 {
+            assert!((out3[k] - cb8[k % 8] * 0.5).abs() < 1e-6);
+        }
+
+        let signs = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
+        let mut row = out4;
+        let orig_norm: f32 = row.iter().map(|v| v * v).sum();
+        apply_nf_rot_sign(&mut row, &signs).expect("rot sign");
+        let new_norm: f32 = row.iter().map(|v| v * v).sum();
+        assert!((orig_norm - new_norm).abs() < 1e-4);
+    }
+
+    #[test]
+    fn error_paths_and_extended_detection() {
+        assert!(is_neutrino_packed_gguf(["nf_table", "blk.0.attn_q.nf_data"]));
+        assert!(is_neutrino_packed_gguf(["nf_table", "blk.0.ffn_down_exps.tb_data"]));
+        assert!(!is_neutrino_packed_gguf(["output.nf_q4", "output.nf_q3"]));
+
+        let too_long = vec![0u8; (NEUTRINO_NF_TABLE_LEN + 1) * 4];
+        assert!(NfTable::from_le_bytes(&too_long).is_err());
+
+        let cb16 = [0.0f32; 16];
+        let mut small4 = [0.0f32; 7];
+        assert!(decode_nf4_group(&[0], &cb16, 1.0, &mut small4).is_err());
+        let mut ok4 = [0.0f32; 8];
+        assert!(decode_nf4_group(&[0], &cb16, f32::NAN, &mut ok4).is_err());
+
+        let cb8 = [0.0f32; 8];
+        let mut small3 = [0.0f32; 9];
+        assert!(decode_nf3_group(&[0], &cb8, 1.0, &mut small3).is_err());
+        let mut ok3 = [0.0f32; 10];
+        assert!(decode_nf3_group(&[0], &cb8, f32::INFINITY, &mut ok3).is_err());
+
+        let mut row = [1.0f32; 4];
+        assert!(apply_nf_rot_sign(&mut row, &[1.0, -1.0]).is_err());
+    }
+}

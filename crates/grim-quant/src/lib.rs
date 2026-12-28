@@ -16,6 +16,7 @@ pub mod hadamard;
 pub mod iq1s_quant;
 pub mod iq3xxs_quant;
 pub mod iq_tables;
+pub mod neutrino;
 mod packed_gemm;
 pub mod qat_mxfp4;
 pub mod rco;
