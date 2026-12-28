@@ -3022,14 +3022,28 @@ impl Inkling2Loop {
                 } else {
                     0
                 };
+                let mut tb_layers_ok = 0usize;
+                for li in 0..cfg.num_hidden_layers {
+                    let gu_ok = ws.has_tensor(&format!("blk.{li}.ffn_gate_up_exps.tb_data"))
+                        && ws.has_tensor(&format!("blk.{li}.ffn_gate_up_exps.tb_index"))
+                        && ws.has_tensor(&format!("blk.{li}.ffn_gate_up_exps.tb_scale"));
+                    let dn_ok = ws.has_tensor(&format!("blk.{li}.ffn_down_exps.tb_data"))
+                        && ws.has_tensor(&format!("blk.{li}.ffn_down_exps.tb_index"))
+                        && ws.has_tensor(&format!("blk.{li}.ffn_down_exps.tb_scale"));
+                    if gu_ok && dn_ok {
+                        tb_layers_ok += 1;
+                    }
+                }
                 eprintln!(
-                    "[neutrino] loaded nf_table ({} f16 centroids) and trellis_codebook ({cb_entries} entries)",
-                    nf_table.len()
+                    "[neutrino] loaded nf_table ({} f16 centroids), trellis_codebook ({cb_entries} entries), tb_layers={tb_layers_ok}/{}",
+                    nf_table.len(),
+                    cfg.num_hidden_layers
                 );
-                return Err(grim_core::error::Error::Config(
-                    "neutrino-2-packed.gguf tables loaded; nf_data attention + tb_data layer wiring remaining"
-                        .into(),
-                ));
+                return Err(grim_core::error::Error::Config(format!(
+                    "neutrino-2-packed.gguf verified ({tb_layers_ok}/{} tb layers present); \
+                     nf_data attention decode + tb_data forward dispatch remaining",
+                    cfg.num_hidden_layers
+                )));
             }
         }
         let residency = parse_residency(std::env::var("GRIM_INKLING2_RESIDENCY").ok().as_deref())
