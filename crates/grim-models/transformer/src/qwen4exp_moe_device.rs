@@ -1932,10 +1932,25 @@ fn try_qwen4_forest_raven(
     Ok(true)
 }
 
+/// `GRIM_MOE_EXPERT_RUN=1` selects the row-shared GhostRaven expert-run kernels
+/// for verify windows (`rows` 2..=4) in the backend MoE GEMV launchers used by this
+/// module (`launch_qwen4_grouped_projection` and
+/// `launch_dot4_moe_gate_up_grouped_batched`). Default off; an unsupported
+/// format is a hard backend error, never a silent fallback.
+pub fn qwen4_moe_expert_run_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_MOE_EXPERT_RUN").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
 /// One GhostRaven/dot4 grouped projection over `Qwen38FusedKqBank`'s per-expert
 /// pointer table. `GRIM_QWEN4_GHOST_RAVEN` (default ON) selects the GhostRaven
 /// kernel; explicit `0` selects the bitwise-equal dot4 mirror. Any other fmt
 /// is rejected by the backend launcher, never silently reinterpreted.
+/// `GRIM_MOE_EXPERT_RUN=1` overrides the per-slot grouped decode for `rows > 1`
+/// with an expert-run kernel that streams each expert's weight panel once per
+/// up-to-4-row run chunk (bitwise parity gate: `moe_expert_run_parity.rs`).
 #[allow(clippy::too_many_arguments)]
 fn launch_qwen4_grouped_projection(
     dev: &grim_backend_rocm::RocmDevice,

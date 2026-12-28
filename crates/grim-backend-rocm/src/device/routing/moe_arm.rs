@@ -144,6 +144,10 @@ pub enum Arm {
     /// (`grim_ghost_crow_qwen4_iq4nl_pair_q81_moe_grouped`); `fmt` carries the
     /// `kq_native_fmt_id` (`8 = IQ4_NL`).
     GhostCrowQwen4GateUpPair = 27,
+    /// GhostRaven row-shared expert-run MoE GEMV
+    /// (`grim_ghost_raven_*_q81_moe_expert_run`, `GRIM_MOE_EXPERT_RUN=1`);
+    /// one weight panel per chunk of up to 4 member slots.
+    GhostRavenMoeExpertRun = 28,
 }
 
 impl Arm {
@@ -185,6 +189,7 @@ impl Arm {
             25 => Arm::Dot4MoeGateUp,
             26 => Arm::GhostRavenQwen4MoeGrouped,
             27 => Arm::GhostCrowQwen4GateUpPair,
+            28 => Arm::GhostRavenMoeExpertRun,
             _ => Arm::Unspecified,
         }
     }
@@ -276,6 +281,8 @@ pub enum Launcher {
     GhostRavenQwen4MoeGrouped = 27,
     /// `launch_ghost_crow_qwen4_gate_up_pair` (Qwen4 fused gate+up pointer-table MoE GEMV).
     GhostCrowQwen4GateUpPair = 28,
+    /// `launch_ghost_raven_moe_expert_run` (row-shared expert-run MoE GEMV).
+    GhostRavenMoeExpertRun = 29,
 }
 
 impl Launcher {
@@ -315,6 +322,7 @@ impl Launcher {
             Launcher::Dot4MoeGateUpGroupedBatched => Arm::Dot4MoeGateUp,
             Launcher::GhostRavenQwen4MoeGrouped => Arm::GhostRavenQwen4MoeGrouped,
             Launcher::GhostCrowQwen4GateUpPair => Arm::GhostCrowQwen4GateUpPair,
+            Launcher::GhostRavenMoeExpertRun => Arm::GhostRavenMoeExpertRun,
         }
     }
 }

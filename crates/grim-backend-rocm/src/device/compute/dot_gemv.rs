@@ -13,6 +13,16 @@ use crate::device::routing::moe_arm;
 use crate::memory::storage::RocmStorage;
 use crate::{HipDim3, arg};
 
+/// `GRIM_MOE_EXPERT_RUN=1` selects GhostRaven row-shared expert-run MoE kernels
+/// for MTP verify windows (`rows` 2..=4). Default off; unsupported formats are
+/// hard errors.
+pub(crate) fn moe_expert_run_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_MOE_EXPERT_RUN").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
 // ── M-row arm geometry ──────────────────────────────────────────────────────
 //
 // The M-row GEMV arms (`rows_rN`, `rows_hvN`) serve a window of `m` rows with
@@ -4279,16 +4289,13 @@ impl RocmDevice {
         } else {
             0i32
         };
-        // Expert-run arm (default off): one weight panel per expert run instead
-        // of one per routed slot. Wired for IQ3_S; the GPU parity gate is
-        // tests/moe_expert_run_parity.rs::expert_run_gemv_bitwise_matches_grouped.
-        let expert_run = matches!(
-            std::env::var("GRIM_MOE_EXPERT_RUN").as_deref(),
-            Ok("1" | "true" | "on")
-        );
-        if expert_run && fmt == 0 {
-            return self.launch_dot4_moe_expert_run(
-                0,
+        // Expert-run arm (default off, GRIM_MOE_EXPERT_RUN=1): for verify
+        // windows (rows 2..=4), one weight panel per chunk of up to 2 member
+        // slots instead of one per routed slot. Bitwise parity GPU gate:
+        // tests/moe_expert_run_parity.rs. Unsupported formats are hard errors.
+        if moe_expert_run_enabled() && (2..=4).contains(&rows) {
+            return self.launch_ghost_raven_moe_expert_run(
+                fmt,
                 act_q81,
                 b_ptrs,
                 router_experts,
@@ -4612,16 +4619,18 @@ impl RocmDevice {
         )
     }
 
-    /// Expert-run grouped MoE `dot4` GEMV: the first slot carrying an expert
-    /// loads its weight panel once and applies it to every member slot of the
-    /// run, 4 members at a time. Slot ordering, A-row mapping (`shared_a`,
+    /// GhostRaven expert-run grouped MoE GEMV: the first slot carrying an
+    /// expert loads its weight panel once and applies it to every member slot
+    /// of the run, 2 members at a time. Slot ordering, A-row mapping (`shared_a`,
     /// resolved by the caller) and the per-slot C layout are the grouped
     /// kernel's, so a member's row is bitwise its grouped-kernel row.
     ///
-    /// `fmt`: `0 = IQ3_S` (the only arm wired so far; others return an error,
-    /// never a silent fallback).
+    /// `fmt` is the `launch_dot4_moe_grouped_batched` K-quant id
+    /// (`0 = IQ3_S`, `1 = Q4_K`, `2 = IQ3_XXS`, `3 = IQ2_S`,
+    /// `4 = IQ2_XS`, `5 = IQ2_XXS`, `6 = IQ1_M`). Other formats are hard
+    /// errors, never a silent fallback.
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_dot4_moe_expert_run(
+    pub fn launch_ghost_raven_moe_expert_run(
         &self,
         fmt: i32,
         act_q81: &RocmStorage,
@@ -4634,10 +4643,16 @@ impl RocmDevice {
         shared_a: i32,
     ) -> Result<*mut c_void> {
         let entry = match fmt {
-            0 => "grim_dot4_iq3s_q81_moe_expert_run",
+            0 => "grim_ghost_raven_iq3s_q81_moe_expert_run",
+            1 if k % 256 == 0 => "grim_ghost_raven_q4k_q81_moe_expert_run",
+            2 if k % 256 == 0 => "grim_ghost_raven_iq3xxs_q81_moe_expert_run",
+            3 if k % 256 == 0 => "grim_ghost_raven_iq2s_q81_moe_expert_run",
+            4 if k % 256 == 0 => "grim_ghost_raven_iq2xs_q81_moe_expert_run",
+            5 if k % 256 == 0 => "grim_ghost_raven_iq2xxs_q81_moe_expert_run",
+            6 if k % 256 == 0 => "grim_ghost_raven_iq1m_q81_moe_expert_run",
             _ => {
                 return Err(Error::Backend(format!(
-                    "launch_dot4_moe_expert_run: unsupported fmt {fmt}"
+                    "launch_ghost_raven_moe_expert_run: unsupported fmt {fmt} for K={k}"
                 )));
             }
         };
@@ -4652,6 +4667,12 @@ impl RocmDevice {
         let mut sa_i = shared_a;
         let grid = HipDim3::new(n.div_ceil(4) as u32, total_slots as u32, 1);
         let block = HipDim3::new(32, 1, 1);
+        moe_arm::note_arm(
+            moe_arm::Launcher::GhostRavenMoeExpertRun,
+            moe_arm::Arm::GhostRavenMoeExpertRun,
+            moe_arm::fmt::kq(fmt as u8, moe_arm::fmt::KQ_UNKNOWN),
+            total_slots,
+        );
         self.launch_compute_kernel(
             entry,
             grid,
@@ -4666,6 +4687,48 @@ impl RocmDevice {
                 arg(&mut k_i),
                 arg(&mut sa_i),
             ],
+        )
+    }
+
+    /// Expert-run gate+up IQ3_S MoE GEMV for verify windows (`rows` 2..=4): streams each
+    /// expert's gate and up weight panels once per run chunk via the bitwise
+    /// IQ3_S expert-run kernel (`shared_a = top_k`, as in the grouped pair).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_ghost_raven_moe_gate_up_expert_run(
+        &self,
+        act_q81: &RocmStorage,
+        b_gate_ptrs: &RocmStorage,
+        b_up_ptrs: &RocmStorage,
+        router_experts: &RocmStorage,
+        out_gate: &RocmStorage,
+        out_up: &RocmStorage,
+        rows: usize,
+        top_k: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let total_slots = rows * top_k;
+        self.launch_ghost_raven_moe_expert_run(
+            0,
+            act_q81,
+            b_gate_ptrs,
+            router_experts,
+            out_gate,
+            total_slots,
+            n,
+            k,
+            top_k as i32,
+        )?;
+        self.launch_ghost_raven_moe_expert_run(
+            0,
+            act_q81,
+            b_up_ptrs,
+            router_experts,
+            out_up,
+            total_slots,
+            n,
+            k,
+            top_k as i32,
         )
     }
 
@@ -4723,6 +4786,20 @@ impl RocmDevice {
                 )));
             }
         };
+        if moe_expert_run_enabled() && (2..=4).contains(&rows) {
+            return self.launch_ghost_raven_moe_gate_up_expert_run(
+                act_q81,
+                b_gate_ptrs,
+                b_up_ptrs,
+                router_experts,
+                out_gate,
+                out_up,
+                rows,
+                top_k,
+                n,
+                k,
+            );
+        }
         let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
         let mut a = act_q81.device_ptr_checked()? as *mut c_void;
         let mut bg = b_gate_ptrs.device_ptr_checked()? as *mut c_void;

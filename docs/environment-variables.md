@@ -68,7 +68,7 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_HSACO_CACHE_DIR` | path to JIT HSACO disk cache | temp `grim_hsaco_cache` | grim-backend-rocm, grim-cli |
 | `GRIM_JIT_CACHE_DIR` | path to compiled HSA code-object cache | `~/.cache/grim/rocm_code_objects` | grim-backend-rocm |
 | `GRIM_KV_QUANT_FORMAT` | `q4khalf` / `q4k` / `q8_0` / `legacy` (also `1` / `2` / `3`) | derived from `quant_bits` | grim-backend-rocm |
-| `GRIM_MOE_EXPERT_RUN` | `1` / `true` / `on` enables the expert-run MoE arm (one weight panel per expert run instead of per routed slot; IQ3_S) | off | grim-backend-rocm |
+| `GRIM_MOE_EXPERT_RUN` | `1` / `true` / `on` enables GhostRaven row-shared expert-run MoE kernels for MTP verify (`rows` 2..=4; K-quant fmt 0..=6, one weight panel per up-to-2-member run chunk); unsupported formats fail loudly | off | grim-backend-rocm |
 | `GRIM_MXFP4_FUSED_GEMM` | `1` / `true` forces on; `0` / `false` / `off` / `no` forces off | arch-confirmed (RDNA4 gfx12x, UDNA gfx13x, CDNA4 gfx95x) | grim-backend-rocm |
 | `GRIM_Q4K_REPRO` | `set` (`=1`) enables Q4K repro diag tests | off | grim-backend-rocm |
 | `GRIM_QSA_DEVICE_GATHER` | default-on device-side QSA gather-attend; `0` / `false` / `off` / `no` (trimmed, case-insensitive) forces the host QSA indexer/masked-softmax path and propagates to the full host fallback | on | grim-models-transformer, grim-core |

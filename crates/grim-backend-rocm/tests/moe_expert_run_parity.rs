@@ -352,7 +352,7 @@ fn expert_run_gemv_bitwise_matches_grouped() {
         false,
     )
     .expect("grouped");
-    dev.launch_dot4_moe_expert_run(0, a_st, b_ptrs_st, route_st, out_run, total_slots, n, k, 0)
+    dev.launch_ghost_raven_moe_expert_run(0, a_st, b_ptrs_st, route_st, out_run, total_slots, n, k, 0)
         .expect("expert run");
     dev.synchronize();
 
@@ -396,11 +396,11 @@ fn expert_run_gemv_bitwise_matches_grouped() {
 /// panel per member -> the ordering/count assertions go RED.
 #[test]
 fn expert_run_kernel_source_matches_the_oracle_control_flow() {
-    let src = grim_backend_rocm::kernels::dot_gemv::KERNEL_SOURCE;
-    let sig = "grim_dot4_iq3s_q81_moe_expert_run(";
+    let src = grim_backend_rocm::kernels::ghost_raven::GHOST_RAVEN_HIP_SRC;
+    let sig = "grim_ghost_raven_iq3s_q81_moe_expert_run(";
     let start = src
         .find(sig)
-        .expect("expert-run kernel not in the aggregate source");
+        .expect("expert-run kernel not in the GhostRaven source");
     let rest = &src[start..];
     let end = rest[1..]
         .find("extern \"C\" __global__")
@@ -408,36 +408,512 @@ fn expert_run_kernel_source_matches_the_oracle_control_flow() {
         .unwrap_or(rest.len());
     let body = &rest[..end];
 
-    // Leader election is first-occurrence.
-    assert!(body.contains("for (int s = 0; s < slot; ++s)"), "{body}");
-    assert!(
-        body.contains("if ((int)router_experts[s] == exp) return;"),
-        "{body}"
-    );
-    // Chunks of 4 members, continuing past a full chunk.
+    // Leader election is first-occurrence; the shared helper chunks 4 members.
+    let helpers = src[..start]
+        .rsplit("__device__ __forceinline__ bool grim_ghost_raven_run_is_leader")
+        .next()
+        .expect("leader helper");
+    assert!(helpers.contains("for (int s = 0; s < row; ++s)"), "{helpers}");
+    assert!(src.contains("if (nm < 2) members[nm++] = s;"), "chunk helper");
+    assert!(body.contains("grim_ghost_raven_run_is_leader"), "{body}");
+    assert!(body.contains("grim_ghost_raven_run_next_chunk"), "{body}");
     assert!(body.contains("int members[4];"), "{body}");
-    assert!(body.contains("if (nm < 4)"), "{body}");
-    assert!(body.contains("next = s;"), "{body}");
-    assert!(body.contains("cursor = next;"), "{body}");
+    assert!(body.contains("cursor = grim_ghost_raven_run_next_chunk"), "{body}");
     // The weight panel is decoded ONCE per chunk: its load sits before the
     // member loop, and the member loop sits before the next sb iteration.
     let panel = body.find("b_sb = b0 + j * col_stride").expect("panel load");
-    let member_loop = body
+    let member_loop = body[panel..]
         .find("for (int r = 0; r < nm; ++r)")
-        .expect("member loop");
+        .map(|i| i + panel)
+        .expect("member loop after panel load");
     let next_sb = body[member_loop..]
         .find("for (int sb_base = 0;")
         .map(|i| i + member_loop);
     assert!(panel < member_loop, "panel must be decoded before members");
-    assert_eq!(
-        body.matches("b_sb = b0 + j * col_stride").count(),
-        1,
-        "one panel decode per chunk"
-    );
+    assert_eq!(body.matches("b_sb = b0 + j * col_stride").count(), 1);
     assert!(next_sb.is_none() || member_loop < next_sb.unwrap());
-    // Each member writes its own slot row.
     assert!(
-        body.contains("C[(long long)s * N + col_base + j] = facc[r][j];"),
+        body.contains("C[(long long)members[r] * N + col_base + j] = facc[r][j];"),
         "{body}"
     );
+}
+
+// ── All wired formats: bitwise GPU parity against grouped per-slot ───────────
+
+/// `(launch_dot4_moe_grouped_batched fmt id, name, bytes per 256-weight super-block)`.
+const FMT_BYTES: &[(i32, &str, usize)] = &[
+    (0, "IQ3_S", 110),
+    (1, "Q4_K", 144),
+    (2, "IQ3_XXS", 98),
+    (3, "IQ2_S", 82),
+    (4, "IQ2_XS", 74),
+    (5, "IQ2_XXS", 80),
+    (6, "IQ1_M", 56),
+];
+
+/// Deterministic pseudo-random expert bytes with every odd byte <= 0x3F so
+/// any 2-byte little-endian read is a finite f16 scale (no NaN/Inf). Both the
+/// grouped and expert-run kernels read the SAME bytes, so bitwise equality
+/// checks the decode/accumulation order, not a host quantizer oracle.
+fn packed_expert_bytes(seed: &mut u64, n: usize, k: usize, sb_bytes: usize) -> Vec<u8> {
+    let sb_per_col = k / 256;
+    let mut out = Vec::with_capacity(n * sb_per_col * sb_bytes);
+    for _ in 0..n * sb_per_col * sb_bytes {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let mut b = ((*seed >> 33) & 0xFF) as u8;
+        if out.len() % 2 == 1 {
+            b &= 0x3F;
+        }
+        out.push(b);
+    }
+    out
+}
+
+type StorageArc = Box<dyn grim_tensor::BackendStorage>;
+
+fn rocm(s: &StorageArc) -> &grim_backend_rocm::RocmStorage {
+    grim_backend_rocm::as_rocm(&**s).expect("rocm storage")
+}
+
+fn upload_u32_bits(dev: &RocmDevice, v: &[u32]) -> StorageArc {
+    use grim_tensor::MemoryOps;
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let t = MemoryOps::from_cpu_bytes(
+        dev,
+        &bytes,
+        &Shape::new(vec![v.len()]),
+        DType {
+            arith: grim_tensor::ArithType::U32,
+            storage: Storage::Native,
+        },
+    )
+    .expect("upload u32");
+    t
+}
+
+fn upload_f32(dev: &RocmDevice, v: &[f32], shape: Vec<usize>) -> StorageArc {
+    use grim_tensor::CoreTensorOps;
+    let t = CoreTensorOps::from_cpu(dev, v, &Shape::new(shape), DType::F32).expect("upload f32");
+    t
+}
+
+fn upload_u8_bytes(dev: &RocmDevice, bytes: &[u8]) -> StorageArc {
+    use grim_tensor::MemoryOps;
+    let t = MemoryOps::from_cpu_bytes(
+        dev,
+        bytes,
+        &Shape::new(vec![bytes.len()]),
+        DType {
+            arith: grim_tensor::ArithType::U8,
+            storage: Storage::Native,
+        },
+    )
+    .expect("upload u8");
+    t
+}
+
+/// 3 rows x top-8 = 24 slots over 4 experts. Each expert has 6 members, so
+/// runs span two chunks of 4 (>=4 case); duplicates occur both across rows and
+/// within a row. Exercises leader election, chunk continuation and both
+/// `shared_a` A-row mappings.
+const PARITY_ROUTE: &[u32] = &[
+    0, 1, 2, 3, 0, 1, 2, 3, //
+    0, 0, 1, 1, 2, 2, 3, 3, //
+    0, 1, 2, 3, 0, 1, 2, 3, //
+];
+
+#[test]
+fn expert_run_gemv_bitwise_matches_grouped_all_formats() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let rows = 3usize;
+    let top_k = 8usize;
+    let total_slots = rows * top_k;
+    let (n, k) = (128usize, 512usize);
+    let route = PARITY_ROUTE;
+    assert_eq!(route.len(), total_slots);
+    let route_st = upload_u32_bits(&dev, route);
+
+    let mut seed = 0xA11CEu64;
+    let acts: Vec<f32> = (0..rows * k).map(|_| rand_f32(&mut seed)).collect();
+    let a_f32_st = upload_f32(&dev, &acts, vec![rows, k]);
+    let a_q81_st = upload_u8_bytes(&dev, &vec![0u8; rows * (k / 32) * 36]);
+    dev.launch_quantize_q8_1(rocm(&a_f32_st), rocm(&a_q81_st), rows, k)
+        .expect("quantize acts");
+
+    let slot_acts: Vec<f32> = (0..total_slots * k).map(|_| rand_f32(&mut seed)).collect();
+    let sa_f32_st = upload_f32(&dev, &slot_acts, vec![total_slots, k]);
+    let sa_q81_st = upload_u8_bytes(&dev, &vec![0u8; total_slots * (k / 32) * 36]);
+    dev.launch_quantize_q8_1(rocm(&sa_f32_st), rocm(&sa_q81_st), total_slots, k)
+        .expect("quantize slot acts");
+
+    for &(fmt, name, sb_bytes) in FMT_BYTES {
+        let packed = packed_expert_bytes(&mut seed, 4, n * k, sb_bytes);
+        let w_st = upload_u8_bytes(&dev, &packed);
+        let panel_bytes = packed.len() / 4;
+        let w_ptr = rocm(&w_st).device_ptr_u64().expect("weights ptr");
+        let b_ptrs = upload_u32_bits(
+            &dev,
+            &(0..4u64)
+                .map(|e| w_ptr + e * panel_bytes as u64)
+                .flat_map(|p| [p as u32, (p >> 32) as u32])
+                .collect::<Vec<u32>>(),
+        );
+        for (a_st, shared_a, case) in [
+            (&a_q81_st, top_k as i32, "shared_a"),
+            (&sa_q81_st, 0i32, "slot_a"),
+        ] {
+            let out_grouped =
+                upload_f32(&dev, &vec![0.0f32; total_slots * n], vec![total_slots, n]);
+            let out_run = upload_f32(&dev, &vec![0.0f32; total_slots * n], vec![total_slots, n]);
+            dev.launch_dot4_moe_grouped_batched(
+                fmt,
+                rocm(a_st),
+                rocm(&b_ptrs),
+                rocm(&route_st),
+                rocm(&out_grouped),
+                rows,
+                top_k,
+                n,
+                k,
+                shared_a > 0,
+            )
+            .unwrap_or_else(|e| panic!("grouped fmt {fmt} ({name}) {case}: {e}"));
+            dev.launch_ghost_raven_moe_expert_run(
+                fmt,
+                rocm(a_st),
+                rocm(&b_ptrs),
+                rocm(&route_st),
+                rocm(&out_run),
+                total_slots,
+                n,
+                k,
+                shared_a,
+            )
+            .unwrap_or_else(|e| panic!("expert run fmt {fmt} ({name}) {case}: {e}"));
+            dev.synchronize();
+            let g = rocm(&out_grouped).copy_to_host().expect("d2h grouped");
+            let r = rocm(&out_run).copy_to_host().expect("d2h run");
+            assert_eq!(g.len(), r.len());
+            for i in 0..g.len() / 4 {
+                let gv = f32::from_le_bytes([g[4 * i], g[4 * i + 1], g[4 * i + 2], g[4 * i + 3]]);
+                let rv = f32::from_le_bytes([r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]]);
+                assert_eq!(
+                    rv.to_bits(),
+                    gv.to_bits(),
+                    "fmt {fmt} ({name}) {case}: slot {} col {} run {} != grouped {}",
+                    i / n,
+                    i % n,
+                    rv,
+                    gv
+                );
+            }
+        }
+        eprintln!("[parity] fmt {fmt} ({name}): bitwise OK (both shared_a modes)");
+    }
+    // Unsupported formats must fail loudly, never silently fall back.
+    let dummy = upload_u8_bytes(&dev, &[0u8; 64]);
+    let out = upload_f32(&dev, &vec![0.0f32; total_slots * n], vec![total_slots, n]);
+    for fmt in [7i32, 8, 9, -1] {
+        assert!(
+            dev.launch_ghost_raven_moe_expert_run(
+                fmt,
+                rocm(&a_q81_st),
+                rocm(&dummy),
+                rocm(&route_st),
+                rocm(&out),
+                total_slots,
+                n,
+                k,
+                top_k as i32,
+            )
+            .is_err(),
+            "fmt {fmt} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn expert_run_gemv_bitwise_matches_grouped_production_shape() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let rows = 3usize;
+    let top_k = 8usize;
+    let total_slots = rows * top_k;
+    let (n, k) = (512usize, 2048usize);
+    let num_experts = 256usize;
+    // Route with heavy cross-row overlap and runs longer than 4, drawn from
+    // 256 experts like the real Qwen4 checkpoint.
+    let route1: Vec<u32> = vec![
+        7, 19, 42, 7, 19, 42, 88, 101, //
+        7, 19, 42, 7, 19, 42, 88, 101, //
+        7, 19, 42, 7, 19, 42, 88, 101, //
+    ];
+    // Realistic correlated route: ~15 distinct experts across 24 slots, with
+    // both singleton chunks and multi-member runs.
+    let mut rseed = 0x1234_5678u64;
+    let mut realistic = Vec::new();
+    for token in 0..3usize {
+        for slot in 0..8usize {
+            rseed = rseed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let base = ((rseed >> 33) % 180) as u32;
+            let e = if slot < 4 {
+                (base + token as u32 * 3 + slot as u32) % 256
+            } else {
+                // partially repeat earlier slots of this token and other tokens
+                realistic[(token * 8 + (slot - 4)) % realistic.len()]
+            };
+            realistic.push(e);
+        }
+    }
+    assert_eq!(realistic.len(), total_slots);
+    let routes = [route1, realistic];
+    let mut seed = 0xC0FFEEu64;
+    let acts: Vec<f32> = (0..rows * k).map(|_| rand_f32(&mut seed)).collect();
+    let a_f32_st = upload_f32(&dev, &acts, vec![rows, k]);
+    let a_q81_st = upload_u8_bytes(&dev, &vec![0u8; rows * (k / 32) * 36]);
+    dev.launch_quantize_q8_1(rocm(&a_f32_st), rocm(&a_q81_st), rows, k)
+        .expect("quantize");
+    let slot_acts: Vec<f32> = (0..total_slots * k).map(|_| rand_f32(&mut seed)).collect();
+    let sa_f32_st = upload_f32(&dev, &slot_acts, vec![total_slots, k]);
+    let sa_q81_st = upload_u8_bytes(&dev, &vec![0u8; total_slots * (k / 32) * 36]);
+    dev.launch_quantize_q8_1(rocm(&sa_f32_st), rocm(&sa_q81_st), total_slots, k)
+        .expect("quantize slot acts");
+
+    for &(fmt, name, sb_bytes) in FMT_BYTES {
+        let packed = packed_expert_bytes(&mut seed, num_experts, n * k, sb_bytes);
+        let w_st = upload_u8_bytes(&dev, &packed);
+        let panel_bytes = packed.len() / num_experts;
+        let w_ptr = rocm(&w_st).device_ptr_u64().expect("weights ptr");
+        let b_ptrs = upload_u32_bits(
+            &dev,
+            &(0..num_experts as u64)
+                .map(|e| w_ptr + e * panel_bytes as u64)
+                .flat_map(|p| [p as u32, (p >> 32) as u32])
+                .collect::<Vec<u32>>(),
+        );
+        for (ri, route) in routes.iter().enumerate() {
+            let route_st = upload_u32_bits(&dev, route);
+            for (a_st, shared_a, case) in [
+                (&a_q81_st, top_k as i32, "shared_a"),
+                (&sa_q81_st, 0i32, "slot_a"),
+            ] {
+                let out_grouped =
+                    upload_f32(&dev, &vec![0.0f32; total_slots * n], vec![total_slots, n]);
+                let out_run = upload_f32(&dev, &vec![0.0f32; total_slots * n], vec![total_slots, n]);
+                dev.launch_dot4_moe_grouped_batched(
+                    fmt, rocm(a_st), rocm(&b_ptrs), rocm(&route_st), rocm(&out_grouped),
+                    rows, top_k, n, k, shared_a > 0,
+                )
+                .unwrap_or_else(|e| panic!("grouped fmt {fmt} ({name}) {case}: {e}"));
+                dev.launch_ghost_raven_moe_expert_run(
+                    fmt, rocm(a_st), rocm(&b_ptrs), rocm(&route_st), rocm(&out_run),
+                    total_slots, n, k, shared_a,
+                )
+                .unwrap_or_else(|e| panic!("expert run fmt {fmt} ({name}) {case}: {e}"));
+                dev.synchronize();
+                let g = rocm(&out_grouped).copy_to_host().expect("d2h grouped");
+                let r = rocm(&out_run).copy_to_host().expect("d2h run");
+                for i in 0..g.len() / 4 {
+                    let gv = f32::from_le_bytes([g[4 * i], g[4 * i + 1], g[4 * i + 2], g[4 * i + 3]]);
+                    let rv = f32::from_le_bytes([r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]]);
+                    assert_eq!(
+                        rv.to_bits(),
+                        gv.to_bits(),
+                        "prod shape fmt {fmt} ({name}) route {ri} {case}: slot {} col {} run {} != grouped {}",
+                        i / n, i % n, rv, gv
+                    );
+                }
+            }
+        }
+        eprintln!("[parity-prod] fmt {fmt} ({name}): bitwise OK (both routes)");
+    }
+}
+
+#[test]
+fn expert_run_gemv_bitwise_matches_grouped_down_shape() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let rows = 2usize;
+    let top_k = 8usize;
+    let total_slots = rows * top_k;
+    let (n, k) = (2048usize, 512usize);
+    let num_experts = 256usize;
+    // Route with heavy cross-row overlap and runs longer than 4, drawn from
+    // 256 experts like the real Qwen4 checkpoint.
+    let route1: Vec<u32> = vec![
+        7, 19, 42, 7, 19, 42, 88, 101, //
+        7, 19, 42, 7, 19, 42, 88, 101, //
+    ];
+    // Realistic correlated route: ~15 distinct experts across 24 slots, with
+    // both singleton chunks and multi-member runs.
+    let mut rseed = 0x1234_5678u64;
+    let mut realistic = Vec::new();
+    for token in 0..2usize {
+        for slot in 0..8usize {
+            rseed = rseed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let base = ((rseed >> 33) % 180) as u32;
+            let e = if slot < 4 {
+                (base + token as u32 * 3 + slot as u32) % 256
+            } else {
+                // partially repeat earlier slots of this token and other tokens
+                realistic[(token * 8 + (slot - 4)) % realistic.len()]
+            };
+            realistic.push(e);
+        }
+    }
+    assert_eq!(realistic.len(), total_slots);
+    let routes = [route1, realistic];
+    let mut seed = 0xC0FFEEu64;
+    let acts: Vec<f32> = (0..rows * k).map(|_| rand_f32(&mut seed)).collect();
+    let a_f32_st = upload_f32(&dev, &acts, vec![rows, k]);
+    let a_q81_st = upload_u8_bytes(&dev, &vec![0u8; rows * (k / 32) * 36]);
+    dev.launch_quantize_q8_1(rocm(&a_f32_st), rocm(&a_q81_st), rows, k)
+        .expect("quantize");
+    let slot_acts: Vec<f32> = (0..total_slots * k).map(|_| rand_f32(&mut seed)).collect();
+    let sa_f32_st = upload_f32(&dev, &slot_acts, vec![total_slots, k]);
+    let sa_q81_st = upload_u8_bytes(&dev, &vec![0u8; total_slots * (k / 32) * 36]);
+    dev.launch_quantize_q8_1(rocm(&sa_f32_st), rocm(&sa_q81_st), total_slots, k)
+        .expect("quantize slot acts");
+
+    for &(fmt, name, sb_bytes) in FMT_BYTES {
+        let packed = packed_expert_bytes(&mut seed, num_experts, n * k, sb_bytes);
+        let w_st = upload_u8_bytes(&dev, &packed);
+        let panel_bytes = packed.len() / num_experts;
+        let w_ptr = rocm(&w_st).device_ptr_u64().expect("weights ptr");
+        let b_ptrs = upload_u32_bits(
+            &dev,
+            &(0..num_experts as u64)
+                .map(|e| w_ptr + e * panel_bytes as u64)
+                .flat_map(|p| [p as u32, (p >> 32) as u32])
+                .collect::<Vec<u32>>(),
+        );
+        for (ri, route) in routes.iter().enumerate() {
+            let route_st = upload_u32_bits(&dev, route);
+            for (a_st, shared_a, case) in [
+                (&a_q81_st, top_k as i32, "shared_a"),
+                (&sa_q81_st, 0i32, "slot_a"),
+            ] {
+                let out_grouped =
+                    upload_f32(&dev, &vec![0.0f32; total_slots * n], vec![total_slots, n]);
+                let out_run = upload_f32(&dev, &vec![0.0f32; total_slots * n], vec![total_slots, n]);
+                dev.launch_dot4_moe_grouped_batched(
+                    fmt, rocm(a_st), rocm(&b_ptrs), rocm(&route_st), rocm(&out_grouped),
+                    rows, top_k, n, k, shared_a > 0,
+                )
+                .unwrap_or_else(|e| panic!("grouped fmt {fmt} ({name}) {case}: {e}"));
+                dev.launch_ghost_raven_moe_expert_run(
+                    fmt, rocm(a_st), rocm(&b_ptrs), rocm(&route_st), rocm(&out_run),
+                    total_slots, n, k, shared_a,
+                )
+                .unwrap_or_else(|e| panic!("expert run fmt {fmt} ({name}) {case}: {e}"));
+                dev.synchronize();
+                let g = rocm(&out_grouped).copy_to_host().expect("d2h grouped");
+                let r = rocm(&out_run).copy_to_host().expect("d2h run");
+                for i in 0..g.len() / 4 {
+                    let gv = f32::from_le_bytes([g[4 * i], g[4 * i + 1], g[4 * i + 2], g[4 * i + 3]]);
+                    let rv = f32::from_le_bytes([r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]]);
+                    assert_eq!(
+                        rv.to_bits(),
+                        gv.to_bits(),
+                        "down shape fmt {fmt} ({name}) route {ri} {case}: slot {} col {} run {} != grouped {}",
+                        i / n, i % n, rv, gv
+                    );
+                }
+            }
+        }
+        eprintln!("[parity-down] fmt {fmt} ({name}): bitwise OK (both routes)");
+    }
+}
+
+#[test]
+fn expert_run_gate_up_bitwise_matches_grouped() {
+    let _lock = take_gpu_test_lock_logged();
+    let Some(dev) = gpu_device() else {
+        eprintln!("[SKIP] requires GPU");
+        return;
+    };
+    let rows = 3usize;
+    let top_k = 8usize;
+    let total_slots = rows * top_k;
+    let (n, k) = (128usize, 512usize);
+    let route_st = upload_u32_bits(&dev, PARITY_ROUTE);
+    let mut seed = 0xBEEFu64;
+    let acts: Vec<f32> = (0..rows * k).map(|_| rand_f32(&mut seed)).collect();
+    let a_f32_st = upload_f32(&dev, &acts, vec![rows, k]);
+    let a_q81_st = upload_u8_bytes(&dev, &vec![0u8; rows * (k / 32) * 36]);
+    dev.launch_quantize_q8_1(rocm(&a_f32_st), rocm(&a_q81_st), rows, k)
+        .expect("quantize");
+    let packed = packed_expert_bytes(&mut seed, 4, n * k, 110);
+    let w_st = upload_u8_bytes(&dev, &packed);
+    let panel_bytes = packed.len() / 4;
+    let w_ptr = rocm(&w_st).device_ptr_u64().expect("weights ptr");
+    let b_ptrs = upload_u32_bits(
+        &dev,
+        &(0..4u64)
+            .map(|e| w_ptr + e * panel_bytes as u64)
+            .flat_map(|p| [p as u32, (p >> 32) as u32])
+            .collect::<Vec<u32>>(),
+    );
+    let g_g = upload_f32(&dev, &vec![0.0f32; total_slots * n], vec![total_slots, n]);
+    let g_u = upload_f32(&dev, &vec![0.0f32; total_slots * n], vec![total_slots, n]);
+    let r_g = upload_f32(&dev, &vec![0.0f32; total_slots * n], vec![total_slots, n]);
+    let r_u = upload_f32(&dev, &vec![0.0f32; total_slots * n], vec![total_slots, n]);
+    dev.launch_dot4_moe_gate_up_grouped_batched(
+        0,
+        rocm(&a_q81_st),
+        rocm(&b_ptrs),
+        rocm(&b_ptrs),
+        rocm(&route_st),
+        rocm(&g_g),
+        rocm(&g_u),
+        rows,
+        top_k,
+        n,
+        k,
+    )
+    .expect("grouped gate_up");
+    dev.launch_ghost_raven_moe_gate_up_expert_run(
+        rocm(&a_q81_st),
+        rocm(&b_ptrs),
+        rocm(&b_ptrs),
+        rocm(&route_st),
+        rocm(&r_g),
+        rocm(&r_u),
+        rows,
+        top_k,
+        n,
+        k,
+    )
+    .expect("expert run gate_up");
+    dev.synchronize();
+    for (label, lhs, rhs) in [
+        ("gate", &g_g, &r_g),
+        ("up", &g_u, &r_u),
+    ] {
+        let a = rocm(lhs).copy_to_host().expect("d2h grouped");
+        let b = rocm(rhs).copy_to_host().expect("d2h run");
+        for i in 0..a.len() / 4 {
+            let av = f32::from_le_bytes([a[4 * i], a[4 * i + 1], a[4 * i + 2], a[4 * i + 3]]);
+            let bv = f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+            assert_eq!(
+                bv.to_bits(),
+                av.to_bits(),
+                "{label}: slot {} col {} run {} != grouped {}",
+                i / n,
+                i % n,
+                bv,
+                av
+            );
+        }
+    }
 }
