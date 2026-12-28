@@ -460,6 +460,95 @@ pub fn decode_tb_expert_rows(
     Ok(())
 }
 
+/// Decode one 32-row × `group` column block of `nf_data` (`I32 [16 + group * bits]`)
+/// into `f32` values using `nf_table` centroids (`16` f16-pair scale words followed
+/// by 32-row interleaved packed code words, `bits` in `3..=5`).
+pub fn decode_nf_data_block(
+    words: &[u32],
+    nf_table: &NfTable,
+    group: usize,
+    bits: u32,
+    out: &mut [f32],
+) -> Result<()> {
+    if !(3..=5).contains(&bits) {
+        return Err(Error::Backend(format!(
+            "decode_nf_data_block: unsupported bits={bits} (expected 3..=5)"
+        )));
+    }
+    let words_per_32 = bits as usize;
+    let groups_of_32 = group / 32;
+    let need_words = 16 + groups_of_32 * words_per_32 * 32;
+    if words.len() < need_words {
+        return Err(Error::Backend(format!(
+            "decode_nf_data_block: need {need_words} words, got {}",
+            words.len()
+        )));
+    }
+    let need_out = 32usize
+        .checked_mul(group)
+        .ok_or_else(|| Error::Backend("decode_nf_data_block: size overflow".into()))?;
+    if out.len() < need_out {
+        return Err(Error::Backend(format!(
+            "decode_nf_data_block: out len {} < need {need_out}",
+            out.len()
+        )));
+    }
+    // First 16 u32 words hold 32 f16 scales (2 per word, low then high).
+    let f16_to_f32 = |h: u16| -> f32 {
+        let sign = ((h >> 15) as u32) << 31;
+        let exp = ((h >> 10) & 0x1F) as i32;
+        let mant = (h & 0x03FF) as u32;
+        let fb = if exp == 0 {
+            if mant == 0 {
+                sign
+            } else {
+                let mut m = mant;
+                let mut e = -14i32;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                sign | (((e + 127) as u32) << 23) | ((m & 0x03FF) << 13)
+            }
+        } else if exp == 31 {
+            sign | (0xFF << 23) | (mant << 13)
+        } else {
+            sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13)
+        };
+        f32::from_bits(fb)
+    };
+    let mut scales = [0.0f32; 32];
+    for i in 0..16 {
+        let w = words[i];
+        scales[i * 2] = f16_to_f32((w & 0xFFFF) as u16);
+        scales[i * 2 + 1] = f16_to_f32((w >> 16) as u16);
+    }
+    let mask = (1u32 << bits) - 1;
+    let codes_base = 16usize;
+    for r in 0..32 {
+        let sc = scales[r];
+        for g32 in 0..groups_of_32 {
+            let mut bit_acc = 0u64;
+            let mut bit_cnt = 0u32;
+            let mut w_pos = 0usize;
+            for c in 0..32 {
+                while bit_cnt < bits && w_pos < words_per_32 {
+                    let wi = codes_base + (g32 * words_per_32 + w_pos) * 32 + r;
+                    bit_acc |= (words[wi] as u64) << bit_cnt;
+                    bit_cnt += 32;
+                    w_pos += 1;
+                }
+                let code = (bit_acc & mask as u64) as usize;
+                bit_acc >>= bits;
+                bit_cnt = bit_cnt.saturating_sub(bits);
+                let centroid = nf_table.centroid_f16(code % nf_table.len()).unwrap_or(0.0);
+                out[r * group + g32 * 32 + c] = centroid * sc;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Returns true if a GGUF tensor-name list belongs to a Neutrino-2 packed
 /// checkpoint (`nf_table` plus at least one `nf_q3`/`nf_q4` tensor).
 pub fn is_neutrino_packed_gguf<'a>(tensor_names: impl IntoIterator<Item = &'a str>) -> bool {
@@ -725,5 +814,19 @@ mod tests {
         .expect("decode_tb_expert_rows");
         assert!(mat.iter().all(|v| v.is_finite()));
         assert_eq!(&mat[..NEUTRINO_TILE_WEIGHTS], &mat[NEUTRINO_TILE_WEIGHTS..]);
+
+        // decode_nf_data_block (32 rows x 32 cols, 4-bit = 16 + 4*32 = 144 words)
+        let mut nf_words = vec![0u32; 16 + 4 * 32];
+        for i in 0..16 {
+            // f16 1.0 = 0x3C00
+            nf_words[i] = 0x3C00_3C00;
+        }
+        let mut tbl_bytes = vec![0u8; NEUTRINO_NF_TABLE_LEN * 4];
+        tbl_bytes[0..4].copy_from_slice(&0x3C00u32.to_le_bytes()); // 1.0 in f16
+        let tbl = NfTable::from_le_bytes(&tbl_bytes).expect("nf_table");
+        let mut nf_out = vec![0.0f32; 32 * 32];
+        decode_nf_data_block(&nf_words, &tbl, 32, 4, &mut nf_out).expect("nf_data block");
+        assert!(nf_out.iter().all(|&v| (v - 1.0).abs() < 1e-6));
+        assert!(decode_nf_data_block(&nf_words, &tbl, 32, 6, &mut nf_out).is_err());
     }
 }
