@@ -2981,6 +2981,24 @@ impl Inkling2Loop {
     }
 
     pub fn load_tp(device: Device, ws: &WeightSource<'_>, cfg: Inkling2LoopConfig) -> Result<Self> {
+        if ws.has_tensor("nf_table")
+            && (ws.has_tensor("output.nf_q4")
+                || ws.has_tensor("output.nf_q3")
+                || ws.has_tensor("blk.0.attn_q.nf_data")
+                || ws.has_tensor("blk.0.ffn_down_exps.tb_data"))
+        {
+            let probe = [
+                "nf_table",
+                if ws.has_tensor("output.nf_q4") { "output.nf_q4" } else { "output.nf_q3" },
+            ];
+            if grim_quant::neutrino::is_neutrino_packed_gguf(probe) {
+                return Err(grim_core::error::Error::Config(
+                    "neutrino-2-packed.gguf detected (nf_table + nf_q3/nf_q4/nf_data/tb_data); \
+                     full nf_tail + tcq1..tcq2 unpacker into Inkling2Loop is required before load"
+                        .into(),
+                ));
+            }
+        }
         let residency = parse_residency(std::env::var("GRIM_INKLING2_RESIDENCY").ok().as_deref())
             .map_err(|e| grim_core::error::Error::Config(e))?;
         let root = ws.scoped("model").scoped("llm");
