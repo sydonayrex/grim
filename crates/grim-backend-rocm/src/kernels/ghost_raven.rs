@@ -1727,6 +1727,47 @@ extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_attn_kv4_devl
         o_ptr[d] *= inv_l;
     }
 }
+
+// GhostRaven KV4 symmetric quantize+append (20 B per 32 elements:
+// 4-byte f32 scale + 16 packed nibble bytes, q in [0, 15] -> (q - 8) * scale).
+extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_kv4_append_devlen(
+    const float* __restrict__ src,
+    unsigned char* __restrict__ dst_kv4,
+    const int* __restrict__ write_off_dev,
+    int seq,
+    int n_kv_heads,
+    int head_dim)
+{
+    const int nblk = head_dim / 32;
+    const int total_blks = seq * n_kv_heads * nblk;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_blks) return;
+
+    const int write_off = *write_off_dev;
+    const int t = idx / (n_kv_heads * nblk);
+    const int rem = idx - t * (n_kv_heads * nblk);
+    const int h = rem / nblk;
+    const int blk = rem - h * nblk;
+
+    const float* s_ptr = src + ((size_t)t * n_kv_heads + h) * head_dim + blk * 32;
+    unsigned char* d_ptr = dst_kv4 + ((size_t)(write_off + t) * n_kv_heads + h) * nblk * 20 + blk * 20;
+
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        float av = fabsf(s_ptr[i]);
+        if (av > amax) amax = av;
+    }
+    const float scale = amax > 0.0f ? (amax / 7.0f) : 0.0f;
+    const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+    *(float*)d_ptr = scale;
+    for (int p = 0; p < 16; ++p) {
+        int q0 = (int)lrintf(s_ptr[p * 2] * inv) + 8;
+        int q1 = (int)lrintf(s_ptr[p * 2 + 1] * inv) + 8;
+        if (q0 < 0) q0 = 0; if (q0 > 15) q0 = 15;
+        if (q1 < 0) q1 = 0; if (q1 > 15) q1 = 15;
+        d_ptr[4 + p] = (unsigned char)((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+    }
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_RAVEN_HIP_SRC`].
@@ -1756,6 +1797,7 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_dot4_qwen4_q3k_q81_moe_grouped",
     "grim_ghost_raven_tb_moe_grouped",
     "grim_ghost_raven_attn_kv4_devlen",
+    "grim_ghost_raven_kv4_append_devlen",
 ];
 
 /// Runtime gate for the GhostRaven W4 BF16-dot arm (default ON; `GRIM_GHOST_RAVEN=0|false|off` disables).
@@ -1792,6 +1834,58 @@ pub fn ghost_raven_ideal_for(m: usize, k: usize, fmt: GhostQuantFormat) -> bool 
         | GhostQuantFormat::Q5K
         | GhostQuantFormat::Q6K
         | GhostQuantFormat::Q3K => k % 256 == 0,
+    }
+}
+
+/// Launch `grim_ghost_raven_kv4_append_devlen` (symmetric 4-bit K/V append,
+/// 20 B per 32 elements).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_kv4_append_devlen_on_stream(
+    device: &RocmDevice,
+    src_ptr: u64,
+    dst_kv4_ptr: u64,
+    write_off_dev_ptr: u64,
+    seq: i32,
+    n_kv_heads: i32,
+    head_dim: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let nblk = head_dim / 32;
+    let total_blks = (seq * n_kv_heads * nblk).max(1) as u32;
+    let block = 128u32;
+    let grid = (total_blks + block - 1) / block;
+    let mut sp = src_ptr;
+    let mut dp = dst_kv4_ptr;
+    let mut wp = write_off_dev_ptr;
+    let mut sq = seq;
+    let mut nkv = n_kv_heads;
+    let mut hd = head_dim;
+    let mut params = [
+        arg(&mut sp),
+        arg(&mut dp),
+        arg(&mut wp),
+        arg(&mut sq),
+        arg(&mut nkv),
+        arg(&mut hd),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_kv4_append_devlen",
+        HipDim3::new(grid, 1, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_kv4_append_devlen",
+                HipDim3::new(grid, 1, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
     }
 }
 
