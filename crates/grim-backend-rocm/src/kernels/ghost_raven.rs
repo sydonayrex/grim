@@ -2960,6 +2960,260 @@ extern "C" __global__ void __launch_bounds__(32) grim_ghost_raven_iq1m_q81_moe_e
         }
     }
 }
+// ── Qwen4 parallel vocab reductions (Inkling-2-Mini online-softmax pattern) ───
+//
+// `grim_ghost_raven_argmax_top1_conf_f32` uses ONE 256-thread CTA over a
+// 248320-wide logits row (~0.65 ms/call, 55 of 56 CUs idle). These two stages
+// mirror Inkling-2-Mini's `grim_logits_argmax_top1_stage1_f32` / `stage2_f32`
+// (`qkv_attention.rs`) with 256 x 256 threads in stage1 and a 1 x 256 tree in
+// stage2, producing the SAME `(argmax_id, top1_prob)` bits as Inkling's
+// `argmax_top1_prob_f32` in ~0.04 ms. Buffers are persistent on the device
+// side (no per-call hipMalloc, one 8-byte blocking D2H).
+extern "C" __global__ void grim_ghost_raven_logits_argmax_top1_stage1_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ part_max,
+    float* __restrict__ part_sum,
+    unsigned int* __restrict__ part_idx,
+    int vocab)
+{
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int stride = blockDim.x * gridDim.x;
+    float t_max = -3.402823466e+38f;
+    float t_sum = 0.0f;
+    unsigned int t_idx = 0;
+    for (int i = bid * blockDim.x + tid; i < vocab; i += stride) {
+        float x = logits[i];
+        if (x > t_max) {
+            t_sum = (t_sum > 0.0f) ? (t_sum * expf(t_max - x) + 1.0f) : 1.0f;
+            t_max = x;
+            t_idx = (unsigned int)i;
+        } else {
+            t_sum += expf(x - t_max);
+        }
+    }
+    __shared__ float s_max[256];
+    __shared__ float s_sum[256];
+    __shared__ unsigned int s_idx[256];
+    s_max[tid] = t_max;
+    s_sum[tid] = t_sum;
+    s_idx[tid] = t_idx;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            float m1 = s_max[tid];
+            float m2 = s_max[tid + off];
+            float sum1 = s_sum[tid];
+            float sum2 = s_sum[tid + off];
+            unsigned int i1 = s_idx[tid];
+            unsigned int i2 = s_idx[tid + off];
+            if (m2 > m1 || (m2 == m1 && i2 < i1)) {
+                s_sum[tid] = sum2 + (sum1 > 0.0f ? sum1 * expf(m1 - m2) : 0.0f);
+                s_max[tid] = m2;
+                s_idx[tid] = i2;
+            } else {
+                s_sum[tid] = sum1 + (sum2 > 0.0f ? sum2 * expf(m2 - m1) : 0.0f);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        part_max[bid] = s_max[0];
+        part_sum[bid] = s_sum[0];
+        part_idx[bid] = s_idx[0];
+    }
+}
+
+extern "C" __global__ void grim_ghost_raven_logits_argmax_top1_stage2_f32(
+    const float* __restrict__ part_max,
+    const float* __restrict__ part_sum,
+    const unsigned int* __restrict__ part_idx,
+    unsigned int* __restrict__ out_pair,
+    int n_parts)
+{
+    const int tid = threadIdx.x;
+    __shared__ float s_max[256];
+    __shared__ float s_sum[256];
+    __shared__ unsigned int s_idx[256];
+    if (tid < n_parts) {
+        s_max[tid] = part_max[tid];
+        s_sum[tid] = part_sum[tid];
+        s_idx[tid] = part_idx[tid];
+    } else {
+        s_max[tid] = -3.402823466e+38f;
+        s_sum[tid] = 0.0f;
+        s_idx[tid] = 0;
+    }
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) {
+            float m1 = s_max[tid];
+            float m2 = s_max[tid + off];
+            float sum1 = s_sum[tid];
+            float sum2 = s_sum[tid + off];
+            unsigned int i1 = s_idx[tid];
+            unsigned int i2 = s_idx[tid + off];
+            if (m2 > m1 || (m2 == m1 && i2 < i1)) {
+                s_sum[tid] = sum2 + (sum1 > 0.0f ? sum1 * expf(m1 - m2) : 0.0f);
+                s_max[tid] = m2;
+                s_idx[tid] = i2;
+            } else {
+                s_sum[tid] = sum1 + (sum2 > 0.0f ? sum2 * expf(m2 - m1) : 0.0f);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_pair[0] = s_idx[0];
+        float prob = (s_sum[0] > 0.0f) ? (1.0f / s_sum[0]) : 0.0f;
+        out_pair[1] = __float_as_uint(prob);
+    }
+}
+
+// Parallel repeat-penalized greedy accept for verify windows (k rows, vocab
+// columns). Replaces the k x 32-thread `grim_spec_greedy_accept_penalized`
+// (~2.7 ms/launch) with a k x 64-block x 256-thread reduction.
+//
+// Stage A (`grim_ghost_raven_spec_penalty_bitmap_u32`, grid=k, block=256):
+// builds a per-row unique-history bitmap in device memory (vocab <= 262144).
+// Keeping the bitmap in L2 instead of 32 KB LDS allows multiple CTAs/SM.
+//
+// Stage B (`grim_ghost_raven_spec_accept_penalized_par`, grid=(64, k),
+// block=256): each CTA scans its vocab chunk, applies the exact
+// `x < 0 ? x * penalty : x / penalty` rule (NaN never selected, first index
+// wins ties), writes a local (val, idx) partial, and the last CTA across all
+// k*64 blocks reduces the partials, computes the accepted prefix, and writes
+// out[0]=acc, out[1]=0, out[2+i]=greedy argmax of row i (prefix overwritten
+// by draft tokens). Exact integer parity with the host `greedy_accept_penalized`.
+extern "C" __global__ void grim_ghost_raven_spec_penalty_bitmap_u32(
+    const unsigned int* __restrict__ hist_ids,
+    const int* __restrict__ hist_offsets,
+    unsigned int* __restrict__ bitmap,
+    int vocab)
+{
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int bm_words = (vocab + 31) >> 5;
+    unsigned int* bm = bitmap + (unsigned long long)row * (unsigned long long)bm_words;
+    for (int w = tid; w < bm_words; w += (int)blockDim.x) bm[w] = 0u;
+    __syncthreads();
+    const int h0 = hist_offsets[row], h1 = hist_offsets[row + 1];
+    for (int i = h0 + tid; i < h1; i += (int)blockDim.x) {
+        const unsigned int u = hist_ids[i];
+        if (u < (unsigned int)vocab) {
+            atomicOr(&bm[u >> 5], 1u << (u & 31));
+        }
+    }
+}
+
+__device__ __forceinline__ void grim_ghost_raven_spec_take_best(
+    float& v, int& idx, float ov, int oi)
+{
+    if (oi != -1) {
+        if (idx == -1 || ov > v || (ov == v && oi < idx)) {
+            v = ov;
+            idx = oi;
+        }
+    }
+}
+
+extern "C" __global__ void grim_ghost_raven_spec_accept_penalized_par(
+    const float* __restrict__ logits,
+    const unsigned int* __restrict__ draft,
+    int* __restrict__ out,
+    const unsigned int* __restrict__ bitmap,
+    float* __restrict__ part_vals,
+    unsigned int* __restrict__ part_idxs,
+    float penalty,
+    int k,
+    int vocab,
+    int parts,
+    int bm_words)
+{
+    const int p = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const unsigned int* bm = bitmap + (unsigned long long)row * (unsigned long long)bm_words;
+    const float* r = logits + (unsigned long long)row * (unsigned long long)vocab;
+    const int gid = p * (int)blockDim.x + tid;
+    const int stride = parts * (int)blockDim.x;
+
+    __shared__ float s_v[8];
+    __shared__ int s_i[8];
+    __shared__ int s_last;
+
+    const float neg_inf = -__builtin_huge_valf();
+    float best = neg_inf;
+    int best_idx = -1;
+    for (int v = gid; v < vocab; v += stride) {
+        float x = r[v];
+        if (penalty > 1.0f && (bm[v >> 5] & (1u << (v & 31)))) {
+            x = (x < 0.0f) ? x * penalty : x / penalty;
+        }
+        const float key = (x == x) ? x : neg_inf;
+        if (best_idx == -1 || key > best) {
+            best = key;
+            best_idx = v;
+        }
+    }
+    {
+        float v = best;
+        int idx = best_idx;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down(v, off, 32);
+            const int oi = __shfl_down(idx, off, 32);
+            grim_ghost_raven_spec_take_best(v, idx, ov, oi);
+        }
+        if ((tid & 31) == 0) {
+            s_v[tid >> 5] = v;
+            s_i[tid >> 5] = idx;
+        }
+        __syncthreads();
+        if (tid < 8) {
+            float v2 = s_v[tid];
+            int i2 = s_i[tid];
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_down(v2, off, 8);
+                const int oi = __shfl_down(i2, off, 8);
+                grim_ghost_raven_spec_take_best(v2, i2, ov, oi);
+            }
+            if (tid == 0) {
+                part_vals[(unsigned long long)row * parts + p] = v2;
+                part_idxs[(unsigned long long)row * parts + p] = (i2 >= 0) ? (unsigned int)i2 : 0u;
+            }
+        }
+    }
+    // Canonical last-CTA reduction: block-wide barrier, device fence, then
+    // one atomic ticket. The winning CTA reduces all k*parts partials.
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const int done = atomicAdd(&out[1], 1);
+        s_last = (done == k * parts - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    // One CTA resolves all k rows from the k*parts partials (k <= 8,
+    // parts <= 64 -> <= 512 partials, scanned sequentially with the exact
+    // first-index-wins tie rule).
+    if (tid == 0) {
+        int acc = 0;
+        for (int rr = 0; rr < k; ++rr) {
+            float bv = neg_inf;
+            int bi = -1;
+            for (int pp = 0; pp < parts; ++pp) {
+                const unsigned long long off = (unsigned long long)rr * parts + pp;
+                grim_ghost_raven_spec_take_best(bv, bi, part_vals[off], (int)part_idxs[off]);
+            }
+            out[2 + rr] = (bi >= 0) ? bi : 0;
+            if (rr == acc && (unsigned int)bi == draft[rr]) ++acc;
+        }
+        for (int rr = 0; rr < acc; ++rr) out[2 + rr] = (int)draft[rr];
+        out[0] = acc;
+        out[1] = 0;
+    }
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_RAVEN_HIP_SRC`].
@@ -2979,6 +3233,10 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_rmsnorm_q8_1",
     "grim_ghost_raven_top1_conf_f32",
     "grim_ghost_raven_argmax_top1_conf_f32",
+    "grim_ghost_raven_logits_argmax_top1_stage1_f32",
+    "grim_ghost_raven_logits_argmax_top1_stage2_f32",
+    "grim_ghost_raven_spec_penalty_bitmap_u32",
+    "grim_ghost_raven_spec_accept_penalized_par",
     "grim_ghost_raven_qsa_gather_attend_k8v4_devidx",
     "grim_ghost_raven_qsa_index_score_devlen",
     "grim_ghost_raven_qsa_block_topk_devlen",

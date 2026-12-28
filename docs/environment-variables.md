@@ -69,6 +69,8 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_JIT_CACHE_DIR` | path to compiled HSA code-object cache | `~/.cache/grim/rocm_code_objects` | grim-backend-rocm |
 | `GRIM_KV_QUANT_FORMAT` | `q4khalf` / `q4k` / `q8_0` / `legacy` (also `1` / `2` / `3`) | derived from `quant_bits` | grim-backend-rocm |
 | `GRIM_MOE_EXPERT_RUN` | `1` / `true` / `on` enables GhostRaven row-shared expert-run MoE kernels for MTP verify (`rows` 2..=4; K-quant fmt 0..=6, one weight panel per up-to-2-member run chunk); unsupported formats fail loudly | off | grim-backend-rocm |
+| `GRIM_QWEN4_PARALLEL_CONF` | default-on parallel two-stage online-softmax `(argmax_id, top1_prob)` for Qwen4 MTP draft confidence (Inkling-2-Mini pattern, 256x256 stage1 + 1x256 stage2, persistent buffers, one 8-byte D2H); `0` / `false` / `off` restores the legacy single-CTA `grim_ghost_raven_argmax_top1_conf_f32` | on | grim-backend-rocm |
+| `GRIM_SPEC_ACCEPT_PARALLEL` | default-on parallel GhostRaven repeat-penalized greedy accept for verify windows (`k <= 8` rows, 64 CTAs per row, persistent bitmap/partial scratch); `0` / `false` / `off` restores the legacy `k x 32` `grim_spec_greedy_accept_penalized` | on | grim-backend-rocm |
 | `GRIM_MXFP4_FUSED_GEMM` | `1` / `true` forces on; `0` / `false` / `off` / `no` forces off | arch-confirmed (RDNA4 gfx12x, UDNA gfx13x, CDNA4 gfx95x) | grim-backend-rocm |
 | `GRIM_Q4K_REPRO` | `set` (`=1`) enables Q4K repro diag tests | off | grim-backend-rocm |
 | `GRIM_QSA_DEVICE_GATHER` | default-on device-side QSA gather-attend; `0` / `false` / `off` / `no` (trimmed, case-insensitive) forces the host QSA indexer/masked-softmax path and propagates to the full host fallback | on | grim-models-transformer, grim-core |

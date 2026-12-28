@@ -747,3 +747,59 @@ fn device_penalized_accept_penalty_engages() {
     let host_raw = host_penalized_accept(&rows, 2, vocab, &draft, 1.0, &hist);
     assert_eq!(host_raw, (2usize, vec![3u32, 6]), "unpenalised pin");
 }
+
+/// Production-vocab parity for the parallel GhostRaven accept path:
+/// k=3 verify rows over the 248320-wide Qwen4 logits row, rp > 1.0 with a
+/// nonempty per-row history, compared against the host oracle.
+#[test]
+fn device_penalized_accept_par_production_vocab() {
+    let Some(dev) = gpu_device() else {
+        return;
+    };
+    if !dev.gpu_target_str().starts_with("gfx12") {
+        eprintln!("skipping: penalized accept is RDNA4-only");
+        return;
+    }
+    let vocab = 248_320usize;
+    let k = 3usize;
+    let row_off = 2usize;
+    let rp = 1.1f32;
+    let mut rng = Rng::new(0x51de_2026);
+    let mut window = Vec::with_capacity(k * vocab);
+    for _ in 0..k * vocab {
+        window.push((rng.unit() * 12.0) - 6.0);
+    }
+    // Plant the draft token as the argmax of each row so rp > 1.0 and history
+    // membership actually decide acceptance.
+    let drafts: Vec<u32> = (0..k)
+        .map(|r| {
+            let best = (r * 7919 + 12345) as u32 % vocab as u32;
+            window[r * vocab + best as usize] = 20.0 + r as f32;
+            best
+        })
+        .collect();
+    let hist: Vec<Vec<u32>> = (0..k)
+        .map(|r| {
+            let mut h = vec![drafts[r], (r as u32) * 13 + 7, vocab as u32 - 3];
+            h.dedup();
+            h
+        })
+        .collect();
+    let hist_refs: Vec<&[u32]> = hist.iter().map(|h| h.as_slice()).collect();
+    let host = host_penalized_accept(&window, k, vocab, &drafts, rp, &hist);
+    let mut flat = vec![1000.0f32; row_off * vocab];
+    flat.extend_from_slice(&window);
+    let logits_dev = upload_f32(&dev, &flat);
+    let lst = as_rocm(logits_dev.as_ref()).expect("rocm");
+    let device =
+        launch_spec_greedy_accept_penalized(&dev, lst, row_off, vocab, &drafts, rp, &hist_refs)
+            .expect("parallel penalized accept");
+    assert_eq!(host, device, "production-vocab parallel accept mismatch");
+    // Mutation proof: legacy kernel must agree too.
+    unsafe { std::env::set_var("GRIM_SPEC_ACCEPT_PARALLEL", "0") };
+    let legacy =
+        launch_spec_greedy_accept_penalized(&dev, lst, row_off, vocab, &drafts, rp, &hist_refs)
+            .expect("legacy penalized accept");
+    unsafe { std::env::remove_var("GRIM_SPEC_ACCEPT_PARALLEL") };
+    assert_eq!(host, legacy, "production-vocab legacy accept mismatch");
+}

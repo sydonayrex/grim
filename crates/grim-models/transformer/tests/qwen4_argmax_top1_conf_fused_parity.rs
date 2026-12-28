@@ -1,11 +1,12 @@
-//! Tier-2 bitwise GPU parity for the fused Qwen4 MTP draft-step
+//! Bitwise GPU parity for the Qwen4 MTP draft-step
 //! `(argmax_id, top1_softmax_confidence)` path.
 //!
-//! `argmax_and_conf_last_row_on_device` (one `grim_ghost_raven_argmax_top1_conf_f32`
-//! launch, one 8-byte D2H on a persistent device buffer) must match the separate
-//! `argmax_last_row_on_device` + `top1_confidence_on_device` pair bitwise
-//! (`f32::to_bits()`) on ties, uniform, spread, last-index-max and multi-row
-//! logits.
+//! `argmax_and_conf_last_row_on_device` uses the Inkling-2-Mini canonical
+//! two-stage parallel online-softmax reduction (`grim_ghost_raven_logits_argmax_top1_stage1_f32`
+//! / `stage2_f32`, persistent buffers, one 8-byte D2H). Confidence must match
+//! `RocmDevice::argmax_top1_prob_f32` bitwise (`f32::to_bits()`), and argmax id
+//! must match the first-index-wins `argmax_last_row_on_device` oracle on ties,
+//! uniform, spread, last-index-max and multi-row logits.
 //!
 //! RUN: GRIM_GPU_TEST=1 GRIM_RUN_GPU_TEST=1 cargo test -p grim-models-transformer \
 //!      --release --test qwen4_argmax_top1_conf_fused_parity -- --test-threads=1 --nocapture
@@ -18,7 +19,7 @@ use grim_core::error::Result as GrimResult;
 use grim_tensor::{DType, Device, QuantProvenance, Shape, Tensor};
 
 use grim_models_transformer::qwen4exp_flash_next::{
-    argmax_and_conf_last_row_on_device, argmax_last_row_on_device, top1_confidence_on_device,
+    argmax_and_conf_last_row_on_device, argmax_last_row_on_device,
 };
 
 fn gpu_device() -> Option<RocmDevice> {
@@ -85,18 +86,22 @@ fn fused_argmax_top1_conf_bitwise_parity() -> GrimResult<()> {
         for (label, row) in rows {
             let t_dev = dev_f32(&dev, ord, &row, vec![1, n])?;
             let want_id = argmax_last_row_on_device(&t_dev)?;
-            let want_conf = top1_confidence_on_device(&t_dev)?;
+            let (inkling_id, want_conf) = dev.argmax_top1_prob_f32(t_dev.storage().as_ref(), n)?;
             let (got_id, got_conf) = argmax_and_conf_last_row_on_device(&t_dev)?;
             println!(
-                "[T2-FUSED] n={n} {label}: id={got_id}/{want_id} conf={got_conf:?}/{want_conf:?} bits={:#010x}/{:#010x}",
+                "[PAR-CONF] n={n} {label}: id={got_id}/{want_id}/{inkling_id} conf={got_conf:?}/{want_conf:?} bits={:#010x}/{:#010x}",
                 got_conf.to_bits(),
                 want_conf.to_bits()
             );
             assert_eq!(got_id, want_id, "n={n} {label}: argmax id mismatch");
             assert_eq!(
+                got_id, inkling_id,
+                "n={n} {label}: Inkling argmax id mismatch"
+            );
+            assert_eq!(
                 got_conf.to_bits(),
                 want_conf.to_bits(),
-                "n={n} {label}: confidence not bitwise equal"
+                "n={n} {label}: confidence not bitwise equal to Inkling online-softmax"
             );
         }
 
@@ -106,14 +111,30 @@ fn fused_argmax_top1_conf_bitwise_parity() -> GrimResult<()> {
         stacked.extend_from_slice(&spread);
         let t_dev = dev_f32(&dev, ord, &stacked, vec![2, n])?;
         let want_id = argmax_last_row_on_device(&t_dev)?;
-        let want_conf = top1_confidence_on_device(&t_dev)?;
+        let last_row = grim_nn::modules::slice_last_row_2d_on_device(&t_dev)?;
+        let (inkling_id, want_conf) = dev.argmax_top1_prob_f32(last_row.storage().as_ref(), n)?;
         let (got_id, got_conf) = argmax_and_conf_last_row_on_device(&t_dev)?;
         assert_eq!(got_id, want_id, "n={n} multi-row: argmax id mismatch");
         assert_eq!(
+            got_id, inkling_id,
+            "n={n} multi-row: Inkling argmax id mismatch"
+        );
+        assert_eq!(
             got_conf.to_bits(),
             want_conf.to_bits(),
-            "n={n} multi-row: confidence not bitwise equal"
+            "n={n} multi-row: confidence not bitwise equal to Inkling online-softmax"
         );
     }
+    // Legacy single-CTA path kill-switch still agrees on the argmax id.
+    unsafe { std::env::set_var("GRIM_QWEN4_PARALLEL_CONF", "0") };
+    let t_dev = dev_f32(&dev, ord, &lcg(0xdead_beef, 4096), vec![1, 4096])?;
+    let (legacy_id, legacy_conf) = argmax_and_conf_last_row_on_device(&t_dev)?;
+    let want_id = argmax_last_row_on_device(&t_dev)?;
+    unsafe { std::env::remove_var("GRIM_QWEN4_PARALLEL_CONF") };
+    assert_eq!(
+        legacy_id, want_id,
+        "legacy conf kill-switch: argmax id mismatch"
+    );
+    assert!(legacy_conf.is_finite());
     Ok(())
 }

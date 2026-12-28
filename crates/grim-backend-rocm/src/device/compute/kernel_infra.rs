@@ -310,12 +310,19 @@ impl RocmDevice {
     }
 
     /// Tier-2 fused MTP draft-step `(argmax_id, top1_softmax_confidence)` of one
-    /// f32 logit row: ONE `grim_ghost_raven_argmax_top1_conf_f32` launch on a
-    /// persistent cached 8-byte device buffer (`[u32 id, f32 conf]`), ONE 8-byte
-    /// blocking D2H and ONE stream sync. No per-call GPU allocation.
+    /// f32 logit row, on a persistent cached 8-byte device buffer
+    /// (`[u32 id, f32 conf]`), ONE 8-byte blocking D2H and ONE stream sync. No
+    /// per-call GPU allocation.
+    ///
+    /// Default: Inkling-2-Mini's 256x256 parallel online-softmax two-stage
+    /// reduction (`grim_ghost_raven_logits_argmax_top1_stage1_f32` / `stage2_f32`),
+    /// bitwise identical to `RocmDevice::argmax_top1_prob_f32`. Set
+    /// `GRIM_QWEN4_PARALLEL_CONF=0` for the legacy single-CTA kernel.
     pub fn gpu_argmax_and_top1_conf_f32(&self, x_ptr: u64, n: usize) -> Result<(u32, f32)> {
         if n == 0 {
-            return Err(Error::Backend("gpu_argmax_and_top1_conf_f32: empty row".into()));
+            return Err(Error::Backend(
+                "gpu_argmax_and_top1_conf_f32: empty row".into(),
+            ));
         }
         let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let mut out_guard = self
@@ -330,25 +337,73 @@ impl RocmDevice {
                 self.ordinal,
             )?);
         }
-        let out_buf = out_guard
-            .as_ref()
-            .ok_or_else(|| Error::Backend("gpu_argmax_and_top1_conf_f32: out buf is None".into()))?;
+        let out_buf = out_guard.as_ref().ok_or_else(|| {
+            Error::Backend("gpu_argmax_and_top1_conf_f32: out buf is None".into())
+        })?;
         let out_ptr = dev_ptr(out_buf)?;
         let mut x_p = x_ptr;
         let mut out_id_p = out_ptr;
         let mut out_conf_p = out_ptr + 4;
         let mut n_i = n as i32;
-        let stream = self.launch_compute_kernel(
-            "grim_ghost_raven_argmax_top1_conf_f32",
-            HipDim3::new(1, 1, 1),
-            HipDim3::new(256, 1, 1),
-            &mut [
-                arg(&mut x_p),
-                arg(&mut out_id_p),
-                arg(&mut out_conf_p),
-                arg(&mut n_i),
-            ],
-        )?;
+        let parallel = !matches!(
+            std::env::var("GRIM_QWEN4_PARALLEL_CONF").as_deref(),
+            Ok("0") | Ok("false") | Ok("off") | Ok("FALSE") | Ok("OFF")
+        );
+        let stream = if parallel {
+            const N_PARTS: usize = 256;
+            let ensure = |slot: &std::sync::Mutex<Option<RocmStorage>>, dtype| -> Result<u64> {
+                let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() {
+                    *g = Some(RocmStorage::alloc_gpu(
+                        &Shape::new(vec![N_PARTS]),
+                        dtype,
+                        &self.allocator,
+                        self.ordinal,
+                    )?);
+                }
+                dev_ptr(g.as_ref().expect("just ensured"))
+            };
+            let mut pm_p = ensure(&self.argmax_top1_part_max_buf, dtype_f32())?;
+            let mut ps_p = ensure(&self.argmax_top1_part_sum_buf, dtype_f32())?;
+            let mut pi_p = ensure(&self.argmax_top1_part_idx_buf, grim_tensor::DType::U32)?;
+            let mut n_parts_i = N_PARTS as i32;
+            self.launch_compute_kernel(
+                "grim_ghost_raven_logits_argmax_top1_stage1_f32",
+                HipDim3::new(N_PARTS as u32, 1, 1),
+                HipDim3::new(256, 1, 1),
+                &mut [
+                    arg(&mut x_p),
+                    arg(&mut pm_p),
+                    arg(&mut ps_p),
+                    arg(&mut pi_p),
+                    arg(&mut n_i),
+                ],
+            )?;
+            self.launch_compute_kernel(
+                "grim_ghost_raven_logits_argmax_top1_stage2_f32",
+                HipDim3::new(1, 1, 1),
+                HipDim3::new(256, 1, 1),
+                &mut [
+                    arg(&mut pm_p),
+                    arg(&mut ps_p),
+                    arg(&mut pi_p),
+                    arg(&mut out_id_p),
+                    arg(&mut n_parts_i),
+                ],
+            )?
+        } else {
+            self.launch_compute_kernel(
+                "grim_ghost_raven_argmax_top1_conf_f32",
+                HipDim3::new(1, 1, 1),
+                HipDim3::new(256, 1, 1),
+                &mut [
+                    arg(&mut x_p),
+                    arg(&mut out_id_p),
+                    arg(&mut out_conf_p),
+                    arg(&mut n_i),
+                ],
+            )?
+        };
         let mut res = [0u32; 2];
         check_hip("gpu_argmax_and_top1_conf_f32 D2H", unsafe {
             // BLOCKING D2H: an async copy the host then waits on is a host round-trip (see `blocking_d2h_count`).

@@ -24,6 +24,39 @@ use crate::{
 /// Result words: `out[0]` accepted prefix len, `out[1]` workgroup completion
 /// counter (0 between launches), `out[2 + i]` row argmax / emitted ids.
 const HEADER_WORDS: usize = 2;
+/// Max verify rows served by the parallel GhostRaven accept kernel
+/// (`parts=64`, so `k*parts <= 512` partials).
+const SPEC_ACCEPT_MAX_ROWS: usize = 8;
+
+/// Lazily allocated persistent device scratch; grown only when a larger
+/// request arrives, never per-call.
+struct DevScratch {
+    storage: Option<RocmStorage>,
+    cap: usize,
+}
+
+impl DevScratch {
+    fn new() -> Self {
+        Self {
+            storage: None,
+            cap: 0,
+        }
+    }
+
+    fn ensure(&mut self, device: &RocmDevice, words: usize, dtype: DType) -> Result<u64> {
+        if self.cap < words || self.storage.is_none() {
+            let cap = words.max(16).next_power_of_two();
+            self.storage = Some(RocmStorage::alloc_gpu(
+                &Shape::new(vec![cap]),
+                dtype,
+                &device.allocator,
+                device.ordinal,
+            )?);
+            self.cap = cap;
+        }
+        dev_ptr(self.storage.as_ref().expect("just ensured"))
+    }
+}
 
 /// Per-thread scratch: device result words, their pinned host mirror, and the
 /// completion event. Reused across steps; grown on demand.
@@ -32,6 +65,13 @@ struct SpecGreedyState {
     pinned: RocmPinnedBuffer<i32>,
     event: *mut c_void,
     capacity: usize,
+    /// Parallel GhostRaven accept scratch (persistent, no per-step hipMalloc).
+    part_vals: DevScratch,
+    part_idxs: DevScratch,
+    bitmap: DevScratch,
+    draft: DevScratch,
+    hist: DevScratch,
+    offs: DevScratch,
 }
 
 impl Drop for SpecGreedyState {
@@ -81,6 +121,12 @@ fn with_state<T>(
                 pinned,
                 event,
                 capacity,
+                part_vals: DevScratch::new(),
+                part_idxs: DevScratch::new(),
+                bitmap: DevScratch::new(),
+                draft: DevScratch::new(),
+                hist: DevScratch::new(),
+                offs: DevScratch::new(),
             });
         }
         let state = slot.as_mut().expect("state just ensured");
@@ -438,29 +484,22 @@ pub fn launch_spec_greedy_accept_penalized(
     } else {
         (Vec::new(), vec![0i32; k + 1])
     };
-    let hist_dev = upload_u32_words(device, &ids)?;
     let offs_words: Vec<u32> = offsets.iter().map(|&o| o as u32).collect();
-    let offs_dev = upload_u32_words(device, &offs_words)?;
-
+    let parallel = !matches!(
+        std::env::var("GRIM_SPEC_ACCEPT_PARALLEL").as_deref(),
+        Ok("0") | Ok("false") | Ok("off") | Ok("FALSE") | Ok("OFF")
+    );
+    if parallel && k > SPEC_ACCEPT_MAX_ROWS {
+        return Err(Error::Backend(format!(
+            "spec_greedy_penalized_par: k={k} exceeds max rows {SPEC_ACCEPT_MAX_ROWS}"
+        )));
+    }
     let words = k + HEADER_WORDS;
     with_state(device, words, |state| {
         let stream = device.active_stream();
         let _guard = DeviceGuard::set(device.ordinal as i32);
-
-        let draft_words: Vec<f32> = draft.iter().map(|&t| f32::from_bits(t)).collect();
-        let draft_dev = RocmStorage::alloc_gpu(
-            &Shape::new(vec![k]),
-            DType::U32,
-            &device.allocator,
-            device.ordinal,
-        )?;
-        draft_dev.write_host_f32_async(&draft_words, stream)?;
-
-        let mut logits_ptr = base + (row_offset * vocab * std::mem::size_of::<f32>()) as u64;
-        let mut draft_ptr = dev_ptr(&draft_dev)?;
         let mut out_ptr = dev_ptr(&state.out)?;
-        let mut hist_ptr = dev_ptr(&hist_dev)?;
-        let mut offs_ptr = dev_ptr(&offs_dev)?;
+        let mut logits_ptr = base + (row_offset * vocab * std::mem::size_of::<f32>()) as u64;
         let mut pen = if repeat_penalty > 1.0 {
             repeat_penalty
         } else {
@@ -468,21 +507,112 @@ pub fn launch_spec_greedy_accept_penalized(
         };
         let mut kk = k as i32;
         let mut vv = vocab as i32;
-        let stream = device.launch_compute_kernel(
-            "grim_spec_greedy_accept_penalized",
-            HipDim3::new(k as u32, 1, 1),
-            HipDim3::new(32, 1, 1),
-            &mut [
-                arg(&mut logits_ptr),
-                arg(&mut draft_ptr),
-                arg(&mut out_ptr),
-                arg(&mut hist_ptr),
-                arg(&mut offs_ptr),
-                arg(&mut pen),
-                arg(&mut kk),
-                arg(&mut vv),
-            ],
-        )?;
+        let draft_words: Vec<f32> = draft.iter().map(|&t| f32::from_bits(t)).collect();
+        let emitted_stream = if parallel {
+            const PARTS: usize = 64;
+            let bm_words = (vocab + 31) >> 5;
+            let mut draft_ptr = state.draft.ensure(device, k, DType::U32)?;
+            state
+                .draft
+                .storage
+                .as_ref()
+                .expect("ensured")
+                .write_host_f32_async(&draft_words, stream)?;
+            let hist_f32: Vec<f32> = ids.iter().map(|&w| f32::from_bits(w)).collect();
+            let mut hist_ptr = state.hist.ensure(device, ids.len().max(1), DType::U32)?;
+            if !hist_f32.is_empty() {
+                state
+                    .hist
+                    .storage
+                    .as_ref()
+                    .expect("ensured")
+                    .write_host_f32_async(&hist_f32, stream)?;
+            }
+            let offs_f32: Vec<f32> = offs_words.iter().map(|&w| f32::from_bits(w)).collect();
+            let mut offs_ptr = state.offs.ensure(device, offs_words.len(), DType::U32)?;
+            state
+                .offs
+                .storage
+                .as_ref()
+                .expect("ensured")
+                .write_host_f32_async(&offs_f32, stream)?;
+            let mut bitmap_ptr = state.bitmap.ensure(device, k * bm_words, DType::U32)?;
+            let mut pv_ptr = state.part_vals.ensure(device, k * PARTS, DType::F32)?;
+            let mut pi_ptr = state.part_idxs.ensure(device, k * PARTS, DType::U32)?;
+            let mut parts_i = PARTS as i32;
+            let mut bm_words_i = bm_words as i32;
+
+            // Stage A: build the per-row unique-history bitmap once in L2.
+            device.launch_compute_kernel(
+                "grim_ghost_raven_spec_penalty_bitmap_u32",
+                HipDim3::new(k as u32, 1, 1),
+                HipDim3::new(256, 1, 1),
+                &mut [
+                    arg(&mut hist_ptr),
+                    arg(&mut offs_ptr),
+                    arg(&mut bitmap_ptr),
+                    arg(&mut vv),
+                ],
+            )?;
+            // Reset the completion counter (capture-safe device memset).
+            check_hip("spec_greedy_par counter memset", unsafe {
+                crate::hipMemsetAsync(
+                    (out_ptr + 4) as *mut c_void,
+                    0,
+                    std::mem::size_of::<i32>(),
+                    stream,
+                )
+            })?;
+            // Stage B: 64 CTAs per row scan the vocab in parallel; the last
+            // CTA resolves all rows' partials and the accepted prefix.
+            device.launch_compute_kernel(
+                "grim_ghost_raven_spec_accept_penalized_par",
+                HipDim3::new(PARTS as u32, k as u32, 1),
+                HipDim3::new(256, 1, 1),
+                &mut [
+                    arg(&mut logits_ptr),
+                    arg(&mut draft_ptr),
+                    arg(&mut out_ptr),
+                    arg(&mut bitmap_ptr),
+                    arg(&mut pv_ptr),
+                    arg(&mut pi_ptr),
+                    arg(&mut pen),
+                    arg(&mut kk),
+                    arg(&mut vv),
+                    arg(&mut parts_i),
+                    arg(&mut bm_words_i),
+                ],
+            )?
+        } else {
+            let hist_dev = upload_u32_words(device, &ids)?;
+            let offs_dev = upload_u32_words(device, &offs_words)?;
+            // Keep the allocation alive until the launch completes.
+            let draft_hold = RocmStorage::alloc_gpu(
+                &Shape::new(vec![k]),
+                DType::U32,
+                &device.allocator,
+                device.ordinal,
+            )?;
+            draft_hold.write_host_f32_async(&draft_words, stream)?;
+            let mut draft_ptr = dev_ptr(&draft_hold)?;
+            let mut hist_ptr = dev_ptr(&hist_dev)?;
+            let mut offs_ptr = dev_ptr(&offs_dev)?;
+            device.launch_compute_kernel(
+                "grim_spec_greedy_accept_penalized",
+                HipDim3::new(k as u32, 1, 1),
+                HipDim3::new(32, 1, 1),
+                &mut [
+                    arg(&mut logits_ptr),
+                    arg(&mut draft_ptr),
+                    arg(&mut out_ptr),
+                    arg(&mut hist_ptr),
+                    arg(&mut offs_ptr),
+                    arg(&mut pen),
+                    arg(&mut kk),
+                    arg(&mut vv),
+                ],
+            )?
+        };
 
         let bytes = words * std::mem::size_of::<i32>();
         check_hip("spec_greedy D2H", unsafe {
@@ -491,11 +621,11 @@ pub fn launch_spec_greedy_accept_penalized(
                 out_ptr as *const std::ffi::c_void,
                 bytes,
                 HipMemcpyKind::DeviceToHost,
-                stream,
+                emitted_stream,
             )
         })?;
         check_hip("spec_greedy event record", unsafe {
-            hipEventRecord(state.event, stream)
+            hipEventRecord(state.event, emitted_stream)
         })?;
         check_hip("spec_greedy event sync", unsafe {
             hipEventSynchronize(state.event)

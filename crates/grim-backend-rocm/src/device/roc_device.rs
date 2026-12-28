@@ -370,6 +370,11 @@ pub struct RocmDevice {
     /// for the fused `grim_ghost_raven_argmax_top1_conf_f32` launch (no per-step
     /// hipMalloc, one 8-byte blocking D2H).
     pub(crate) argmax_top1_conf_out_buf: Mutex<Option<RocmStorage>>,
+    /// Persistent 256-word partial buffers for the Inkling-style parallel
+    /// online-softmax `(argmax_id, top1_prob)` reduction.
+    pub(crate) argmax_top1_part_max_buf: Mutex<Option<RocmStorage>>,
+    pub(crate) argmax_top1_part_sum_buf: Mutex<Option<RocmStorage>>,
+    pub(crate) argmax_top1_part_idx_buf: Mutex<Option<RocmStorage>>,
     /// SPEED-ROC-PREFILL: Dedicated transient scratch for IQ dequant to F16 + rocBLAS prefill GEMM.
     /// Allocated lazily on first prefill call with M >= 32, dropped when prefill finishes.
     pub(crate) prefill_iq_weight_f16_buf: Mutex<Option<RocmStorage>>,
@@ -1310,6 +1315,9 @@ impl RocmDevice {
             reduce_out_buf: RwLock::new(None),
             reduce_argmax_idxs_buf: Mutex::new(None),
             argmax_top1_conf_out_buf: Mutex::new(None),
+            argmax_top1_part_max_buf: Mutex::new(None),
+            argmax_top1_part_sum_buf: Mutex::new(None),
+            argmax_top1_part_idx_buf: Mutex::new(None),
             prefill_iq_weight_f16_buf: Mutex::new(None),
             prefill_act_f16_buf: Mutex::new(None),
         }
