@@ -1006,6 +1006,70 @@ fn build_entries_from_source(
     }
 }
 
+/// Storage schemes whose bytes are already in a kernel-specific layout and
+/// therefore pass through verbatim instead of going through the f32 requant
+/// path. Pinned overrides cannot be honored on these sources.
+fn corvid_passthrough_tag(dtype: &grim_tensor::DType) -> Option<(crate::gguf::GgufDType, u8)> {
+    match &dtype.storage {
+        grim_tensor::dtype::Storage::FloatPack(
+            grim_tensor::dtype::FloatPackScheme::Fp8Blocked16,
+        ) => Some((crate::gguf::GgufDType::WhiteRaven, 8)),
+        grim_tensor::dtype::Storage::FloatPack(grim_tensor::dtype::FloatPackScheme::Fp8) => {
+            Some((crate::gguf::GgufDType::Raven, 8))
+        }
+        grim_tensor::dtype::Storage::W4A4OstQuant(_) => {
+            Some((crate::gguf::GgufDType::WhiteCrow, 4))
+        }
+        grim_tensor::dtype::Storage::Block(grim_tensor::dtype::BlockDtype::Fp8Sparse24) => {
+            Some((crate::gguf::GgufDType::GreyRaven, 4))
+        }
+        // HW-tiled sources (already kernel-ordered) pass through as 673:
+        // re-encoding through f32 would lose the coupling.
+        grim_tensor::dtype::Storage::Block(grim_tensor::dtype::BlockDtype::Fp8Sparse24Hw) => {
+            Some((crate::gguf::GgufDType::GreyRavenHw, 4))
+        }
+        grim_tensor::dtype::Storage::Block(grim_tensor::dtype::BlockDtype::Int8PerChannel) => {
+            Some((crate::gguf::GgufDType::ForestRaven, 8))
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a caller-pinned `GrimQuantOverride` to `(block, bits, dtype)`.
+/// Unsupported pinned dtypes are an explicit error, never a silent fallback.
+fn pinned_quant_spec(
+    name: &str,
+    shape: &[usize],
+    pinned: &crate::gguf::GrimQuantOverride,
+) -> Result<(usize, u8, crate::gguf::GgufDType)> {
+    match pinned.override_dtype {
+        crate::gguf::GgufDType::Q3K => Ok((256, 3, crate::gguf::GgufDType::Q3K)),
+        crate::gguf::GgufDType::IQ4_NL => Ok((32, 4, crate::gguf::GgufDType::IQ4_NL)),
+        other => Err(Error::Backend(format!(
+            "pinned quant override for tensor '{name}' (shape {shape:?}, k={}): \
+             unsupported pinned dtype {other:?} (expected Q3K or IQ4_NL)",
+            shape.last().copied().unwrap_or(0)
+        ))),
+    }
+}
+
+fn materialize_f32(
+    raw: &grim_tensor::RawTensor,
+    elem_count: usize,
+    nvfp4_unpacked: Option<Vec<f32>>,
+    gpu_dequant: Option<&(dyn GpuDequant + Sync)>,
+) -> Result<Vec<f32>> {
+    if let Some(vals) = nvfp4_unpacked {
+        return Ok(vals);
+    }
+    if let Some(gpu) = gpu_dequant {
+        if let Some(vals) = gpu.dequantize(&raw.dtype.storage, &raw.bytes, elem_count)? {
+            return Ok(vals);
+        }
+    }
+    dequant_tensor_data(raw, elem_count)
+}
+
 /// Pack tensors from a provider into registry entries + normals payloads.
 /// ORDERING CONTRACT: `evopress_bitwidths` is indexed positionally against
 /// `names`, which this function sorts — callers MUST pass the vector aligned
@@ -1081,6 +1145,17 @@ fn pack_tensors(
         })
         .map(|(i, _)| i)
         .collect();
+    // A pinned override naming a tensor that is absent (or was stripped as an
+    // NVFP4/MXFP8 auxiliary scale) must fail loudly rather than vanish.
+    for (pinned_name, pinned) in caller_overrides {
+        if !keep_indices.iter().any(|&i| names[i] == *pinned_name) {
+            return Err(Error::Backend(format!(
+                "pinned {:?} override for tensor '{pinned_name}' cannot be honored: \
+                 tensor missing from source",
+                pinned.override_dtype
+            )));
+        }
+    }
     let total = keep_indices.len();
     let completed = AtomicUsize::new(0);
     use std::sync::Mutex;
@@ -1145,6 +1220,87 @@ fn pack_tensors(
                 None
             };
 
+            // Caller-pinned dtype (`--qwen4-expert-format`): checked BEFORE any
+            // corvid passthrough or format-tier arm so a pin can never silently
+            // fall through to whatever scheme the normal packer chooses. The
+            // discovered override below then carries the same scheme through
+            // the dedup in `convert_to_grim_inner`, so serialized
+            // `quant_overrides` always describes the actual bytes in the file.
+            if let Some(pinned) = caller_overrides.get(name.as_str()) {
+                let (block, bits, gdtype) = pinned_quant_spec(name, &meta.shape, pinned)?;
+                let last_dim = meta.shape.last().copied().unwrap_or(0);
+                let elem_count_pinned: usize = meta.shape.iter().product();
+                let shape_ok = meta.shape.len() >= 2
+                    && meta.shape.iter().all(|d| *d > 0)
+                    && meta.shape == raw.shape
+                    && elem_count_pinned > 0
+                    && last_dim % block == 0
+                    && elem_count_pinned % block == 0;
+                if !shape_ok {
+                    return Err(Error::Backend(format!(
+                        "pinned {gdtype:?} override for tensor '{name}' cannot be honored: \
+                         invalid shape {:?} (k={last_dim}, block={block}; need >=2D positive dims \
+                         with k % {block} == 0 and elem_count % {block} == 0, source dtype {:?})",
+                        meta.shape, raw.dtype
+                    )));
+                }
+                if nvfp4_unpacked.is_some() || corvid_passthrough_tag(&raw.dtype).is_some() {
+                    return Err(Error::Backend(format!(
+                        "pinned {gdtype:?} override for tensor '{name}' cannot be honored: \
+                         source dtype {:?} is a packed passthrough layout (shape {:?}, k={last_dim})",
+                        raw.dtype, meta.shape
+                    )));
+                }
+                let f32_values = materialize_f32(&raw, elem_count, nvfp4_unpacked, gpu_dequant)
+                    .map_err(|e| {
+                        Error::Backend(format!(
+                            "pinned {gdtype:?} override for tensor '{name}' cannot be honored \
+                             (shape {:?}, k={last_dim}, source dtype {:?}): {e}",
+                            meta.shape, raw.dtype
+                        ))
+                    })?;
+                let bytes = match gdtype {
+                    crate::gguf::GgufDType::Q3K => grim_quant::quant_q3k(&f32_values),
+                    crate::gguf::GgufDType::IQ4_NL => grim_quant::quant_iq4nl(&f32_values),
+                    _ => unreachable!(),
+                }
+                .map_err(|e| {
+                    Error::Backend(format!(
+                        "pinned {gdtype:?} quant for '{name}' (shape {:?}, k={last_dim}): {e}",
+                        meta.shape
+                    ))
+                })?;
+                let entry = crate::format::GrimTensorEntry {
+                    name: name.clone(),
+                    shape: meta.shape.clone(),
+                    base_bitwidth: bits,
+                    payload_offset: 0,
+                    payload_size: bytes.len() as u64,
+                    outlier_count: 0,
+                    outlier_offset: 0,
+                    ..Default::default()
+                };
+                let ext = crate::spec::GrimTensorExt {
+                    tensor_name: name.clone(),
+                    block_size: block as u16,
+                    ..Default::default()
+                };
+                let override_ = crate::gguf::GrimQuantOverride {
+                    tensor_name: name.clone(),
+                    effective_bpw: pinned.effective_bpw,
+                    override_dtype: gdtype,
+                    importance_score: pinned.importance_score,
+                    layout_hint: pinned.layout_hint.clone(),
+                };
+                let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(ref mtx) = progress_mutex {
+                    if let Ok(mut cb) = mtx.lock() {
+                        cb("pack", count, total);
+                    }
+                }
+                return Ok(((entry, bytes), ext, Some(override_)));
+            }
+
             // Corvid formats are packed kernel layouts whose byte arrange no
             // `pack_row_bpw_for_wave` mode reproduces. If the source provider
             // already holds their bytes in the right order, pass them through
@@ -1159,33 +1315,7 @@ fn pack_tensors(
             let corvid_tag = if nvfp4_unpacked.is_some() {
                 None
             } else {
-                match &raw.dtype.storage {
-                    grim_tensor::dtype::Storage::FloatPack(
-                        grim_tensor::dtype::FloatPackScheme::Fp8Blocked16,
-                    ) => Some((
-                        crate::gguf::GgufDType::WhiteRaven,
-                        8u8,
-                    )),
-                    grim_tensor::dtype::Storage::FloatPack(
-                        grim_tensor::dtype::FloatPackScheme::Fp8,
-                    ) => Some((crate::gguf::GgufDType::Raven, 8u8)),
-                    grim_tensor::dtype::Storage::W4A4OstQuant(_) => Some((
-                        crate::gguf::GgufDType::WhiteCrow,
-                        4u8,
-                    )),
-                    grim_tensor::dtype::Storage::Block(
-                        grim_tensor::dtype::BlockDtype::Fp8Sparse24,
-                    ) => Some((crate::gguf::GgufDType::GreyRaven, 4u8)),
-                    // HW-tiled sources (already kernel-ordered) pass through as
-                    // 673: re-encoding through f32 would lose the coupling.
-                    grim_tensor::dtype::Storage::Block(
-                        grim_tensor::dtype::BlockDtype::Fp8Sparse24Hw,
-                    ) => Some((crate::gguf::GgufDType::GreyRavenHw, 4u8)),
-                    grim_tensor::dtype::Storage::Block(
-                        grim_tensor::dtype::BlockDtype::Int8PerChannel,
-                    ) => Some((crate::gguf::GgufDType::ForestRaven, 8u8)),
-                    _ => None,
-                }
+                corvid_passthrough_tag(&raw.dtype)
             };
             if let Some((tag, bpw)) = corvid_tag {
                 let entry = crate::format::GrimTensorEntry {
@@ -1272,81 +1402,7 @@ fn pack_tensors(
                     raw.bytes.len()
                 );
             }
-            let f32_values = if let Some(vals) = nvfp4_unpacked {
-                vals
-            } else if let Some(gpu) = gpu_dequant {
-                match gpu.dequantize(&raw.dtype.storage, &raw.bytes, elem_count)? {
-                    Some(vals) => vals,
-                    None => dequant_tensor_data(&raw, elem_count)?,
-                }
-            } else {
-                dequant_tensor_data(&raw, elem_count)?
-            };
-
-            let f32_values = f32_values;
-
-            // Caller-pinned dtype (`--qwen4-expert-format`): when the caller
-            // explicitly declares Q3_K or IQ4_NL for a tensor, pack with that
-            // exact encoder instead of any RCO/format tier. The discovered
-            // override below then carries the same scheme through the dedup
-            // in `convert_to_grim_inner`, so serialized `quant_overrides`
-            // always describes the actual bytes in the file (never a Q6_K or
-            // GSQ-RCO payload declared as Q3_K).
-            if let Some(pinned) = caller_overrides.get(name.as_str()) {
-                let (block, bits, gdtype) = match pinned.override_dtype {
-                    crate::gguf::GgufDType::Q3K => (256usize, 3u8, crate::gguf::GgufDType::Q3K),
-                    crate::gguf::GgufDType::IQ4_NL => {
-                        (32usize, 4u8, crate::gguf::GgufDType::IQ4_NL)
-                    }
-                    _ => (0, 0, crate::gguf::GgufDType::F32),
-                };
-                let last_dim = meta.shape.last().copied().unwrap_or(0);
-                if block != 0
-                    && meta.shape.len() >= 2
-                    && meta.shape.iter().all(|d| *d > 0)
-                    && last_dim >= 64
-                    && last_dim % block == 0
-                    && elem_count % block == 0
-                {
-                    let bytes = match gdtype {
-                        crate::gguf::GgufDType::Q3K => grim_quant::quant_q3k(&f32_values),
-                        crate::gguf::GgufDType::IQ4_NL => grim_quant::quant_iq4nl(&f32_values),
-                        _ => unreachable!(),
-                    }
-                    .map_err(|e| {
-                        Error::Backend(format!("pinned {gdtype:?} quant for '{name}': {e}"))
-                    })?;
-                    let entry = crate::format::GrimTensorEntry {
-                        name: name.clone(),
-                        shape: meta.shape.clone(),
-                        base_bitwidth: bits,
-                        payload_offset: 0,
-                        payload_size: bytes.len() as u64,
-                        outlier_count: 0,
-                        outlier_offset: 0,
-                        ..Default::default()
-                    };
-                    let ext = crate::spec::GrimTensorExt {
-                        tensor_name: name.clone(),
-                        block_size: block as u16,
-                        ..Default::default()
-                    };
-                    let override_ = crate::gguf::GrimQuantOverride {
-                        tensor_name: name.clone(),
-                        effective_bpw: pinned.effective_bpw,
-                        override_dtype: gdtype,
-                        importance_score: pinned.importance_score,
-                        layout_hint: pinned.layout_hint.clone(),
-                    };
-                    let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                    if let Some(ref mtx) = progress_mutex {
-                        if let Ok(mut cb) = mtx.lock() {
-                            cb("pack", count, total);
-                        }
-                    }
-                    return Ok(((entry, bytes), ext, Some(override_)));
-                }
-            }
+            let f32_values = materialize_f32(&raw, elem_count, nvfp4_unpacked, gpu_dequant)?;
 
             // TRANSFORM PRELUDE SCOPE: SmoothQuant + SpinQuant alter the
             // WEIGHT distribution only — they are quantization preprocessing

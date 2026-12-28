@@ -200,6 +200,88 @@ fn qwen4_convert_can_pin_iq4nl_expert_format() {
 }
 
 #[test]
+fn qwen4_convert_can_pin_iq4nl_with_k_32() {
+    // IQ4_NL has block 32: k=32 must be honored, not excluded by a 64-min check.
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_tiny_qwen4_gguf(dir.path(), 1, 2, 32);
+    let out = dir.path().join("qwen4_iq4nl_k32.grim");
+    let rc = grim_cli::oxidizer::cmd_oxidizer_convert_for_test(
+        input.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "iq4nl",
+        true,
+    );
+    assert!(rc.is_ok(), "{rc:?}");
+    let f = read_grim_meta_json(&out);
+    assert_eq!(
+        tensor_dtype(&f, "blk.0.ffn_gate_exps.weight"),
+        Some(GgufDType::IQ4_NL.tag() as u64)
+    );
+    let gp = GrimProvider::open(out.to_str().unwrap()).unwrap();
+    let raw = gp.get("blk.0.ffn_gate_exps.weight").unwrap();
+    assert_eq!(raw.dtype.storage, Storage::KQuant(KQuantScheme::IQ4NL));
+    assert_eq!(grim_quant::dequant_iq4nl(&raw.bytes, 32 * 32).unwrap().len(), 32 * 32);
+}
+
+#[test]
+fn qwen4_convert_rejects_misaligned_pinned_q3k() {
+    // k=128 is IQ4_NL-aligned but not Q3_K-aligned (block 256): the pin must
+    // fail loudly instead of falling through to the RCO tier.
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_tiny_qwen4_gguf(dir.path(), 1, 2, 128);
+    let out = dir.path().join("qwen4_misaligned_q3k.grim");
+    let err = grim_cli::oxidizer::cmd_oxidizer_convert_for_test(
+        input.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "q3k",
+        true,
+    )
+    .expect_err("misaligned pinned Q3K tensor must fail conversion");
+    // Parallel packing may report any of the three pinned expert tensors first.
+    assert!(
+        [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight"
+        ]
+        .iter()
+        .any(|n| err.contains(n)),
+        "{err}"
+    );
+    assert!(err.contains("Q3K"), "{err}");
+    assert!(err.contains("k=128"), "{err}");
+    assert!(err.contains("[32, 128]"), "{err}");
+    assert!(!out.exists(), "failed conversion must not write a .grim file");
+}
+
+#[test]
+fn qwen4_convert_rejects_misaligned_pinned_iq4nl() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_tiny_qwen4_gguf(dir.path(), 1, 2, 48);
+    let out = dir.path().join("qwen4_misaligned_iq4nl.grim");
+    let err = grim_cli::oxidizer::cmd_oxidizer_convert_for_test(
+        input.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "iq4nl",
+        true,
+    )
+    .expect_err("misaligned pinned IQ4_NL tensor must fail conversion");
+    assert!(
+        [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight"
+        ]
+        .iter()
+        .any(|n| err.contains(n)),
+        "{err}"
+    );
+    assert!(err.contains("IQ4_NL"), "{err}");
+    assert!(err.contains("k=48"), "{err}");
+    assert!(!out.exists(), "failed conversion must not write a .grim file");
+}
+
+#[test]
 fn qwen4_expert_overrides_cover_all_41_layers_including_mtp() {
     let names: Vec<String> = (0..=40u32)
         .flat_map(|l| {

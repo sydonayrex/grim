@@ -2789,6 +2789,16 @@ async fn main() -> Result<()> {
             embed_imatrix,
             embed_mtp,
         } => {
+            let qwen4_expert_format = qwen4_expert_format
+                .as_deref()
+                .map(|s| {
+                    oxidizer::Qwen4ExpertFormat::parse(s).ok_or_else(|| {
+                        Error::Config(format!(
+                            "invalid --qwen4-expert-format '{s}' (expected q3k or iq4nl)"
+                        ))
+                    })
+                })
+                .transpose()?;
             // Detect input format and warn the user.
             let ext = std::path::Path::new(&input)
                 .extension()
@@ -2896,9 +2906,7 @@ async fn main() -> Result<()> {
                     imatrix: embed_imatrix,
                     mtp: embed_mtp,
                 },
-                qwen4_expert_format
-                    .as_deref()
-                    .and_then(oxidizer::Qwen4ExpertFormat::parse),
+                qwen4_expert_format,
             ) {
                 prog.finish();
                 eprintln!("Conversion failed: {e}");
@@ -3017,6 +3025,16 @@ async fn main() -> Result<()> {
                     format,
                     qwen4_expert_format,
                 } => {
+                    let qwen4_expert_format = qwen4_expert_format
+                        .as_deref()
+                        .map(|s| {
+                            oxidizer::Qwen4ExpertFormat::parse(s).ok_or_else(|| {
+                                Error::Config(format!(
+                                    "invalid --qwen4-expert-format '{s}' (expected q3k or iq4nl)"
+                                ))
+                            })
+                        })
+                        .transpose()?;
                     let wave_override = match wave.to_ascii_lowercase().as_str() {
                         "w32" => Some(grim_format::WaveSize::W32),
                         "w64" => Some(grim_format::WaveSize::W64),
@@ -3044,9 +3062,7 @@ async fn main() -> Result<()> {
                         Some(&mut cb),
                         format.as_deref(),
                         &Default::default(),
-                        qwen4_expert_format
-                            .as_deref()
-                            .and_then(oxidizer::Qwen4ExpertFormat::parse),
+                        qwen4_expert_format,
                     ) {
                         prog.finish();
                         eprintln!("oxidizer convert failed: {e}");
