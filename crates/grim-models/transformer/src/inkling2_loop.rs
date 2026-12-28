@@ -1864,6 +1864,8 @@ impl K8V4TokenKv {
 struct Inkling2GpuKvArena {
     ordinal: usize,
     is_k8v4: bool,
+    /// True when Grim's central `GRIM_KV_ARENA=kv4` is active (20 B K + 20 B V per 32 elems).
+    is_kv4: bool,
     /// f32 storage + f32 math (precision path; mutually exclusive with is_k8v4)
     is_f32: bool,
     nkv: usize,
@@ -2160,11 +2162,24 @@ fn k8v4_capture_enabled() -> bool {
     )
 }
 
+/// Returns true when Grim's central `GRIM_KV_ARENA` selects symmetric `kv4`
+/// (20 B K + 20 B V per 32 elements).
+fn grim_kv_arena_wants_kv4() -> bool {
+    matches!(
+        std::env::var("GRIM_KV_ARENA").ok().as_deref(),
+        Some("kv4" | "KV4")
+    )
+}
+
 impl Inkling2GpuKvArena {
     fn new(ordinal: usize, is_k8v4: bool, is_f32: bool, nkv: usize, hd: usize, init_cap: usize) -> Option<Self> {
         use grim_tensor::CoreTensorOps;
         let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
-        let (k_bytes, v_bytes) = if is_k8v4 {
+        let is_kv4 = is_k8v4 && grim_kv_arena_wants_kv4();
+        let (k_bytes, v_bytes) = if is_kv4 {
+            let nblk = hd / 32;
+            (init_cap * nkv * nblk * 20, init_cap * nkv * nblk * 20)
+        } else if is_k8v4 {
             let nblk = hd / 32;
             (init_cap * nkv * nblk * 36, init_cap * nkv * nblk * 20)
         } else if is_f32 {
@@ -2179,6 +2194,7 @@ impl Inkling2GpuKvArena {
         Some(Self {
             ordinal,
             is_k8v4,
+            is_kv4,
             is_f32,
             nkv,
             hd,
@@ -2196,7 +2212,10 @@ impl Inkling2GpuKvArena {
         use grim_tensor::{CoreTensorOps, MemoryOps};
         let rocm = grim_backend_rocm::RocmDevice::shared(self.ordinal);
         let new_cap = (self.cap * 2).max(needed).next_power_of_two();
-        let (k_row_b, v_row_b) = if self.is_k8v4 {
+        let (k_row_b, v_row_b) = if self.is_kv4 {
+            let nblk = self.hd / 32;
+            (self.nkv * nblk * 20, self.nkv * nblk * 20)
+        } else if self.is_k8v4 {
             let nblk = self.hd / 32;
             (self.nkv * nblk * 36, self.nkv * nblk * 20)
         } else if self.is_f32 {
