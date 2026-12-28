@@ -8079,7 +8079,30 @@ impl Inkling2Loop {
                     arena_opt = Some(fresh);
                 }
                 let arena_mut = arena_opt.as_mut().expect("arena");
-                if arena_mut.cap < kv_cap && !arena_mut.ensure_capacity(kv_cap) {
+                let (ls, le, np) = (
+                    self.cfg.loop_layer_index_start,
+                    self.cfg.loop_layer_index_end,
+                    self.cfg.loop_num_passes,
+                );
+                let loop_len = le.saturating_sub(ls);
+                let phys_layer = if slot_i < ls || loop_len == 0 {
+                    slot_i
+                } else if slot_i < ls + loop_len * np {
+                    ls + ((slot_i - ls) % loop_len)
+                } else {
+                    le + (slot_i - ls - loop_len * np)
+                };
+                let is_full = self
+                    .layers
+                    .get(phys_layer)
+                    .map(|l| l.is_full)
+                    .unwrap_or(false);
+                let slot_cap = if is_full {
+                    kv_cap
+                } else {
+                    kv_cap.min(self.cfg.sliding_window_size.max(1024) + 64)
+                };
+                if arena_mut.cap < slot_cap && !arena_mut.ensure_capacity(slot_cap) {
                     return Err(grim_core::error::Error::Backend(
                         "inkling2 placement: arena capacity growth failed".into(),
                     ));
@@ -8280,10 +8303,13 @@ impl Inkling2Loop {
         // `log_scaling_n_floor` (the factor is 1.0 there by definition). A
         // graph context past the floor would replay with a wrong tau and no
         // error. Refuse loudly; eager decode stays available.
-        if kv_cap > self.cfg.log_scaling_n_floor {
+        if kv_cap > self.cfg.log_scaling_n_floor
+            && std::env::var("GRIM_INKLING2_ALLOW_LONG_GRAPH").as_deref() != Ok("1")
+        {
             return Err(grim_core::error::Error::Backend(format!(
                 "inkling2 graph: graph context {kv_cap} exceeds log_scaling_n_floor {} \
-                 (tau is frozen at capture); lower GRIM_KV_CACHE_LEN or run eager",
+                 (tau is frozen at capture); lower GRIM_KV_CACHE_LEN, run eager, or set \
+                 GRIM_INKLING2_ALLOW_LONG_GRAPH=1",
                 self.cfg.log_scaling_n_floor
             )));
         }
@@ -8345,9 +8371,32 @@ impl Inkling2Loop {
         // the whole graph context.
         for (slot_i, slot) in slots.iter().enumerate() {
             if let Some(arena) = slot.gpu_kv.as_ref() {
-                if arena.cap < kv_cap {
+                let (ls, le, np) = (
+                    self.cfg.loop_layer_index_start,
+                    self.cfg.loop_layer_index_end,
+                    self.cfg.loop_num_passes,
+                );
+                let loop_len = le.saturating_sub(ls);
+                let phys_layer = if slot_i < ls || loop_len == 0 {
+                    slot_i
+                } else if slot_i < ls + loop_len * np {
+                    ls + ((slot_i - ls) % loop_len)
+                } else {
+                    le + (slot_i - ls - loop_len * np)
+                };
+                let is_full = self
+                    .layers
+                    .get(phys_layer)
+                    .map(|l| l.is_full)
+                    .unwrap_or(false);
+                let slot_cap = if is_full {
+                    kv_cap
+                } else {
+                    kv_cap.min(self.cfg.sliding_window_size.max(1024) + 64)
+                };
+                if arena.cap < slot_cap {
                     return Err(grim_core::error::Error::Backend(format!(
-                        "inkling2 attach: slot {slot_i} arena cap {} < graph ctx {kv_cap}",
+                        "inkling2 attach: slot {slot_i} arena cap {} < required cap {slot_cap}",
                         arena.cap
                     )));
                 }
