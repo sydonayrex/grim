@@ -1600,25 +1600,35 @@ extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_tb_moe_groupe
     for (int t = 0; t < tiles_per_row; ++t) {
         const unsigned int* t_base = tb_data + tile_group_base + t * wpt * 32 + row_in_group;
         const float* a_tile = a_row + t * 576;
+        // Build a continuous MSB-first 32-bit sliding bit-buffer.
+        // For odd rates, word 0 already repeats the tile's last 16 bits in its high half,
+        // so the stream starts at bit 16; for even rates, prepend the last word.
+        unsigned int w_prev = is_odd ? t_base[0] : t_base[(wpt - 1) * 32];
+        int cur_w = is_odd ? 1 : 0;
+        unsigned int w_cur = t_base[cur_w * 32];
+        int bit_pos = is_odd ? 16 : 32; // bit offset of state MSB inside (w_prev << 32 | w_cur)
         for (int step = 0; step < 144; ++step) {
-            const int end_bit = (step + 1) * rate;
-            unsigned short state = 0;
-            for (int b = 0; b < 16; ++b) {
-                const int pos = (end_bit + total_bits - 16 + b) % total_bits;
-                const int byte_pos = pos >> 3;
-                const int bit_in_byte = 7 - (pos & 7);
-                int w_idx, b_in_w;
-                if (is_odd) {
-                    const int adj = byte_pos + 2;
-                    w_idx = adj >> 2;
-                    b_in_w = 3 - (adj & 3);
-                } else {
-                    w_idx = byte_pos >> 2;
-                    b_in_w = 3 - (byte_pos & 3);
-                }
-                const unsigned int w = t_base[w_idx * 32];
-                const unsigned int byte_val = (w >> (b_in_w * 8)) & 0xFFu;
-                state = (unsigned short)((state << 1) | ((byte_val >> bit_in_byte) & 1u));
+            const int end_off = bit_pos + rate;
+            // The 16-bit state ends at `end_off` inside (w_prev, w_cur).
+            const int start_off = end_off - 16;
+            unsigned short state;
+            if (start_off < 32 && end_off <= 32) {
+                state = (unsigned short)((w_prev >> (32 - end_off)) & 0xFFFFu);
+            } else if (start_off >= 32) {
+                state = (unsigned short)((w_cur >> (64 - end_off)) & 0xFFFFu);
+            } else {
+                const int hi_bits = 32 - start_off;
+                const int lo_bits = end_off - 32;
+                const unsigned int hi = w_prev & ((1u << hi_bits) - 1u);
+                const unsigned int lo = w_cur >> (32 - lo_bits);
+                state = (unsigned short)((hi << lo_bits) | lo);
+            }
+            bit_pos = end_off;
+            if (bit_pos >= 64) {
+                bit_pos -= 32;
+                w_prev = w_cur;
+                cur_w = (cur_w + 1 < wpt) ? (cur_w + 1) : 0;
+                w_cur = t_base[cur_w * 32];
             }
             const unsigned short m = gr_tb_scramble(state);
             const unsigned int packed = lut_lds[m & 0x03FFu];

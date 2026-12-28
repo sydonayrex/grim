@@ -3391,7 +3391,7 @@ impl Inkling2Loop {
                     .collect();
                 return Ok(Self {
                     cfg,
-                    device,
+                    device: device.clone(),
                     emitted_override: std::sync::Mutex::new(None),
                     embed,
                     embed_norm,
@@ -3439,7 +3439,35 @@ impl Inkling2Loop {
                     capture_scratch: std::sync::Mutex::new(Vec::new()),
                     capture_placement: false,
                     w13_interleaved_default: false,
-                    mtp_head: None,
+                    mtp_head: {
+                        let draft_path = std::env::var("GRIM_INKLING2_DSPARK_GGUF")
+                            .ok()
+                            .filter(|p| !p.is_empty())
+                            .or_else(|| {
+                                let p = "models/neutrino/neutrino-2-draft.gguf";
+                                std::path::Path::new(p).exists().then(|| p.to_string())
+                            });
+                        match draft_path {
+                            Some(p) => match Inkling2MtpHead::load_dspark_gguf_path(
+                                device.clone(),
+                                &p,
+                                Inkling2MtpConfig::default(),
+                            ) {
+                                Ok(h) => {
+                                    eprintln!(
+                                        "[neutrino] loaded 3-layer DSpark draft head ({} layers) from {p}",
+                                        h.cfg.num_hidden_layers
+                                    );
+                                    Some(h)
+                                }
+                                Err(e) => {
+                                    eprintln!("[neutrino] WARNING: failed to load draft head '{p}': {e}");
+                                    None
+                                }
+                            },
+                            None => None,
+                        }
+                    },
                     last_mtp_hiddens: std::sync::Mutex::new((0, 0, Vec::new())),
                     dflash2_taps_enabled: std::sync::atomic::AtomicBool::new(false),
                     route_hist_dev: Vec::new(),
