@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use grim_backend_cpu::CpuDevice;
@@ -26,6 +27,139 @@ struct BankSpec {
     provenance: QuantProvenance,
 }
 
+/// Per-token decay of live expert heat, matching `grim_memory::moe_budget::HEAT_DECAY_PER_TOKEN`
+/// (Strata `kDecayPerToken`). Kept here rather than importing `grim-memory` because
+/// `grim-memory -> grim-quant -> grim-nn` forbids the reverse edge; the transformer crate
+/// converts [`Qwen4HeatRecord::counts_matrix`] into a versioned `HeatProfile` for tier planning.
+pub const QWEN4_HEAT_DECAY_PER_TOKEN: f64 = 0.97857206;
+/// Basalt `kPriorShare` (matches `grim_memory::moe_budget::HEAT_PRIOR_SHARE`).
+pub const QWEN4_HEAT_PRIOR_SHARE: f64 = 0.5;
+
+/// Decaying routed-expert heat for Qwen4 offloaded banks.
+///
+/// Mirrors `grim_memory::moe_budget::DecayingHeat`: every routed hit decays the
+/// whole layer row by `QWEN4_HEAT_DECAY_PER_TOKEN` and adds `1.0` to the selected
+/// expert; exported counts blend an optional static prior with
+/// `QWEN4_HEAT_PRIOR_SHARE`. `top` orders experts by the exported counts
+/// (descending, ties by id), matching `HeatProfile::order`.
+#[derive(Debug, Clone)]
+pub struct Qwen4HeatRecord {
+    live: Vec<Vec<f64>>,
+    prior: Vec<Vec<u64>>,
+    experts: usize,
+    decay: f64,
+    prior_share: f64,
+}
+
+impl Qwen4HeatRecord {
+    pub fn new(layers: usize, experts: usize) -> Self {
+        Self {
+            live: vec![vec![0.0; experts]; layers],
+            prior: vec![vec![0; experts]; layers],
+            experts,
+            decay: QWEN4_HEAT_DECAY_PER_TOKEN,
+            prior_share: QWEN4_HEAT_PRIOR_SHARE,
+        }
+    }
+
+    pub fn decay(&self) -> f64 {
+        self.decay
+    }
+
+    pub fn prior_share(&self) -> f64 {
+        self.prior_share
+    }
+
+    pub fn layers(&self) -> usize {
+        self.live.len()
+    }
+
+    pub fn experts(&self) -> usize {
+        self.experts
+    }
+
+    /// Grow the record so `layer` has a row of `experts` zero scores.
+    pub fn ensure_layer(&mut self, layer: usize) {
+        if self.live.len() <= layer {
+            self.live.resize(layer + 1, vec![0.0; self.experts]);
+            self.prior.resize(layer + 1, vec![0; self.experts]);
+        }
+    }
+
+    /// Seed `layer`'s static prior from a `HeatProfile` count row.
+    /// Used at load time after `GRIM_MOE_HEAT_PROFILE` has been applied so
+    /// online promotion keeps the same blended heat semantics as `DecayingHeat`.
+    pub fn seed_counts(&mut self, layer: usize, counts: &[u64]) {
+        self.ensure_layer(layer);
+        let limit = self.prior[layer].len().min(counts.len());
+        for e in 0..limit {
+            self.prior[layer][e] = counts[e];
+        }
+    }
+
+    /// Record one routed hit on `(layer, expert)`.
+    pub fn record_route(&mut self, layer: usize, expert: usize) {
+        self.ensure_layer(layer);
+        let row = &mut self.live[layer];
+        for s in row.iter_mut() {
+            *s *= self.decay;
+        }
+        if let Some(s) = row.get_mut(expert) {
+            *s += 1.0;
+        }
+    }
+
+    /// Blended heat score for `(layer, expert)`:
+    /// `prior_share * prior + (1 - prior_share) * live`.
+    pub fn score(&self, layer: usize, expert: usize) -> f64 {
+        let live = self
+            .live
+            .get(layer)
+            .and_then(|r| r.get(expert))
+            .copied()
+            .unwrap_or(0.0);
+        let prior = self
+            .prior
+            .get(layer)
+            .and_then(|r| r.get(expert))
+            .copied()
+            .unwrap_or(0);
+        self.prior_share * (prior as f64) + (1.0 - self.prior_share) * live
+    }
+
+    /// Rounded blended heat counts of `layer` (empty out of range),
+    /// matching `DecayingHeat::profile`.
+    pub fn counts(&self, layer: usize) -> Vec<u64> {
+        (0..self.live.get(layer).map(Vec::len).unwrap_or(0))
+            .map(|e| self.score(layer, e).round().max(0.0) as u64)
+            .collect()
+    }
+
+    /// Rounded heat counts for `layers` rows, zero-padding missing rows.
+    pub fn counts_matrix(&self, layers: usize) -> Vec<Vec<u64>> {
+        (0..layers).map(|l| self.counts(l)).collect()
+    }
+
+    /// `n` expert ids of `layer`, hottest first (count desc, ties by id).
+    pub fn top(&self, layer: usize, n: usize) -> Vec<usize> {
+        let counts = self.counts(layer);
+        let mut ids: Vec<usize> = (0..counts.len()).collect();
+        ids.sort_unstable_by(|&a, &b| counts[b].cmp(&counts[a]).then_with(|| a.cmp(&b)));
+        ids.truncate(n);
+        ids
+    }
+
+    /// Layer with the largest accumulated heat (defaults to 0 when all rows are empty).
+    pub fn hottest_layer(&self) -> usize {
+        (0..self.live.len())
+            .max_by(|&la, &lb| {
+                let sum = |l: usize| -> u64 { self.counts(l).iter().sum() };
+                sum(la).cmp(&sum(lb)).then_with(|| lb.cmp(&la))
+            })
+            .unwrap_or(0)
+    }
+}
+
 /// Lazy per-expert source: stores only metadata + a re-opened provider handle,
 /// so expert bytes live in the mmap (page cache) and are fetched per activation.
 pub struct ExpertOffloadBanks {
@@ -42,6 +176,25 @@ pub struct ExpertOffloadBanks {
     /// M2 Exclusive host-RAM arena: stores packed raw `(gate, up, down)` bytes for experts
     /// evicted from VRAM so they never hit SSD again and are never duplicated in VRAM + RAM.
     ram_arena: Mutex<HashMap<usize, (Vec<u8>, Vec<u8>, Vec<u8>)>>,
+    /// Live decaying heat of routed experts (Qwen4 heated residency).
+    heat: Mutex<Qwen4HeatRecord>,
+    /// `GRIM_QWEN4_HEAT` (default on; `0|false|off|no` disables recording/promotion).
+    heat_enabled: AtomicBool,
+    /// Number of recorded routes, used to throttle online promotion checks.
+    heat_routes: AtomicU64,
+}
+
+/// Returns `true` unless `GRIM_QWEN4_HEAT` is explicitly disabled.
+pub fn qwen4_heat_enabled() -> bool {
+    std::env::var("GRIM_QWEN4_HEAT")
+        .ok()
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .unwrap_or(true)
 }
 
 /// Static per-layer expert frequency profile (Basalt `.prof` or JSON sidecar)
@@ -267,6 +420,9 @@ impl ExpertOffloadBanks {
             pinned: Mutex::new(HashSet::new()),
             use_stats: Mutex::new(ExpertUsageStats::new(num_experts)),
             ram_arena: Mutex::new(HashMap::new()),
+            heat: Mutex::new(Qwen4HeatRecord::new(1, num_experts)),
+            heat_enabled: AtomicBool::new(qwen4_heat_enabled()),
+            heat_routes: AtomicU64::new(0),
         })
     }
 
@@ -333,6 +489,84 @@ impl ExpertOffloadBanks {
             .unwrap_or_default();
         v.sort_unstable();
         v
+    }
+
+    /// Whether Qwen4 route-heat recording / online promotion is enabled.
+    pub fn heat_enabled(&self) -> bool {
+        self.heat_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Explicitly enable or disable route-heat recording (also honors `GRIM_QWEN4_HEAT=0`).
+    pub fn set_heat_enabled(&self, enabled: bool) {
+        self.heat_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Record one routed expert hit with decaying heat for `layer`.
+    pub fn record_route_heat(&self, layer: usize, expert: usize) {
+        if !self.heat_enabled() {
+            return;
+        }
+        let mut heat = self.heat.lock().unwrap_or_else(|e| e.into_inner());
+        heat.record_route(layer, expert);
+        self.heat_routes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Snapshot of the current decaying heat record.
+    pub fn heat_profile(&self) -> Qwen4HeatRecord {
+        self.heat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Rounded heat counts for `layers` rows, zero-padding missing rows.
+    pub fn heat_counts(&self, layers: usize) -> Vec<Vec<u64>> {
+        self.heat_profile().counts_matrix(layers)
+    }
+
+    /// Seed the live decaying heat of `layer` from a static prior profile.
+    pub fn seed_heat_counts(&self, layer: usize, counts: &[u64]) {
+        let mut heat = self.heat.lock().unwrap_or_else(|e| e.into_inner());
+        heat.seed_counts(layer, counts);
+    }
+
+    /// Online heat-driven promotion into `target`'s dynamic residency cache.
+    ///
+    /// Throttled by `GRIM_QWEN4_HEAT_PROMOTE_EVERY` (default 32 routes) and
+    /// bounded by `GRIM_MOE_CACHE_CAP` (default 8). Only experts ranked hot by
+    /// decaying heat that are not already resident on `target` are staged via
+    /// [`Self::get`], so the existing ClassLRU/use-cap eviction still applies.
+    /// Errors propagate (no silent fallback); off-card experts remain on the
+    /// host tier until promoted.
+    pub fn maybe_promote_heat_hot(&self, target: &Device) -> Result<usize> {
+        if !self.heat_enabled() || target.is_cpu() {
+            return Ok(0);
+        }
+        let every = std::env::var("GRIM_QWEN4_HEAT_PROMOTE_EVERY")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(32)
+            .max(1);
+        let routes = self.heat_routes.load(Ordering::Relaxed);
+        if routes == 0 || routes % every != 0 {
+            return Ok(0);
+        }
+        let cap = std::env::var("GRIM_MOE_CACHE_CAP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(8)
+            .clamp(4, 256);
+        let heat = self.heat_profile();
+        let layer = heat.hottest_layer();
+        let mut promoted = 0;
+        for idx in heat.top(layer, cap) {
+            if self.is_resident_on(idx, target) {
+                continue;
+            }
+            self.get(idx, target)?;
+            promoted += 1;
+        }
+        Ok(promoted)
     }
 
     /// Pre-pin `hot_ids` into VRAM on `target` at model load (never evicted).
@@ -573,5 +807,78 @@ mod tests {
         ties.record(2);
         ties.record(1);
         assert_eq!(ties.hottest(2), vec![1, 2]);
+    }
+
+    /// Minimal GGUF v3 with three F32 `[4, 2, 2]` expert-bank tensors.
+    fn tiny_offload_gguf() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny.gguf");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&grim_format::gguf::GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version
+        buf.extend_from_slice(&3u64.to_le_bytes()); // tensor_count
+        buf.extend_from_slice(&1u64.to_le_bytes()); // metadata_kv_count
+        let key = "general.alignment";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key.as_bytes());
+        buf.extend_from_slice(&5u32.to_le_bytes()); // Uint32
+        buf.extend_from_slice(&32u32.to_le_bytes());
+        let mut offset = 0u64;
+        for name in ["gate", "up", "down"] {
+            buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            buf.extend_from_slice(name.as_bytes());
+            buf.extend_from_slice(&3u32.to_le_bytes()); // n_dims
+            for d in [2u64, 2, 4] {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&(grim_format::gguf::GgufDType::F32 as u32).to_le_bytes());
+            buf.extend_from_slice(&offset.to_le_bytes());
+            offset += 4 * 2 * 2 * 4;
+        }
+        let pad = (32 - (buf.len() % 32)) % 32;
+        buf.resize(buf.len() + pad, 0);
+        buf.resize(buf.len() + offset as usize, 0);
+        std::fs::write(&path, buf).expect("write tiny gguf");
+        (dir, path.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn qwen4_heat_record_decays_and_ranks_hot_experts() {
+        let mut heat = Qwen4HeatRecord::new(2, 8);
+        assert_eq!(heat.decay(), QWEN4_HEAT_DECAY_PER_TOKEN);
+        assert_eq!(heat.prior_share(), QWEN4_HEAT_PRIOR_SHARE);
+        for _ in 0..8 {
+            heat.record_route(0, 5);
+            heat.record_route(0, 2);
+        }
+        heat.record_route(0, 7);
+        assert_eq!(heat.top(0, 2), vec![2, 5]);
+        assert!(heat.score(0, 5) > heat.score(0, 7));
+        assert_eq!(heat.counts(1), vec![0; 8]);
+        heat.seed_counts(1, &[0, 0, 0, 9, 0, 0, 0, 0]);
+        assert_eq!(heat.top(1, 1), vec![3]);
+        assert_eq!(heat.hottest_layer(), 0, "8+8 hits outweigh a 9-count prior");
+    }
+
+    #[test]
+    fn expert_offload_banks_records_route_heat_and_respects_kill_switch() {
+        let (_dir, path) = tiny_offload_gguf();
+        let banks =
+            ExpertOffloadBanks::open(&path, "gate", "up", "down", 4).expect("open tiny bank");
+        assert!(banks.heat_enabled());
+        for _ in 0..6 {
+            banks.record_route_heat(0, 1);
+            banks.record_route_heat(0, 3);
+        }
+        banks.record_route_heat(0, 3);
+        banks.record_route_heat(0, 3);
+        let heat = banks.heat_profile();
+        assert_eq!(heat.top(0, 2), vec![3, 1]);
+        assert_eq!(banks.heat_counts(1), heat.counts_matrix(1));
+        // CPU target never promotes; no silent fallback to device staging.
+        assert_eq!(banks.maybe_promote_heat_hot(&Device::Cpu).unwrap(), 0);
+        banks.set_heat_enabled(false);
+        banks.record_route_heat(0, 0);
+        assert_eq!(banks.heat_profile().top(0, 1), vec![3], "kill switch stops heat updates");
     }
 }

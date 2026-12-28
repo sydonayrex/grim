@@ -1751,6 +1751,8 @@ pub struct Qwen38MoeBlock {
     gate: Linear,
     experts: Qwen38MoeExperts,
     shared_expert: Option<Qwen38SharedExpert>,
+    /// Decoder layer index, used to key `Qwen4HeatRecord` route heat.
+    layer_idx: usize,
     num_experts_per_tok: usize,
     routed_scaling_factor: f32,
     norm_topk_prob: bool,
@@ -2050,6 +2052,7 @@ impl Qwen38MoeBlock {
             gate,
             experts,
             shared_expert,
+            layer_idx: 0,
             num_experts_per_tok: cfg.num_experts_per_tok,
             routed_scaling_factor: cfg.routed_scaling_factor,
             norm_topk_prob: cfg.norm_topk_prob,
@@ -2061,6 +2064,24 @@ impl Qwen38MoeBlock {
                 512, 256,
             )),
         })
+    }
+
+    /// Update the decaying heat record of an offloaded bank for this token's
+    /// routed experts and (throttled) promote the hottest ones onto `target`.
+    /// `GRIM_QWEN4_HEAT=0` disables both; errors propagate (no silent fallback).
+    fn record_offload_route_heat(&self, topk_ids: &[usize], target: &Device) -> Result<()> {
+        if let Qwen38MoeExperts::Offloaded(store) = &self.experts {
+            if !store.heat_enabled() {
+                return Ok(());
+            }
+            for &exp in topk_ids {
+                store.record_route_heat(self.layer_idx, exp);
+            }
+            store
+                .maybe_promote_heat_hot(target)
+                .map_err(|e| Error::Backend(format!("[qwen4-heat] promotion failed: {e}")))?;
+        }
+        Ok(())
     }
 
     fn forward_expert(&self, idx: usize, x: &Tensor) -> Result<Tensor> {
@@ -2456,6 +2477,7 @@ impl Qwen38MoeBlock {
                     self.norm_topk_prob,
                 ))
             })?;
+            self.record_offload_route_heat(&topk_ids, x.device())?;
 
             return probe::span(ProbeStage::ExpertStage, || -> Result<Tensor> {
                 let mut acc: Option<Tensor> = if self.shared_expert.is_some() {
@@ -2596,7 +2618,10 @@ impl Qwen38MoeBlock {
                 self.routed_scaling_factor,
                 self.norm_topk_prob,
                 self.shared_expert.is_some(),
-                |exp_idx, batch_x| self.forward_expert(exp_idx, batch_x),
+                |exp_idx, batch_x| {
+                    self.record_offload_route_heat(&[exp_idx], x.device())?;
+                    self.forward_expert(exp_idx, batch_x)
+                },
                 |all_x| self.forward_shared(all_x, pass_loras),
             ) {
                 Ok(out_vec) => {
@@ -2632,6 +2657,7 @@ impl Qwen38MoeBlock {
                     self.norm_topk_prob,
                 )
             });
+            self.record_offload_route_heat(&topk_ids, x.device())?;
 
             probe::span(ProbeStage::ExpertStage, || -> Result<()> {
                 // The per-token slice is staged on the host, so it has to be put
@@ -3592,12 +3618,13 @@ impl Qwen38FlashNextBlock {
         };
 
         // MoE block: mlp or blk root
-        let moe_block =
+        let mut moe_block =
             if ws.has_tensor("ffn_gate_exps.weight") || ws.has_tensor("ffn_gate_inp.weight") {
                 Qwen38MoeBlock::load(ws, cfg)?
             } else {
                 Qwen38MoeBlock::load(&ws.scoped("mlp"), cfg)?
             };
+        moe_block.layer_idx = layer_index;
 
         Ok(Self {
             hc_attn,
@@ -7670,6 +7697,44 @@ impl Qwen38GdnSession {
     }
 }
 
+/// Plan heat-ranked primary-card experts for Qwen4 offloaded banks.
+///
+/// Uses `plan_expert_tiers_with` (with `GRIM_MOE_PIN_TOP` / margin env options)
+/// over the per-layer expert byte model and a versioned `HeatProfile`, returning
+/// expert ids in heat order for each layer. A malformed profile, dimension
+/// mismatch, or infeasible card budget returns an error — no silent fallback.
+pub fn qwen4_heat_pin_plan(
+    byte_model: &grim_core::memory_certificate::ExpertByteModel,
+    heat: &grim_memory::moe_budget::HeatProfile,
+    pin_per_layer: usize,
+    top_k: usize,
+) -> Result<Vec<Vec<usize>>> {
+    use grim_memory::moe_budget::{
+        ExpertPlacementTier, ExpertTierPlanConfig, ExpertTierPlanOptions, plan_expert_tiers_with,
+    };
+    let card_bytes: u64 = (0..byte_model.layers())
+        .map(|l| byte_model.expert_bytes(l).saturating_mul(pin_per_layer as u64))
+        .sum();
+    let cfg = ExpertTierPlanConfig {
+        card_bytes,
+        host_bytes: None,
+        min_card_per_layer: top_k.max(1),
+        weighted: true,
+        secondary_gpu: None,
+    };
+    let plan = plan_expert_tiers_with(byte_model, heat, &cfg, &ExpertTierPlanOptions::from_env())?;
+    Ok((0..heat.layers())
+        .map(|l| {
+            heat.order(l)
+                .iter()
+                .copied()
+                .filter(|&e| plan.tier(l, e) == ExpertPlacementTier::PrimaryGpu)
+                .take(pin_per_layer)
+                .collect()
+        })
+        .collect())
+}
+
 impl Qwen38FlashNext {
     pub fn load(
         device: Device,
@@ -8066,6 +8131,7 @@ impl Qwen38FlashNext {
             }
         }
 
+        let num_experts_per_tok = cfg.num_experts_per_tok;
         let model = Self {
             cfg,
             device,
@@ -8080,27 +8146,62 @@ impl Qwen38FlashNext {
             loop_adapter: None,
             vision: None,
         };
-        // Phase 4: Pre-pin hot experts into VRAM if an expert frequency profile is present.
-        if let Ok(prof_path) = std::env::var("GRIM_EXPERT_PROFILE") {
-            let prof_path = prof_path.trim();
-            if !prof_path.is_empty() && !model.device.is_cpu() {
-                if let Ok(profile) =
-                    grim_nn::ExpertFrequencyProfile::load_from_path(std::path::Path::new(prof_path))
-                {
-                    let mut total_pinned = 0usize;
-                    for (lid, layer) in model.layers.iter().enumerate() {
-                        if let Qwen38MoeExperts::Offloaded(store) = &layer.moe_block.experts {
-                            let hot = profile.hot_experts_for_layer(lid, 16);
-                            if let Ok(n) = store.prepin_hot_experts(hot, &model.device) {
-                                total_pinned += n;
-                            }
-                        }
-                    }
-                    eprintln!(
-                        "[qwen38-flash-next] pre-pinned {total_pinned} hot experts from {prof_path}"
-                    );
+        // Task 9: heat-ranked resident experts for offloaded MoE banks.
+        // `GRIM_MOE_HEAT_PROFILE` selects load-time primary-card experts via
+        // `plan_expert_tiers` on the versioned HeatProfile (fail closed on bad
+        // profiles); otherwise decaying heat is recorded per routing call and
+        // hot experts are promoted online (`GRIM_QWEN4_HEAT=0` kills both).
+        let heat_profile_path = std::env::var("GRIM_MOE_HEAT_PROFILE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(prof_path) = heat_profile_path {
+            // Validate and plan even on CPU: a bad profile must fail closed,
+            // never be silently ignored. Only device pinning is skipped on CPU.
+            let profile =
+                grim_memory::moe_budget::HeatProfile::load(std::path::Path::new(&prof_path))?;
+            let mut byte_model = grim_core::memory_certificate::ExpertByteModel::default();
+            let mut experts_per_layer = 0usize;
+            for (lid, layer) in model.layers.iter().enumerate() {
+                if let Qwen38MoeExperts::Offloaded(store) = &layer.moe_block.experts {
+                    byte_model.set_expert_bytes(lid, store.per_expert_bytes());
+                    experts_per_layer = store.num_experts();
                 }
             }
+            if byte_model.layers() != profile.layers() || experts_per_layer != profile.experts() {
+                return Err(Error::Config(format!(
+                    "[qwen4-heat] profile {prof_path} is {}x{} but offloaded model is {}x{}",
+                    profile.layers(),
+                    profile.experts(),
+                    byte_model.layers(),
+                    experts_per_layer
+                )));
+            }
+            let pin_per_layer = grim_memory::moe_budget::ExpertTierPlanOptions::from_env()
+                .pin_top
+                .unwrap_or(16)
+                .max(1);
+            let pins =
+                qwen4_heat_pin_plan(&byte_model, &profile, pin_per_layer, num_experts_per_tok)?;
+            let mut total_pinned = 0usize;
+            if !model.device.is_cpu() {
+                for (lid, layer) in model.layers.iter().enumerate() {
+                    if let Qwen38MoeExperts::Offloaded(store) = &layer.moe_block.experts {
+                        let n = store
+                            .prepin_hot_experts(&pins[lid], &model.device)
+                            .map_err(|e| {
+                                Error::Backend(format!("[qwen4-heat] pre-pin layer {lid}: {e}"))
+                            })?;
+                        total_pinned += n;
+                        store.seed_heat_counts(lid, profile.counts(lid));
+                    }
+                }
+            }
+            eprintln!(
+                "[qwen4-heat] profile={prof_path} pinned={total_pinned} per_layer={pin_per_layer}"
+            );
+        } else if !model.device.is_cpu() && grim_nn::qwen4_heat_enabled() {
+            eprintln!("[qwen4-heat] online decaying heat enabled (GRIM_QWEN4_HEAT=0 to disable)");
         }
         Ok(model)
     }
@@ -10331,6 +10432,7 @@ mod moe_d2d_parity_tests {
             gate: lin(rand_vec(n_exp * hidden, 42), n_exp, hidden),
             experts: Qwen38MoeExperts::Individual(experts_vec),
             shared_expert: None,
+            layer_idx: 0,
             num_experts_per_tok: 2,
             routed_scaling_factor: 1.0,
             norm_topk_prob: true,
@@ -11016,6 +11118,7 @@ mod prefill_gemm_wiring_tests {
             gate: Linear::from_tensor(dev_f32(&dev, &gate_w, vec![n_exp, hidden]), None),
             experts: Qwen38MoeExperts::Bank(bank),
             shared_expert: None,
+            layer_idx: 0,
             num_experts_per_tok: top_k,
             routed_scaling_factor: 2.5,
             norm_topk_prob: false,
@@ -11076,6 +11179,7 @@ mod prefill_gemm_wiring_tests {
             gate: Linear::from_tensor(dev_f32(dev, &gate_w, vec![n_exp, hidden]), None),
             experts: Qwen38MoeExperts::Bank(bank),
             shared_expert: None,
+            layer_idx: 0,
             num_experts_per_tok: top_k,
             routed_scaling_factor: 2.5,
             // The real Qwen4 checkpoint has no `norm_topk_prob` key, so the
