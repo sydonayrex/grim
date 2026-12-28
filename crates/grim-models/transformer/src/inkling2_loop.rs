@@ -12285,6 +12285,15 @@ pub struct Inkling2MtpHead {
     norm: Option<Vec<f32>>, // [H] final RMSNorm before unembed
     markov: Option<Inkling2MarkovHead>,
     dspark_markov: Option<Inkling2DsparkMarkov>,
+    /// Optional Neutrino-2 `dflash` draft-to-target token map (`d2t[32826]`).
+    #[allow(dead_code)]
+    d2t: Option<Vec<u32>>,
+    /// Optional Neutrino-2 `dflash` recurrent state norm×gate (`rec_norm.weight`).
+    #[allow(dead_code)]
+    rec_norm: Option<Vec<f32>>,
+    /// Optional Neutrino-2 `dflash` step bias (`token_embd_norm.bias`).
+    #[allow(dead_code)]
+    step_bias: Option<Vec<f32>>,
     layers: Vec<Inkling2MtpLayer>,
     /// Rows a sliding-window draft layer attends (sliding_window_size + 1).
     swa_window: usize,
@@ -12376,6 +12385,9 @@ impl Inkling2MtpHead {
             norm,
             markov,
             dspark_markov: None,
+            d2t: None,
+            rec_norm: None,
+            step_bias: None,
             layers,
             swa_window,
             prefill_taps: std::sync::Mutex::new(None),
@@ -12435,14 +12447,14 @@ impl Inkling2MtpHead {
         } else {
             None
         };
-        let dspark_markov = if ws.scoped("joint_proj").has_tensor("weight")
+        let (dspark_markov, d2t, rec_norm, step_bias) = if ws.scoped("joint_proj").has_tensor("weight")
             && ws.scoped("markov_w2").has_tensor("weight")
             && ws.scoped("markov_w1").has_tensor("weight")
         {
             let rank = 256usize;
             let rnn_in = 2 * h + 2 * rank;
             let vocab = 200058usize;
-            match (|| -> Result<Inkling2DsparkMarkov> {
+            let dm = match (|| -> Result<Inkling2DsparkMarkov> {
                 Ok(Inkling2DsparkMarkov {
                     dflare_norm: load_f32(&ws.scoped("markov_ctx_norm"), "weight", &[h])?,
                     markov_w1: load_f32(&ws.scoped("markov_w1"), "weight", &[vocab, rank])?,
@@ -12462,13 +12474,27 @@ impl Inkling2MtpHead {
                     eprintln!("[inkling2] WARNING: failed to load DSpark Markov head: {e}");
                     None
                 }
-            }
+            };
+            (dm, None, None, None)
         } else if ws.has_tensor("d2t") && ws.scoped("draft_embd").has_tensor("weight") {
-            eprintln!("[neutrino] detected dflash draft head (d2t + draft_embd; skipping DSpark Markov head)");
-            None
+            let d2t_vec = ws.get_raw_packed("d2t").ok().map(|raw| {
+                raw.bytes
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect::<Vec<u32>>()
+            });
+            let rec_n = load_f32(&ws.scoped("rec_norm"), "weight", &[h]).ok();
+            let step_b = load_f32(&ws.scoped("token_embd_norm"), "bias", &[h]).ok();
+            eprintln!(
+                "[neutrino] loaded dflash draft head metadata (d2t={}, rec_norm={}, step_bias={})",
+                d2t_vec.as_ref().map(|v| v.len()).unwrap_or(0),
+                rec_n.is_some(),
+                step_b.is_some()
+            );
+            (None, d2t_vec, rec_n, step_b)
         } else {
             eprintln!("[inkling2] WARNING: DSpark GGUF missing joint_proj/markov_w1/markov_w2");
-            None
+            (None, None, None, None)
         };
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -12503,6 +12529,9 @@ impl Inkling2MtpHead {
             norm,
             markov: None,
             dspark_markov,
+            d2t,
+            rec_norm,
+            step_bias,
             layers,
             swa_window,
             prefill_taps: std::sync::Mutex::new(None),
