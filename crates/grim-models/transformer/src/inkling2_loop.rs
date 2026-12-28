@@ -3011,9 +3011,23 @@ impl Inkling2Loop {
                 if ws.has_tensor("output.nf_q4") { "output.nf_q4" } else { "output.nf_q3" },
             ];
             if grim_quant::neutrino::is_neutrino_packed_gguf(probe) {
+                let nf_raw = ws.get_raw_packed("nf_table")?;
+                let nf_table = grim_quant::neutrino::NfTable::from_le_bytes(&nf_raw.bytes)
+                    .map_err(|e| grim_core::error::Error::Config(format!("neutrino nf_table: {e}")))?;
+                let cb_entries = if ws.has_tensor("trellis_codebook") {
+                    let cb_raw = ws.get_raw_packed("trellis_codebook")?;
+                    grim_quant::neutrino::parse_trellis_codebook(&cb_raw.bytes)
+                        .map_err(|e| grim_core::error::Error::Config(format!("neutrino trellis_codebook: {e}")))?
+                        .len()
+                } else {
+                    0
+                };
+                eprintln!(
+                    "[neutrino] loaded nf_table ({} f16 centroids) and trellis_codebook ({cb_entries} entries)",
+                    nf_table.len()
+                );
                 return Err(grim_core::error::Error::Config(
-                    "neutrino-2-packed.gguf detected (nf_table + nf_q3/nf_q4/nf_data/tb_data); \
-                     full nf_tail + tcq1..tcq2 unpacker into Inkling2Loop is required before load"
+                    "neutrino-2-packed.gguf tables loaded; nf_data attention + tb_data layer wiring remaining"
                         .into(),
                 ));
             }
