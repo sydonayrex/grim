@@ -1,7 +1,8 @@
 # Debug & Tuning Environment Variables
 
 Full reference for every `GRIM_*` environment variable actually read
-somewhere under `crates/` (161 variables as of 2026-12-23).
+somewhere under `crates/` (192 variables as of 2026-12-27; includes the Qwen4
+device-first defaults and kill switches).
 `docs/configuration.md` covers the 27 core runtime knobs plus
 `grim.toml` precedence; this document is the complete debug/tuning
 surface: name, polarity (which values turn it on/off), default, and
@@ -55,6 +56,7 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_FLASH_DECODE_MIN_KV` | integer KV length threshold | `256` (RDNA3/4) / `512` (other) | grim-backend-rocm |
 | `GRIM_FP16_ACT` | `== "1"` enables on-device FP32-to-FP16 pre-quantize path | off | grim-backend-rocm |
 | `GRIM_FP16_VERIFY` | `== "1"` enables quantize/dequantize round-trip verify | off | grim-backend-rocm |
+| `GRIM_GHOST_RAVEN` | default-on runtime gate for the GhostRaven W4 BF16-dot arm; `0` / `false` / `off` disables it in favor of the earlier path | on | grim-backend-rocm |
 | `GRIM_GLA_FUSED` | any value except `0` / `false` enables the fused state-update/output path | on | grim-backend-rocm |
 | `GRIM_GLA_STATE_FP8` | any value except `0` / `false` enables FP8 GLA state | off | grim-backend-rocm |
 | `GRIM_GPUS` | comma-separated ordinals, one per TP rank | all visible | grim-backend-rocm, grim-cli, grim-core, grim-engine |
@@ -69,9 +71,9 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_MOE_EXPERT_RUN` | `1` / `true` / `on` enables the expert-run MoE arm (one weight panel per expert run instead of per routed slot; IQ3_S) | off | grim-backend-rocm |
 | `GRIM_MXFP4_FUSED_GEMM` | `1` / `true` forces on; `0` / `false` / `off` / `no` forces off | arch-confirmed (RDNA4 gfx12x, UDNA gfx13x, CDNA4 gfx95x) | grim-backend-rocm |
 | `GRIM_Q4K_REPRO` | `set` (`=1`) enables Q4K repro diag tests | off | grim-backend-rocm |
-| `GRIM_QSA_DEVICE_GATHER` | `0` / `false` / `off` / `no` forces the host QSA indexer/masked-softmax path | on | grim-models-transformer, grim-core |
-| `GRIM_QSA_DEVICE_POOL` | `0` / `false` / `off` / `no` disables the device QSA indexer pool (still refused under capture) | on | grim-models-transformer |
-| `GRIM_QSA_DEVICE_SELECT` | `0` / `false` / `off` / `no` forces host-side QSA selection (device select otherwise) | on | grim-backend-rocm, grim-models-transformer |
+| `GRIM_QSA_DEVICE_GATHER` | default-on device-side QSA gather-attend; `0` / `false` / `off` / `no` (trimmed, case-insensitive) forces the host QSA indexer/masked-softmax path and propagates to the full host fallback | on | grim-models-transformer, grim-core |
+| `GRIM_QSA_DEVICE_POOL` | default-on T8 device QSA indexer pool (keeps raw indexer keys on device); `0` / `false` / `off` / `no` disables it (still refused under capture and on host fallback/bounds-check/wide prefill chunks) | on | grim-models-transformer |
+| `GRIM_QSA_DEVICE_SELECT` | default-on device-side QSA top-k selection; `0` / `false` / `off` / `no` forces host-side selection (and restores the old `indexer_top_k` graph-capture limit) | on | grim-backend-rocm, grim-models-transformer |
 | `GRIM_Q4K_TILED` | `1` / `true` / `on` enables the tiled Q4K path | off | grim-backend-rocm |
 | `GRIM_RCCL_TOPOLOGY` | `symmetric` / `asymmetric` (test assertion selector) | unset (no assertion) | grim-backend-rocm |
 | `GRIM_ROCM_MANAGED_ALLOCATIONS` | `1` / `true` / `always` forces managed memory; `auto` uses VRAM checks | unset (off) | grim-backend-rocm |
@@ -108,6 +110,7 @@ Build-time discovery (`ROCM_PATH`, `HIP_PATH`) is honored by BOTH `grim-backend-
 | `GRIM_LFM2_MXFP4_QKV` | on unless `0` / `false` / `off` | on | grim-engine |
 | `GRIM_MAX_LOADED_MODELS` | integer idle-model eviction cap (read once at engine construction) | `4` | grim-engine |
 | `GRIM_MEMORY_RESERVE_GB` | integer GB | `2` | grim-engine |
+| `GRIM_MTP_VERIFY_GRAPH` | `GraphEnv::mtp_verify` is opt-out (`0` / `false` / `off` / `no` disables the generic M2 verify graph); for Qwen4's fixed-shape `M=2`/`M=3` MTP verify graph with device rollback it is opt-in (`1` / `true` / `on`, trimmed, case-insensitive) and fails closed when host QSA is active | off for Qwen4 fixed-shape verify graph (generic M2: on) | grim-core, grim-models-transformer, grim-speculative |
 | `GRIM_RADIX` | on unless `0` / `false` / `off` | on | grim-engine, grim-server |
 | `GRIM_SCYTHE_INFERENCE` | `1` / `true` / `on` enables multi-GPU capability profiling | off | grim-engine |
 | `GRIM_SCYTHE_RING_RESIDENT` | `== "1"` enables the resident-ring experiment (test) | off | grim-engine |
@@ -201,23 +204,38 @@ re-read the process environment.
 | `GRIM_DECODE_GRAPH_M2` | on unless `0` / `false` / `off` / `no`; multi-row verify graph; folded into `GraphPolicy` - warns once, kept one phase | on | grim-core, grim-models, grim-speculative |
 | `GRIM_DELTANET_GDL` | `1` / `true` / `on` opts the DeltaNet base into GDL | off | grim-models |
 | `GRIM_FLASH_DECODE_GRAPH` | `1` / `true` enables the inner GDN fast-decode arm (a sub-arm of block capture, no policy bit of its own); folded into `GraphEnv` - warns once, kept one phase | off | grim-models |
+| `GRIM_FLASH_MTP` | default-on kill switch for the Qwen4 MTP draft provider (`qwen4_mtp::flash_mtp_gate`): `0` / `false` / `off` (trimmed, case-insensitive) disables it. Depth is decided at load (`GRIM_MTP_DEPTH` / `GRIM_MTP_DRAFT_ITERS`, else 2, clamped to `MTP_MAX_DRAFT_DEPTH = 4`). Note: the older `native_mtp::flash_mtp_enabled()` head-load probe keeps its historical `1` / `true` (or `GRIM_MTP=1` / `true` / `on`) polarity | on | grim-models-transformer, grim-engine |
 | `GRIM_FUSED_FFN` | on unless `== "0"` (ROCm Q8_0 gate/up fusion) | on | grim-models |
 | `GRIM_FUSED_QKV` | on unless `== "0"` | on | grim-models |
-| `GRIM_INKLING2_CAPTURE_PLACEMENT` | `1` requests Inkling capture placement (`GraphPolicy::placement`); opt-in this phase, `=0` is the opt-out once Phase 4 adopts it | off | grim-models |
+| `GRIM_INKLING2_CAPTURE_PLACEMENT` | `GraphPolicy::placement`; default-on since 2026-12-23 (owner decision after the two-card parity audit), `0` / `false` / `off` / `no` opts out | on | grim-models, grim-core |
+| `GRIM_INKLING2_EXPERT_PTRS` | `1` / `true` / `on` opts the Radiance/Strata-style pointer-table indirection (hot-plug expert banks) in | off | grim-models-transformer |
+| `GRIM_INKLING2_FUSED_RMSNORM_Q81` | on unless `== "0"` (fused RMSNorm+Q8_1 prequantize in the Inkling2 loop, source of the Qwen4 `GRIM_QWEN4_FUSED_NORM` transfer) | on | grim-models-transformer |
 | `GRIM_LFM2_F32_HEAD` | `== "1"` forces the f32 head table | off (packed Q8_0 path) | grim-models |
 | `GRIM_MOE_CARD_FLOOR_BYTES` | bytes integer; minimum free bytes kept on a card when the usage-weighted tier plan checks each tier against its device | `536870912` (512 MiB) | grim-models |
+| `GRIM_MOE_CACHE_CAP` | integer max resident experts for heat-ranked promotion in offloaded MoE banks; clamped `4..=256` | `8` | grim-nn, grim-models-transformer |
 | `GRIM_MOE_CHARON` | on unless `== "0"` (per-expert loop reference when off) | on | grim-models |
 | `GRIM_MOE_HEAT_PROFILE` | path to a `HeatProfile` v1 JSON artifact; consumed only with `GRIM_MOE_TIER_PLAN=1`; missing, invalid or dimension-mismatched profiles keep the slot-count placement | unset | grim-models |
 | `GRIM_MOE_TIER_PLAN` | `== "1"` enables the usage-weighted, size-aware expert tier plan from `GRIM_MOE_HEAT_PROFILE` (ignored under capture placement) | off | grim-models |
 | `GRIM_EXFOLD_CALIBRATE` | `1` / `true` / `on` runs load-time ExFold projector calibration | off | grim-models |
 | `GRIM_PREFILL_DEPTH` | integer; during prefill only the first N layers write the shared KV cache (decode always writes all) | unset (all) | grim-models |
 | `GRIM_PREFILL_LAYERS` | integer; during prefill only the first N layers run (POP) | unset (all) | grim-models |
+| `GRIM_MTP_DEPTH` | integer draft depth, clamped `1..=4` (`MTP_MAX_DRAFT_DEPTH`); `GRIM_MTP_DRAFT_ITERS` is the fallback alias. Read at Qwen4 MTP load, not on the hot path | `2` (with `GRIM_FLASH_MTP` on) | grim-models-transformer, grim-models, grim-cli |
+| `GRIM_MTP_MIN_CONF` | float confidence cutoff for Qwen4 MTP: the first draft row is always emitted, subsequent rows require `>= GRIM_MTP_MIN_CONF` | `0.65` | grim-models-transformer, grim-models |
 | `GRIM_MTP_VOCAB_TIERS` | `1` / `true` / `on` enables adaptive draft-vocab tiering (explicit `GRIM_MTP_DRAFT_VOCAB` always wins) | off | grim-speculative, grim-models |
 | `GRIM_WIDE_SUFFIX_VERIFY` | `1` / `true` / `on` enables bucketed wide suffix verify with AIMD length control | off | grim-speculative |
 | `GRIM_MXFP4_PARITY_DEBUG` | `set` enables the plain-F32 harness-isolation leg | off | grim-models |
+| `GRIM_QSA_BOUNDS_CHECK` | `set` enables host-mirror QSA bounds assertions; disables the T8 device indexer pool and makes the Qwen4 MTP verify graph fail closed (no silent host fallback) | off | grim-models-transformer |
+| `GRIM_QSA_HOST_FALLBACK` | `1` / `true` / `on` forces the host QSA indexer/selection path (disables the device pool and makes the Qwen4 MTP verify graph fail closed) | off (device-first) | grim-models-transformer |
 | `GRIM_QSA_KV_F32` | `1` / `true` / `on` forces the dense f32 KV arena at head_dim 256 (debug override) | off | grim-models |
+| `GRIM_QSA_STAGE_TIMES` | `set` emits per-sub-stage QSA host timings (including the configured host-fallback line) | off | grim-models-transformer |
+| `GRIM_QWEN38_QSA` | on unless `0` / `false` / `off` / `no`; enables sparse QSA attention | on | grim-models-transformer |
 | `GRIM_QWEN4_DECODE_GRAPH` | on unless `0` / `false` / `off` / `no`; Qwen4 per-layer block graph; folded into `GraphPolicy` - warns once, kept one phase | on | grim-models |
-| `GRIM_QWEN4_VERIFY_GRAPH` | `1` / `true` also captures MTP verify windows of 3..=8 rows (opt-in until Phase 4 measures capture parity against eager) | off | grim-models |
+| `GRIM_QWEN4_FUSED_NORM` | `1` / `true` / `on` opts the single-launch `grim_ghost_raven_rmsnorm_q8_1` dual-output kernel at Qwen4 block norms for `rows <= 8`; default `0` preserves bitwise parity of F32 consumers | off | grim-models-transformer, grim-backend-rocm |
+| `GRIM_QWEN4_GHOST_RAVEN` | default-on Qwen4 GhostRaven `{IQ4_NL, Q3_K}` grouped MoE arm; `0` / `false` / `off` (also uppercase `FALSE` / `OFF`) falls back to the dot4 mirror arm of `launch_dot4_moe_grouped_batched` | on | grim-models-transformer, grim-backend-rocm |
+| `GRIM_QWEN4_HEAT` | default-on decaying route-heat recording and online hot-expert promotion for offloaded MoE banks; `0` / `false` / `off` / `no` (trimmed, case-insensitive) disables both | on | grim-nn, grim-models-transformer |
+| `GRIM_QWEN4_HEAT_PROMOTE_EVERY` | integer route interval between hot-expert promotion checks (clamped `>= 1`), bounded by `GRIM_MOE_CACHE_CAP` | `32` | grim-nn |
+| `GRIM_QWEN4_PAIR` | `== "1"` enables the GhostCrow fused `gate+up` grouped MoE GEMV arm (`M <= 8`) | off | grim-models-transformer, grim-backend-rocm |
+| `GRIM_QWEN4_ROUTER_PER_ROW` | on unless `0` / `false` / `off` / `no`; default keeps the legacy per-row router A/B control, opt-out enables the batched 4-wave FP32 GEMV on verify windows (`2..=8`) | on (legacy router) | grim-models-transformer |
 | `GRIM_RMSNORM_ROPE` | on unless `== "0"` | on | grim-models |
 | `GRIM_ROPE_DEV_BASE` | on unless `== "0"` (device-side RoPE base table) | on | grim-models |
 
@@ -275,3 +293,18 @@ re-read the process environment.
 | Variable | Polarity | Default | Owner(s) |
 |---|---|---|---|
 | `GRIM_Q4K_MODEL` | model path for the Q4K reference test | `models/MiniCPM5-1B-Q4_K_M.gguf` | grim-quant |
+
+## Related `.grim` conversion flags
+
+These are CLI flags, not `GRIM_*` environment variables, but they select the
+runtime expert formats used by the Qwen4 device-first path:
+
+- `--qwen4-expert-format <q3k|iq4nl>` on `grim convert` and `grim oxidizer convert`
+  (default unset): adds `GrimQuantOverride` entries pinning every present
+  `blk.<0..=40>.ffn_{gate,up,down}_exps.weight` tensor (including `blk.40` MTP
+  experts) to `GgufDType::Q3_K` or `GgufDType::IQ4_NL`, the two formats served
+  by `GRIM_QWEN4_GHOST_RAVEN`. Other values are rejected with
+  `invalid --qwen4-expert-format '<val>' (expected q3k or iq4nl)`. Output `.grim`
+  metadata is unchanged, so `Qwen38FlashNextConfig::from_qwen4exp_metadata` is
+  unaffected. Use it without `--format q3k` / `--format iq4nl` (those `--format`
+  names are not in `pack_tensors`'s supported format set).

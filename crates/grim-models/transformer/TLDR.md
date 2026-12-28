@@ -93,10 +93,44 @@ Inherit the root chain (`../../../TLDR.md`); this crate narrows it by task:
   While the driver captures, inner block/tail/GDN graphs stand down (nested-graph rule,
   `block_graph_allowed`). The eager KV seeding hook is still empty - the arenas stay in
   the session - so an eager fallback always has intact state.
-- **Qwen4 verify capture is opt-in.** `GRIM_QWEN4_VERIFY_GRAPH=1|true` (default off)
-  extends per-layer block-graph capture to MTP verify windows of 3..=8 rows; widths 1
-  and 2 keep their existing defaults. Off until capture parity against eager is
-  measured.
+- **Qwen4 device-first QSA contract (2026-12-27).** `qsa_device_gather_enabled()`,
+  `qsa_device_select_enabled()` and `qsa_device_pool_enabled()` are default ON;
+  `0` / `false` / `off` / `no` (trimmed, case-insensitive) are the explicit
+  opt-outs. The T8 `QsaIndexerPool` keeps raw indexer keys on device, device
+  top-k select and `launch_ghost_raven_qsa_gather_attend_k8v4_devidx` keep
+  selected K/V on device, and persistent scratch is pre-grown to the full K8V4
+  arena capacity so graph replay does no host sync or device allocation. Host
+  paths (`GRIM_QSA_HOST_FALLBACK=1|true|on`, `GRIM_QSA_DEVICE_GATHER=0`,
+  `GRIM_QSA_DEVICE_SELECT=0`, `GRIM_QSA_DEVICE_POOL=0`,
+  `GRIM_QSA_BOUNDS_CHECK=set`) remain A/B/debug switches; `qwen4_step_refusal`
+  (`WholeStepRefusal`) and the Qwen4 MTP fixed-shape verify graph fail closed on
+  those triggers (no silent host substitution inside a captured graph).
+- **QSA 2048 graph cliff removed.** Host QSA selection's blocking readback
+  forced `qsa_graph_len_ok` to refuse capture at `indexer_top_k` (2048).
+  With device selection default-on, `qsa_graph_len_ok` requires only
+  `len + max(seq_len, 1) < cap`; the `indexer_top_k` limit returns when
+  `GRIM_QSA_DEVICE_SELECT=0`. Arena capacity still bounds capture because the
+  captured kernels index a fixed-capacity K8V4 arena.
+- **Qwen4 MTP default-on and verify capture.** `GRIM_FLASH_MTP` is the
+  default-on kill switch for `Qwen4MtpProvider` (`0` / `false` / `off` disables);
+  depth is decided at load (`GRIM_MTP_DEPTH` / `GRIM_MTP_DRAFT_ITERS`, default
+  2, clamped to `MTP_MAX_DRAFT_DEPTH = 4`) and `GRIM_MTP_MIN_CONF` (default
+  `0.65`) always emits the first draft row. The fixed-shape `M=2` / `M=3` MTP
+  verify graph with device rollback is opt-in via
+  `GRIM_MTP_VERIFY_GRAPH=1|true|on` (default off; `GraphEnv::mtp_verify` itself
+  is opt-out for the generic M2 graph) and fails closed on host-QSA or
+  verify-seed errors. The older `native_mtp::flash_mtp_enabled()` head-load
+  probe keeps its `1|true` (or `GRIM_MTP=1|true|on`) polarity.
+- **Qwen4 expert formats and heat residency.** `grim convert` /
+  `grim oxidizer convert --qwen4-expert-format {q3k|iq4nl}` pins
+  `blk.<0..=40>.ffn_{gate,up,down}_exps.weight` to `Q3_K` / `IQ4_NL`, the
+  formats served by `GRIM_QWEN4_GHOST_RAVEN` (default on; `0|false|off` falls
+  back to the dot4 mirror arm) and `GRIM_QWEN4_PAIR=1` (GhostCrow fused
+  gate+up). `GRIM_QWEN4_HEAT` (default on; `0|false|off|no` opts out) records
+  decaying route heat for hot-expert promotion
+  (`GRIM_QWEN4_HEAT_PROMOTE_EVERY=32`, `GRIM_MOE_CACHE_CAP=8`);
+  `GRIM_QWEN4_FUSED_NORM=1` opts into `grim_ghost_raven_rmsnorm_q8_1` on
+  `rows <= 8` windows.
 - **Rowwise arms are an ablation knob.** `GRIM_KDA_ROWWISE_ATTN=1|on|true` (opt-in,
   batch >= 2 only) runs per-row M=1 GEMV paths for FFN, fused QKV and the attention
   q/k/v arms instead of the batched M-row GEMMs; the batched kernels sum in a
@@ -129,7 +163,7 @@ Adding a model:
 Debugging:
 
 - Localize arithmetic bugs with a per-layer reference built from the block's own weights and llama.cpp line citations (pattern: `tests/qwen35_layer_reference.rs`); whole-model "gibberish" runs cannot say which layer is wrong.
-- Escape hatches: `GRIM_DECODE_GRAPH=0`, `GRIM_FUSED_QKV=0`, `GRIM_FUSED_ADD_NORM=0`, `GRIM_FUSED_ATTN_O=0`, `GRIM_MOE_CHARON=0`. `GRIM_D2D_TRACE=1` traces why a D2D decode path declined; `GRIM_FLASH_PROFILE=1` enables the Qwen3.8-Flash-Next stage/D2H probe.
+- Escape hatches: `GRIM_DECODE_GRAPH=0`, `GRIM_FUSED_QKV=0`, `GRIM_FUSED_ADD_NORM=0`, `GRIM_FUSED_ATTN_O=0`, `GRIM_MOE_CHARON=0`; Qwen4 defaults: `GRIM_FLASH_MTP=0`, `GRIM_QSA_DEVICE_GATHER=0`, `GRIM_QSA_DEVICE_SELECT=0`, `GRIM_QSA_DEVICE_POOL=0`, `GRIM_QWEN4_GHOST_RAVEN=0`, `GRIM_QWEN4_HEAT=0`. `GRIM_MTP_VERIFY_GRAPH=1` arms the fixed-shape MTP verify graph. `GRIM_D2D_TRACE=1` traces why a D2D decode path declined; `GRIM_FLASH_PROFILE=1` enables the Qwen3.8-Flash-Next stage/D2H probe.
 - `README.md` documents only the Qwen3.8-Flash-Next API; `src/lib.rs` is the real export index.
 
 # Verification
