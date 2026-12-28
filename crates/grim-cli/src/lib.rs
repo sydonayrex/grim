@@ -30,6 +30,7 @@ pub mod distill_fm;
 pub mod doctor;
 pub mod echo;
 pub mod eval;
+pub mod oxidizer;
 pub mod recipe;
 pub mod template_registry;
 pub mod train;

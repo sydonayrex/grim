@@ -477,6 +477,98 @@ impl EmbedSidecars {
     }
 }
 
+/// GhostRaven-supported formats for Qwen4 MoE expert tensors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen4ExpertFormat {
+    Q3k,
+    Iq4Nl,
+}
+
+impl Qwen4ExpertFormat {
+    /// Parse the `--qwen4-expert-format` value.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "q3k" => Some(Self::Q3k),
+            "iq4nl" => Some(Self::Iq4Nl),
+            _ => None,
+        }
+    }
+}
+
+/// Build per-tensor `GrimQuantOverride` entries for every Qwen4 MoE expert
+/// tensor present in `names` (layers 0..=40, covering `blk.40` MTP experts).
+pub fn qwen4_expert_overrides(
+    names: &[String],
+    fmt: Qwen4ExpertFormat,
+) -> Vec<grim_format::gguf::GrimQuantOverride> {
+    let over = match fmt {
+        Qwen4ExpertFormat::Q3k => GgufDType::Q3K,
+        Qwen4ExpertFormat::Iq4Nl => GgufDType::IQ4_NL,
+    };
+    let effective_bpw = match fmt {
+        Qwen4ExpertFormat::Q3k => 3,
+        Qwen4ExpertFormat::Iq4Nl => 4,
+    };
+    let mut overrides = Vec::new();
+    for l in 0..=40u32 {
+        for leaf in [
+            "ffn_gate_exps.weight",
+            "ffn_up_exps.weight",
+            "ffn_down_exps.weight",
+        ] {
+            let name = format!("blk.{l}.{leaf}");
+            if names.iter().any(|n| n == &name) {
+                overrides.push(grim_format::gguf::GrimQuantOverride {
+                    tensor_name: name.clone(),
+                    effective_bpw,
+                    override_dtype: over,
+                    importance_score: 0.0,
+                    layout_hint: None,
+                });
+            }
+        }
+    }
+    overrides
+}
+
+/// CPU-only conversion helper for the synthetic Qwen4 expert-format tests.
+/// `format` is `"q3k"` or `"iq4nl"`; `pin_experts` enables the Qwen4 expert
+/// override list. GPU initialization is disabled so no HIP device is needed.
+pub fn cmd_oxidizer_convert_for_test(
+    model_path: &str,
+    output_path: &str,
+    format: &str,
+    pin_experts: bool,
+) -> Result<(), String> {
+    let qwen4_expert_format = if pin_experts {
+        Some(
+            Qwen4ExpertFormat::parse(format)
+                .ok_or_else(|| format!("unknown qwen4 expert format '{format}'"))?,
+        )
+    } else {
+        None
+    };
+    let target_bpw = match qwen4_expert_format {
+        Some(Qwen4ExpertFormat::Iq4Nl) => 4.5,
+        _ => 3.4,
+    };
+    cmd_oxidizer_convert(
+        model_path,
+        output_path,
+        target_bpw,
+        0,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+        &Default::default(),
+        qwen4_expert_format,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_oxidizer_convert(
     model_path: &str,
     output_path: &str,
@@ -489,6 +581,7 @@ pub fn cmd_oxidizer_convert(
     mut progress: Option<&mut (dyn FnMut(&str, usize, usize) + Send + Sync)>,
     target_format: Option<&str>,
     embed: &EmbedSidecars,
+    qwen4_expert_format: Option<Qwen4ExpertFormat>,
 ) -> Result<(), String> {
     // GRIM-FORMAT DEFAULT (user directive): a .grim conversion with no
     // --format names GSQ-RCO 3.5-bit (tag 81). The .grim container is
@@ -711,6 +804,13 @@ pub fn cmd_oxidizer_convert(
             alloc.len()
         ));
         grim_meta.rco_allocation = Some(alloc);
+    }
+    // Qwen4 MoE experts: pin declared tensor dtypes to a GhostRaven-supported
+    // format (`Q3_K` or `IQ4_NL`), leaving all other tensors on the RCO ladder.
+    if let Some(fmt) = qwen4_expert_format {
+        grim_meta
+            .quant_overrides
+            .extend(qwen4_expert_overrides(&names, fmt));
     }
     // SIDECAR 2 — calibration: per-tensor importance scores embedded so
     // re-quantization does not depend on a loose `.importance.json`.

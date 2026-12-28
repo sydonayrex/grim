@@ -900,6 +900,9 @@ enum Commands {
         /// Default when omitted: `gsqrco3p5`.
         #[arg(long)]
         format: Option<String>,
+        /// Force Qwen4 MoE expert tensors to a GhostRaven format.
+        #[arg(long, value_parser = ["q3k", "iq4nl"])]
+        qwen4_expert_format: Option<String>,
         /// Embed a multimodal projector GGUF (mmproj) as an in-file sidecar.
         /// Required for multimodal models; harmless/optional on text-only.
         /// With no path, a sibling mmproj GGUF next to --input is auto-detected.
@@ -1181,6 +1184,9 @@ enum OxidizerCommands {
         /// Pack weights in a specific format (see `grim convert --format`).
         #[arg(long)]
         format: Option<String>,
+        /// Force Qwen4 MoE expert tensors to a GhostRaven format.
+        #[arg(long, value_parser = ["q3k", "iq4nl"])]
+        qwen4_expert_format: Option<String>,
         /// Offload tensor dequantization to host ROCm GPU during conversion (GPU-first with CPU fallback).
         #[arg(long, default_value_t = true)]
         gpu: bool,
@@ -2778,6 +2784,7 @@ async fn main() -> Result<()> {
             wave,
             gpu,
             format,
+            qwen4_expert_format,
             embed_mmproj,
             embed_imatrix,
             embed_mtp,
@@ -2889,6 +2896,9 @@ async fn main() -> Result<()> {
                     imatrix: embed_imatrix,
                     mtp: embed_mtp,
                 },
+                qwen4_expert_format
+                    .as_deref()
+                    .and_then(oxidizer::Qwen4ExpertFormat::parse),
             ) {
                 prog.finish();
                 eprintln!("Conversion failed: {e}");
@@ -3005,6 +3015,7 @@ async fn main() -> Result<()> {
                     wave,
                     gpu,
                     format,
+                    qwen4_expert_format,
                 } => {
                     let wave_override = match wave.to_ascii_lowercase().as_str() {
                         "w32" => Some(grim_format::WaveSize::W32),
@@ -3033,6 +3044,9 @@ async fn main() -> Result<()> {
                         Some(&mut cb),
                         format.as_deref(),
                         &Default::default(),
+                        qwen4_expert_format
+                            .as_deref()
+                            .and_then(oxidizer::Qwen4ExpertFormat::parse),
                     ) {
                         prog.finish();
                         eprintln!("oxidizer convert failed: {e}");

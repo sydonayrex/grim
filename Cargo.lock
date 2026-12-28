@@ -2684,6 +2684,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "grim-backend-cpu",
+ "grim-cli",
  "grim-quant",
  "grim-tensor",
  "half",

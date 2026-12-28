@@ -717,12 +717,28 @@ fn convert_to_grim_inner(
     let profile = gcn_to_profile(target_gcn);
     let wave = wave.unwrap_or_else(|| crate::format::WaveSize::from_gcn(target_gcn));
 
+    // Caller-pinned overrides (e.g. `--qwen4-expert-format`) name the exact
+    // scheme the packer must emit for those tensors, so pass them down before
+    // packing rather than only mixing them in during the dedup below.
+    let caller_overrides: std::collections::HashMap<
+        String,
+        crate::gguf::GrimQuantOverride,
+    > = caller_metadata
+        .as_ref()
+        .map(|m| {
+            m.quant_overrides
+                .iter()
+                .map(|ov| (ov.tensor_name.clone(), ov.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
     let (entries, ext_entries, mut discovered_overrides) = build_entries_from_source(
         input_path,
         target_bpw,
         evopress_bitwidths.clone(),
         wave,
         target_format.as_deref(),
+        &caller_overrides,
         &mut progress,
         gpu_dequant,
     )?;
@@ -890,6 +906,7 @@ fn build_entries_from_source(
     evopress_bitwidths: Option<Vec<u32>>,
     wave: crate::format::WaveSize,
     target_format: Option<&str>,
+    caller_overrides: &std::collections::HashMap<String, crate::gguf::GrimQuantOverride>,
     progress: &mut Option<&mut (dyn FnMut(&str, usize, usize) + Send + Sync)>,
     gpu_dequant: Option<&(dyn GpuDequant + Sync)>,
 ) -> Result<(
@@ -911,6 +928,7 @@ fn build_entries_from_source(
             progress,
             gpu_dequant,
             target_format,
+            caller_overrides,
         )
 
     } else if lower.ends_with(".safetensors") || lower.ends_with(".bin") {
@@ -979,6 +997,7 @@ fn build_entries_from_source(
             progress,
             gpu_dequant,
             target_format,
+            caller_overrides,
         )
     } else {
         Err(Error::Backend(format!(
@@ -1004,6 +1023,7 @@ fn pack_tensors(
     progress: &mut Option<&mut (dyn FnMut(&str, usize, usize) + Send + Sync)>,
     gpu_dequant: Option<&(dyn GpuDequant + Sync)>,
     target_format: Option<&str>,
+    caller_overrides: &std::collections::HashMap<String, crate::gguf::GrimQuantOverride>,
 ) -> Result<(
     Vec<(crate::format::GrimTensorEntry, Vec<u8>)>,
     Vec<crate::spec::GrimTensorExt>,
@@ -1264,6 +1284,69 @@ fn pack_tensors(
             };
 
             let f32_values = f32_values;
+
+            // Caller-pinned dtype (`--qwen4-expert-format`): when the caller
+            // explicitly declares Q3_K or IQ4_NL for a tensor, pack with that
+            // exact encoder instead of any RCO/format tier. The discovered
+            // override below then carries the same scheme through the dedup
+            // in `convert_to_grim_inner`, so serialized `quant_overrides`
+            // always describes the actual bytes in the file (never a Q6_K or
+            // GSQ-RCO payload declared as Q3_K).
+            if let Some(pinned) = caller_overrides.get(name.as_str()) {
+                let (block, bits, gdtype) = match pinned.override_dtype {
+                    crate::gguf::GgufDType::Q3K => (256usize, 3u8, crate::gguf::GgufDType::Q3K),
+                    crate::gguf::GgufDType::IQ4_NL => {
+                        (32usize, 4u8, crate::gguf::GgufDType::IQ4_NL)
+                    }
+                    _ => (0, 0, crate::gguf::GgufDType::F32),
+                };
+                let last_dim = meta.shape.last().copied().unwrap_or(0);
+                if block != 0
+                    && meta.shape.len() >= 2
+                    && meta.shape.iter().all(|d| *d > 0)
+                    && last_dim >= 64
+                    && last_dim % block == 0
+                    && elem_count % block == 0
+                {
+                    let bytes = match gdtype {
+                        crate::gguf::GgufDType::Q3K => grim_quant::quant_q3k(&f32_values),
+                        crate::gguf::GgufDType::IQ4_NL => grim_quant::quant_iq4nl(&f32_values),
+                        _ => unreachable!(),
+                    }
+                    .map_err(|e| {
+                        Error::Backend(format!("pinned {gdtype:?} quant for '{name}': {e}"))
+                    })?;
+                    let entry = crate::format::GrimTensorEntry {
+                        name: name.clone(),
+                        shape: meta.shape.clone(),
+                        base_bitwidth: bits,
+                        payload_offset: 0,
+                        payload_size: bytes.len() as u64,
+                        outlier_count: 0,
+                        outlier_offset: 0,
+                        ..Default::default()
+                    };
+                    let ext = crate::spec::GrimTensorExt {
+                        tensor_name: name.clone(),
+                        block_size: block as u16,
+                        ..Default::default()
+                    };
+                    let override_ = crate::gguf::GrimQuantOverride {
+                        tensor_name: name.clone(),
+                        effective_bpw: pinned.effective_bpw,
+                        override_dtype: gdtype,
+                        importance_score: pinned.importance_score,
+                        layout_hint: pinned.layout_hint.clone(),
+                    };
+                    let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(ref mtx) = progress_mutex {
+                        if let Ok(mut cb) = mtx.lock() {
+                            cb("pack", count, total);
+                        }
+                    }
+                    return Ok(((entry, bytes), ext, Some(override_)));
+                }
+            }
 
             // TRANSFORM PRELUDE SCOPE: SmoothQuant + SpinQuant alter the
             // WEIGHT distribution only — they are quantization preprocessing
@@ -2259,6 +2342,7 @@ mod tests {
             &mut progress,
             None,
             Some("gsq_rco_3p5"),
+            &HashMap::new(),
         )
         .expect("pack_tensors succeeds");
         assert_eq!(packed.len(), 1);
@@ -2283,6 +2367,7 @@ mod tests {
             &mut progress,
             None,
             Some("gsq_rco_3p5"),
+            &HashMap::new(),
         )
         .expect("pack_tensors succeeds");
         assert_eq!(packed8[0].0.base_bitwidth, 8);
@@ -2305,6 +2390,7 @@ mod tests {
             &mut progress,
             None,
             None,
+            &HashMap::new(),
         )
         .expect("pack_tensors succeeds");
         assert_eq!(
@@ -2331,6 +2417,7 @@ mod tests {
             &mut progress,
             None,
             Some("gsq_rco_3p5"),
+            &HashMap::new(),
         )
         .expect("pack_tensors succeeds");
         assert_eq!(packed2.len(), 1);
@@ -2389,6 +2476,7 @@ mod tests {
             &mut progress,
             None,
             Some("gsq_rco_3p5"),
+            &HashMap::new(),
         )
         .expect("3-D expert stack packs");
         assert_eq!(packed_exps[0].0.base_bitwidth, 2);
@@ -2430,6 +2518,7 @@ mod tests {
             &mut progress,
             None,
             Some("gsq_rco_3p5"),
+            &HashMap::new(),
         )
         .expect("IQ3_S expert bank passes through");
         assert_eq!(packed_kq[0].1, kq_bytes, "bank bytes must be verbatim");
