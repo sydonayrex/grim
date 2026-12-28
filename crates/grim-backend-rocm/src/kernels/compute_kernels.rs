@@ -2,6 +2,44 @@
 
 /// HIP source for the six non-QKV compute kernels. [see: `crate::compute_kernel_source`]
 pub const OTHER_KERNEL_SOURCE: &str = r#"
+// Portable f32 exponential with a bit-identical host twin (see
+// `tests/common/gdn_device_exp.rs`). Uses explicit FMA Horner evaluation on a
+// Cody-Waite-reduced argument so hipRTC and Rust libm agree to the last bit
+// without paying for FP64 `exp` in the hot GDN/SiLU loops.
+__device__ __forceinline__ float grim_portable_expf(float x) {
+#pragma clang fp contract(off)
+    if (x < -80.0f) return 0.0f;
+    if (x > 80.0f) return 3.402823466e+38f;
+    const float kf = floorf(x * 1.4426950408889634f + 0.5f);
+    const float r = fmaf(kf, -0.6931471805599453f, x);
+    float p = 0.0000248015873015873f;   // 1/8!
+    p = fmaf(p, r, 0.0001984126984126984f); // 1/7!
+    p = fmaf(p, r, 0.001388888888888889f);  // 1/6!
+    p = fmaf(p, r, 0.008333333333333333f);  // 1/5!
+    p = fmaf(p, r, 0.041666666666666664f);  // 1/4!
+    p = fmaf(p, r, 0.16666666666666666f);   // 1/3!
+    p = fmaf(p, r, 0.5f);                   // 1/2!
+    p = fmaf(p, r, 1.0f);                   // 1/1!
+    p = fmaf(p, r, 1.0f);                   // 1/0!
+    return p * __uint_as_float((unsigned int)(((int)kf + 127) << 23));
+}
+
+// Bit-identical host twin of `portable_sqrt` in `tests/common/gdn_device_exp.rs`.
+// Three Newton steps from a bit-trick seed are accurate to ~1 ulp for positive
+// normal f32 inputs; unlike RDNA4 hardware `sqrtf`, the result is reproducible
+// on both hipRTC and Rust libm.
+__device__ __forceinline__ float grim_portable_sqrtf(float x) {
+#pragma clang fp contract(off)
+    const unsigned int bits = __float_as_uint(x);
+    float r = __uint_as_float(0x5f3759dfu - (bits >> 1));
+    const float h = 0.5f * x;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        r = r * (1.5f - (h * r) * r);
+    }
+    return x * r;
+}
+
 extern "C" __global__ void grim_add(float* a, float* b, float* c, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -251,14 +289,14 @@ extern "C" __global__ void grim_sigmoid(const float* x, float* out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float v = x[i];
-    out[i] = 1.0f / (1.0f + expf(-v));
+    out[i] = 1.0f / (1.0f + grim_portable_expf(-v));
 }
 
 extern "C" __global__ void grim_sigmoid_mul(const float* gate, float* out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float v = gate[i];
-    float s = 1.0f / (1.0f + expf(-v));
+    float s = 1.0f / (1.0f + grim_portable_expf(-v));
     out[i] *= s;
 }
 
@@ -1399,6 +1437,7 @@ grim_loop_blend_f32(const float* __restrict__ a,
 }
 
 // The previous one-thread-per- element form made EVERY thread walk the whole row - O(row_len^2) loads.
+#pragma clang fp contract(off)
 extern "C" __global__ void __launch_bounds__(256)
 grim_rms_norm(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ out,
               int row_len, float eps, int total) {
@@ -1419,7 +1458,7 @@ grim_rms_norm(const float* __restrict__ x, const float* __restrict__ w, float* _
     #pragma unroll 8
     for (int col = lane; col < row_len; col += 32) {
         const float v = x_row[col];
-        ss = fmaf(v, v, ss);
+        ss = ss + v * v;
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -1427,17 +1466,18 @@ grim_rms_norm(const float* __restrict__ x, const float* __restrict__ w, float* _
     }
     // Match CPU reference: `inv = 1.0 / sqrt(ss/dim + eps)` then `x * inv * w`
     // (not `rms = sqrt(...)` then `x * w / rms` — these differ by 1 ulp in f32).
-    float inv_rms = 1.0f / sqrtf(ss / (float)row_len + eps);
+    float inv_rms = 1.0f / grim_portable_sqrtf(ss / (float)row_len + eps);
     for (int col = lane; col < row_len; col += 128) {
         const int c1 = col + 32;
         const int c2 = col + 64;
         const int c3 = col + 96;
-        o_row[col] = x_row[col] * inv_rms * w[col];
-        if (c1 < row_len) o_row[c1] = x_row[c1] * inv_rms * w[c1];
-        if (c2 < row_len) o_row[c2] = x_row[c2] * inv_rms * w[c2];
-        if (c3 < row_len) o_row[c3] = x_row[c3] * inv_rms * w[c3];
+        o_row[col] = (x_row[col] * inv_rms) * w[col];
+        if (c1 < row_len) o_row[c1] = (x_row[c1] * inv_rms) * w[c1];
+        if (c2 < row_len) o_row[c2] = (x_row[c2] * inv_rms) * w[c2];
+        if (c3 < row_len) o_row[c3] = (x_row[c3] * inv_rms) * w[c3];
     }
 }
+#pragma clang fp contract(on)
 
 // Decode-only RMS norm for m=1 (single row) with wide row_len: an entire 256-thread block
 // (8 warps) cooperates on the single row. Each lane accumulates across stride 256.
@@ -2223,15 +2263,16 @@ __device__ __forceinline__ void short_conv1d_causal_step_dev(
     float* __restrict__ conv_state,
     float* __restrict__ out,
     int idx, int channels, int kernel_size) {
+#pragma clang fp contract(off)
     const int c = idx % channels;
     float val = x[idx];
     int state_offset = idx * (kernel_size - 1);
-    float sum = val * weight[c * kernel_size + (kernel_size - 1)];
-    for (int k = 0; k < kernel_size - 1; ++k) {
-        sum += conv_state[state_offset + k] * weight[c * kernel_size + k];
-    }
-    if (bias) {
-        sum += bias[c];
+    // Tap order k = 0..kernel_size-1 matches host `short_conv1d` bit-for-bit
+    // (bias first, then history taps, then the new input at the last tap).
+    float sum = bias ? bias[c] : 0.0f;
+    for (int k = 0; k < kernel_size; ++k) {
+        const float v = (k == kernel_size - 1) ? val : conv_state[state_offset + k];
+        sum += v * weight[c * kernel_size + k];
     }
     out[idx] = sum;
 
@@ -2550,16 +2591,15 @@ extern "C" __global__ void grim_kda_gated_delta_rule_step(
 // the key head for value head h is h % num_k (`ggml_repeat_4d` tiles the key
 // heads across the value heads), and q and v are the SAME value-stream slice.
 __device__ inline float kda_silu_dev(float x) {
-    return x / (1.0f + expf(-x));
+    return x / (1.0f + grim_portable_expf(-x));
 }
 
 __device__ inline float kda_softplus_dev(float x) {
-    // Mirrors the host `kda_softplus` branch for bit-comparable behaviour:
-    // exp(x) overflows well before ln_1p does, and the small-x tail is
-    // exactly exp(x) to within f32 precision.
+    // Mirrors `portable_softplus` in `tests/common/gdn_device_exp.rs`:
+    // `log(1 + exp(x))` in f64 rounded to f32, with the same overflow guard.
     if (x > 20.0f) return x;
-    if (x < -20.0f) return expf(x);
-    return log1pf(expf(x));
+    if (x < -20.0f) return grim_portable_expf(x);
+    return (float)log((double)(1.0 + (double)grim_portable_expf(x)));
 }
 
 // Device-callable core of `grim_kda_gated_delta_rule_batched`: one
@@ -2567,6 +2607,7 @@ __device__ inline float kda_softplus_dev(float x) {
 // of the q/k streams, the decay/gate arithmetic, the state update and the head
 // output. Extracted so the persistent ring's RECURRENT arm can run it inline
 // instead of launching a separate kernel. The body is byte-for-byte the kernel's.
+#pragma clang fp contract(off)
 __device__ __forceinline__ void kda_delta_rule_batched_dev(
     const float* conv_out, const float* alpha, const float* beta,
     const float* dt_bias, const float* ssm_a,
@@ -2579,6 +2620,7 @@ __device__ __forceinline__ void kda_delta_rule_batched_dev(
     float* nk_out = nullptr, float* v_out = nullptr,
     float* decay_out = nullptr, float* beta_out = nullptr
 ) {
+#pragma clang fp contract(off)
     int h = idx / head_dim;
     int j = idx - h * head_dim;
 
@@ -2594,8 +2636,8 @@ __device__ __forceinline__ void kda_delta_rule_batched_dev(
 
     // gate = softplus(alpha + dt_bias) * ssm_a, beta = sigmoid(beta).
     float gate = kda_softplus_dev(alpha[h] + dt_bias[h]) * ssm_a[h];
-    float beta_val = 1.0f / (1.0f + expf(-beta[h]));
-    float decay = expf(gate);
+    float beta_val = 1.0f / (1.0f + grim_portable_expf(-beta[h]));
+    float decay = grim_portable_expf(gate);
     if (decay_out && j == 0) decay_out[h] = decay;
     if (beta_out && j == 0) beta_out[h] = beta_val;
     if (v_out) v_out[h * head_dim + j] = kda_silu_dev(v_raw[j]);
@@ -2635,8 +2677,8 @@ __device__ __forceinline__ void kda_delta_rule_batched_dev(
         kss += kk * kk;
         qss += qq * qq;
     }
-    float kden = sqrtf(kss + eps);
-    float qden = sqrtf(qss + eps);
+    float kden = grim_portable_sqrtf(kss + eps);
+    float qden = grim_portable_sqrtf(qss + eps);
 
     float* s_row = S + ((long long)h * head_dim + j) * head_dim;
     float* s_row_out = (S_out ? S_out : S) + ((long long)h * head_dim + j) * head_dim;
@@ -2716,7 +2758,7 @@ __device__ __forceinline__ void kda_delta_rule_batched_dev(
     // gated_delta_net.cu:281. The chunked path folds the same factor into the
     // query instead (delta-net-base.cpp:47). The gated RMS norm downstream
     // cancels most of it, but not exactly, because of its eps.
-    acc[idx] = a * rsqrtf((float) head_dim);
+    acc[idx] = a * (1.0f / sqrtf((float)head_dim));
 }
 
 extern "C" __global__ void grim_kda_gated_delta_rule_batched(
@@ -2733,6 +2775,7 @@ extern "C" __global__ void grim_kda_gated_delta_rule_batched(
         idx, num_v, num_k, head_dim, eps, nullptr, nk_out, v_out, decay_out, beta_out
     );
 }
+#pragma clang fp contract(on)
 
 // Second half of the batched KDA step: one thread per value head reduces its
 // d_v accumulators, then applies the reference's `build_norm_gated` - RMS over

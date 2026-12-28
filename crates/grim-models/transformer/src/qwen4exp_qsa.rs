@@ -582,8 +582,17 @@ pub fn masked_gqa_attention(
             }
             let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0.0f32;
+            // Compute `exp` in f64 then round to f32: this is the correctly
+            // rounded f32 exponential used by the device QSA gather kernel
+            // (`(float)exp((double)(s - mx))`). Host `f32::exp()` (glibc
+            // `expf`) differs by 1 ULP on some inputs, which flips a handful
+            // of output bits in bitwise parity gates over long selections.
             for s in &mut scores {
-                *s = if s.is_finite() { (*s - mx).exp() } else { 0.0 };
+                *s = if s.is_finite() {
+                    (((*s - mx) as f64).exp()) as f32
+                } else {
+                    0.0
+                };
                 sum += *s;
             }
             if sum > 0.0 {

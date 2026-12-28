@@ -26,9 +26,6 @@ use grim_models_transformer::qwen4exp_flash_next::{
     qsa_device_select_host_indices, qwen4_device_argmax_enabled, qwen4_fused_norm_enabled,
     rmsnorm_quant_q81,
 };
-use grim_models_transformer::qwen4exp_gdn::{
-    gated_delta_net_forward, GdnParams, KdaHeadPairing, Qwen38GdnCache,
-};
 use grim_models_transformer::qwen4exp_gdn_device::{
     gdn_decode_step_on_device, gdn_sequence_on_device, Qwen38GdnDeviceCache,
 };
@@ -39,6 +36,10 @@ use grim_models_transformer::qwen4exp_qsa::{
 #[path = "common/qsa_k8v4_oracle.rs"]
 mod qsa_k8v4_oracle;
 use qsa_k8v4_oracle::{k8_round_trip, v4_round_trip};
+
+#[path = "common/gdn_device_exp.rs"]
+mod gdn_device_exp;
+use gdn_device_exp::{host_grim_rms_norm, host_kda_step, portable_sigmoid};
 
 fn lcg(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed;
@@ -409,15 +410,20 @@ fn gdn_device_step_rows_match_host_bitwise() -> GrimResult<()> {
     let ssm_a = dev_f32(&dev, ord, &ssm_a_vec, vec![n_v_heads])?;
     let norm_w = dev_f32(&dev, ord, &norm_w_vec, vec![val_head_dim])?;
 
-    // Host oracle: one `short_conv1d` + `gated_delta_net_forward` per step,
-    // then the output gate, matching `gdn_decode_step_on_device` exactly.
+    // Host oracle: bitwise twin of the device GDN step sequence:
+    // `short_conv1d` -> `grim_kda_gated_delta_rule_batched` -> `grim_rms_norm`
+    // -> `grim_sigmoid` -> `grim_mul`. The legacy `gated_delta_net_forward`
+    // reference uses a different norm convention (`v / rms` vs `v * inv_rms`,
+    // query pre-scaling vs state read-out scaling) and fmaf/libm order, so it
+    // cannot be a bitwise oracle for the ROCm path.
     let conv_w_cpu = cpu_tensor(conv_w_vec.clone(), Shape::new(vec![conv_dim, taps]));
-    let mut host_cache = Qwen38GdnCache::new(n_v_heads, val_head_dim, val_head_dim, taps, conv_dim);
+    let mut host_ssm = vec![0.0f32; n_v_heads * head_dim * head_dim];
     let need = (taps - 1) * conv_dim;
+    let mut host_conv_state = vec![0.0f32; need];
     let mut host_out = Vec::with_capacity(seq * val_dim);
     for t in 0..seq {
         let mut state_t = cpu_tensor(
-            host_cache.conv_state[..need].to_vec(),
+            host_conv_state.clone(),
             Shape::new(vec![1, taps - 1, conv_dim]),
         );
         let qkv_b1 = cpu_tensor(
@@ -425,32 +431,25 @@ fn gdn_device_step_rows_match_host_bitwise() -> GrimResult<()> {
             Shape::new(vec![1, 1, conv_dim]),
         );
         let conv_out = short_conv1d(&qkv_b1, &conv_w_cpu, None, Some(&mut state_t))?.to_vec_f32()?;
-        let hist = state_t.to_vec_f32()?;
-        host_cache.conv_state[..need].copy_from_slice(&hist[..need]);
-        let conv_mix: Vec<f32> = conv_out.iter().map(|v| v / (1.0 + (-v).exp())).collect();
-        let mut gdn_out = vec![0.0f32; val_dim];
-        gated_delta_net_forward(
-            &GdnParams {
-                conv_mix: &conv_mix,
-                alpha: &alpha[t * n_v_heads..(t + 1) * n_v_heads],
-                beta: &beta[t * n_v_heads..(t + 1) * n_v_heads],
-                a: &ssm_a_vec,
-                dt_bias: &dt_bias_vec,
-                norm: &norm_w_vec,
-                eps,
-                n_v_heads,
-                n_k_heads,
-                head_dim,
-                conv_dim,
-                seq_len: 1,
-                pairing: KdaHeadPairing::Interleaved,
-            },
-            &mut host_cache,
-            &mut gdn_out,
-        )?;
+        host_conv_state.copy_from_slice(&state_t.to_vec_f32()?[..need]);
+        let mut acc = vec![0.0f32; val_dim];
+        host_kda_step(
+            &conv_out,
+            &alpha[t * n_v_heads..(t + 1) * n_v_heads],
+            &beta[t * n_v_heads..(t + 1) * n_v_heads],
+            &dt_bias_vec,
+            &ssm_a_vec,
+            &mut host_ssm,
+            &mut acc,
+            n_v_heads,
+            n_k_heads,
+            head_dim,
+            eps * head_dim as f32,
+        );
+        let normed = host_grim_rms_norm(&acc, &norm_w_vec, n_v_heads, head_dim, eps);
         for i in 0..val_dim {
             let s = gate[t * val_dim + i];
-            host_out.push(gdn_out[i] / (1.0 + (-s).exp()));
+            host_out.push(normed[i] * portable_sigmoid(s));
         }
     }
 
@@ -479,7 +478,7 @@ fn gdn_device_step_rows_match_host_bitwise() -> GrimResult<()> {
     .to_vec_f32()?;
     assert_bitwise(&dev_seq_out, &host_out, "gdn_sequence_on_device output");
     let dev_ssm = dev_cache.ssm_state.to_vec_f32()?;
-    assert_bitwise(&dev_ssm, &host_cache.ssm_state, "gdn_sequence_on_device ssm_state");
+    assert_bitwise(&dev_ssm, &host_ssm, "gdn_sequence_on_device ssm_state");
 
     // Device per-step arm: `seq` calls to `gdn_decode_step_on_device`.
     let mut step_cache = Qwen38GdnDeviceCache::new(&device, conv_dim, taps, n_v_heads, head_dim)?;
@@ -499,7 +498,7 @@ fn gdn_device_step_rows_match_host_bitwise() -> GrimResult<()> {
     assert_bitwise(&step_out, &host_out, "gdn_decode_step_on_device output");
     assert_bitwise(
         &step_cache.ssm_state.to_vec_f32()?,
-        &host_cache.ssm_state,
+        &host_ssm,
         "gdn_decode_step_on_device ssm_state",
     );
     Ok(())

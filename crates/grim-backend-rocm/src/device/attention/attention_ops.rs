@@ -622,6 +622,7 @@ impl AttentionOps for RocmDevice {
         // projection path this makes a row bitwise equal to standalone M=1.
         if seq_len <= 3
             && kv_is_f32
+            && kv_seq_len >= self.flash_decode_min_kv()
             && kv_seq_len >= seq_len
             && window.is_none()
             && out_max.is_none()
@@ -654,14 +655,18 @@ impl AttentionOps for RocmDevice {
                     } else {
                         // Below the flash-decode minimum the M=1 path runs the
                         // scalar kernel; re-enter with one row so this row is
-                        // served by exactly the same launch.
+                        // served by exactly the same launch. Keep the full
+                        // `kv_seq_len` (part of the autotune block-dim key) and
+                        // advance `cache_offset` by `r`: both must match a
+                        // standalone M=1 call with `(kv_seq_len, cache_offset+r)`
+                        // for bitwise row parity, not just the same causal bound.
                         let (row_out, h_out) = self.qkv_attention(
                             &q_tmp,
                             k_s,
                             v_s,
                             nkv_r,
-                            kv_r,
-                            cache_offset,
+                            kv_seq_len,
+                            cache_offset + r as u32,
                             window,
                             &row_shape,
                             out_max,

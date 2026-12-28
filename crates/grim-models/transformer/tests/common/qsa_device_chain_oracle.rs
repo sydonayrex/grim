@@ -244,7 +244,10 @@ pub fn qsa_device_chain_parity(
     idx_st.write_host_f32(&vec![f32::from_bits((-1i32) as u32); seq_len * width])?;
     let cnt_st = dev.alloc_u8_uninit(seq_len * 4)?;
     let len_st = dev.alloc_u8_uninit(4)?;
-    len_st.write_host_f32(&[pre as f32])?;
+    // `len_dev` is an i32 cell bumped by `grim_bump_i32`, not an f32: write
+    // the integer bit pattern so `grim_bump_i32_slots` advances `pre` by
+    // `seq_len` instead of adding 1 to the IEEE-754 bits of `(float)pre`.
+    len_st.write_host_f32(&[f32::from_bits(pre as i32 as u32)])?;
 
     let zeros = vec![0.0f32; (k_bytes.max(v_bytes) / 4).max(1)];
     let k8_st = dev.alloc_u8_uninit(k_bytes)?;

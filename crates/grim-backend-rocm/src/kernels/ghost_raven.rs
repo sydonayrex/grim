@@ -899,6 +899,7 @@ extern "C" __global__ void grim_ghost_raven_top1_conf_f32(
 // id_stride]` with `-1` padding beyond the selected count, so `id_stride` is a
 // fixed launch-time width across graph replays. `n_ids <= 4096` (launcher
 // checked). One block per (row, head), 256 threads (one output channel each).
+#pragma clang fp contract(off)
 extern "C" __global__ void grim_ghost_raven_qsa_gather_attend_k8v4_devidx(
     const float* __restrict__ q, const uint8_t* __restrict__ k8, const uint8_t* __restrict__ v4,
     const int32_t* __restrict__ ids, int n_ids, float* __restrict__ out,
@@ -954,7 +955,9 @@ extern "C" __global__ void grim_ghost_raven_qsa_gather_attend_k8v4_devidx(
         }
         float sum = 0.0f;
         for (int i = 0; i < s_n_valid; ++i) {
-            const float p = expf(s_p[i] - mx);
+            // `exp()` in f64 then round to f32 matches host libm `expf`
+            // bit-for-bit; hiprtc's f32 `expf` differs by 1 ULP.
+            const float p = (float)exp((double)(s_p[i] - mx));
             s_p[i] = p;
             sum += p;
         }
@@ -988,6 +991,7 @@ extern "C" __global__ void grim_ghost_raven_qsa_gather_attend_k8v4_devidx(
         out[out_off + d] = acc;
     }
 }
+#pragma clang fp contract(on)
 
 // Capture-safe block-score kernel for the device-select chain: identical
 // arithmetic to `grim_qsa_index_score_rows`, but `complete` is read from
@@ -1201,10 +1205,13 @@ extern "C" __global__ void grim_ghost_raven_qsa_append_pool_devlen(
         const int block_id = pos / r;
         const float blk_pos = (float)(block_id * r);
         if (tid < half) {
-            float freq = 1.0f / powf(rope_theta, (2.0f * (float)tid) / (float)rotary_dim);
+            // Match host libm `powf`/`sin_cos` bit-for-bit at large RoPE
+            // positions (pos ~ 2048): libdevice f32 `powf` can be 1 ULP off,
+            // which shifts the angle by ~1e-4 rad and breaks the 1e-4 gate.
+            float freq = (float)(1.0 / pow((double)rope_theta, (double)((2.0f * (float)tid) / (float)rotary_dim)));
             float angle = blk_pos * freq;
-            float c = cosf(angle);
-            float s = sinf(angle);
+            float c = (float)cos((double)angle);
+            float s = (float)sin((double)angle);
             float x0 = s_vec[tid];
             float x1 = s_vec[tid + half];
             s_vec[tid] = x0 * c - x1 * s;
@@ -1257,10 +1264,10 @@ extern "C" __global__ void grim_ghost_raven_qsa_norm_rope_q(
         dst[tid] = s_x[tid];
     }
     if (half > 0 && tid < half) {
-        const float freq = 1.0f / powf(rope_theta, (2.0f * (float)tid) / (float)rotary_dim);
+        const float freq = (float)(1.0 / pow((double)rope_theta, (double)((2.0f * (float)tid) / (float)rotary_dim)));
         const float angle = (float)pos * freq;
-        float c = 0.0f, s = 0.0f;
-        sincosf(angle, &s, &c);
+        const float c = (float)cos((double)angle);
+        const float s = (float)sin((double)angle);
         const float x0 = s_x[tid];
         const float x1 = s_x[tid + half];
         dst[tid] = x0 * c - x1 * s;

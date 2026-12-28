@@ -3134,7 +3134,7 @@ pub fn qsa_device_select_and_gather_k8v4(
     scores_buf[..block_scores.len()].copy_from_slice(&block_scores);
 
     let q_st = dev.from_cpu(q, &Shape::new(vec![q_dim]), grim_tensor::DType::F32)?;
-    let _k_st = dev.from_cpu(k, &Shape::new(vec![n_kv * kv_stride]), grim_tensor::DType::F32)?;
+    let k_st = dev.from_cpu(k, &Shape::new(vec![n_kv * kv_stride]), grim_tensor::DType::F32)?;
     let v_st = dev.from_cpu(v, &Shape::new(vec![n_kv * kv_stride]), grim_tensor::DType::F32)?;
     let sc_st = dev.alloc_f32_uninit(&Shape::new(vec![score_stride]))?;
     sc_st.write_host_f32(&scores_buf)?;
@@ -3155,7 +3155,7 @@ pub fn qsa_device_select_and_gather_k8v4(
     let ring = grim_backend_rocm::KvRingPolicy::new(n_kv, 0);
     grim_backend_rocm::launch_kv_append_q81(
         dev,
-        q_st.as_ref(),
+        k_st.as_ref(),
         &len_st,
         &k8_st,
         kv_stride,
