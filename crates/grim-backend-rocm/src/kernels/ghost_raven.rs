@@ -1267,6 +1267,268 @@ extern "C" __global__ void grim_ghost_raven_qsa_norm_rope_q(
         dst[tid + half] = x0 * s + x1 * c;
     }
 }
+
+// ── Qwen4 MoE grouped pointer-table kernels (fmt 7 = IQ4_NL, fmt 3 = Q3_K) ──
+//
+// `grim_ghost_raven_{iq4nl,q3k}_q81_moe_grouped` in dot_gemv.rs use the
+// CONTIGUOUS-bank + expert_map ABI for Inkling2Loop. Qwen4's `Qwen38FusedKqBank`
+// carries one device pointer per expert instead, so these entry points take the
+// same 8-argument pointer-table ABI as `grim_dot4_iq3s_q81_moe_grouped`
+// (`grid = (ceil(N/4), total_slots, 1)`, `block = (32, 1, 1)`).
+//
+// The decode operation order is identical to the contiguous-bank
+// `grim_dot4_{iq4nl,q3k}_q81_moe_grouped` at block=32 (wave=0): same Q8_1
+// block loads, same `grim_sdot4` chain, same `d_w * d_a * (float)pos` product,
+// same `__shfl_xor(16..1)` reduction. GhostRaven and dot4 entry points below
+// share one device helper per format so the two arm selections are bitwise
+// equal by construction (no epsilon). No silent fallback: an unsupported fmt
+// is rejected by the launcher, never mapped onto another decode.
+
+__device__ __forceinline__ void grim_ghost_raven_qwen4_iq4nl_moe_grouped_body(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int total_slots, int N, int K, int shared_a)
+{
+    const int lane = threadIdx.x;
+    const int col_base = blockIdx.x * 4;
+    const int row = blockIdx.y;
+    if (row >= total_slots || col_base >= N) return;
+
+    const int exp = (int)router_experts[row];
+    const unsigned char* B_iq4nl = (const unsigned char*)B_ptrs[exp];
+
+    const int n_blocks = K / 32;
+    const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const long long a_idx = (shared_a > 1) ? ((long long)row / (long long)shared_a) : (shared_a ? 0LL : (long long)row);
+    const unsigned char* a_row = A_q81 + a_idx * a_row_bytes;
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_blocks * 18;
+    const unsigned char* b0 = B_iq4nl + (long long)col_base * col_stride;
+
+    float facc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int blk_base = 0; blk_base < n_blocks; blk_base += 32) {
+        const int blk = blk_base + lane;
+        const bool blk_valid = (blk < n_blocks);
+
+        float d_a = 0.0f;
+        int a4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (blk_valid) {
+            const unsigned char* a_blk = a_row + (long long)blk * GRIM_Q8_1_BYTES;
+            d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+            __builtin_memcpy(a4, a_blk + 4, 32);
+        }
+
+        float d_w[4];
+        grim_u128_a2 qv[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (blk_valid && j < active_cols) {
+                const unsigned char* b_blk = b0 + j * col_stride + (long long)blk * 18;
+                d_w[j] = fp16_to_float_device(((const unsigned short*)b_blk)[0]);
+                qv[j] = *(const grim_u128_a2*)(b_blk + 2);
+            } else {
+                d_w[j] = 0.0f;
+                qv[j] = (grim_u128_a2){0, 0, 0, 0};
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            const unsigned qw[4] = {qv[j].x, qv[j].y, qv[j].z, qv[j].w};
+            int pos = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; w++) {
+                pos = grim_sdot4(a4[w],     grim_kv4_iq4xs_valu_fast(qw[w]),      pos);
+                pos = grim_sdot4(a4[w + 4], grim_kv4_iq4xs_valu_fast(qw[w] >> 4), pos);
+            }
+            facc[j] += d_w[j] * d_a * (float)pos;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            facc[j] += __shfl_xor(facc[j], off);
+    }
+    if (lane == 0) {
+        for (int j = 0; j < active_cols; j++)
+            C[(long long)row * N + col_base + j] = facc[j];
+    }
+}
+
+__device__ __forceinline__ void grim_ghost_raven_qwen4_q3k_moe_grouped_body(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int total_slots, int N, int K, int shared_a)
+{
+    const int lane = threadIdx.x;
+    const int col_base = blockIdx.x * 4;
+    const int row = blockIdx.y;
+    if (row >= total_slots || col_base >= N) return;
+
+    const int exp = (int)router_experts[row];
+    const unsigned char* B_q3k = (const unsigned char*)B_ptrs[exp];
+
+    const int sub   = lane & 7;
+    const int s_id  = lane >> 3;
+    const int half  = sub >> 2;
+    const int j4    = sub & 3;
+    const int odd   = sub & 1;
+    const int shift = 2 * j4;
+    const int is0   = 2 * sub;
+
+    const int n_sb = K / GRIM_Q4K_SUPERBLOCK_SIZE;
+    const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const long long a_idx = (shared_a > 1) ? ((long long)row / (long long)shared_a) : (shared_a ? 0LL : (long long)row);
+    const unsigned char* a_row = A_q81 + a_idx * a_row_bytes;
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 110;
+    const unsigned char* b0 = B_q3k + (long long)col_base * col_stride;
+
+    float facc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+        const int sb = sb_base + s_id;
+        const bool sb_valid = (sb < n_sb);
+        float d_a = 0.0f;
+        int a4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (sb_valid) {
+            const unsigned char* a_blk = a_row + (long long)(sb * 8 + sub) * GRIM_Q8_1_BYTES;
+            d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+            __builtin_memcpy(a4, a_blk + 4, 32);
+        }
+
+        unsigned short d_v[4], sc_lo_v[4], sc_hi_v[4];
+        grim_u128_a2 q_own_v[4], h_own_v[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (sb_valid && j < active_cols) {
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * 110;
+                d_v[j]     = ((const unsigned short*)b_sb)[54];
+                sc_lo_v[j] = *(const unsigned short*)(b_sb + 96 + (is0 & 6));
+                sc_hi_v[j] = *(const unsigned short*)(b_sb + 104 + (is0 & 2));
+                h_own_v[j] = *(const grim_u128_a2*)(b_sb + odd * 16);
+                q_own_v[j] = *(const grim_u128_a2*)(b_sb + 32 + half * 32 + odd * 16);
+            } else {
+                d_v[j] = 0u; sc_lo_v[j] = 0u; sc_hi_v[j] = 0u;
+                h_own_v[j] = (grim_u128_a2){0, 0, 0, 0};
+                q_own_v[j] = (grim_u128_a2){0, 0, 0, 0};
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            const float d = fp16_to_float_device(d_v[j]);
+            const unsigned s0_lo = (unsigned)sc_lo_v[j] & 0xFFu;
+            const unsigned s1_lo = (unsigned)sc_lo_v[j] >> 8;
+            const unsigned s0_hi_b = (unsigned)sc_hi_v[j] & 0xFFu;
+            const unsigned s1_hi_b = (unsigned)sc_hi_v[j] >> 8;
+            const unsigned s0_hi = (s0_hi_b >> (4 * half + 2 * ((is0 >> 2) & 1))) & 0x03u;
+            const unsigned s1_hi = (s1_hi_b >> (4 * half + 2 * (((is0 + 1) >> 2) & 1))) & 0x03u;
+            const unsigned v0 = (half ? ((s0_lo >> 4) & 0x0Fu) : (s0_lo & 0x0Fu)) | (s0_hi << 4);
+            const unsigned v1 = (half ? ((s1_lo >> 4) & 0x0Fu) : (s1_lo & 0x0Fu)) | (s1_hi << 4);
+            const int sc0 = (int)(v0 >= 128u ? (int)v0 - 256 : (int)v0) - 32;
+            const int sc1 = (int)(v1 >= 128u ? (int)v1 - 256 : (int)v1) - 32;
+
+            const grim_u128_a2 q_own = q_own_v[j];
+            const grim_u128_a2 h_own = h_own_v[j];
+            grim_u128_a2 q_part, h_part;
+            q_part.x = (unsigned)__shfl_xor((int)q_own.x, 1);
+            q_part.y = (unsigned)__shfl_xor((int)q_own.y, 1);
+            q_part.z = (unsigned)__shfl_xor((int)q_own.z, 1);
+            q_part.w = (unsigned)__shfl_xor((int)q_own.w, 1);
+            h_part.x = (unsigned)__shfl_xor((int)h_own.x, 1);
+            h_part.y = (unsigned)__shfl_xor((int)h_own.y, 1);
+            h_part.z = (unsigned)__shfl_xor((int)h_own.z, 1);
+            h_part.w = (unsigned)__shfl_xor((int)h_own.w, 1);
+
+            const unsigned qw[8] = {
+                odd ? q_part.x : q_own.x, odd ? q_part.y : q_own.y,
+                odd ? q_part.z : q_own.z, odd ? q_part.w : q_own.w,
+                odd ? q_own.x : q_part.x, odd ? q_own.y : q_part.y,
+                odd ? q_own.z : q_part.z, odd ? q_own.w : q_part.w
+            };
+            const unsigned hw[8] = {
+                odd ? h_part.x : h_own.x, odd ? h_part.y : h_own.y,
+                odd ? h_part.z : h_own.z, odd ? h_part.w : h_own.w,
+                odd ? h_own.x : h_part.x, odd ? h_own.y : h_part.y,
+                odd ? h_own.z : h_part.z, odd ? h_own.w : h_part.w
+            };
+
+            int pos0 = 0, pos1 = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; w++) {
+                const unsigned mag = (qw[w] >> shift) & 0x03030303u;
+                const unsigned hbit = (((~hw[w]) >> sub) & 0x01010101u) * 0xFCu;
+                const int q4 = (int)(mag | hbit);
+                if (w < 4) pos0 = grim_sdot4(a4[w], q4, pos0);
+                else       pos1 = grim_sdot4(a4[w], q4, pos1);
+            }
+            if (sb_valid) {
+                facc[j] += d * d_a * ((float)sc0 * (float)pos0 + (float)sc1 * (float)pos1);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            facc[j] += __shfl_xor(facc[j], off);
+    }
+    if (lane == 0) {
+        for (int j = 0; j < active_cols; j++)
+            C[(long long)row * N + col_base + j] = facc[j];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32) grim_ghost_raven_qwen4_iq4nl_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int total_slots, int N, int K, int shared_a)
+{
+    grim_ghost_raven_qwen4_iq4nl_moe_grouped_body(A_q81, B_ptrs, router_experts, C, total_slots, N, K, shared_a);
+}
+
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_qwen4_iq4nl_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int total_slots, int N, int K, int shared_a)
+{
+    grim_ghost_raven_qwen4_iq4nl_moe_grouped_body(A_q81, B_ptrs, router_experts, C, total_slots, N, K, shared_a);
+}
+
+extern "C" __global__ void __launch_bounds__(32) grim_ghost_raven_qwen4_q3k_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int total_slots, int N, int K, int shared_a)
+{
+    grim_ghost_raven_qwen4_q3k_moe_grouped_body(A_q81, B_ptrs, router_experts, C, total_slots, N, K, shared_a);
+}
+
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_qwen4_q3k_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C,
+    int total_slots, int N, int K, int shared_a)
+{
+    grim_ghost_raven_qwen4_q3k_moe_grouped_body(A_q81, B_ptrs, router_experts, C, total_slots, N, K, shared_a);
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_RAVEN_HIP_SRC`].
@@ -1290,6 +1552,10 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_qsa_block_topk_devlen",
     "grim_ghost_raven_qsa_append_pool_devlen",
     "grim_ghost_raven_qsa_norm_rope_q",
+    "grim_ghost_raven_qwen4_iq4nl_q81_moe_grouped",
+    "grim_dot4_qwen4_iq4nl_q81_moe_grouped",
+    "grim_ghost_raven_qwen4_q3k_q81_moe_grouped",
+    "grim_dot4_qwen4_q3k_q81_moe_grouped",
 ];
 
 /// Runtime gate for the GhostRaven W4 BF16-dot arm (default ON; `GRIM_GHOST_RAVEN=0|false|off` disables).

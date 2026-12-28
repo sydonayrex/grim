@@ -820,6 +820,107 @@ extern "C" __global__ void grim_ghost_crow_iq4_nl_pair_nk_row8_f32(
         }
     }
 }
+
+// Qwen4 MoE fused gate+up grouped GEMV for IQ4_NL (fmt 7) with Q8_1 activations.
+// Pointer-table ABI matching `grim_ghost_raven_qwen4_iq4nl_q81_moe_grouped`
+// (`grid = (ceil(N/4), total_slots, 1)`, `block = (32, 1, 1)`), sharing one
+// activation load between gate and up. The per-block `grim_sdot4` chain,
+// `d_w * d_a * (float)pos` product and `__shfl_xor(16..1)` reduction are
+// identical to the separate GhostRaven IQ4_NL launches, so gate and up outputs
+// are bitwise equal to the unfused arm.
+extern "C" __global__ void __launch_bounds__(32) grim_ghost_crow_qwen4_iq4nl_pair_q81_moe_grouped(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned long long* __restrict__ B_gate_ptrs,
+    const unsigned long long* __restrict__ B_up_ptrs,
+    const unsigned int* __restrict__ router_experts,
+    float* __restrict__ C_gate,
+    float* __restrict__ C_up,
+    int total_slots, int N, int K, int shared_a)
+{
+    const int lane = threadIdx.x;
+    const int col_base = blockIdx.x * 4;
+    const int row = blockIdx.y;
+    if (row >= total_slots || col_base >= N) return;
+
+    const int exp = (int)router_experts[row];
+    const unsigned char* B_gate = (const unsigned char*)B_gate_ptrs[exp];
+    const unsigned char* B_up   = (const unsigned char*)B_up_ptrs[exp];
+
+    const int n_blocks = K / 32;
+    const long long a_row_bytes = (long long)(K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+    const long long a_idx = (shared_a > 1) ? ((long long)row / (long long)shared_a) : (shared_a ? 0LL : (long long)row);
+    const unsigned char* a_row = A_q81 + a_idx * a_row_bytes;
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_blocks * 18;
+    const unsigned char* bg0 = B_gate + (long long)col_base * col_stride;
+    const unsigned char* bu0 = B_up   + (long long)col_base * col_stride;
+
+    float facc_g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float facc_u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int blk_base = 0; blk_base < n_blocks; blk_base += 32) {
+        const int blk = blk_base + lane;
+        const bool blk_valid = (blk < n_blocks);
+
+        float d_a = 0.0f;
+        int a4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (blk_valid) {
+            const unsigned char* a_blk = a_row + (long long)blk * GRIM_Q8_1_BYTES;
+            d_a = fp16_to_float_device(((const unsigned short*)a_blk)[0]);
+            __builtin_memcpy(a4, a_blk + 4, 32);
+        }
+
+        float dg[4], du[4];
+        grim_u128_a2 qg[4], qu[4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (blk_valid && j < active_cols) {
+                const unsigned char* bg = bg0 + j * col_stride + (long long)blk * 18;
+                const unsigned char* bu = bu0 + j * col_stride + (long long)blk * 18;
+                dg[j] = fp16_to_float_device(((const unsigned short*)bg)[0]);
+                du[j] = fp16_to_float_device(((const unsigned short*)bu)[0]);
+                qg[j] = *(const grim_u128_a2*)(bg + 2);
+                qu[j] = *(const grim_u128_a2*)(bu + 2);
+            } else {
+                dg[j] = 0.0f; du[j] = 0.0f;
+                qg[j] = (grim_u128_a2){0, 0, 0, 0};
+                qu[j] = (grim_u128_a2){0, 0, 0, 0};
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            const unsigned qwg[4] = {qg[j].x, qg[j].y, qg[j].z, qg[j].w};
+            const unsigned qwu[4] = {qu[j].x, qu[j].y, qu[j].z, qu[j].w};
+            int pos_g = 0, pos_u = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; w++) {
+                pos_g = grim_sdot4(a4[w],     grim_kv4_iq4xs_valu_fast(qwg[w]),      pos_g);
+                pos_g = grim_sdot4(a4[w + 4], grim_kv4_iq4xs_valu_fast(qwg[w] >> 4), pos_g);
+                pos_u = grim_sdot4(a4[w],     grim_kv4_iq4xs_valu_fast(qwu[w]),      pos_u);
+                pos_u = grim_sdot4(a4[w + 4], grim_kv4_iq4xs_valu_fast(qwu[w] >> 4), pos_u);
+            }
+            facc_g[j] += dg[j] * d_a * (float)pos_g;
+            facc_u[j] += du[j] * d_a * (float)pos_u;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            facc_g[j] += __shfl_xor(facc_g[j], off);
+            facc_u[j] += __shfl_xor(facc_u[j], off);
+        }
+    }
+    if (lane == 0) {
+        for (int j = 0; j < active_cols; j++) {
+            C_gate[(long long)row * N + col_base + j] = facc_g[j];
+            C_up[(long long)row * N + col_base + j]   = facc_u[j];
+        }
+    }
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_CROW_HIP_SRC`].
@@ -835,6 +936,7 @@ pub const GHOST_CROW_KERNELS: &[&str] = &[
     "grim_ghost_crow_q4_k_pair_nk_row8_f32",
     "grim_ghost_crow_q8_pair_nk_row8_f32",
     "grim_ghost_crow_iq4_nl_pair_nk_row8_f32",
+    "grim_ghost_crow_qwen4_iq4nl_pair_q81_moe_grouped",
 ];
 
 /// Runtime gate for the GhostCrow fused paired-projection arm (default ON; `GRIM_GHOST_CROW=0|false|off` disables).

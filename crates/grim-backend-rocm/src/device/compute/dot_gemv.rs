@@ -4242,6 +4242,23 @@ impl RocmDevice {
                     "launch_dot4_moe_grouped: IQ4_XS (fmt 7) requires K % 256 == 0, got K={k}"
                 )));
             }
+            // Qwen4 GhostRaven-supported formats, addressed via `B_ptrs`
+            // (one device pointer per expert). IDs 8/9 extend the 0..7
+            // K-quant ids without colliding with IQ2_S (3) or IQ4_XS (7).
+            // Their dot4 mirrors live in `kernels/ghost_raven.rs` and share
+            // the GhostRaven device helper so both arm selections are bitwise.
+            8 if k % 32 == 0 => "grim_dot4_qwen4_iq4nl_q81_moe_grouped",
+            8 => {
+                return Err(Error::Backend(format!(
+                    "launch_dot4_moe_grouped: Qwen4 IQ4_NL (fmt 8) requires K % 32 == 0, got K={k}"
+                )));
+            }
+            9 if k % 256 == 0 => "grim_dot4_qwen4_q3k_q81_moe_grouped",
+            9 => {
+                return Err(Error::Backend(format!(
+                    "launch_dot4_moe_grouped: Qwen4 Q3_K (fmt 9) requires K % 256 == 0, got K={k}"
+                )));
+            }
             _ => {
                 return Err(Error::Backend(format!(
                     "launch_dot4_moe_grouped: unsupported fmt {fmt}"
@@ -4304,6 +4321,216 @@ impl RocmDevice {
                 arg(&mut k_i),
                 arg(&mut sa_i),
             ],
+        )
+    }
+
+    /// GhostRaven Qwen4 grouped MoE `dot4` GEMV over the per-expert pointer
+    /// table (`B_ptrs[e]`), using the same 8-argument ABI and grid as
+    /// [`Self::launch_dot4_moe_grouped_batched`].
+    ///
+    /// `fmt` is the Qwen4 GhostRaven format id: `7 = IQ4_NL`, `3 = Q3_K`.
+    /// Unsupported formats and misaligned `K` are hard errors (never mapped
+    /// onto another decode). Bitwise equal to the `fmt 8`/`fmt 9` dot4
+    /// arm of [`Self::launch_dot4_moe_grouped_batched`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_ghost_raven_qwen4_moe_grouped(
+        &self,
+        fmt: i32,
+        act_q81: &RocmStorage,
+        b_ptrs: &RocmStorage,
+        router_experts: &RocmStorage,
+        out_storage: &RocmStorage,
+        rows: usize,
+        top_k: usize,
+        n: usize,
+        k: usize,
+        shared_a: bool,
+    ) -> Result<*mut c_void> {
+        let entry = match fmt {
+            7 if k % 32 == 0 => "grim_ghost_raven_qwen4_iq4nl_q81_moe_grouped",
+            7 => {
+                return Err(Error::Backend(format!(
+                    "launch_ghost_raven_qwen4_moe_grouped: IQ4_NL (fmt 7) requires K % 32 == 0, got K={k}"
+                )));
+            }
+            3 if k % 256 == 0 => "grim_ghost_raven_qwen4_q3k_q81_moe_grouped",
+            3 => {
+                return Err(Error::Backend(format!(
+                    "launch_ghost_raven_qwen4_moe_grouped: Q3_K (fmt 3) requires K % 256 == 0, got K={k}"
+                )));
+            }
+            _ => {
+                return Err(Error::Backend(format!(
+                    "launch_ghost_raven_qwen4_moe_grouped: unsupported Qwen4 GhostRaven fmt {fmt}"
+                )));
+            }
+        };
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let total_slots = rows * top_k;
+        let mut a = act_q81.device_ptr_checked()? as *mut c_void;
+        let mut b = b_ptrs.device_ptr_checked()? as *mut c_void;
+        let mut exp = router_experts.device_ptr_checked()? as *mut c_void;
+        let mut c = out_storage.device_ptr_checked()? as *mut c_void;
+        let mut tk_i = total_slots as i32;
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let mut sa_i = if shared_a {
+            if rows > 1 { top_k as i32 } else { 1i32 }
+        } else {
+            0i32
+        };
+        let grid = HipDim3::new(n.div_ceil(4) as u32, total_slots as u32, 1);
+        let block = HipDim3::new(32, 1, 1);
+        moe_arm::note_arm(
+            moe_arm::Launcher::Dot4MoeGroupedBatched,
+            moe_arm::Arm::Dot4MoeGrouped,
+            moe_arm::fmt::kq(moe_arm::fmt::KQ_UNKNOWN, moe_arm::fmt::KQ_UNKNOWN),
+            total_slots,
+        );
+        self.launch_compute_kernel(
+            entry,
+            grid,
+            block,
+            &mut [
+                arg(&mut a),
+                arg(&mut b),
+                arg(&mut exp),
+                arg(&mut c),
+                arg(&mut tk_i),
+                arg(&mut n_i),
+                arg(&mut k_i),
+                arg(&mut sa_i),
+            ],
+        )
+    }
+
+    /// GhostCrow Qwen4 fused `gate+up` grouped MoE GEMV (`GRIM_QWEN4_PAIR=1`).
+    ///
+    /// Replaces two separate projection launches with
+    /// `grim_ghost_crow_qwen4_iq4nl_pair_q81_moe_grouped` over the per-expert
+    /// pointer table (fmt `7 = IQ4_NL`). Packed W4 group-32 blobs use the
+    /// dedicated [`Self::launch_ghost_crow_qwen4_w4_g32_pair`] entry point
+    /// (calling `grim_ghost_crow_w4_g32_pair_nk_row8_f32`) because that kernel
+    /// takes F32 activations, contiguous codes and per-group f32 scales rather
+    /// than a Q8_1 pointer table. Off or unsupported formats are hard errors —
+    /// never a silent fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_ghost_crow_qwen4_gate_up_pair(
+        &self,
+        fmt: i32,
+        act: &RocmStorage,
+        b_gate_ptrs: &RocmStorage,
+        b_up_ptrs: &RocmStorage,
+        router_experts: &RocmStorage,
+        out_gate: &RocmStorage,
+        out_up: &RocmStorage,
+        rows: usize,
+        top_k: usize,
+        n: usize,
+        k: usize,
+        shared_a: bool,
+    ) -> Result<*mut c_void> {
+        if std::env::var("GRIM_QWEN4_PAIR").as_deref() != Ok("1") {
+            return Err(Error::Backend(
+                "launch_ghost_crow_qwen4_gate_up_pair: requires GRIM_QWEN4_PAIR=1".into(),
+            ));
+        }
+        let entry = match fmt {
+            7 if k % 32 == 0 => "grim_ghost_crow_qwen4_iq4nl_pair_q81_moe_grouped",
+            7 => {
+                return Err(Error::Backend(format!(
+                    "launch_ghost_crow_qwen4_gate_up_pair: IQ4_NL (fmt 7) requires K % 32 == 0, got K={k}"
+                )));
+            }
+            _ => {
+                return Err(Error::Backend(format!(
+                    "launch_ghost_crow_qwen4_gate_up_pair: unsupported Qwen4 GhostCrow fmt {fmt}"
+                )));
+            }
+        };
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let total_slots = rows * top_k;
+        let mut a = act.device_ptr_checked()? as *mut c_void;
+        let mut bg = b_gate_ptrs.device_ptr_checked()? as *mut c_void;
+        let mut bu = b_up_ptrs.device_ptr_checked()? as *mut c_void;
+        let mut exp = router_experts.device_ptr_checked()? as *mut c_void;
+        let mut cg = out_gate.device_ptr_checked()? as *mut c_void;
+        let mut cu = out_up.device_ptr_checked()? as *mut c_void;
+        let mut tk_i = total_slots as i32;
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let mut sa_i = if shared_a {
+            if rows > 1 { top_k as i32 } else { 1i32 }
+        } else {
+            0i32
+        };
+        let grid = HipDim3::new(n.div_ceil(4) as u32, total_slots as u32, 1);
+        let block = HipDim3::new(32, 1, 1);
+        moe_arm::note_arm(
+            moe_arm::Launcher::Dot4MoeGateUpGroupedBatched,
+            moe_arm::Arm::Dot4MoeGateUp,
+            moe_arm::fmt::kq(moe_arm::fmt::KQ_UNKNOWN, moe_arm::fmt::KQ_UNKNOWN),
+            total_slots,
+        );
+        self.launch_compute_kernel(
+            entry,
+            grid,
+            block,
+            &mut [
+                arg(&mut a),
+                arg(&mut bg),
+                arg(&mut bu),
+                arg(&mut exp),
+                arg(&mut cg),
+                arg(&mut cu),
+                arg(&mut tk_i),
+                arg(&mut n_i),
+                arg(&mut k_i),
+                arg(&mut sa_i),
+            ],
+        )
+    }
+
+    /// Packed W4 group-32 paired gate+up (`grim_ghost_crow_w4_g32_pair_nk_row8_f32`)
+    /// on the active compute stream, gated by `GRIM_QWEN4_PAIR=1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_ghost_crow_qwen4_w4_g32_pair(
+        &self,
+        a_f32: &RocmStorage,
+        qw_gate: &RocmStorage,
+        qw_up: &RocmStorage,
+        scales_gate: &RocmStorage,
+        scales_up: &RocmStorage,
+        out_gate: &RocmStorage,
+        out_up: &RocmStorage,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<()> {
+        if std::env::var("GRIM_QWEN4_PAIR").as_deref() != Ok("1") {
+            return Err(Error::Backend(
+                "launch_ghost_crow_qwen4_w4_g32_pair: requires GRIM_QWEN4_PAIR=1".into(),
+            ));
+        }
+        if k % 32 != 0 {
+            return Err(Error::Backend(format!(
+                "launch_ghost_crow_qwen4_w4_g32_pair: W4 group-32 requires K % 32 == 0, got K={k}"
+            )));
+        }
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        crate::kernels::ghost_crow::launch_ghost_crow_w4_g32_pair_nk_row8_on_stream(
+            self,
+            a_f32.device_ptr_checked()?,
+            qw_gate.device_ptr_checked()?,
+            qw_up.device_ptr_checked()?,
+            scales_gate.device_ptr_checked()?,
+            scales_up.device_ptr_checked()?,
+            out_gate.device_ptr_checked()?,
+            out_up.device_ptr_checked()?,
+            m as i32,
+            k as i32,
+            n as i32,
+            self.active_stream().cast(),
         )
     }
 

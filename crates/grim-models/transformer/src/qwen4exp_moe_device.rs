@@ -292,11 +292,18 @@ pub fn route_and_dispatch_prefill_gemm(
     }
     // The dequant-once GEMM arm's expert-bank decoder has no IQ4_XS case
     // (`grim_kq_fmt_block_bytes(7)` is 0, so the kernel writes nothing and the
-    // zeros look like a valid result). Refuse loudly; the grouped IQ4_XS arm is
-    // the supported path for this format.
-    if fused.gate_fmt() == 7 || fused.down_fmt() == 7 {
+    // zeros look like a valid result); nor does it decode Qwen4's IQ4_NL (8) or
+    // Q3_K (9). Refuse loudly; the grouped GhostRaven/dot4 arm is the supported
+    // path for those formats.
+    if matches!(
+        fused.gate_fmt(),
+        7 | QWEN4_KQ_FMT_IQ4NL | QWEN4_KQ_FMT_Q3K
+    ) || matches!(
+        fused.down_fmt(),
+        7 | QWEN4_KQ_FMT_IQ4NL | QWEN4_KQ_FMT_Q3K
+    ) {
         return Err(grim_core::error::Error::Backend(
-            "route_and_dispatch_prefill_gemm: no IQ4_XS (fmt 7) decode in the dequant-once GEMM arm; use the grouped arm".into(),
+            "route_and_dispatch_prefill_gemm: no IQ4_XS/IQ4_NL/Q3_K decode in the dequant-once GEMM arm; use the grouped arm".into(),
         ));
     }
     let rows = x.shape().elem_count() / fused.hidden.max(1);
@@ -571,9 +578,48 @@ pub fn route_topk_flash_next_on_device(
     Ok((ids, weights))
 }
 
+/// `kq_native_fmt_id` of Qwen4 GhostRaven-supported `IQ4_NL` experts.
+/// IDs 8/9 extend the existing 0..7 K-quant ids without colliding with
+/// `IQ2_S` (3) or `IQ4_XS` (7).
+pub const QWEN4_KQ_FMT_IQ4NL: i32 = 8;
+/// `kq_native_fmt_id` of Qwen4 GhostRaven-supported `Q3_K` experts.
+pub const QWEN4_KQ_FMT_Q3K: i32 = 9;
+/// `launch_ghost_raven_qwen4_moe_grouped` format id for `IQ4_NL`.
+pub const QWEN4_GHOST_FMT_IQ4NL: i32 = 7;
+/// `launch_ghost_raven_qwen4_moe_grouped` format id for `Q3_K`.
+pub const QWEN4_GHOST_FMT_Q3K: i32 = 3;
+
+/// `GRIM_QWEN4_GHOST_RAVEN` default ON; explicit `0|false|off` falls back to
+/// the dot4 mirror arm of `launch_dot4_moe_grouped_batched`.
+pub fn qwen4_ghost_raven_enabled() -> bool {
+    !matches!(
+        std::env::var("GRIM_QWEN4_GHOST_RAVEN").ok().as_deref(),
+        Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
+    )
+}
+
+/// `GRIM_QWEN4_PAIR=1` enables the GhostCrow fused `gate+up` arm.
+pub fn qwen4_ghost_crow_pair_enabled() -> bool {
+    std::env::var("GRIM_QWEN4_PAIR").as_deref() == Ok("1")
+}
+
+/// GhostRaven format id (`7 = IQ4_NL`, `3 = Q3_K`) when gate and down banks
+/// share a Qwen4 GhostRaven-supported format; otherwise `None` so the caller
+/// stays on the pre-existing K-quant dot4 arms.
+pub fn qwen4_ghost_raven_fmt(fused: &Qwen38FusedKqBank) -> Option<i32> {
+    if fused.gate_fmt() != fused.down_fmt() {
+        return None;
+    }
+    match fused.gate_fmt() {
+        QWEN4_KQ_FMT_IQ4NL => Some(QWEN4_GHOST_FMT_IQ4NL),
+        QWEN4_KQ_FMT_Q3K => Some(QWEN4_GHOST_FMT_Q3K),
+        _ => None,
+    }
+}
+
 /// Maps `KQuantScheme` to `launch_dot4_moe_grouped`'s format id
 /// (0 = IQ3_S, 1 = Q4_K, 2 = IQ3_XXS, 3 = IQ2_S, 4 = IQ2_XS, 5 = IQ2_XXS,
-/// 6 = IQ1_M, 7 = IQ4_XS).
+/// 6 = IQ1_M, 7 = IQ4_XS, 8 = IQ4_NL, 9 = Q3_K).
 pub fn kq_native_fmt_id(dt: &grim_tensor::DType) -> Option<i32> {
     use grim_tensor::dtype::{KQuantScheme, Storage};
     match dt.storage {
@@ -585,6 +631,8 @@ pub fn kq_native_fmt_id(dt: &grim_tensor::DType) -> Option<i32> {
         Storage::KQuant(KQuantScheme::IQ2XXS) => Some(5),
         Storage::KQuant(KQuantScheme::IQ1M) => Some(6),
         Storage::KQuant(KQuantScheme::IQ4XS) => Some(7),
+        Storage::KQuant(KQuantScheme::IQ4NL) => Some(QWEN4_KQ_FMT_IQ4NL),
+        Storage::KQuant(KQuantScheme::Q3K) => Some(QWEN4_KQ_FMT_Q3K),
         _ => None,
     }
 }
@@ -677,6 +725,20 @@ impl Qwen38FusedKqBank {
         // correct walk. Refuse the fused path for BOTH projections (the bank is
         // shared) so the generic per-expert arm runs instead.
         if (g_fmt == 7 || d_fmt == 7) && (hidden % 256 != 0 || inter % 256 != 0) {
+            return None;
+        }
+        // Qwen4 GhostRaven pointer-table kernels walk 32-weight IQ4_NL blocks
+        // (18 B) and 256-weight Q3_K super-blocks (110 B). Refuse the fused
+        // path for misaligned K on either projection rather than reading past
+        // the weight row.
+        if (g_fmt == QWEN4_KQ_FMT_IQ4NL || d_fmt == QWEN4_KQ_FMT_IQ4NL)
+            && (hidden % 32 != 0 || inter % 32 != 0)
+        {
+            return None;
+        }
+        if (g_fmt == QWEN4_KQ_FMT_Q3K || d_fmt == QWEN4_KQ_FMT_Q3K)
+            && (hidden % 256 != 0 || inter % 256 != 0)
+        {
             return None;
         }
         let mut g_u32 = Vec::with_capacity(n * 2);
@@ -1870,6 +1932,107 @@ fn try_qwen4_forest_raven(
     Ok(true)
 }
 
+/// One GhostRaven/dot4 grouped projection over `Qwen38FusedKqBank`'s per-expert
+/// pointer table. `GRIM_QWEN4_GHOST_RAVEN` (default ON) selects the GhostRaven
+/// kernel; explicit `0` selects the bitwise-equal dot4 mirror. Any other fmt
+/// is rejected by the backend launcher, never silently reinterpreted.
+#[allow(clippy::too_many_arguments)]
+fn launch_qwen4_grouped_projection(
+    dev: &grim_backend_rocm::RocmDevice,
+    kq_fmt: i32,
+    ghost_fmt: Option<i32>,
+    act_q81: &grim_backend_rocm::RocmStorage,
+    b_ptrs: &grim_backend_rocm::RocmStorage,
+    router_experts: &grim_backend_rocm::RocmStorage,
+    out: &grim_backend_rocm::RocmStorage,
+    rows: usize,
+    top_k: usize,
+    n: usize,
+    k: usize,
+    shared_a: bool,
+) -> Result<()> {
+    if let Some(gfmt) = ghost_fmt.filter(|_| qwen4_ghost_raven_enabled()) {
+        dev.launch_ghost_raven_qwen4_moe_grouped(
+            gfmt,
+            act_q81,
+            b_ptrs,
+            router_experts,
+            out,
+            rows,
+            top_k,
+            n,
+            k,
+            shared_a,
+        )?;
+    } else {
+        dev.launch_dot4_moe_grouped_batched(
+            kq_fmt,
+            act_q81,
+            b_ptrs,
+            router_experts,
+            out,
+            rows,
+            top_k,
+            n,
+            k,
+            shared_a,
+        )?;
+    }
+    Ok(())
+}
+
+/// Gate+up projections for the Qwen4 fused dispatch. When `GRIM_QWEN4_PAIR=1`
+/// the GhostCrow paired kernel replaces the two separate launches; unsupported
+/// formats fail loudly rather than silently falling back.
+#[allow(clippy::too_many_arguments)]
+fn launch_qwen4_gate_up(
+    dev: &grim_backend_rocm::RocmDevice,
+    kq_fmt: i32,
+    ghost_fmt: Option<i32>,
+    act_q81: &grim_backend_rocm::RocmStorage,
+    g_ptrs: &grim_backend_rocm::RocmStorage,
+    u_ptrs: &grim_backend_rocm::RocmStorage,
+    router_experts: &grim_backend_rocm::RocmStorage,
+    gate_r: &grim_backend_rocm::RocmStorage,
+    up_r: &grim_backend_rocm::RocmStorage,
+    rows: usize,
+    top_k: usize,
+    inter: usize,
+    hidden: usize,
+    shared_a: bool,
+) -> Result<()> {
+    if qwen4_ghost_crow_pair_enabled() {
+        if ghost_fmt != Some(QWEN4_GHOST_FMT_IQ4NL) {
+            return Err(grim_core::error::Error::Backend(format!(
+                "qwen4 GhostCrow paired gate/up requires IQ4_NL (kq fmt {QWEN4_KQ_FMT_IQ4NL}), got kq fmt {kq_fmt}"
+            )));
+        }
+        dev.launch_ghost_crow_qwen4_gate_up_pair(
+            QWEN4_GHOST_FMT_IQ4NL,
+            act_q81,
+            g_ptrs,
+            u_ptrs,
+            router_experts,
+            gate_r,
+            up_r,
+            rows,
+            top_k,
+            inter,
+            hidden,
+            shared_a,
+        )?;
+        return Ok(());
+    }
+    launch_qwen4_grouped_projection(
+        dev, kq_fmt, ghost_fmt, act_q81, g_ptrs, router_experts, gate_r,
+        rows, top_k, inter, hidden, shared_a,
+    )?;
+    launch_qwen4_grouped_projection(
+        dev, kq_fmt, ghost_fmt, act_q81, u_ptrs, router_experts, up_r,
+        rows, top_k, inter, hidden, shared_a,
+    )
+}
+
 /// Fully D2D single-launch MoE (`grim_moe_route_topk` + `grim_moe_fused_dispatch_kq_native`)
 /// with zero `dev.synchronize()` and zero host readback.
 #[allow(clippy::too_many_arguments)]
@@ -2040,7 +2203,25 @@ pub fn route_and_dispatch_fused_kq_native(
     )?;
     if !corvid_ran {
         dev.launch_quantize_q8_1(x_rocm, x_q81_r, 1, fused.hidden)?;
-        if g_fmt == 0 {
+        let ghost_fmt = qwen4_ghost_raven_fmt(fused);
+        if ghost_fmt.is_some() || qwen4_ghost_crow_pair_enabled() {
+            launch_qwen4_gate_up(
+                &dev,
+                g_fmt,
+                ghost_fmt,
+                x_q81_r,
+                g_ptrs,
+                u_ptrs,
+                exp_rocm,
+                gate_r,
+                up_r,
+                1,
+                k,
+                fused.inter,
+                fused.hidden,
+                true,
+            )?;
+        } else if g_fmt == 0 {
             dev.launch_dot4_moe_gate_up_grouped(g_fmt, x_q81_r, g_ptrs, u_ptrs, exp_rocm, gate_r, up_r, k, fused.inter, fused.hidden)?;
         } else {
             dev.launch_dot4_moe_grouped(g_fmt, x_q81_r, g_ptrs, exp_rocm, gate_r, k, fused.inter, fused.hidden, true)?;
@@ -2060,7 +2241,20 @@ pub fn route_and_dispatch_fused_kq_native(
                 .ok_or_else(|| grim_core::error::Error::Backend("fused_kq_native: act not RocmStorage".into()))?;
             dev.launch_quantize_q8_1(act_r, act_q81_r, k, fused.inter)?;
         }
-        dev.launch_dot4_moe_grouped(d_fmt, act_q81_r, d_ptrs, exp_rocm, part_r, k, fused.hidden, fused.inter, false)?;
+        launch_qwen4_grouped_projection(
+            &dev,
+            d_fmt,
+            ghost_fmt,
+            act_q81_r,
+            d_ptrs,
+            exp_rocm,
+            part_r,
+            1,
+            k,
+            fused.hidden,
+            fused.inter,
+            false,
+        )?;
     }
 
     let reduce_scale = if norm_topk { routed_scaling_factor } else { -routed_scaling_factor };
@@ -2203,7 +2397,25 @@ pub fn route_and_dispatch_fused_kq_multi_row(
         )?;
         if !corvid_ran {
             dev.launch_quantize_q8_1(x_r, &sc.all_x_q81, rows, fused.hidden)?;
-            if g_fmt == 0 {
+            let ghost_fmt = qwen4_ghost_raven_fmt(fused);
+            if ghost_fmt.is_some() || qwen4_ghost_crow_pair_enabled() {
+                launch_qwen4_gate_up(
+                    &dev,
+                    g_fmt,
+                    ghost_fmt,
+                    &sc.all_x_q81,
+                    g_ptrs,
+                    u_ptrs,
+                    &sc.all_exp,
+                    &sc.gate_r,
+                    &sc.up_r,
+                    rows,
+                    k,
+                    fused.inter,
+                    fused.hidden,
+                    true,
+                )?;
+            } else if g_fmt == 0 {
                 dev.launch_dot4_moe_gate_up_grouped_batched(
                     g_fmt,
                     &sc.all_x_q81,
@@ -2244,8 +2456,10 @@ pub fn route_and_dispatch_fused_kq_multi_row(
                 )?;
             }
             dev.launch_silu_mul_quantize_q8_1(&sc.gate_r, &sc.up_r, &sc.act_q81_r, total_slots, fused.inter)?;
-            dev.launch_dot4_moe_grouped_batched(
+            launch_qwen4_grouped_projection(
+                &dev,
                 d_fmt,
+                ghost_fmt,
                 &sc.act_q81_r,
                 d_ptrs,
                 &sc.all_exp,
