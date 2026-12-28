@@ -221,6 +221,117 @@ pub fn apply_nf_rot_q(row: &mut [f32], rot_q: &[f32], q_dim: usize) -> Result<()
     Ok(())
 }
 
+/// Number of weights in one Neutrino-2 trellis tile (`144` steps × `4` weights).
+pub const NEUTRINO_TILE_WEIGHTS: usize = 576;
+
+/// Number of steps in one Neutrino-2 trellis tile.
+pub const NEUTRINO_TILE_STEPS: usize = 144;
+
+/// Number of 32-bit words per trellis tile for rate `r in 4..=8`.
+/// Odd rates repeat their last 16 bits in front (`18, 23, 27, 32, 36`).
+pub fn trellis_words_per_tile(rate: u32) -> Option<usize> {
+    match rate {
+        4 => Some(18),
+        5 => Some(23),
+        6 => Some(27),
+        7 => Some(32),
+        8 => Some(36),
+        _ => None,
+    }
+}
+
+/// Exact 16-bit state scramble for Neutrino-2 trellis-coded experts.
+#[inline]
+pub fn trellis_scramble(state: u16) -> u16 {
+    let mut m = state;
+    m ^= m >> 8;
+    m = m.wrapping_mul(0x88B5);
+    m ^= m >> 7;
+    m = m.wrapping_mul(0xDB2D);
+    m ^= m >> 9;
+    m
+}
+
+/// Decode one 16-bit trellis state into 4 weights using `exp_lut_i8`
+/// (`[1024, 4]` signed bytes). `scale` should already include `/ 36.0` when
+/// coming from `tb_scale`.
+#[inline]
+pub fn trellis_decode_step(state: u16, lut_i8: &[[i8; 4]; 1024], scale: f32) -> [f32; 4] {
+    let m = trellis_scramble(state);
+    let entry = lut_i8[(m & 0x03FF) as usize];
+    let rot = ((m >> 14) & 0x03) as usize;
+    let signs = (m >> 10) & 0x0F;
+    let mut out = [0.0f32; 4];
+    for i in 0..4 {
+        let raw = entry[(i + rot) & 3] as f32;
+        let signed = if ((signs >> i) & 1) != 0 { -raw } else { raw };
+        out[i] = signed * scale;
+    }
+    out
+}
+
+/// Read the 16-bit circular bit window ending at bit `end_bit` (exclusive,
+/// MSB-first) from `bits` (`total_bits = 144 * rate`).
+#[inline]
+fn read_circular_u16_msb(tile_bytes: &[u8], total_bits: usize, end_bit: usize) -> u16 {
+    let mut state = 0u16;
+    for k in 0..16 {
+        let pos = (end_bit + total_bits - 16 + k) % total_bits;
+        let byte = tile_bytes[pos >> 3];
+        let bit = (byte >> (7 - (pos & 7))) & 1;
+        state = (state << 1) | (bit as u16);
+    }
+    state
+}
+
+/// Decode one circular MSB-first trellis tile (`18 * rate` bytes) into `576`
+/// rotated-space weights.
+pub fn decode_trellis_tile(
+    tile_bytes: &[u8],
+    rate: u32,
+    lut_i8: &[[i8; 4]; 1024],
+    scale: f32,
+    out: &mut [f32; NEUTRINO_TILE_WEIGHTS],
+) -> Result<()> {
+    if !(4..=8).contains(&rate) {
+        return Err(Error::Backend(format!(
+            "decode_trellis_tile: unsupported rate {rate} (expected 4..=8)"
+        )));
+    }
+    if !scale.is_finite() {
+        return Err(Error::Backend("decode_trellis_tile: non-finite scale".into()));
+    }
+    let need_bytes = (18 * rate) as usize;
+    if tile_bytes.len() < need_bytes {
+        return Err(Error::Backend(format!(
+            "decode_trellis_tile: expected at least {need_bytes} bytes for rate {rate}, got {}",
+            tile_bytes.len()
+        )));
+    }
+    let total_bits = NEUTRINO_TILE_STEPS * rate as usize;
+    for t in 0..NEUTRINO_TILE_STEPS {
+        let end_bit = (t + 1) * rate as usize;
+        let state = read_circular_u16_msb(tile_bytes, total_bits, end_bit);
+        let vals = trellis_decode_step(state, lut_i8, scale);
+        out[t * 4..(t + 1) * 4].copy_from_slice(&vals);
+    }
+    Ok(())
+}
+
+/// Parse a `trellis_codebook` (`I32 [1024]`) tensor into `[[i8; 4]; 1024]`.
+pub fn parse_trellis_codebook(bytes: &[u8]) -> Result<Vec<[i8; 4]>> {
+    if bytes.len() != 1024 * 4 {
+        return Err(Error::Backend(format!(
+            "parse_trellis_codebook: expected 4096 bytes (1024 i32), got {}",
+            bytes.len()
+        )));
+    }
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| [c[0] as i8, c[1] as i8, c[2] as i8, c[3] as i8])
+        .collect())
+}
+
 /// Returns true if a GGUF tensor-name list belongs to a Neutrino-2 packed
 /// checkpoint (`nf_table` plus at least one `nf_q3`/`nf_q4` tensor).
 pub fn is_neutrino_packed_gguf<'a>(tensor_names: impl IntoIterator<Item = &'a str>) -> bool {
@@ -427,5 +538,38 @@ mod tests {
         assert!((r6[0] - 2.0).abs() < 1e-6);
         assert!((r6[1] + 1.0).abs() < 1e-6);
         assert!((r6[2] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn trellis_words_scramble_and_tile_decode() {
+        assert_eq!(trellis_words_per_tile(4), Some(18));
+        assert_eq!(trellis_words_per_tile(5), Some(23));
+        assert_eq!(trellis_words_per_tile(6), Some(27));
+        assert_eq!(trellis_words_per_tile(7), Some(32));
+        assert_eq!(trellis_words_per_tile(8), Some(36));
+        assert_eq!(trellis_words_per_tile(3), None);
+
+        // Exact scramble sanity check (non-identity, deterministic 16-bit mix)
+        let s0 = trellis_scramble(0);
+        assert_eq!(s0, 0);
+        let s1 = trellis_scramble(1);
+        assert_ne!(s1, 1);
+
+        // Parse 1024-entry codebook and decode a rate-4 tile
+        let mut cb_bytes = vec![0u8; 4096];
+        for i in 0..1024 {
+            cb_bytes[i * 4] = 10;
+            cb_bytes[i * 4 + 1] = (-10i8) as u8;
+            cb_bytes[i * 4 + 2] = 20;
+            cb_bytes[i * 4 + 3] = (-20i8) as u8;
+        }
+        let cb_vec = parse_trellis_codebook(&cb_bytes).expect("codebook");
+        let cb_arr: &[[i8; 4]; 1024] = cb_vec.as_slice().try_into().unwrap();
+        let tile = vec![0xA5u8; 18 * 4];
+        let mut out = [0.0f32; NEUTRINO_TILE_WEIGHTS];
+        decode_trellis_tile(&tile, 4, cb_arr, 1.0 / 36.0, &mut out).expect("decode tile");
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(out.iter().any(|&v| v != 0.0));
+        assert!(decode_trellis_tile(&tile, 9, cb_arr, 1.0, &mut out).is_err());
     }
 }
