@@ -1529,6 +1529,106 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_qwen4_q3k_q81_moe_gro
 {
     grim_ghost_raven_qwen4_q3k_moe_grouped_body(A_q81, B_ptrs, router_experts, C, total_slots, N, K, shared_a);
 }
+// Neutrino-2 GhostRaven trellis-coded MoE GEMV (4-wave, block=128).
+// Caches `trellis_codebook` (1024 x u32 = 4 KB) in LDS and decodes 32-row
+// interleaved `tb_data` tiles (`18/23/27/32/36` words per tile for r=4..8).
+static __device__ __forceinline__ unsigned short gr_tb_scramble(unsigned short state) {
+    unsigned short m = state;
+    m ^= (unsigned short)(m >> 8);
+    m = (unsigned short)(m * 0x88B5u);
+    m ^= (unsigned short)(m >> 7);
+    m = (unsigned short)(m * 0xDB2Du);
+    m ^= (unsigned short)(m >> 9);
+    return m;
+}
+
+static __device__ __forceinline__ int gr_tb_words_per_tile(int rate) {
+    switch (rate) {
+        case 4: return 18;
+        case 5: return 23;
+        case 6: return 27;
+        case 7: return 32;
+        case 8: return 36;
+        default: return 0;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_tb_moe_grouped(
+    const float* __restrict__ A_rot,
+    const unsigned int* __restrict__ tb_data,
+    const int* __restrict__ tb_index,
+    const float* __restrict__ tb_scale,
+    const unsigned int* __restrict__ trellis_codebook,
+    const unsigned int* __restrict__ expert_ids,
+    float* __restrict__ C,
+    int k_top, int rows, int cols)
+{
+    __shared__ unsigned int lut_lds[1024];
+    for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
+        lut_lds[i] = trellis_codebook[i];
+    }
+    __syncthreads();
+
+    const int k_idx = blockIdx.y;
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k_idx >= k_top || r >= rows) return;
+
+    const unsigned int e = expert_ids[k_idx];
+    const int word_off = tb_index[e * 2 + 0];
+    const int rate     = tb_index[e * 2 + 1];
+    const int wpt = gr_tb_words_per_tile(rate);
+    if (wpt == 0) return;
+
+    const int tiles_per_row = cols / 576;
+    const int row_group = r >> 5;
+    const int row_in_group = r & 31;
+    const int group_stride = 32 * tiles_per_row * wpt;
+    const int tile_group_base = word_off + row_group * group_stride;
+    const int total_bits = 144 * rate;
+    const int is_odd = rate & 1;
+    const float sc = tb_scale[(size_t)e * rows + r];
+    const float* a_row = A_rot + (size_t)k_idx * cols;
+
+    float acc = 0.0f;
+    for (int t = 0; t < tiles_per_row; ++t) {
+        const unsigned int* t_base = tb_data + tile_group_base + t * wpt * 32 + row_in_group;
+        const float* a_tile = a_row + t * 576;
+        for (int step = 0; step < 144; ++step) {
+            const int end_bit = (step + 1) * rate;
+            unsigned short state = 0;
+            for (int b = 0; b < 16; ++b) {
+                const int pos = (end_bit + total_bits - 16 + b) % total_bits;
+                const int byte_pos = pos >> 3;
+                const int bit_in_byte = 7 - (pos & 7);
+                int w_idx, b_in_w;
+                if (is_odd) {
+                    const int adj = byte_pos + 2;
+                    w_idx = adj >> 2;
+                    b_in_w = 3 - (adj & 3);
+                } else {
+                    w_idx = byte_pos >> 2;
+                    b_in_w = 3 - (byte_pos & 3);
+                }
+                const unsigned int w = t_base[w_idx * 32];
+                const unsigned int byte_val = (w >> (b_in_w * 8)) & 0xFFu;
+                state = (unsigned short)((state << 1) | ((byte_val >> bit_in_byte) & 1u));
+            }
+            const unsigned short m = gr_tb_scramble(state);
+            const unsigned int packed = lut_lds[m & 0x03FFu];
+            const int rot = (m >> 14) & 3;
+            const int signs = (m >> 10) & 0x0F;
+            const int c0 = step * 4;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int lane_b = (i + rot) & 3;
+                const float raw = (float)((signed char)((packed >> (lane_b * 8)) & 0xFFu));
+                const float wv = ((signs >> i) & 1) ? -raw : raw;
+                acc = fmaf(wv, a_tile[c0 + i], acc);
+            }
+        }
+    }
+    C[(size_t)k_idx * rows + r] = acc * sc;
+}
 "#;
 
 /// Kernel symbol names exported by [`GHOST_RAVEN_HIP_SRC`].
@@ -1556,6 +1656,7 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_dot4_qwen4_iq4nl_q81_moe_grouped",
     "grim_ghost_raven_qwen4_q3k_q81_moe_grouped",
     "grim_dot4_qwen4_q3k_q81_moe_grouped",
+    "grim_ghost_raven_tb_moe_grouped",
 ];
 
 /// Runtime gate for the GhostRaven W4 BF16-dot arm (default ON; `GRIM_GHOST_RAVEN=0|false|off` disables).
@@ -1592,6 +1693,69 @@ pub fn ghost_raven_ideal_for(m: usize, k: usize, fmt: GhostQuantFormat) -> bool 
         | GhostQuantFormat::Q5K
         | GhostQuantFormat::Q6K
         | GhostQuantFormat::Q3K => k % 256 == 0,
+    }
+}
+
+/// Launch `grim_ghost_raven_tb_moe_grouped` (Neutrino-2 4-wave trellis MoE GEMV,
+/// 4 KB LDS `trellis_codebook`, 32-row interleaved `tb_data`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_tb_moe_grouped_on_stream(
+    device: &RocmDevice,
+    a_rot_ptr: u64,
+    tb_data_ptr: u64,
+    tb_index_ptr: u64,
+    tb_scale_ptr: u64,
+    codebook_ptr: u64,
+    expert_ids_ptr: u64,
+    out_ptr: u64,
+    k_top: i32,
+    rows: i32,
+    cols: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let block = 128u32;
+    let grid_x = ((rows.max(1) as u32) + block - 1) / block;
+    let grid_y = k_top.max(1) as u32;
+    let mut ap = a_rot_ptr;
+    let mut tp = tb_data_ptr;
+    let mut ip = tb_index_ptr;
+    let mut sp = tb_scale_ptr;
+    let mut cp = codebook_ptr;
+    let mut ep = expert_ids_ptr;
+    let mut op = out_ptr;
+    let mut kt = k_top;
+    let mut rr = rows;
+    let mut cc = cols;
+    let mut params = [
+        arg(&mut ap),
+        arg(&mut tp),
+        arg(&mut ip),
+        arg(&mut sp),
+        arg(&mut cp),
+        arg(&mut ep),
+        arg(&mut op),
+        arg(&mut kt),
+        arg(&mut rr),
+        arg(&mut cc),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_tb_moe_grouped",
+        HipDim3::new(grid_x, grid_y, 1),
+        HipDim3::new(block, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_tb_moe_grouped",
+                HipDim3::new(grid_x, grid_y, 1),
+                HipDim3::new(block, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
     }
 }
 
