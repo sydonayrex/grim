@@ -18,12 +18,12 @@ use grim_backend_rocm::{RocmDevice, RocmStorage};
 use grim_core::error::{Error, Result as GrimResult};
 use grim_nn::modules::short_conv1d;
 use grim_tensor::{
-    AttentionOps, BackendStorage, CoreTensorOps, DType, QuantProvenance, Shape, Tensor,
+    AttentionOps, BackendStorage, CoreTensorOps, DType, MemoryOps, QuantProvenance, Shape, Tensor,
 };
 
 use grim_models_transformer::qwen4exp_flash_next::{
-    argmax_last_row_on_device, qsa_device_select_and_gather_k8v4, qsa_device_select_host_indices,
-    qwen4_device_argmax_enabled,
+    argmax_last_row_on_device, fp32_gemv_4rows_on_device, qsa_device_select_and_gather_k8v4,
+    qsa_device_select_host_indices, qwen4_device_argmax_enabled, rmsnorm_quant_q81,
 };
 use grim_models_transformer::qwen4exp_gdn::{
     gated_delta_net_forward, GdnParams, KdaHeadPairing, Qwen38GdnCache,
@@ -642,5 +642,231 @@ fn device_argmax_matches_host_bitwise_on_fixed_logits() -> GrimResult<()> {
         last[got_tok as usize].to_bits(),
         "multi-row: winning confidence is not bitwise equal"
     );
+    Ok(())
+}
+
+/// Host twin of `grim_fp32_gemv_4wave_4rows_mtp`'s exact reduction order:
+/// 128 threads (4 waves x 32 lanes), stride-128 float4 loop with nested
+/// `fmaf(av[0], wv[0], fmaf(av[1], wv[1], fmaf(av[2], wv[2],
+/// fmaf(av[3], wv[3], sum))))`, warp xor-butterfly 16..1, lane-0 wave
+/// partials, then `smem[0] + smem[1] + smem[2] + smem[3]`.
+fn fp32_gemv_4rows_host(a: &[f32], w: &[f32], rows: usize, n: usize, k: usize) -> Vec<f32> {
+    assert_eq!(k % 4, 0, "kernel requires K divisible by 4");
+    let k4 = k / 4;
+    let mut out = vec![0.0f32; rows * n];
+    for col in 0..n {
+        let wr = &w[col * k..(col + 1) * k];
+        for row in 0..rows {
+            let ar = &a[row * k..(row + 1) * k];
+            let mut lane_sums = [[0.0f32; 32]; 4];
+            for tid in 0..128usize {
+                let mut sum = 0.0f32;
+                let mut i = tid;
+                while i < k4 {
+                    let off = i * 4;
+                    sum = ar[off + 3].mul_add(wr[off + 3], sum);
+                    sum = ar[off + 2].mul_add(wr[off + 2], sum);
+                    sum = ar[off + 1].mul_add(wr[off + 1], sum);
+                    sum = ar[off + 0].mul_add(wr[off + 0], sum);
+                    i += 128;
+                }
+                lane_sums[tid >> 5][tid & 31] = sum;
+            }
+            let mut wave_partials = [0.0f32; 4];
+            for wv in 0..4usize {
+                let mut arr = lane_sums[wv];
+                // GPU `__shfl_xor` reads the pre-step value for every lane;
+                // snapshotting each step reproduces the butterfly exactly.
+                for sh in [16usize, 8, 4, 2, 1] {
+                    let prev = arr;
+                    for lane in 0..32usize {
+                        arr[lane] = prev[lane] + prev[lane ^ sh];
+                    }
+                }
+                wave_partials[wv] = arr[0];
+            }
+            out[row * n + col] =
+                ((wave_partials[0] + wave_partials[1]) + wave_partials[2]) + wave_partials[3];
+        }
+    }
+    out
+}
+
+/// Non-GPU: pin the host oracle of `grim_fp32_gemv_4wave_4rows_mtp` against an
+/// explicit scalar fmaf/warp/smem computation for small K (one stride per thread).
+#[test]
+fn qwen4_router_4row_host_oracle_matches_kernel_order() {
+    // k4 = 128, so every one of the 128 threads processes exactly one float4
+    // and each of the 4 waves has 32 active lanes.
+    let (rows, n, k) = (4usize, 3usize, 512usize);
+    let a = lcg(0x41, rows * k);
+    let w = lcg(0x42, n * k);
+    let want = fp32_gemv_4rows_host(&a, &w, rows, n, k);
+    for row in 0..rows {
+        for col in 0..n {
+            let mut lanes = [[0.0f32; 32]; 4];
+            for tid in 0..128usize {
+                let off = tid * 4;
+                let sum = a[row * k + off + 3].mul_add(w[col * k + off + 3], 0.0f32);
+                let sum = a[row * k + off + 2].mul_add(w[col * k + off + 2], sum);
+                let sum = a[row * k + off + 1].mul_add(w[col * k + off + 1], sum);
+                let sum = a[row * k + off + 0].mul_add(w[col * k + off + 0], sum);
+                lanes[tid >> 5][tid & 31] = sum;
+            }
+            let mut wave = [0.0f32; 4];
+            for wv in 0..4usize {
+                for sh in [16usize, 8, 4, 2, 1] {
+                    let prev = lanes[wv];
+                    for lane in 0..32usize {
+                        lanes[wv][lane] = prev[lane] + prev[lane ^ sh];
+                    }
+                }
+                wave[wv] = lanes[wv][0];
+            }
+            assert_eq!(
+                want[row * n + col].to_bits(),
+                (((wave[0] + wave[1]) + wave[2]) + wave[3]).to_bits(),
+                "host oracle diverged at row={row} col={col}"
+            );
+        }
+    }
+}
+
+/// Non-GPU: `fp32_gemv_4rows_on_device` must fail loudly (with a
+/// `Linear::forward` hint) rather than silently taking a different reduction
+/// order on non-ROCm storage.
+#[test]
+fn qwen4_router_4row_rejects_cpu_storage_loudly() {
+    let (rows, n, k) = (2usize, 4usize, 16usize);
+    let a = cpu_tensor(lcg(0x41, rows * k), Shape::new(vec![rows, k]));
+    let w = cpu_tensor(lcg(0x42, n * k), Shape::new(vec![n, k]));
+    let err = fp32_gemv_4rows_on_device(&a, &w, rows, n, k).unwrap_err();
+    assert!(
+        format!("{err}").contains("Linear::forward"),
+        "expected a loud Linear::forward hint, got: {err}"
+    );
+}
+
+/// Gate 6: batched verify-window router GEMV (`fp32_gemv_4rows_on_device` ->
+/// `grim_fp32_gemv_4wave_4rows_mtp`) at the brief's router geometry
+/// `(rows, k, n) = (4, 2048, 256)`, bitwise against both the exact host
+/// reduction twin and M standalone `grim_fp32_gemv_4wave_1row` launches.
+#[ignore = "requires GRIM_GPU_TEST=1 and a ROCm device at ordinal 0"]
+#[test]
+fn qwen4_router_4row_gemv_is_bitwise() -> GrimResult<()> {
+    let Some(dev) = gpu_device() else {
+        return Ok(());
+    };
+    let _lock = take_gpu_test_lock_logged();
+    let ord = dev.ordinal();
+    let (rows, k, n) = (4usize, 2048usize, 256usize);
+    let a = lcg(0x41, rows * k);
+    let w = lcg(0x42, n * k);
+    let ref_rows = fp32_gemv_4rows_host(&a, &w, rows, n, k);
+    let a_t = dev_f32(&dev, ord, &a, vec![rows, k])?;
+    let w_t = dev_f32(&dev, ord, &w, vec![n, k])?;
+    let got = fp32_gemv_4rows_on_device(&a_t, &w_t, rows, n, k)?.to_vec_f32()?;
+    assert_bitwise(&got, &ref_rows, "qwen4_router_4row_gemv host oracle");
+
+    // Standalone M=1 launches (`grim_fp32_gemv_4wave_1row`) are the legacy
+    // per-row router reduction; the batched arm must equal them bit-for-bit.
+    let a_st = a_t
+        .storage()
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| Error::Backend("a not RocmStorage".into()))?;
+    let w_st = w_t
+        .storage()
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| Error::Backend("w not RocmStorage".into()))?;
+    let alloc = dev.allocator_handle();
+    let mut serial = Vec::with_capacity(rows * n);
+    for r in 0..rows {
+        let row_in = RocmStorage::alloc_gpu(&Shape::new(vec![1, k]), DType::F32, &alloc, ord)?;
+        dev.copy_bytes_into(&row_in, 0, a_st, r * k * 4, k * 4)?;
+        let row_out = RocmStorage::alloc_gpu(&Shape::new(vec![1, n]), DType::F32, &alloc, ord)?;
+        dev.launch_fp32_gemv_proto_for_ab(
+            "grim_fp32_gemv_4wave_1row",
+            1,
+            128,
+            &row_in,
+            w_st,
+            &row_out,
+            1,
+            n,
+            k,
+        )?;
+        serial.extend_from_slice(&row_out.to_cpu_vec_f32()?);
+    }
+    assert_bitwise(&got, &serial, "qwen4_router_4row_gemv vs M=1 launches");
+
+    // The full verify-window arm range 2..=8, including the ragged tail (5, 8).
+    for m in 2..=8usize {
+        let am = lcg(0x41 + m as u64, m * k);
+        let a_m_t = dev_f32(&dev, ord, &am, vec![m, k])?;
+        let got_m = fp32_gemv_4rows_on_device(&a_m_t, &w_t, m, n, k)?.to_vec_f32()?;
+        let want_m = fp32_gemv_4rows_host(&am, &w, m, n, k);
+        assert_bitwise(&got_m, &want_m, &format!("qwen4_router_4row_gemv m={m}"));
+    }
+    Ok(())
+}
+
+/// Gate 7: `rmsnorm_quant_q81` (used at the Qwen4 `attn_norm` / `ffn_norm`
+/// sites) is bitwise equal to the two-pass `inkling2_rmsnorm` +
+/// `inkling2_quantize_q8_1` path for every row count in the small-window arm
+/// (`1..=8`), including consecutive calls reusing the cached scratch aliases.
+#[ignore = "requires GRIM_GPU_TEST=1 and a ROCm device at ordinal 0"]
+#[test]
+fn qwen4_fused_norm_q81_is_bitwise() -> GrimResult<()> {
+    let Some(dev) = gpu_device() else {
+        return Ok(());
+    };
+    let _lock = take_gpu_test_lock_logged();
+    let ord = dev.ordinal();
+    let (dim, eps) = (2048usize, 1e-6f32);
+    let w = lcg(0x99, dim);
+    let w_t = dev_f32(&dev, ord, &w, vec![dim])?;
+    for rows in 1..=8usize {
+        for seed in [0x42u64, 0x77u64] {
+            let x = lcg(seed + rows as u64, rows * dim);
+            let x_t = dev_f32(&dev, ord, &x, vec![rows, dim])?;
+            let (f32_t, q81_t) = rmsnorm_quant_q81(&dev, &x_t, &w_t, rows, dim, eps)?;
+            let want_f32 = rmsnorm_cpu(&x, &w, rows, dim, eps);
+            assert_bitwise(
+                &f32_t.to_vec_f32()?,
+                &want_f32,
+                &format!("qwen4 fused norm f32 rows={rows} seed={seed:#x}"),
+            );
+            let (two_pass_f32, _) = dev.inkling2_rmsnorm(
+                x_t.storage().as_ref(),
+                Some(w_t.storage().as_ref()),
+                rows,
+                dim,
+                eps,
+            )?;
+            let two_pass_q81 = dev.inkling2_quantize_q8_1(two_pass_f32.as_ref(), rows, dim)?;
+            assert_bitwise(
+                &f32_t.to_vec_f32()?,
+                &storage_to_vec_f32(two_pass_f32)?,
+                &format!("qwen4 fused norm vs inkling2_rmsnorm rows={rows}"),
+            );
+            let got_bytes = q81_t
+                .storage()
+                .as_any()
+                .downcast_ref::<RocmStorage>()
+                .ok_or_else(|| Error::Backend("fused q81 not RocmStorage".into()))?
+                .copy_to_host()?;
+            let want_bytes = two_pass_q81
+                .as_any()
+                .downcast_ref::<RocmStorage>()
+                .ok_or_else(|| Error::Backend("two-pass q81 not RocmStorage".into()))?
+                .copy_to_host()?;
+            assert_eq!(
+                got_bytes, want_bytes,
+                "qwen4 fused q8_1 bytes rows={rows} seed={seed:#x}"
+            );
+        }
+    }
     Ok(())
 }

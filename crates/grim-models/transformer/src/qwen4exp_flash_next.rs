@@ -1,9 +1,13 @@
 //! Qwen3.8-Flash-Next architecture with Hybrid Gated DeltaNet + QSA Attention, Gated Residual streams, N-gram embeddings, and 512 Fine-Grained Routed Experts.
 //! # Architecture Details - **Hybrid Attention**: Interleaved 3:1 Gated DeltaNet (GDN) linear attention and Qwen.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use crate::qwen4exp_baseline_probe::{self as probe, ProbeStage};
 use grim_backend_cpu::cpu_tensor;
-use grim_core::error::Result;
+use grim_backend_rocm::{RocmDevice, RocmStorage};
+use grim_core::error::{Error, Result};
 use grim_core::hyperparams::MetadataLookup;
 use grim_core::model::{AdapterHandle, CausalLm, ModalityHint, Model, ModelConfig};
 use grim_core::session::SessionT;
@@ -40,6 +44,209 @@ pub fn qwen4_fused_moe_enabled() -> bool {
 /// capturing contiguous GDN+QSA+MoE spans and the LM-head tail into HIP decode graphs.
 pub fn qwen4_decode_graph_enabled() -> bool {
     env_default_on("GRIM_QWEN4_DECODE_GRAPH")
+}
+
+/// Returns `true` unless `GRIM_QWEN4_FUSED_NORM` is explicitly disabled,
+/// enabling the single-launch `grim_ghost_raven_rmsnorm_q8_1` dual-output
+/// kernel at Qwen4 block norms for small (`rows <= 8`) verify/decode windows.
+pub fn qwen4_fused_norm_enabled() -> bool {
+    env_default_on("GRIM_QWEN4_FUSED_NORM")
+}
+
+/// Returns `false` when `GRIM_QWEN4_ROUTER_PER_ROW=1`, restoring the legacy
+/// per-row `Linear::forward` router for A/B comparison against the batched
+/// 4-wave FP32 GEMV used on verify windows (`2..=8`).
+pub fn qwen4_router_4row_gemv_enabled() -> bool {
+    std::env::var("GRIM_QWEN4_ROUTER_PER_ROW").as_deref() != Ok("1")
+}
+
+/// Fixed-address scratch for [`rmsnorm_quant_q81`] keyed by `(ordinal, rows, dim)`.
+/// Permanent ownership keeps the `non_owning_alias` tensors valid across HIP
+/// graph capture and replay (no allocation while capturing).
+static FUSED_NORM_SCRATCH: OnceLock<
+    Mutex<HashMap<(usize, usize, usize), (RocmStorage, RocmStorage)>>,
+> = OnceLock::new();
+
+/// Fixed-address output scratch for [`fp32_gemv_4rows_on_device`] keyed by
+/// `(ordinal, rows, n)`; see [`FUSED_NORM_SCRATCH`].
+static ROUTER_4ROW_SCRATCH: OnceLock<Mutex<HashMap<(usize, usize, usize), RocmStorage>>> =
+    OnceLock::new();
+
+/// Fused per-row RMSNorm + Q8_1 activation quantization for the Qwen4 block
+/// norms. Emits `(norm_f32 [rows, dim], q81_u8 [rows * (dim / 32) * 36])` in a
+/// single `grim_ghost_raven_rmsnorm_q8_1` launch, bitwise equal to
+/// `RocmDevice::inkling2_rmsnorm` followed by `inkling2_quantize_q8_1`.
+///
+/// Hard-errors on CPU / non-F32 / misaligned or mismatched inputs; callers
+/// dispatch to `RmsNorm::forward` for those shapes instead of silently
+/// changing the reduction order.
+pub fn rmsnorm_quant_q81(
+    rocm: &RocmDevice,
+    x: &Tensor,
+    w: &Tensor,
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) -> Result<(Tensor, Tensor)> {
+    let q81_row_bytes = (dim / 32) * 36;
+    if rows == 0 || dim == 0 || dim % 32 != 0 {
+        return Err(Error::Backend(format!(
+            "rmsnorm_quant_q81: invalid rows={rows} dim={dim} (dim must be a nonzero multiple of 32)"
+        )));
+    }
+    if x.shape().elem_count() != rows * dim || w.shape().elem_count() != dim {
+        return Err(Error::Backend(format!(
+            "rmsnorm_quant_q81: shape mismatch x={:?} w={:?} rows={rows} dim={dim}",
+            x.shape().dims(),
+            w.shape().dims()
+        )));
+    }
+    let ord = rocm.ordinal();
+    if x.device() != &Device::Rocm(ord) || w.device() != &Device::Rocm(ord) {
+        return Err(Error::Backend(
+            "rmsnorm_quant_q81: x and w must be on the given ROCm device".into(),
+        ));
+    }
+    if x.dtype() != grim_tensor::DType::F32 || w.dtype() != grim_tensor::DType::F32 {
+        return Err(Error::Backend(
+            "rmsnorm_quant_q81: x and w must be F32".into(),
+        ));
+    }
+    let x_r = x
+        .storage()
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| Error::Backend("rmsnorm_quant_q81: x is not RocmStorage".into()))?;
+    let w_r = w
+        .storage()
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| Error::Backend("rmsnorm_quant_q81: w is not RocmStorage".into()))?;
+    let alloc = rocm.allocator_handle();
+    let key = (ord, rows, dim);
+    let mut guard = FUSED_NORM_SCRATCH
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !guard.contains_key(&key) {
+        let f32_st = RocmStorage::alloc_gpu(
+            &Shape::new(vec![rows, dim]),
+            grim_tensor::DType::F32,
+            &alloc,
+            ord,
+        )?;
+        let q81_st = RocmStorage::alloc_gpu(
+            &Shape::new(vec![rows * q81_row_bytes]),
+            grim_tensor::DType::U8,
+            &alloc,
+            ord,
+        )?;
+        guard.insert(key, (f32_st, q81_st));
+    }
+    let (f32_st, q81_st) = guard.get(&key).expect("inserted above");
+    rocm.ghost_raven_rmsnorm_quant_q8_1_into(x_r, Some(w_r), f32_st, q81_st, rows, dim, eps)?;
+    let norm = Tensor::new(
+        Arc::new(f32_st.non_owning_alias()),
+        Shape::new(vec![rows, dim]),
+        grim_tensor::DType::F32,
+        x.provenance().clone(),
+        x.device().clone(),
+    );
+    let q81 = Tensor::new(
+        Arc::new(q81_st.non_owning_alias()),
+        Shape::new(vec![rows * q81_row_bytes]),
+        grim_tensor::DType::U8,
+        x.provenance().clone(),
+        x.device().clone(),
+    );
+    Ok((norm, q81))
+}
+
+/// Batched FP32 router GEMV (`[rows, k] @ [n, k]^T`) for MTP verify windows,
+/// using `RocmDevice::launch_fp32_gemv_4wave_4rows_mtp` so all rows stream the
+/// router weight once while preserving the exact `grim_fp32_gemv_4wave_1row`
+/// reduction order (bitwise equal to `rows` standalone M=1 launches).
+///
+/// Hard-errors with a `Linear::forward` hint when `x`/`weight`/`out` are not
+/// ROCm F32 storage; never silently picks a different reduction order.
+pub fn fp32_gemv_4rows_on_device(
+    x: &Tensor,
+    weight: &Tensor,
+    rows: usize,
+    n: usize,
+    k: usize,
+) -> Result<Tensor> {
+    if rows == 0 || n == 0 || k == 0 || k % 4 != 0 {
+        return Err(Error::Backend(format!(
+            "fp32_gemv_4rows_on_device: invalid rows={rows} n={n} k={k} (k must be a nonzero multiple of 4)"
+        )));
+    }
+    if x.shape().elem_count() != rows * k || weight.shape().elem_count() != n * k {
+        return Err(Error::Backend(format!(
+            "fp32_gemv_4rows_on_device: shape mismatch x={:?} w={:?} rows={rows} n={n} k={k}",
+            x.shape().dims(),
+            weight.shape().dims()
+        )));
+    }
+    let ord = x.device().ordinal().ok_or_else(|| {
+        Error::Backend("fp32_gemv_4rows_on_device: x is not ROCm; use Linear::forward".into())
+    })?;
+    if weight.device() != &Device::Rocm(ord) {
+        return Err(Error::Backend(
+            "fp32_gemv_4rows_on_device: weight is not on x's ROCm device; use Linear::forward"
+                .into(),
+        ));
+    }
+    if x.dtype() != grim_tensor::DType::F32 || weight.dtype() != grim_tensor::DType::F32 {
+        return Err(Error::Backend(
+            "fp32_gemv_4rows_on_device: x and weight must be F32; use Linear::forward".into(),
+        ));
+    }
+    let rocm = RocmDevice::shared_if_alive(ord).ok_or_else(|| {
+        Error::Backend("fp32_gemv_4rows_on_device: no live ROCm device; use Linear::forward".into())
+    })?;
+    let x_r = x
+        .storage()
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| {
+            Error::Backend(
+                "fp32_gemv_4rows_on_device: x storage is not RocmStorage; use Linear::forward"
+                    .into(),
+            )
+        })?;
+    let w_r = weight
+        .storage()
+        .as_any()
+        .downcast_ref::<RocmStorage>()
+        .ok_or_else(|| {
+            Error::Backend(
+                "fp32_gemv_4rows_on_device: weight storage is not RocmStorage; use Linear::forward"
+                    .into(),
+            )
+        })?;
+    let out_shape = Shape::new(vec![rows, n]);
+    let key = (ord, rows, n);
+    let out_alias = {
+        let mut guard = ROUTER_4ROW_SCRATCH
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(&key) {
+            let alloc = rocm.allocator_handle();
+            let st = RocmStorage::alloc_gpu(&out_shape, grim_tensor::DType::F32, &alloc, ord)?;
+            guard.insert(key, st);
+        }
+        guard.get(&key).expect("inserted above").non_owning_alias()
+    };
+    rocm.launch_fp32_gemv_4wave_4rows_mtp(x_r, w_r, &out_alias, rows, n, k)?;
+    Ok(Tensor::new(
+        Arc::new(out_alias),
+        out_shape,
+        grim_tensor::DType::F32,
+        x.provenance().clone(),
+        x.device().clone(),
+    ))
 }
 
 /// Runs ROCm device argmax over the last row of `logits` (`[seq_len, vocab]` or `[vocab]`)
@@ -1378,12 +1585,16 @@ fn q81_record_map() -> &'static std::sync::Mutex<
 }
 
 /// Run multiple decode (`m == 1`) `Linear` projections sharing the same input `x`
-/// with a single `grim_quantize_q8_1` launch on ROCm. Falls back to `Linear::forward`
-/// if `m != 1`, not on ROCm, `K % 32 != 0`, or any linear has a bias / different device.
+/// with a single `grim_quantize_q8_1` launch on ROCm. When `prequant` holds the
+/// Q8_1 bytes of `x` (e.g. from [`rmsnorm_quant_q81`]), that launch is skipped
+/// and the fused norm's bytes are consumed directly. Falls back to
+/// `Linear::forward` if `m != 1`, not on ROCm, `K % 32 != 0`, or any linear has
+/// a bias / different device.
 fn linear_decode_shared_q81(
     site: &'static str,
     x: &Tensor,
     linears: &[&Linear],
+    prequant: Option<&RocmStorage>,
 ) -> Result<Vec<Tensor>> {
     let dims = x.shape().dims();
     let k = *dims.last().unwrap_or(&0);
@@ -1428,22 +1639,42 @@ fn linear_decode_shared_q81(
                             .collect();
                     }
                     let q81_bytes = (k / 32) * 36;
-                    use std::collections::HashMap;
-                    use std::sync::{Mutex, OnceLock};
-                    static Q81_CACHE: OnceLock<Mutex<HashMap<(usize, usize), grim_backend_rocm::RocmStorage>>> =
-                        OnceLock::new();
-                    let cache = Q81_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-                    let mut guard = cache.lock().unwrap();
-                    if !guard.contains_key(&(ord, q81_bytes)) {
-                        let buf = rocm.alloc_u8_uninit(q81_bytes)?;
-                        guard.insert((ord, q81_bytes), buf);
-                    }
-                    let act_q81 = guard.get(&(ord, q81_bytes)).unwrap();
+                    let act_q81_owned;
+                    let act_q81 = match prequant {
+                        Some(q) => {
+                            if q.bytes() < q81_bytes {
+                                return Err(Error::Backend(format!(
+                                    "linear_decode_shared_q81({site}): prequant buffer {} < {q81_bytes} bytes",
+                                    q.bytes()
+                                )));
+                            }
+                            q
+                        }
+                        None => {
+                            use std::collections::HashMap;
+                            use std::sync::{Mutex, OnceLock};
+                            static Q81_CACHE: OnceLock<Mutex<HashMap<(usize, usize), grim_backend_rocm::RocmStorage>>> =
+                                OnceLock::new();
+                            let cache = Q81_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            if !guard.contains_key(&(ord, q81_bytes)) {
+                                let buf = rocm.alloc_u8_uninit(q81_bytes)?;
+                                guard.insert((ord, q81_bytes), buf);
+                            }
+                            act_q81_owned = guard
+                                .get(&(ord, q81_bytes))
+                                .expect("inserted above")
+                                .non_owning_alias();
+                            &act_q81_owned
+                        }
+                    };
                     q81_record(site, |s| {
                         s.calls += 1;
                         s.shared += 1;
                     });
-                    rocm.launch_quantize_q8_1(x_rocm, act_q81, 1, k)?;
+                    if prequant.is_none() {
+                        rocm.launch_quantize_q8_1(x_rocm, act_q81, 1, k)?;
+                    }
                     let mut outs = Vec::with_capacity(linears.len());
                     for lin in linears {
                         let w_rocm = lin
@@ -1914,6 +2145,15 @@ impl Qwen38MoeBlock {
         x: &Tensor,
         pass_loras: Option<&grim_loops::LayerLoraBank>,
     ) -> Result<Tensor> {
+        self.forward_shared_with_q81(x, pass_loras, None)
+    }
+
+    fn forward_shared_with_q81(
+        &self,
+        x: &Tensor,
+        pass_loras: Option<&grim_loops::LayerLoraBank>,
+        x_q81: Option<&RocmStorage>,
+    ) -> Result<Tensor> {
         match self.shared_expert.as_ref() {
             Some(Qwen38SharedExpert::Gated {
                 gate_inp,
@@ -1923,7 +2163,12 @@ impl Qwen38MoeBlock {
             }) => {
                 let gate_logits = gate_inp.forward(x)?;
                 let gate_sig = grim_nn::modules::sigmoid_on_device(&gate_logits)?;
-                let mut gu = linear_decode_shared_q81("moe_gate_up", x, &[gate_proj, up_proj])?;
+                let mut gu = linear_decode_shared_q81(
+                    "moe_gate_up",
+                    x,
+                    &[gate_proj, up_proj],
+                    x_q81,
+                )?;
                 let u_raw = gu.pop().unwrap();
                 let g_raw = gu.pop().unwrap();
                 let g = apply_flash_loop_lora_if(
@@ -2002,10 +2247,23 @@ impl Qwen38MoeBlock {
         self.forward_with_loras(x, None)
     }
 
+    #[cfg(test)]
     fn forward_with_loras(
         &self,
         x: &Tensor,
         pass_loras: Option<&grim_loops::LayerLoraBank>,
+    ) -> Result<Tensor> {
+        self.forward_with_loras_and_q81(x, pass_loras, None)
+    }
+
+    /// Multi-row MoE forward with an optional pre-quantized Q8_1 activation
+    /// produced by the fused `ffn_norm` RMSNorm+Q8_1 pass. The F32 `x` still
+    /// feeds the F32 router and any non-q8_1 expert arm.
+    fn forward_with_loras_and_q81(
+        &self,
+        x: &Tensor,
+        pass_loras: Option<&grim_loops::LayerLoraBank>,
+        x_q81: Option<&RocmStorage>,
     ) -> Result<Tensor> {
         if grim_memory::moe_use_victim_enabled() {
             if let Ok(mut pol) = self.residency_policy.lock() {
@@ -2023,7 +2281,26 @@ impl Qwen38MoeBlock {
         };
 
         let router_logits = probe::span(ProbeStage::Router, || {
-            let base = self.gate.forward(x)?;
+            // Verify windows (2..=8) share one router weight load via
+            // `grim_fp32_gemv_4wave_4rows_mtp`, whose per-row reduction order
+            // is bitwise identical to M standalone M=1 launches. Only the
+            // unbiased F32 ROCm gate can take this arm; `GRIM_QWEN4_ROUTER_PER_ROW=1`
+            // restores the legacy per-row `Linear::forward` for A/B.
+            let router_batched = qwen4_router_4row_gemv_enabled()
+                && (2..=8).contains(&seq_len)
+                && self.gate.bias.is_none()
+                && self.gate.weight.dtype() == grim_tensor::DType::F32
+                && x.dtype() == grim_tensor::DType::F32
+                && x.device() == self.gate.weight.device()
+                && self.gate.weight.shape().dims() == [num_exp, hidden_dim]
+                && x.device().ordinal().is_some()
+                && x.storage().as_any().is::<RocmStorage>()
+                && self.gate.weight.storage().as_any().is::<RocmStorage>();
+            let base = if router_batched {
+                fp32_gemv_4rows_on_device(x, &self.gate.weight, seq_len, num_exp, hidden_dim)?
+            } else {
+                self.gate.forward(x)?
+            };
             apply_flash_loop_lora_if(
                 pass_loras,
                 grim_loops::LoopLoraTarget::MoeRouterGate,
@@ -2091,7 +2368,7 @@ impl Qwen38MoeBlock {
                                 self.norm_topk_prob,
                             )?
                         } else {
-                            crate::qwen4exp_moe_device::route_and_dispatch_fused_kq_multi_row(
+                            crate::qwen4exp_moe_device::route_and_dispatch_fused_kq_multi_row_with_q81(
                                 x,
                                 &router_logits,
                                 fused,
@@ -2099,10 +2376,11 @@ impl Qwen38MoeBlock {
                                 self.num_experts_per_tok_effective(seq_len),
                                 self.routed_scaling_factor,
                                 self.norm_topk_prob,
+                                x_q81,
                             )?
                         };
                         if self.shared_expert.is_some() {
-                            let sh = self.forward_shared(x, pass_loras)?;
+                            let sh = self.forward_shared_with_q81(x, pass_loras, x_q81)?;
                             return Ok(grim_nn::modules::add_on_device(&routed_out, &sh)?);
                         }
                         return Ok(routed_out);
@@ -2139,7 +2417,7 @@ impl Qwen38MoeBlock {
 
             return probe::span(ProbeStage::ExpertStage, || -> Result<Tensor> {
                 let mut acc: Option<Tensor> = if self.shared_expert.is_some() {
-                    Some(self.forward_shared(x, pass_loras)?)
+                    Some(self.forward_shared_with_q81(x, pass_loras, x_q81)?)
                 } else {
                     None
                 };
@@ -2877,6 +3155,42 @@ pub fn qsa_device_select_and_gather_k8v4(
     // SAFETY: the launcher's output cell is process-lived and holds q_dim f32s.
     let out = unsafe { std::slice::from_raw_parts(out_ptr as *const f32, q_dim) }.to_vec();
     Ok(out)
+}
+
+/// Shared norm site for [`Qwen38FlashNextBlock`] with fused RMSNorm+Q8_1 on
+/// small ROCm verify/decode windows (`rows <= 8`, `GRIM_QWEN4_FUSED_NORM` on).
+/// Returns the F32 normalized rows plus, when fused, the non-owning Q8_1
+/// scratch tensor that downstream q8_1 consumers can reuse without a second
+/// `launch_quantize_q8_1`. Larger rows or non-ROCm/F32 inputs take the legacy
+/// `RmsNorm::forward` path unchanged.
+fn qwen4_block_norm(
+    norm: &RmsNorm,
+    x: &Tensor,
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) -> Result<(Tensor, Option<RocmStorage>)> {
+    if qwen4_fused_norm_enabled()
+        && rows <= 8
+        && dim % 32 == 0
+        && x.shape().elem_count() == rows * dim
+        && x.dtype() == grim_tensor::DType::F32
+        && norm.weight.dtype() == grim_tensor::DType::F32
+        && norm.weight.device() == x.device()
+    {
+        if let Some(ord) = x.device().ordinal() {
+            if let Some(rocm) = RocmDevice::shared_if_alive(ord) {
+                let (norm_f32, q81) = rmsnorm_quant_q81(&rocm, x, &norm.weight, rows, dim, eps)?;
+                let q81_r = q81
+                    .storage()
+                    .as_any()
+                    .downcast_ref::<RocmStorage>()
+                    .map(RocmStorage::non_owning_alias);
+                return Ok((norm_f32, q81_r));
+            }
+        }
+    }
+    Ok((norm.forward(x)?, None))
 }
 
 impl Qwen38FlashNextBlock {
@@ -3823,13 +4137,24 @@ impl Qwen38FlashNextBlock {
     ) -> Result<Tensor> {
         let seq_len = x.shape().dims()[0];
 
-        // 1. Attention sub-layer with HC Prepare/Inject
-        let (x_norm_attn, branch_attn) = if x.shape().dims().last() == Some(&cfg.hidden_size) {
-            let normed = self.attn_norm.forward(x)?;
-            (normed.clone(), normed)
-        } else {
-            self.hc_attn.prepare(x, &cfg)?
-        };
+        // 1. Attention sub-layer with HC Prepare/Inject. For small verify/decode
+        // windows (GRIM_QWEN4_FUSED_NORM on) the input RMSNorm emits both F32
+        // normalized rows and Q8_1 activations in one launch, skipping the separate
+        // `launch_quantize_q8_1` in `linear_decode_shared_q81`.
+        let (x_norm_attn, branch_attn, attn_q81) =
+            if x.shape().dims().last() == Some(&cfg.hidden_size) {
+                let (normed, q81) = qwen4_block_norm(
+                    &self.attn_norm,
+                    x,
+                    seq_len,
+                    cfg.hidden_size,
+                    cfg.rms_norm_eps,
+                )?;
+                (normed.clone(), normed, q81)
+            } else {
+                let (xn, b) = self.hc_attn.prepare(x, &cfg)?;
+                (xn, b, None)
+            };
 
         let attn_out = match &self.attn {
             Qwen38Attention::Linear {
@@ -3881,6 +4206,7 @@ impl Qwen38FlashNextBlock {
                                 "gdn_qkv_ab_gate",
                                 &branch_attn,
                                 &[attn_qkv, ssm_alpha, ssm_beta, attn_gate],
+                                attn_q81.as_ref(),
                             )?;
                             let gate_raw = projs.pop().unwrap();
                             let beta_raw = projs.pop().unwrap();
@@ -4190,7 +4516,12 @@ impl Qwen38FlashNextBlock {
                     }
                     _ => {
                         let mut qkv_projs =
-                            linear_decode_shared_q81("qsa_qkv", &branch_attn, &[wq, wk, wv])?;
+                            linear_decode_shared_q81(
+                                "qsa_qkv",
+                                &branch_attn,
+                                &[wq, wk, wv],
+                                attn_q81.as_ref(),
+                            )?;
                         let v_raw = qkv_projs.pop().unwrap();
                         let k_raw = qkv_projs.pop().unwrap();
                         let q_raw = qkv_projs.pop().unwrap();
@@ -5546,15 +5877,29 @@ impl Qwen38FlashNextBlock {
             self.hc_attn.inject(x, &x_norm_attn, &attn_out, &cfg)?
         };
 
-        // 2. FFN / MoE sub-layer with HC Prepare/Inject
-        let (x_norm_ffn, branch_ffn) = if res1.shape().dims().last() == Some(&cfg.hidden_size) {
-            let normed = self.ffn_norm.forward(&res1)?;
-            (normed.clone(), normed)
-        } else {
-            self.hc_ffn.prepare(&res1, &cfg)?
-        };
+        // 2. FFN / MoE sub-layer with HC Prepare/Inject. Fused RMSNorm+Q8_1
+        // feeds the F32 router via `normed` and the q8_1 expert banks via
+        // `ffn_q81`, removing one `launch_quantize_q8_1` per layer pass.
+        let (x_norm_ffn, branch_ffn, ffn_q81) =
+            if res1.shape().dims().last() == Some(&cfg.hidden_size) {
+                let (normed, q81) = qwen4_block_norm(
+                    &self.ffn_norm,
+                    &res1,
+                    seq_len,
+                    cfg.hidden_size,
+                    cfg.rms_norm_eps,
+                )?;
+                (normed.clone(), normed, q81)
+            } else {
+                let (xn, b) = self.hc_ffn.prepare(&res1, &cfg)?;
+                (xn, b, None)
+            };
 
-        let moe_out = self.moe_block.forward_with_loras(&branch_ffn, pass_loras)?;
+        let moe_out = self.moe_block.forward_with_loras_and_q81(
+            &branch_ffn,
+            pass_loras,
+            ffn_q81.as_ref(),
+        )?;
 
         let res2 = if res1.shape().dims().last() == Some(&cfg.hidden_size) {
             grim_nn::modules::add_on_device(&res1, &moe_out)?

@@ -4768,19 +4768,29 @@ impl RocmDevice {
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
 
-    /// Fused per-row RMSNorm + Q8_1 activation quantization in one pass.
-    /// Emits both `out_f32 [rows, dim]` (for the router) and
-    /// `out_q81 [rows, dim / 32 * 36]` (for dot4 MoE banks), eliminating the
-    /// intermediate F32 HBM round-trip and one kernel launch per layer pass.
-    /// Bitwise equal to `inkling2_rmsnorm` followed by `inkling2_quantize_q8_1`.
-    pub fn inkling2_rmsnorm_quant_q8_1(
+    /// Fused per-row RMSNorm + Q8_1 activation quantization in one pass into
+    /// caller-owned fixed-address output buffers (safe during HIP graph capture).
+    /// `out_f32` must hold `rows * dim` bytes of F32 and `out_q81` must hold
+    /// `rows * (dim / 32) * 36` bytes. Bitwise equal to `inkling2_rmsnorm`
+    /// followed by `inkling2_quantize_q8_1`.
+    pub fn ghost_raven_rmsnorm_quant_q8_1_into(
         &self,
         x: &dyn BackendStorage,
         w: Option<&dyn BackendStorage>,
+        out_f32: &RocmStorage,
+        out_q81: &RocmStorage,
         rows: usize,
         dim: usize,
         eps: f32,
-    ) -> Result<(Box<dyn BackendStorage>, Box<dyn BackendStorage>)> {
+    ) -> Result<()> {
+        let q81_bytes = rows * (dim / 32) * 36;
+        let f32_bytes = rows * dim * std::mem::size_of::<f32>();
+        if out_f32.bytes < f32_bytes || out_q81.bytes < q81_bytes {
+            return Err(Error::Backend(format!(
+                "rmsnorm_q81_into: scratch too small (f32 {} < {f32_bytes}, q81 {} < {q81_bytes})",
+                out_f32.bytes, out_q81.bytes
+            )));
+        }
         let x_s = asr!(self, x)?;
         let mut xptr = x_s
             .device_ptr
@@ -4791,22 +4801,10 @@ impl RocmDevice {
                 .ok_or_else(|| Error::Backend("rmsnorm_q81: w ptr".into()))?,
             None => 0,
         };
-        let f32_out = RocmStorage::alloc_gpu(
-            &Shape::new(vec![rows, dim]),
-            dtype_f32(),
-            &self.allocator,
-            self.ordinal,
-        )?;
-        let q81_out = RocmStorage::alloc_gpu(
-            &Shape::new(vec![rows * (dim / 32) * 36]),
-            grim_tensor::DType::U8,
-            &self.allocator,
-            self.ordinal,
-        )?;
-        let mut fptr = f32_out
+        let mut fptr = out_f32
             .device_ptr
             .ok_or_else(|| Error::Backend("rmsnorm_q81: f32 out ptr".into()))?;
-        let mut qptr = q81_out
+        let mut qptr = out_q81
             .device_ptr
             .ok_or_else(|| Error::Backend("rmsnorm_q81: q81 out ptr".into()))?;
         let mut r_i = rows as i32;
@@ -4827,7 +4825,49 @@ impl RocmDevice {
                 arg(&mut eps_f),
             ],
         )?;
+        Ok(())
+    }
+
+    /// Fused per-row RMSNorm + Q8_1 activation quantization in one pass.
+    /// Emits both `out_f32 [rows, dim]` (for the router) and
+    /// `out_q81 [rows, dim / 32 * 36]` (for dot4 MoE banks), eliminating the
+    /// intermediate F32 HBM round-trip and one kernel launch per layer pass.
+    /// Bitwise equal to `inkling2_rmsnorm` followed by `inkling2_quantize_q8_1`.
+    pub fn inkling2_rmsnorm_quant_q8_1(
+        &self,
+        x: &dyn BackendStorage,
+        w: Option<&dyn BackendStorage>,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn BackendStorage>)> {
+        let f32_out = RocmStorage::alloc_gpu(
+            &Shape::new(vec![rows, dim]),
+            dtype_f32(),
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let q81_out = RocmStorage::alloc_gpu(
+            &Shape::new(vec![rows * (dim / 32) * 36]),
+            grim_tensor::DType::U8,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        self.ghost_raven_rmsnorm_quant_q8_1_into(x, w, &f32_out, &q81_out, rows, dim, eps)?;
         Ok((Box::new(f32_out), Box::new(q81_out)))
+    }
+
+    /// Neutral alias for [`RocmDevice::inkling2_rmsnorm_quant_q8_1`], backed by
+    /// `grim_ghost_raven_rmsnorm_q8_1`. Used by the Qwen4 fused support ops.
+    pub fn ghost_raven_rmsnorm_quant_q8_1(
+        &self,
+        x: &dyn BackendStorage,
+        w: Option<&dyn BackendStorage>,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn BackendStorage>)> {
+        self.inkling2_rmsnorm_quant_q8_1(x, w, rows, dim, eps)
     }
 
     /// Grouped NVFP4 MoE GEMV (`grim_nvfp4_moe_grouped`): per-k_top-slot expert

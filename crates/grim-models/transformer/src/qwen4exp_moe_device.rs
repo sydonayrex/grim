@@ -2045,6 +2045,32 @@ pub fn route_and_dispatch_fused_kq_native(
     routed_scaling_factor: f32,
     norm_topk: bool,
 ) -> Result<Tensor> {
+    route_and_dispatch_fused_kq_native_with_q81(
+        x,
+        router_logits,
+        fused,
+        num_experts,
+        top_k,
+        routed_scaling_factor,
+        norm_topk,
+        None,
+    )
+}
+
+/// Variant of [`route_and_dispatch_fused_kq_native`] accepting the Q8_1 bytes
+/// of `x` produced by the fused RMSNorm+Q8_1 pass, which skips
+/// `launch_quantize_q8_1` on the normed activation.
+#[allow(clippy::too_many_arguments)]
+pub fn route_and_dispatch_fused_kq_native_with_q81(
+    x: &Tensor,
+    router_logits: &Tensor,
+    fused: &Qwen38FusedKqBank,
+    num_experts: usize,
+    top_k: usize,
+    routed_scaling_factor: f32,
+    norm_topk: bool,
+    x_q81_in: Option<&grim_backend_rocm::RocmStorage>,
+) -> Result<Tensor> {
     let ordinal = x.device().ordinal().ok_or_else(|| {
         grim_core::error::Error::Backend("fused_kq_native: non-GPU tensor".into())
     })?;
@@ -2130,7 +2156,18 @@ pub fn route_and_dispatch_fused_kq_native(
         }
     };
 
-    let x_q81_r = ms.x_q81.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
+    let x_q81_row_bytes = (fused.hidden / 32) * 36;
+    if let Some(q) = x_q81_in {
+        if q.bytes() < x_q81_row_bytes {
+            return Err(grim_core::error::Error::Backend(format!(
+                "fused_kq_native: fused q81 buffer {} < {x_q81_row_bytes} bytes",
+                q.bytes()
+            )));
+        }
+    }
+    let x_q81_r = x_q81_in.unwrap_or_else(|| {
+        ms.x_q81.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap()
+    });
     let gate_r = ms.gate_out.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
     let up_r = ms.up_out.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
     let act_q81_r = ms.act_q81.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>().unwrap();
@@ -2202,7 +2239,9 @@ pub fn route_and_dispatch_fused_kq_native(
         part_r,
     )?;
     if !corvid_ran {
-        dev.launch_quantize_q8_1(x_rocm, x_q81_r, 1, fused.hidden)?;
+        if x_q81_in.is_none() {
+            dev.launch_quantize_q8_1(x_rocm, x_q81_r, 1, fused.hidden)?;
+        }
         let ghost_fmt = qwen4_ghost_raven_fmt(fused);
         if ghost_fmt.is_some() || qwen4_ghost_crow_pair_enabled() {
             launch_qwen4_gate_up(
@@ -2270,6 +2309,7 @@ pub fn route_and_dispatch_fused_kq_native(
 
 /// Multi-row (`rows >= 1`) zero-D2H grouped `dot4` MoE dispatch on ROCm (prefill + `M >= 2` MTP verify).
 /// For `rows == 1`, delegates directly to `route_and_dispatch_fused_kq_native`.
+#[allow(clippy::too_many_arguments)]
 pub fn route_and_dispatch_fused_kq_multi_row(
     x: &Tensor,
     router_logits: &Tensor,
@@ -2279,9 +2319,35 @@ pub fn route_and_dispatch_fused_kq_multi_row(
     routed_scaling_factor: f32,
     norm_topk: bool,
 ) -> Result<Tensor> {
+    route_and_dispatch_fused_kq_multi_row_with_q81(
+        x,
+        router_logits,
+        fused,
+        num_experts,
+        k,
+        routed_scaling_factor,
+        norm_topk,
+        None,
+    )
+}
+
+/// Variant of [`route_and_dispatch_fused_kq_multi_row`] accepting pre-quantized
+/// Q8_1 bytes of `x` from the fused RMSNorm+Q8_1 pass, skipping
+/// `launch_quantize_q8_1` on the normed activation.
+#[allow(clippy::too_many_arguments)]
+pub fn route_and_dispatch_fused_kq_multi_row_with_q81(
+    x: &Tensor,
+    router_logits: &Tensor,
+    fused: &Qwen38FusedKqBank,
+    num_experts: usize,
+    k: usize,
+    routed_scaling_factor: f32,
+    norm_topk: bool,
+    x_q81_in: Option<&grim_backend_rocm::RocmStorage>,
+) -> Result<Tensor> {
     let rows = x.shape().elem_count() / fused.hidden.max(1);
     if rows <= 1 {
-        return route_and_dispatch_fused_kq_native(
+        return route_and_dispatch_fused_kq_native_with_q81(
             x,
             router_logits,
             fused,
@@ -2289,6 +2355,7 @@ pub fn route_and_dispatch_fused_kq_multi_row(
             k,
             routed_scaling_factor,
             norm_topk,
+            x_q81_in,
         );
     }
     let ordinal = fused.ordinal;
@@ -2335,8 +2402,18 @@ pub fn route_and_dispatch_fused_kq_multi_row(
             part_r: dev.alloc_f32_uninit(&Shape::new(vec![total_slots, fused.hidden]))?,
         })
     };
+    if let Some(q) = x_q81_in {
+        if q.bytes() < rows * x_q81_row_bytes {
+            return Err(grim_core::error::Error::Backend(format!(
+                "fused_kq_multi_row: fused q81 buffer {} < {} bytes",
+                q.bytes(),
+                rows * x_q81_row_bytes
+            )));
+        }
+    }
     let reduce_scale = if norm_topk { routed_scaling_factor } else { -routed_scaling_factor };
     let run_batched = |sc: &MultiRowMoeScratch| -> Result<()> {
+        let x_q81_r = x_q81_in.unwrap_or(&sc.all_x_q81);
         dev.moe_route_topk_on_device(
             rl_r,
             None,
@@ -2396,14 +2473,16 @@ pub fn route_and_dispatch_fused_kq_multi_row(
             &sc.part_r,
         )?;
         if !corvid_ran {
-            dev.launch_quantize_q8_1(x_r, &sc.all_x_q81, rows, fused.hidden)?;
+            if x_q81_in.is_none() {
+                dev.launch_quantize_q8_1(x_r, &sc.all_x_q81, rows, fused.hidden)?;
+            }
             let ghost_fmt = qwen4_ghost_raven_fmt(fused);
             if ghost_fmt.is_some() || qwen4_ghost_crow_pair_enabled() {
                 launch_qwen4_gate_up(
                     &dev,
                     g_fmt,
                     ghost_fmt,
-                    &sc.all_x_q81,
+                    x_q81_r,
                     g_ptrs,
                     u_ptrs,
                     &sc.all_exp,
@@ -2418,7 +2497,7 @@ pub fn route_and_dispatch_fused_kq_multi_row(
             } else if g_fmt == 0 {
                 dev.launch_dot4_moe_gate_up_grouped_batched(
                     g_fmt,
-                    &sc.all_x_q81,
+                    x_q81_r,
                     g_ptrs,
                     u_ptrs,
                     &sc.all_exp,
@@ -2432,7 +2511,7 @@ pub fn route_and_dispatch_fused_kq_multi_row(
             } else {
                 dev.launch_dot4_moe_grouped_batched(
                     g_fmt,
-                    &sc.all_x_q81,
+                    x_q81_r,
                     g_ptrs,
                     &sc.all_exp,
                     &sc.gate_r,
@@ -2444,7 +2523,7 @@ pub fn route_and_dispatch_fused_kq_multi_row(
                 )?;
                 dev.launch_dot4_moe_grouped_batched(
                     g_fmt,
-                    &sc.all_x_q81,
+                    x_q81_r,
                     u_ptrs,
                     &sc.all_exp,
                     &sc.up_r,
