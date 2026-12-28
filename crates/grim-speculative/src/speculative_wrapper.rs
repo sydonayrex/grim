@@ -2664,11 +2664,11 @@ impl SpeculativeCausalLm {
                         if let Some(mtp) = &self.mtp_target {
                             let mut g = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
                             let _ = mtp.publish_m2_graph_hidden_row(&mut g.1, session, accepted);
-                            if accepted == draft_tokens.len() {
-                                let _ = mtp.commit_m2_graph_spec_state(&mut g.1);
-                            } else {
-                                let _ = mtp.rollback_m2_graph_to_accepted(&mut g.1, base_pos as u32, 1 + accepted);
-                            }
+                            // Always roll back to `1 + accepted` live rows: when
+                            // `captured_batch > live_rows` (e.g. M=3 verifying 2
+                            // live tokens), full accept still advances sconv/KV
+                            // through the padded row(s) unless we restore here.
+                            let _ = mtp.rollback_m2_graph_to_accepted(&mut g.1, base_pos as u32, 1 + accepted);
                         }
                         if let Some(kv) = session.kv_mut() {
                             if accepted > 0 {
@@ -3856,7 +3856,13 @@ impl SpeculativeCausalLm {
             if accepted_count == verify_len {
                 {
                     let mut g_guard = self.graph_m2.lock().unwrap_or_else(|e| e.into_inner());
-                    mtp.commit_m2_graph_spec_state(&mut g_guard)?;
+                    // Always trim padded verify rows (e.g. M=3..5 verifying fewer
+                    // live rows than `captured_batch`).
+                    let _ = mtp.rollback_m2_graph_to_accepted(
+                        &mut g_guard,
+                        base_pos as u32,
+                        1 + accepted_count,
+                    );
                     if self.replay_ring.is_some() {
                         let _ = mtp.commit_replay_records(&mut g_guard, accepted_count);
                     }
