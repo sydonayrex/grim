@@ -4755,7 +4755,18 @@ impl Qwen38FlashNextBlock {
                 } else {
                     false
                 };
-                if !dev_arena_ok || seq_len > 8 {
+                // A K8V4 arena has dummy f32 `k`/`v` tensors, so its real
+                // history lives only on device and the host `kv_k`/`kv_v`
+                // mirrors are not needed (that path gathers from K8V4). With
+                // any other arena (e.g. small head_dim) the host-masked
+                // attention fallback reads `kv_k`/`kv_v`, so keep the mirrors
+                // in sync whenever the arena is not K8V4.
+                let k8v4_arena = dev_kv
+                    .as_deref()
+                    .and_then(|s| s.as_ref())
+                    .map(|a| a.k_k8.is_some() && a.v_v4.is_some())
+                    .unwrap_or(false);
+                if !dev_arena_ok || seq_len > 8 || !k8v4_arena {
                     let k_cur = k_rope.to_vec_f32()?;
                     let v_cur = v.to_vec_f32()?;
                     kv_k.extend_from_slice(&k_cur);
@@ -4789,13 +4800,23 @@ impl Qwen38FlashNextBlock {
                 } else {
                     None
                 };
-                // Fast path for GPU decode when `kv_len <= indexer_top_k` (e.g. <= 2048):
-                // QSA selects all `0..kv_len` cells, so we skip host indexer D2H/H2D and
-                // gather entirely and run `qkv_attention` directly on `arena.k`/`arena.v`.
+                // Fast path for GPU decode when QSA's selection is a no-op:
+                // the indexer keeps all `min(kv_len / r, top_k / r)` complete
+                // blocks plus the incomplete tail. When every complete block
+                // fits the `top_k / r` budget (which includes `kv_len <=
+                // indexer_top_k` and every short context with `kv_len < r` or
+                // zero poolable blocks), skip indexer scoring/selection entirely
+                // and run `qkv_attention` directly on `arena.k`/`arena.v`.
                 let qsa_direct_dense = seq_len <= 8
                     && dev_arena_ok
                     && !force_host_fallback
-                    && qsa_geom.as_ref().map(|g| kv_len <= g.top_k).unwrap_or(true);
+                    && qsa_geom
+                        .as_ref()
+                        .map(|g| {
+                            let r = g.compress_ratio.max(1);
+                            kv_len / r <= g.top_k / r
+                        })
+                        .unwrap_or(true);
                 let rocm_for_select =
                     x.device().ordinal().and_then(grim_backend_rocm::RocmDevice::shared_if_alive);
                 let qsa_device_select_path = seq_len <= 8
@@ -5226,7 +5247,14 @@ impl Qwen38FlashNextBlock {
                         let (scores_all, _qsa_score_keepalive): (
                             Vec<f32>,
                             Vec<Box<dyn grim_tensor::BackendStorage>>,
-                        ) = if use_gpu_scores {
+                        ) = if seq_len == 0 || layout.n_bid == 0 {
+                            // Short context with fewer than `r` poolable cells:
+                            // there are no complete blocks to score, and a
+                            // zero-x grid launch fails hipModuleLaunchKernel
+                            // with hipErrorInvalidValue. The selector still
+                            // appends the incomplete tail cells below.
+                            (Vec::new(), Vec::new())
+                        } else if use_gpu_scores {
                             match x
                                 .device()
                                 .ordinal()
@@ -5963,7 +5991,6 @@ impl Qwen38FlashNextBlock {
         } else {
             self.hc_attn.inject(x, &x_norm_attn, &attn_out, &cfg)?
         };
-
         // 2. FFN / MoE sub-layer with HC Prepare/Inject. Fused RMSNorm+Q8_1
         // feeds the F32 router via `normed` and the q8_1 expert banks via
         // `ffn_q81`, removing one `launch_quantize_q8_1` per layer pass.
@@ -6316,6 +6343,16 @@ pub struct Qwen38FlashNext {
     pub loop_adapter: Option<std::sync::Arc<grim_loops::LoadedLoopAdapter>>,
     /// Optional vision tower, paired from the separate mmproj GGUF.
     pub vision: Option<grim_models_vision::qwen3vl_clip::Qwen3VlClip>,
+    /// Process-unique model identity baked into global HIP decode graph keys.
+    /// Captured graphs record this model's weight and cache device pointers,
+    /// so two independently loaded models must never replay each other's graph.
+    pub graph_tag: u64,
+}
+
+fn next_qwen4_graph_tag() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Per-layer embedding (PLE) injection at `ple_layer_ids`.
@@ -8145,6 +8182,7 @@ impl Qwen38FlashNext {
             output,
             loop_adapter: None,
             vision: None,
+            graph_tag: next_qwen4_graph_tag(),
         };
         // Task 9: heat-ranked resident experts for offloaded MoE banks.
         // `GRIM_MOE_HEAT_PROFILE` selects load-time primary-card experts via
@@ -8267,6 +8305,7 @@ impl Qwen38FlashNext {
             output,
             loop_adapter: None,
             vision: None,
+            graph_tag: next_qwen4_graph_tag(),
         }
     }
 
@@ -8994,7 +9033,8 @@ impl Qwen38FlashNext {
                             // decisions at capture, so it must never be replayed
                             // under another mode.
                             let key = format!(
-                                "qwen4_blk_grp_{i}_{j}_m{seq_len}_dev{ord}{}",
+                                "qwen4_blk_grp_{i}_{j}_m{seq_len}_dev{ord}_g{}{}",
+                                self.graph_tag,
                                 grim_backend_rocm::device::routing::moe_arm::graph_key_suffix()
                             );
                             let io_key = i * 4 + seq_len;
@@ -9429,7 +9469,8 @@ impl Qwen38FlashNext {
                     // Mode-aware key (T2): replay runs no host code, so a graph
                     // captured in one MoE mode must never be replayed in another.
                     let key = format!(
-                        "qwen4_tail_dev{ord}{}",
+                        "qwen4_tail_dev{ord}_g{}{}",
+                        self.graph_tag,
                         grim_backend_rocm::device::routing::moe_arm::graph_key_suffix()
                     );
                     let (in_buf, norm_buf, out_buf, argmax_buf) = {

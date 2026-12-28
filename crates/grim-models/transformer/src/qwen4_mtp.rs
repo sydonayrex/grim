@@ -393,20 +393,32 @@ pub fn verify_graph_qsa_layer_ok(
              host-QSA selection would append qsa_keys under capture"
         ))
     })?;
+    // At short context (`len + captured_m <= indexer_top_k`) the indexer
+    // selects every cell, so the decode path takes direct-dense K8V4 attention:
+    // it needs neither the lazily allocated device indexer pool nor selection
+    // scratch, and it never appends raw indexer keys to the host `qsa_keys`
+    // mirror. Only windows that can reach selection need the pool/select path;
+    // fail closed there because host selection cannot run under capture.
+    let direct_dense = len
+        .checked_add(captured_m)
+        .is_some_and(|end| end <= cfg.indexer_top_k);
     let dev_path_ready = k8 && v4 && scratch;
-    if !verify_graph_qsa_env_ok()
-        || !dev_path_ready
-        || !fl::qsa_device_select_predicate(
-            fl::qsa_device_gather_enabled(),
-            fl::qsa_host_fallback_enabled(),
-            fl::qsa_device_select_enabled(),
-            fl::qsa_enabled(),
-            true, // qsa_geometry present
-            dev_path_ready,
-            pool.is_some(),
-            captured_m,
-        )
-    {
+    let path_ok = if direct_dense {
+        k8 && v4
+    } else {
+        dev_path_ready
+            && fl::qsa_device_select_predicate(
+                fl::qsa_device_gather_enabled(),
+                fl::qsa_host_fallback_enabled(),
+                fl::qsa_device_select_enabled(),
+                fl::qsa_enabled(),
+                true, // qsa_geometry present
+                dev_path_ready,
+                pool.is_some(),
+                captured_m,
+            )
+    };
+    if !verify_graph_qsa_env_ok() || !path_ok {
         return Err(Error::Session(format!(
             "Qwen4 MTP verify graph: layer {li} lacks the K8V4 device-QSA pool/select path \
              (len={len}, cap={cap}, k_k8={k8}, v_v4={v4}, scratch={scratch}, pool={}); \
@@ -426,12 +438,14 @@ pub fn verify_graph_qsa_layer_ok(
              (len={len}, cap={cap})"
         )));
     }
-    let (appended, serves_capacity) = pool.expect("checked by qsa_device_select_predicate");
-    if !serves_capacity || appended != len {
-        return Err(Error::Session(format!(
-            "Qwen4 MTP verify graph: layer {li} device-QSA pool cannot serve the window \
-             (appended={appended}, arena.len={len}, serves_capacity={serves_capacity})"
-        )));
+    if !direct_dense {
+        let (appended, serves_capacity) = pool.expect("checked by qsa_device_select_predicate");
+        if !serves_capacity || appended != len {
+            return Err(Error::Session(format!(
+                "Qwen4 MTP verify graph: layer {li} device-QSA pool cannot serve the window \
+                 (appended={appended}, arena.len={len}, serves_capacity={serves_capacity})"
+            )));
+        }
     }
     Ok(())
 }
@@ -687,11 +701,12 @@ pub fn verify_rollback_row(accepted_count: usize, is_draft_slot: bool) -> Option
 }
 
 /// Advance applied to a layer's pre-window device KV arena after restoring to
-/// `accepted_count` accepted draft rows. Trunk layers commit the base row plus
-/// `accepted_count` drafts; the draft slot only commits the accepted drafts.
+/// `accepted_count` accepted draft rows. Both trunk layers and the draft slot
+/// commit the base row (the draft slot's `PrefillSeed` always stages the base
+/// row's draft-slot KV entry) plus every accepted draft row.
 #[inline]
-pub fn verify_kv_row_advance(accepted_count: usize, is_draft_slot: bool) -> usize {
-    accepted_count + usize::from(!is_draft_slot)
+pub fn verify_kv_row_advance(accepted_count: usize, _is_draft_slot: bool) -> usize {
+    accepted_count + 1
 }
 
 /// Type-erased per-window state held in `MtpProviderAdapter`'s graph slot for
@@ -1349,9 +1364,16 @@ impl Qwen4MtpProvider {
             self.base.device(),
         )?;
 
-        let logits = crate::qwen4exp_decode_graph::with_active_verify_graph(verify_arc.clone(), || {
-            <Self as CausalLm>::forward(self, session, &ids_dev, &pos_dev, &[])
-        })?;
+        // Verify needs logits for every captured row, not just the last row:
+        // the last-row LM head optimization would otherwise return `[1, vocab]`.
+        let prev_full_logits = session.full_output_logits();
+        session.set_full_output_logits(true);
+        let logits_res = crate::qwen4exp_decode_graph::with_active_verify_graph(
+            verify_arc.clone(),
+            || <Self as CausalLm>::forward(self, session, &ids_dev, &pos_dev, &[]),
+        );
+        session.set_full_output_logits(prev_full_logits);
+        let logits = logits_res?;
         // Fail closed if any layer (including the MTP draft slot) did not record
         // its captured per-row checkpoints: a missing checkpoint cannot be
         // rolled back exactly on a mid-window reject.
@@ -1373,12 +1395,24 @@ impl Qwen4MtpProvider {
                 .collect();
             // The MTP draft slot (layer `cfg.num_layers`) must have its own
             // checkpoint at `(ord, cfg.num_layers, captured_m)`, not a seq_len=1
-            // draft graph key.
+            // draft graph key - but only when that slot actually has a device
+            // GDN cache. A full-attention draft layer has no GDN step (and
+            // therefore no width_buf); its rollback is carried by the QSA tail
+            // ring, DraftSlotMark and pre-window recurrent snapshot.
             let draft_layer = self.cfg.num_layers;
-            if !layers.contains(&(ord, draft_layer)) {
+            let draft_has_gdn = st
+                .device_caches
+                .get(draft_layer)
+                .and_then(|c| c.as_ref())
+                .is_some();
+            if draft_has_gdn && !layers.contains(&(ord, draft_layer)) {
                 layers.push((ord, draft_layer));
             }
-            verify.validate_window_checkpoints(captured, &layers, draft_layer)?;
+            verify.validate_window_checkpoints(
+                captured,
+                &layers,
+                if draft_has_gdn { draft_layer } else { usize::MAX },
+            )?;
         }
         g.rows_saved = captured;
         // The graph adopts session state; the wrapper assumes the graph does not
@@ -1496,15 +1530,22 @@ impl Qwen4MtpProvider {
                 }
                 checkpoint_rows.push((li, row));
             }
-            let draft_vwb = verify
-                .width_buf(ord, slot, g.captured_m)
-                .ok_or_else(|| {
-                    Error::Session(format!(
-                        "Qwen4 MTP verify graph rollback: missing draft slot {slot} checkpoint"
-                    ))
-                })?;
-            let (tail, mark) = draft_vwb.rollback.row_metadata(accepted_count)?;
-            (checkpoint_rows, (tail.to_vec(), mark.clone()))
+            // A full-attention draft slot has no GDN checkpoint; its QSA tail
+            // and DraftSlotMark fall back to the pre-window snapshot below.
+            let draft_row_meta = if st.device_caches.get(slot).and_then(|c| c.as_ref()).is_some() {
+                let draft_vwb = verify
+                    .width_buf(ord, slot, g.captured_m)
+                    .ok_or_else(|| {
+                        Error::Session(format!(
+                            "Qwen4 MTP verify graph rollback: missing draft slot {slot} checkpoint"
+                        ))
+                    })?;
+                let (tail, mark) = draft_vwb.rollback.row_metadata(accepted_count)?;
+                (tail.to_vec(), mark.clone())
+            } else {
+                (Vec::new(), DraftSlotMark::default())
+            };
+            (checkpoint_rows, draft_row_meta)
         };
         for (li, arena_opt) in st.dev_kv.iter().enumerate() {
             if arena_opt.is_some()
@@ -2211,7 +2252,9 @@ mod tests {
             Some(s2),
             "checkpoint row 0 must not hold state after the last draft step"
         );
-        assert_eq!(verify_kv_row_advance(1, true), 1);
+        assert_eq!(verify_kv_row_advance(0, true), 1, "base row commits a draft-slot KV entry");
+        assert_eq!(verify_kv_row_advance(1, true), 2, "base row + 1 accepted draft");
+        assert_eq!(verify_kv_row_advance(2, true), 3, "base row + 2 accepted drafts");
         assert_eq!(verify_rollback_row(0, true), None, "zero accepts keep pre-window S0");
 
         // Trunk layers still run captured_m rows with checkpoints 0..captured_m.
@@ -2279,21 +2322,24 @@ mod tests {
     fn verify_graph_qsa_layer_gate_closes_arena_k8v4_pool_and_bounds_check() {
         let cfg = Qwen38FlashNextConfig::default();
         let gate = |arena, pool| verify_graph_qsa_layer_ok(3, true, arena, pool, &cfg, 2);
-        let full_arena = Some((16usize, 4096usize, true, true, true));
-        let full_pool = Some((16usize, true));
+        let top_k = cfg.indexer_top_k;
+        // Long-context window: selection actually runs, so pool + scratch are
+        // required and host selection must fail closed.
+        let long_arena = Some((top_k + 1, 4096usize, true, true, true));
+        let long_pool = Some((top_k + 1, true));
         // Non-QSA layer has no indexer keys to advance.
         assert!(verify_graph_qsa_layer_ok(3, false, None, None, &cfg, 2).is_ok());
         // Missing dev arena / K8V4 / device-select scratch / indexer pool.
-        assert!(gate(None, full_pool).is_err(), "missing device KV arena");
-        assert!(gate(Some((16, 4096, false, true, true)), full_pool).is_err(), "missing K8");
-        assert!(gate(Some((16, 4096, true, false, true)), full_pool).is_err(), "missing V4");
-        assert!(gate(Some((16, 4096, true, true, false)), full_pool).is_err(), "missing scratch");
-        assert!(gate(full_arena, None).is_err(), "missing device indexer pool");
+        assert!(gate(None, long_pool).is_err(), "missing device KV arena");
+        assert!(gate(Some((top_k + 1, 4096, false, true, true)), long_pool).is_err(), "missing K8");
+        assert!(gate(Some((top_k + 1, 4096, true, false, true)), long_pool).is_err(), "missing V4");
+        assert!(gate(Some((top_k + 1, 4096, true, true, false)), long_pool).is_err(), "missing scratch");
+        assert!(gate(long_arena, None).is_err(), "missing device indexer pool");
         // Pool cannot serve the window: geometry/capacity or lagging `appended`.
-        assert!(gate(full_arena, Some((16, false))).is_err(), "undersized pool capacity");
-        assert!(gate(full_arena, Some((15, true))).is_err(), "non-contiguous pool");
+        assert!(gate(long_arena, Some((top_k + 1, false))).is_err(), "undersized pool capacity");
+        assert!(gate(long_arena, Some((top_k, true))).is_err(), "non-contiguous pool");
         // Arena capacity cannot hold the captured window.
-        assert!(gate(Some((4095, 4096, true, true, true)), full_pool).is_err(), "arena too small");
+        assert!(gate(Some((4095, 4096, true, true, true)), long_pool).is_err(), "arena too small");
         let defaults_ok = [
             ("GRIM_QSA_HOST_FALLBACK", "0"),
             ("GRIM_QSA_DEVICE_GATHER", "1"),
@@ -2302,13 +2348,24 @@ mod tests {
         ]
         .into_iter()
         .fold(Ok(()), |acc, (k, v)| {
-            acc.and_then(|()| temp_env::with_var(k, Some(v), || gate(full_arena, full_pool)))
+            acc.and_then(|()| temp_env::with_var(k, Some(v), || gate(long_arena, long_pool)))
         });
         assert!(defaults_ok.is_ok(), "ready device-QSA pool must be allowed");
         let bounds_reject = temp_env::with_var("GRIM_QSA_BOUNDS_CHECK", Some("1"), || {
-            gate(full_arena, full_pool)
+            gate(long_arena, long_pool)
         });
         assert!(bounds_reject.is_err(), "GRIM_QSA_BOUNDS_CHECK must fail closed per layer");
+
+        // Short context: direct-dense K8V4 attention needs neither scratch nor
+        // an indexer pool, and never appends to the host qsa_keys mirror.
+        let short_arena = Some((24usize, 4096usize, true, true, false));
+        assert!(gate(short_arena, None).is_ok(), "short-context direct dense must be allowed");
+        assert!(gate(Some((24, 4096, false, true, false)), None).is_err(), "direct dense still needs K8");
+        assert!(gate(Some((24, 4096, true, false, false)), None).is_err(), "direct dense still needs V4");
+        assert!(temp_env::with_var("GRIM_QSA_BOUNDS_CHECK", Some("1"), || {
+            gate(short_arena, None)
+        })
+        .is_err(), "host-mirror bounds check must still fail closed");
     }
 
     /// Host-side analogue of `mid_window_reject_restores_base_row_state`:

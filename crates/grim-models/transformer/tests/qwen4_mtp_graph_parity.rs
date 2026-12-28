@@ -394,10 +394,7 @@ fn mid_window_reject_restores_base_row_state() -> CoreResult<()> {
     }
     // Keep the provider, prefill, baseline and captured window under the same
     // `GRIM_MTP_VERIFY_GRAPH=1` switch so every step sizes `device_caches` for
-    // all 40 trunk layers plus the MTP draft slot (41 total). With the switch
-    // off, the baseline leaves `device_caches[num_layers]` as `None` and the
-    // bitwise state comparison against the restored draft slot is guaranteed
-    // to fail with a length mismatch.
+    // all 40 GDN trunk layers plus the full-attention MTP draft slot (41 total).
     with_env("GRIM_MTP_VERIFY_GRAPH", "1", || -> CoreResult<()> {
         let provider =
             with_env("GRIM_MTP_DEPTH", "2", load_qwen4_mtp_provider)?.expect("Qwen4MtpProvider loaded at depth 2");
@@ -478,10 +475,20 @@ fn mid_window_reject_restores_base_row_state() -> CoreResult<()> {
             provider.cfg.num_layers + 1,
             "baseline must size all trunk layers plus the MTP draft slot"
         );
+        // Gated DeltaNet (`linear_attention`) trunk layers own device conv/ssm
+        // caches; full-attention/QSA layers (3, 7, ..., 39) and the full-attention
+        // MTP draft slot (`blk.40`) own a device KV arena and QSA key tail
+        // instead, and have no GDN device cache to initialize.
+        for (li, kind) in provider.cfg.layer_types.iter().enumerate() {
+            assert_eq!(
+                caches[li].is_some(),
+                kind == "linear_attention",
+                "layer {li} ({kind}) device cache presence"
+            );
+        }
         assert!(
-            caches.iter().all(|c| c.is_some()),
-            "baseline must initialize every device cache including draft slot {}",
-            provider.cfg.num_layers
+            caches[provider.cfg.num_layers].is_none(),
+            "full-attention draft slot has no GDN device cache"
         );
 
         // Rewind to pre-window, then run a captured M=3 verify and reject rows 1..2.
@@ -517,6 +524,60 @@ fn mid_window_reject_restores_base_row_state() -> CoreResult<()> {
             .forward_verify_graph(&mut m2_graph, sess.as_mut(), &window2, pos, 2)?
             .expect("M=2 verify graph logits");
         assert_eq!(logits2.shape().dims(), &vec![2, provider.cfg.vocab_size]);
+        // S1 is the state after the base row AND the first accepted draft:
+        // commit exactly one draft step to the draft slot (the provider was
+        // loaded at depth 2, so `predict_mtp_tokens_after_forward` would
+        // commit two drafts and build S2 instead).
+        let next_id =
+            grim_models_transformer::qwen4exp_flash_next::argmax_last_row_on_device(&logits2)?;
+        let wide = sess
+            .get_last_wide_hidden_state()
+            .expect("wide hidden state after M=2 forward");
+        let hc_dim = provider.cfg.hc_count * provider.cfg.hidden_size;
+        let rows = wide.shape().elem_count() / hc_dim;
+        let wide_last = {
+            let (storage, _) = grim_backend_rocm::RocmDevice::shared(0)
+                .slice_rows_f32(wide.storage().as_ref(), rows - 1, 1, hc_dim)?;
+            Tensor::new(
+                std::sync::Arc::from(storage),
+                Shape::new(vec![1, hc_dim]),
+                wide.dtype(),
+                wide.provenance().clone(),
+                wide.device().clone(),
+            )
+        };
+        let embed = provider.base.embed_single_token(next_id)?;
+        let mut state: grim_models_transformer::qwen4exp_flash_next::Qwen38GdnSession =
+            std::mem::take(
+                sess.model_state_mut()
+                    .expect("model state")
+                    .downcast_mut()
+                    .expect("Qwen38GdnSession"),
+            );
+        let slot = provider.cfg.num_layers;
+        let draft_pos = sess.current_pos().saturating_sub(1) as u32;
+        grim_models_transformer::qwen4exp_decode_graph::with_verify_gdn_role(
+            grim_models_transformer::qwen4exp_decode_graph::VerifyGdnRole::DraftStep,
+            || {
+                provider
+                    .head
+                    .draft_step_graph(
+                        &embed,
+                        &wide_last,
+                        &[draft_pos],
+                        &provider.cfg,
+                        &mut state.caches[slot],
+                        state.device_caches.get_mut(slot),
+                        Some(&mut state.decode_graph),
+                        &mut state.qsa_keys[slot],
+                        &mut state.kv_k[slot],
+                        &mut state.kv_v[slot],
+                        state.dev_kv.get_mut(slot),
+                    )
+                    .map(|_| ())
+            },
+        )?;
+        sess.set_model_state(Box::new(state));
         let s1_baseline = snapshot_states(sess.as_mut())?;
 
         hooks.restore_recurrent(sess.model_state_mut().expect("model state"), pre.as_ref())?;

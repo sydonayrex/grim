@@ -485,6 +485,10 @@ fn rocm_gate_switches_sparse_and_dense_without_changing_device() {
         let mut s = model.new_session();
         decode_n(&model, s.as_mut(), 8)
     };
+    assert_eq!(*sparse.device(), Device::Rocm(0), "sparse arm device");
+    // Read back before the dense arm runs: the returned tensor can alias a
+    // shared device output buffer that the next model's forward overwrites.
+    let a = sparse.to_vec_f32().expect("sparse");
     // SAFETY: ENV_LOCK held; the model creates no threads.
     unsafe { std::env::set_var("GRIM_QWEN38_QSA", "0") };
     let dense = {
@@ -494,9 +498,7 @@ fn rocm_gate_switches_sparse_and_dense_without_changing_device() {
     };
     unsafe { std::env::remove_var("GRIM_QWEN38_QSA") };
 
-    assert_eq!(*sparse.device(), Device::Rocm(0), "sparse arm device");
     assert_eq!(*dense.device(), Device::Rocm(0), "dense arm device");
-    let a = sparse.to_vec_f32().expect("sparse");
     let b = dense.to_vec_f32().expect("dense");
     assert_ne!(a, b, "the QSA gate must change the ROCm result");
 }
@@ -510,6 +512,7 @@ fn rocm_prefill_runs_the_multi_token_moe_path() {
     let cfg = synth_cfg(3);
     let model = build_model(&cfg, Device::Rocm(0));
     let mut session = model.new_session();
+    session.set_full_output_logits(true);
 
     // A 4-token step is the ONLY way to reach the multi-token branch of the
     // MoE block, where each token's slice is staged on the host and must be

@@ -6125,6 +6125,28 @@ impl SpeculativeCausalLm {
                             pos_pre_verify as usize + accepted_count
                         ))
                     })?;
+                // The eager rebuild above ran its base forward before
+                // `gdn_rollback`, leaving `last_wide_hidden_state` conditioned
+                // on the un-rolled-back state. The graph reject fast path
+                // instead publishes the recorded committed row's hidden state;
+                // align the hidden seed so both arms re-draft identically.
+                let committed_hidden = session
+                    .model_state()
+                    .and_then(|s| {
+                        s.downcast_ref::<grim_models_transformer::qwen4exp_flash_next::Qwen38GdnSession>()
+                    })
+                    .and_then(|st| {
+                        if accepted_count == 0 {
+                            st.window_base_hidden.clone()
+                        } else {
+                            st.window_row_hidden
+                                .get(accepted_count)
+                                .and_then(|o| o.clone())
+                        }
+                    });
+                if let Some(h) = committed_hidden {
+                    session.set_last_wide_hidden_state(h);
+                }
                 rb_ms = t_r0.elapsed().as_secs_f64() * 1000.0;
                 draft_ms =
                     self.redraft_after_window(session, mtp, &last_rec_input, &last_rec_pos, &last_rec_logits);

@@ -14,6 +14,10 @@ use grim_models_transformer::qwen4exp_gdn_device::{
     gdn_decode_step_on_device, gdn_device_enabled, gdn_sequence_on_device, Qwen38GdnDeviceCache,
 };
 
+#[path = "common/gdn_device_exp.rs"]
+mod gdn_device_exp;
+use gdn_device_exp::{host_grim_rms_norm, host_kda_step, portable_sigmoid};
+
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct EnvGuard {
@@ -549,13 +553,18 @@ fn gdn_device_step_matches_host_oracle_bitwise_at_production_width() -> GrimResu
     let beta_dev = up(&beta, vec![seq, n_v_heads])?;
     let gate_dev = up(&gate, vec![seq, val_dim])?;
 
-    // Host oracle, identical to the Q3 step oracle but bitwise.
-    let mut host_cache = Qwen38GdnCache::new(n_v_heads, head_dim, head_dim, taps, conv_dim);
+    // Bitwise device twin of the ROCm GDN chain (see qwen4_kernel_parity.rs):
+    // `short_conv1d` -> `grim_kda_gated_delta_rule_batched` -> `grim_rms_norm`
+    // -> `grim_sigmoid` -> `grim_mul`. Legacy `gated_delta_net_forward` uses a
+    // different norm convention and libm/FMA order, so it cannot be a bitwise
+    // oracle for the device path.
     let need = (taps - 1) * conv_dim;
+    let mut host_ssm = vec![0.0f32; n_v_heads * head_dim * head_dim];
+    let mut host_conv_state = vec![0.0f32; need];
     let mut host_out = Vec::with_capacity(seq * val_dim);
     for t in 0..seq {
         let mut state_t = cpu_tensor(
-            host_cache.conv_state[..need].to_vec(),
+            host_conv_state.clone(),
             Shape::new(vec![1, taps - 1, conv_dim]),
         );
         let qkv_b1 = cpu_tensor(
@@ -565,32 +574,25 @@ fn gdn_device_step_matches_host_oracle_bitwise_at_production_width() -> GrimResu
         let conv_out =
             grim_nn::modules::short_conv1d(&qkv_b1, &conv_w_cpu, None, Some(&mut state_t))?
                 .to_vec_f32()?;
-        let hist = state_t.to_vec_f32()?;
-        host_cache.conv_state[..need].copy_from_slice(&hist[..need]);
-        let conv_mix: Vec<f32> = conv_out.iter().map(|v| v / (1.0 + (-v).exp())).collect();
-        let mut gdn_out = vec![0.0f32; val_dim];
-        gated_delta_net_forward(
-            &GdnParams {
-                conv_mix: &conv_mix,
-                alpha: &alpha[t * n_v_heads..(t + 1) * n_v_heads],
-                beta: &beta[t * n_v_heads..(t + 1) * n_v_heads],
-                a: &ssm_a_vec,
-                dt_bias: &dt_bias_vec,
-                norm: &norm_w_vec,
-                eps,
-                n_v_heads,
-                n_k_heads,
-                head_dim,
-                conv_dim,
-                seq_len: 1,
-                pairing: KdaHeadPairing::Interleaved,
-            },
-            &mut host_cache,
-            &mut gdn_out,
-        )?;
+        host_conv_state.copy_from_slice(&state_t.to_vec_f32()?[..need]);
+        let mut acc = vec![0.0f32; val_dim];
+        host_kda_step(
+            &conv_out,
+            &alpha[t * n_v_heads..(t + 1) * n_v_heads],
+            &beta[t * n_v_heads..(t + 1) * n_v_heads],
+            &dt_bias_vec,
+            &ssm_a_vec,
+            &mut host_ssm,
+            &mut acc,
+            n_v_heads,
+            n_k_heads,
+            head_dim,
+            eps * head_dim as f32,
+        );
+        let normed = host_grim_rms_norm(&acc, &norm_w_vec, n_v_heads, head_dim, eps);
         for i in 0..val_dim {
             let s = gate[t * val_dim + i];
-            host_out.push(gdn_out[i] / (1.0 + (-s).exp()));
+            host_out.push(normed[i] * portable_sigmoid(s));
         }
     }
 
@@ -627,13 +629,24 @@ fn gdn_device_step_matches_host_oracle_bitwise_at_production_width() -> GrimResu
     let ssm = dev_cache.ssm_state.to_vec_f32()?;
     let ssm_mismatches = ssm
         .iter()
-        .zip(&host_cache.ssm_state)
+        .zip(&host_ssm)
         .filter(|(a, b)| a.to_bits() != b.to_bits())
         .count();
     assert_eq!(
         ssm_mismatches, 0,
         "production-width GDN ssm_state has {ssm_mismatches}/{} non-bitwise elements",
-        host_cache.ssm_state.len()
+        host_ssm.len()
+    );
+    let conv = dev_cache.conv_state.to_vec_f32()?;
+    let conv_mismatches = conv
+        .iter()
+        .zip(&host_conv_state)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(
+        conv_mismatches, 0,
+        "production-width GDN conv_state has {conv_mismatches}/{} non-bitwise elements",
+        host_conv_state.len()
     );
 
     // Sequential decode-step arm: `seq` calls to `gdn_decode_step_on_device`.
