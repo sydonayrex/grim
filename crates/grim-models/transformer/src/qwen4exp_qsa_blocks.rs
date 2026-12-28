@@ -488,8 +488,9 @@ pub fn qsa_graph_len_ok(
     cap: usize,
     indexer_top_k: usize,
     device_select: bool,
+    seq_len: usize,
 ) -> bool {
-    let next = match len.checked_add(1) {
+    let next = match len.checked_add(seq_len.max(1)) {
         Some(v) => v,
         None => return false,
     };
@@ -533,12 +534,15 @@ mod device_pool_tests {
     #[test]
     fn graph_len_removes_the_2048_cliff_only_with_device_select() {
         let (top_k, cap) = (2048usize, 4096usize);
-        assert!(!qsa_graph_len_ok(2047, cap, top_k, false));
-        assert!(qsa_graph_len_ok(2047, cap, top_k, true));
-        assert!(qsa_graph_len_ok(2048, cap, top_k, true));
-        assert!(qsa_graph_len_ok(3000, cap, top_k, true));
+        assert!(!qsa_graph_len_ok(2047, cap, top_k, false, 1));
+        assert!(qsa_graph_len_ok(2047, cap, top_k, true, 1));
+        assert!(qsa_graph_len_ok(2048, cap, top_k, true, 1));
+        assert!(qsa_graph_len_ok(3000, cap, top_k, true, 1));
+        // A 2-row verify window needs two free arena slots.
+        assert!(qsa_graph_len_ok(cap - 2, cap, top_k, true, 1));
+        assert!(!qsa_graph_len_ok(cap - 2, cap, top_k, true, 2));
         // Capacity is always a hard limit.
-        assert!(!qsa_graph_len_ok(cap - 1, cap, top_k, true));
-        assert!(!qsa_graph_len_ok(cap - 1, cap, top_k, false));
+        assert!(!qsa_graph_len_ok(cap - 1, cap, top_k, true, 1));
+        assert!(!qsa_graph_len_ok(cap - 1, cap, top_k, false, 1));
     }
 }

@@ -8373,6 +8373,7 @@ impl Qwen38FlashNext {
                             arena.cap,
                             self.cfg.indexer_top_k,
                             device_select_ok,
+                            seq_len,
                         ) {
                             if graph_trace {
                                 if !device_select_ok
