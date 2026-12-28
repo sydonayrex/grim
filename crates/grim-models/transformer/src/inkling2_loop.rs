@@ -2565,7 +2565,7 @@ impl Inkling2GpuKvArena {
         if self.is_kv4 {
             let rocm = grim_backend_rocm::RocmDevice::shared(self.ordinal);
             let stream = rocm.active_stream().cast();
-            return grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_kv4_append_devlen_on_stream(
+            let ok = grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_kv4_append_devlen_on_stream(
                 &rocm,
                 k_dev.device_ptr().unwrap_or(0),
                 self.k_buf.device_ptr().unwrap_or(0),
@@ -2587,6 +2587,10 @@ impl Inkling2GpuKvArena {
                     stream,
                 )
                 .is_ok();
+            if ok {
+                self.len += seq;
+            }
+            return ok;
         }
         if self.is_k8v4 {
             // K8V4 graph capture is opt-in: the on-device append works, but
@@ -8771,6 +8775,20 @@ impl Inkling2Loop {
             self.cfg.final_logit_softcapping,
         )?;
         rocm0.synchronize();
+        if std::env::var_os("GRIM_NEUTRINO_STEP_DBG").is_some() {
+            if let Ok(v) = capped_st.to_cpu_vec_f32() {
+                let vocab = self.cfg.unpadded_vocab_size;
+                if v.len() >= vocab {
+                    let row = &v[v.len() - vocab..];
+                    let (mut b1, mut i1, mut b2, mut i2) = (f32::NEG_INFINITY, 0usize, f32::NEG_INFINITY, 0usize);
+                    for (idx, &val) in row.iter().enumerate() {
+                        if val > b1 { b2 = b1; i2 = i1; b1 = val; i1 = idx; }
+                        else if val > b2 { b2 = val; i2 = idx; }
+                    }
+                    eprintln!("[step-dbg:eager] pos={:?} seq={seq} top1=({i1},{b1:.4}) top2=({i2},{b2:.4}) margin={:.4}", pos_v, b1 - b2);
+                }
+            }
+        }
         // Task 1: consume the route histogram written by moe_gpu with ONE host
         // readback per step to update decaying heat for `--save-heat` export and
         // load-time `GRIM_MOE_HEAT_PROFILE` tier plans. Never inside capture and
@@ -10292,6 +10310,20 @@ impl Inkling2Loop {
                 self.cfg.unpadded_vocab_size,
                 self.cfg.final_logit_softcapping,
             )?;
+            if std::env::var_os("GRIM_NEUTRINO_STEP_DBG").is_some() && !graph.capturing && !rocm0.is_capturing() {
+                if let Ok(v) = capped.to_cpu_vec_f32() {
+                    let vocab = self.cfg.unpadded_vocab_size;
+                    if v.len() >= vocab {
+                        let row = &v[..vocab];
+                        let (mut b1, mut i1, mut b2, mut i2) = (f32::NEG_INFINITY, 0usize, f32::NEG_INFINITY, 0usize);
+                        for (idx, &val) in row.iter().enumerate() {
+                            if val > b1 { b2 = b1; i2 = i1; b1 = val; i1 = idx; }
+                            else if val > b2 { b2 = val; i2 = idx; }
+                        }
+                        eprintln!("[step-dbg:graph] pos={:?} seq={seq} top1=({i1},{b1:.4}) top2=({i2},{b2:.4}) margin={:.4}", step_positions, b1 - b2);
+                    }
+                }
+            }
             let out_bytes = seq * self.cfg.unpadded_vocab_size * 4;
             let out = std::sync::Arc::clone(&graph.buffers.head_output);
             rocm0.copy_bytes_into(
