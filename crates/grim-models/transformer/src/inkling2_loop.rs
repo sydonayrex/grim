@@ -8297,22 +8297,9 @@ impl Inkling2Loop {
     ) -> std::result::Result<(), grim_core::error::Error> {
         use grim_tensor::CoreTensorOps;
         let ord = self.capture_preconditions()?;
-        // Frozen-argument guard (position-dependent log scaling): inside the
-        // capture bracket `ps_dev` is never built, so the tau factor is baked
-        // at 1.0. That is exact only while every replay position stays below
-        // `log_scaling_n_floor` (the factor is 1.0 there by definition). A
-        // graph context past the floor would replay with a wrong tau and no
-        // error. Refuse loudly; eager decode stays available.
-        if kv_cap > self.cfg.log_scaling_n_floor
-            && std::env::var("GRIM_INKLING2_ALLOW_LONG_GRAPH").as_deref() != Ok("1")
-        {
-            return Err(grim_core::error::Error::Backend(format!(
-                "inkling2 graph: graph context {kv_cap} exceeds log_scaling_n_floor {} \
-                 (tau is frozen at capture); lower GRIM_KV_CACHE_LEN, run eager, or set \
-                 GRIM_INKLING2_ALLOW_LONG_GRAPH=1",
-                self.cfg.log_scaling_n_floor
-            )));
-        }
+        // `ps_dev` is computed dynamically inside the capture bracket via
+        // `inkling2_pos_scale_from_scalars(active_sptr, seq, alpha, n_floor)`,
+        // so graph replay is exact at positions past `log_scaling_n_floor`.
         // VRAM precondition: segmented capture allocates one 256 MiB step
         // scratch arena per unique device and every arena must already cover
         // the whole graph context (no compaction mid-replay). Check it here,
