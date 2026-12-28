@@ -12303,6 +12303,10 @@ pub struct Inkling2MtpHead {
     /// Per-channel context fusion weights from Neutrino-2 `dflash`
     /// (`blk.{0..3}.ctx_mix.weight` + `markov_ctx_mix.weight`, each `[nt, H]`).
     ctx_mix_ch: Option<Vec<Vec<f32>>>,
+    /// Neutrino-2 `dflash` step-0 context norm×gate (`markov_ctx_norm.weight == input_dflare_norm * gate_tgt`).
+    markov_ctx_norm: Option<Vec<f32>>,
+    /// Neutrino-2 `dflash` token embedding norm weight (`token_embd_norm.weight`).
+    step_norm: Option<Vec<f32>>,
     layers: Vec<Inkling2MtpLayer>,
     /// Rows a sliding-window draft layer attends (sliding_window_size + 1).
     swa_window: usize,
@@ -12401,6 +12405,8 @@ impl Inkling2MtpHead {
             draft_embd: None,
             t2d: None,
             ctx_mix_ch: None,
+            markov_ctx_norm: None,
+            step_norm: None,
             layers,
             swa_window,
             prefill_taps: std::sync::Mutex::new(None),
@@ -12429,6 +12435,7 @@ impl Inkling2MtpHead {
         let mut cfg = cfg;
         let is_dflash = ws.has_tensor("d2t") && ws.scoped("draft_embd").has_tensor("weight");
         if is_dflash {
+            // slot_idx is 1-based after `slot_idx += 1`: pass 0/1/2 exits (post L17) = 18, 30, 42; final = 48.
             cfg.target_layer_ids = vec![17, 29, 41, 48];
         }
         let h = cfg.hidden_size;
@@ -12479,7 +12486,7 @@ impl Inkling2MtpHead {
         } else {
             None
         };
-        let (dspark_markov, d2t, rec_norm, step_bias, draft_output, draft_embd, t2d) = if ws.scoped("joint_proj").has_tensor("weight")
+        let (dspark_markov, d2t, rec_norm, step_bias, draft_output, draft_embd, t2d, markov_ctx_norm, step_norm) = if ws.scoped("joint_proj").has_tensor("weight")
             && ws.scoped("markov_w2").has_tensor("weight")
             && ws.scoped("markov_w1").has_tensor("weight")
         {
@@ -12507,8 +12514,8 @@ impl Inkling2MtpHead {
                     None
                 }
             };
-            (dm, None, None, None, None, None, None)
-        } else if ws.has_tensor("d2t") && ws.scoped("draft_embd").has_tensor("weight") {
+            (dm, None, None, None, None, None, None, None, None)
+        } else if is_dflash {
             let d2t_vec = ws.get_raw_packed("d2t").ok().map(|raw| {
                 raw.bytes
                     .chunks_exact(4)
@@ -12523,6 +12530,8 @@ impl Inkling2MtpHead {
             });
             let rec_n = load_f32(&ws.scoped("rec_norm"), "weight", &[h]).ok();
             let step_b = load_f32(&ws.scoped("token_embd_norm"), "bias", &[h]).ok();
+            let step_n = load_f32(&ws.scoped("token_embd_norm"), "weight", &[h]).ok();
+            let mcn = load_f32(&ws.scoped("markov_ctx_norm"), "weight", &[h]).ok();
             let d_vocab = d2t_vec.as_ref().map(|v| v.len()).unwrap_or(0);
             let d_out = if d_vocab > 0 && ws.scoped("output").has_tensor("weight") {
                 Linear::load_shape(&ws.scoped("output"), [h, d_vocab]).ok()
@@ -12535,16 +12544,19 @@ impl Inkling2MtpHead {
                 None
             };
             eprintln!(
-                "[neutrino] loaded dflash draft head (d2t={d_vocab}, draft_embd={}, draft_output={}, rec_norm={}, step_bias={})",
+                "[neutrino] loaded eagle3_v2 dflash head (taps={:?}, d2t={d_vocab}, draft_embd={}, draft_output={}, markov_ctx_norm={}, rec_norm={}, step_norm={}, step_bias={})",
+                cfg.target_layer_ids,
                 d_emb.is_some(),
                 d_out.is_some(),
+                mcn.is_some(),
                 rec_n.is_some(),
+                step_n.is_some(),
                 step_b.is_some()
             );
-            (None, d2t_vec, rec_n, step_b, d_out, d_emb, t2d_map)
+            (None, d2t_vec, rec_n, step_b, d_out, d_emb, t2d_map, mcn, step_n)
         } else {
             eprintln!("[inkling2] WARNING: DSpark GGUF missing joint_proj/markov_w1/markov_w2");
-            (None, None, None, None, None, None, None)
+            (None, None, None, None, None, None, None, None, None)
         };
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -12586,6 +12598,8 @@ impl Inkling2MtpHead {
             draft_embd,
             t2d,
             ctx_mix_ch,
+            markov_ctx_norm,
+            step_norm,
             layers,
             swa_window,
             prefill_taps: std::sync::Mutex::new(None),
@@ -12719,45 +12733,212 @@ impl Inkling2MtpHead {
         // OPT-IN (GRIM_DRAFT_DEVICE=1): a numeric divergence vs the host path
         // is still being hunted — acceptance measured 0.33 vs 0.67 on the host
         // path, so this is NOT default until parity is proven.
-        // Apply Neutrino-2 dflash input conditioning:
-        // norm(draft_embed) + step_bias + rec_norm * norm(last_ctx_state).
-        let adjusted_embeds: Option<Vec<f32>> =
-            if self.step_bias.is_some() || self.rec_norm.is_some() {
-                let h = self.cfg.hidden_size;
-                let eps = self.cfg.rms_norm_eps;
-                let n_rows = draft_embeds.len() / h.max(1);
-                let mut out = draft_embeds.to_vec();
-                let ctx_state = target_hiddens.last().and_then(|last| {
-                    let row_idx = committed_rows.max(1).saturating_sub(1);
-                    let off = row_idx * h;
-                    (off + h <= last.len()).then(|| rms_norm(&last[off..off + h], None, eps, h))
-                });
-                for r in 0..n_rows {
-                    let row = &mut out[r * h..(r + 1) * h];
-                    let normed = rms_norm(row, None, eps, h);
-                    row.copy_from_slice(&normed);
-                    if let Some(ref sb) = self.step_bias {
-                        for d in 0..h.min(sb.len()) {
-                            row[d] += sb[d];
-                        }
-                    }
-                    if let (Some(rn), Some(cs)) = (&self.rec_norm, &ctx_state) {
-                        for d in 0..h.min(rn.len()) {
-                            row[d] += rn[d] * cs[d];
-                        }
-                    }
-                }
-                Some(out)
-            } else {
-                None
-            };
-        let eff_embeds = adjusted_embeds.as_deref().unwrap_or(draft_embeds);
         if std::env::var("GRIM_DRAFT_DEVICE").as_deref() == Ok("1")
             && matches!(self.device, Device::Rocm(_))
         {
-            return self.forward_draft_at_device(target_hiddens, base_pos, committed_rows, eff_embeds);
+            return self.forward_draft_at_device(target_hiddens, base_pos, committed_rows, draft_embeds);
         }
-        self.forward_draft_at_host(target_hiddens, base_pos, committed_rows, eff_embeds)
+        self.forward_draft_at_host(target_hiddens, base_pos, committed_rows, draft_embeds)
+    }
+
+    /// True sequential `eagle3_v2` draft head (`neutrino-2-draft.gguf`):
+    /// 1. Appends `committed_rows` of `target_hiddens` into the 3 layers' context KV
+    ///    using per-channel `ctx_mix_ch[li]` (`fuse_ch_weight * tap_norms`) + `ctx_norm`.
+    /// 2. Computes step 0 state: `rms_norm(sum_t ctx_mix_ch[3][t] * rms_norm(tap_t[last]), markov_ctx_norm)`.
+    /// 3. Runs `depth` sequential steps (`seq=1` each) with per-layer windows `[1024, 8192, 1024]`,
+    ///    causal self-KV over draft steps `0..=step`, `draft_output[32826]` + `d2t` mapping,
+    ///    and `rec_norm * rms_norm(prev_h)` recurrence for `step > 0`.
+    pub fn forward_dflash_sequential(
+        &self,
+        target_embed: &Embedding,
+        target_hiddens: &[&[f32]],
+        base_pos: usize,
+        committed_rows: usize,
+        mut cur_tok: u32,
+        depth: usize,
+    ) -> Result<Vec<u32>> {
+        let (Some(ch_all), Some(d_out), Some(d2t)) =
+            (&self.ctx_mix_ch, &self.draft_output, &self.d2t)
+        else {
+            return Ok(Vec::new());
+        };
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let nh = self.cfg.num_attention_heads;
+        let nkv = self.cfg.num_key_value_heads;
+        let hd = self.cfg.head_dim;
+        let groups = nh / nkv;
+        let inter = self.cfg.intermediate_size;
+        let scale = (hd as f32).sqrt().recip();
+        let theta = self.cfg.rope_theta;
+        let nt = self.cfg.target_layer_ids.len().min(target_hiddens.len());
+        let ctx_seq = committed_rows.max(1).min(
+            target_hiddens
+                .first()
+                .map(|t| t.len() / h)
+                .unwrap_or(0)
+                .max(1),
+        );
+        let kv_row = nkv * hd;
+        let mut kv = self.kv_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if kv.cached_len > base_pos {
+            for l in 0..kv.k_ctx.len() {
+                kv.k_ctx[l].truncate(base_pos * kv_row);
+                kv.v_ctx[l].truncate(base_pos * kv_row);
+            }
+            kv.cached_len = base_pos;
+        }
+        // Pre-normalize the 4 target tap states once for `ctx_seq` rows.
+        let normed_taps: Vec<Vec<f32>> = target_hiddens
+            .iter()
+            .take(nt)
+            .map(|th| rms_norm(&th[..ctx_seq * h], None, eps, h))
+            .collect();
+
+        // Update context KV cache for all 3 layers.
+        for (li, layer) in self.layers.iter().enumerate() {
+            let mut ctx = vec![0.0f32; ctx_seq * h];
+            let ch_mat = &ch_all[li];
+            for (ti, tn) in normed_taps.iter().enumerate() {
+                let w_row = &ch_mat[ti * h..(ti + 1) * h];
+                for r in 0..ctx_seq {
+                    let dst = &mut ctx[r * h..(r + 1) * h];
+                    let src = &tn[r * h..(r + 1) * h];
+                    for d in 0..h {
+                        dst[d] += w_row[d] * src[d];
+                    }
+                }
+            }
+            let cn = rms_norm(&ctx, Some(&layer.dflare_norm), eps, h);
+            let k_ctx_new = linear_on_device(&self.device, &layer.k_proj_ctx, &cn, ctx_seq, h);
+            let v_ctx_new = linear_on_device(&self.device, &layer.v_proj_ctx, &cn, ctx_seq, h);
+            let mut kc_new = rms_norm(&k_ctx_new, Some(&layer.k_norm_ctx), eps, hd);
+            apply_rope_neox_f32(&mut kc_new, ctx_seq, nkv, hd, base_pos, theta);
+            kv.k_ctx[li].extend_from_slice(&kc_new);
+            kv.v_ctx[li].extend_from_slice(&v_ctx_new);
+        }
+        kv.cached_len = base_pos + ctx_seq;
+
+        // Step-0 context state from `markov_ctx_mix` (`ch_all[3]`) + `markov_ctx_norm`.
+        let last_r = ctx_seq.saturating_sub(1);
+        let mut mix0 = vec![0.0f32; h];
+        if let Some(ch3) = ch_all.get(self.layers.len()) {
+            for (ti, tn) in normed_taps.iter().enumerate() {
+                let w_row = &ch3[ti * h..(ti + 1) * h];
+                let src = &tn[last_r * h..(last_r + 1) * h];
+                for d in 0..h {
+                    mix0[d] += w_row[d] * src[d];
+                }
+            }
+        }
+        let mut state = rms_norm(&mix0, self.markov_ctx_norm.as_deref(), eps, h);
+
+        let draft_pos = base_pos + ctx_seq;
+        let windows = [1024usize, 8192usize, 1024usize];
+        let mut self_k: Vec<Vec<f32>> = vec![Vec::new(); self.layers.len()];
+        let mut self_v: Vec<Vec<f32>> = vec![Vec::new(); self.layers.len()];
+        let mut preds = Vec::with_capacity(depth);
+        let d_vocab = d2t.len();
+
+        for step in 0..depth {
+            let emb_raw = if let (Some(de), Some(t2d)) = (&self.draft_embd, &self.t2d) {
+                if let Some(&d_id) = t2d.get(&cur_tok) {
+                    de.forward(&[d_id], 1, h)?.to_vec_f32()?
+                } else {
+                    target_embed.forward(&[cur_tok], 1, h)?.to_vec_f32()?
+                }
+            } else {
+                target_embed.forward(&[cur_tok], 1, h)?.to_vec_f32()?
+            };
+            let mut x = rms_norm(&emb_raw, self.step_norm.as_deref(), eps, h);
+            if let Some(ref sb) = self.step_bias {
+                for d in 0..h {
+                    x[d] += sb[d];
+                }
+            }
+            for d in 0..h {
+                x[d] += state[d];
+            }
+
+            let cur_pos = draft_pos + step;
+            for (li, layer) in self.layers.iter().enumerate() {
+                let xn = rms_norm(&x, Some(&layer.input_norm), eps, h);
+                let q_raw = linear_on_device(&self.device, &layer.q_proj, &xn, 1, h);
+                let k_self = linear_on_device(&self.device, &layer.k_proj, &xn, 1, h);
+                let v_self = linear_on_device(&self.device, &layer.v_proj, &xn, 1, h);
+                let mut q = rms_norm(&q_raw, Some(&layer.q_norm), eps, hd);
+                let mut ks = rms_norm(&k_self, Some(&layer.k_norm), eps, hd);
+                apply_rope_neox_f32(&mut q, 1, nh, hd, cur_pos, theta);
+                apply_rope_neox_f32(&mut ks, 1, nkv, hd, cur_pos, theta);
+                self_k[li].extend_from_slice(&ks);
+                self_v[li].extend_from_slice(&v_self);
+
+                let total_ctx = kv.k_ctx[li].len() / kv_row;
+                let win = windows.get(li).copied().unwrap_or(1024);
+                let ctx_t0 = total_ctx.saturating_sub(win);
+                let n_self = step + 1;
+                let kc_all = &kv.k_ctx[li];
+                let vc_all = &kv.v_ctx[li];
+
+                let mut attn = vec![0.0f32; nh * hd];
+                for head in 0..nh {
+                    let kv_h = head / groups;
+                    let qh = &q[head * hd..(head + 1) * hd];
+                    let mut scores = Vec::with_capacity(total_ctx - ctx_t0 + n_self);
+                    let mut best = f32::NEG_INFINITY;
+                    for t in ctx_t0..total_ctx {
+                        let khc = &kc_all[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                        let zc = scale * qh.iter().zip(khc).map(|(a, b)| a * b).sum::<f32>();
+                        if zc > best { best = zc; }
+                        scores.push((true, t, zc));
+                    }
+                    for t in 0..n_self {
+                        let kh = &self_k[li][t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                        let z = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
+                        if z > best { best = z; }
+                        scores.push((false, t, z));
+                    }
+                    let exps: Vec<f32> = scores.iter().map(|(_, _, z)| (z - best).exp()).collect();
+                    let inv = 1.0 / exps.iter().sum::<f32>().max(1e-12);
+                    for ((is_ctx, t, _), &e) in scores.iter().zip(&exps) {
+                        let w = e * inv;
+                        let vh = if *is_ctx {
+                            &vc_all[*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                        } else {
+                            &self_v[li][*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                        };
+                        for d in 0..hd {
+                            attn[head * hd + d] += w * vh[d];
+                        }
+                    }
+                }
+                let o = linear_on_device(&self.device, &layer.o_proj, &attn, 1, nh * hd);
+                for (xi, oi) in x.iter_mut().zip(&o) {
+                    *xi += oi;
+                }
+                let mn = rms_norm(&x, Some(&layer.post_attn_norm), eps, h);
+                let gate = linear_on_device(&self.device, &layer.gate_proj, &mn, 1, h);
+                let up = linear_on_device(&self.device, &layer.up_proj, &mn, 1, h);
+                let swiglu: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| g * sigmoid(g) * u).collect();
+                let down = linear_on_device(&self.device, &layer.down_proj, &swiglu, 1, inter);
+                for (xi, di) in x.iter_mut().zip(&down) {
+                    *xi += di;
+                }
+            }
+
+            let h_normed = if let Some(ref nw) = self.norm {
+                rms_norm(&x, Some(nw), eps, h)
+            } else {
+                x.clone()
+            };
+            let logits_v = linear_on_device(&self.device, d_out, &h_normed, 1, h);
+            let draft_id = argmax_first_wins(&logits_v, d_vocab);
+            let next_tok = d2t.get(draft_id as usize).copied().unwrap_or(draft_id);
+            preds.push(next_tok);
+            cur_tok = next_tok;
+            state = rms_norm(&x, self.rec_norm.as_deref(), eps, h);
+        }
+        Ok(preds)
     }
 
     fn draft_trace_enabled() -> bool {
@@ -13425,6 +13606,22 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                 }
                 cur_tok = emitted;
             }
+        }
+
+        // Neutrino-2 `eagle3_v2` sequential draft path (bypass DSpark block-mask).
+        if mtp.ctx_mix_ch.is_some() && mtp.draft_output.is_some() && mtp.d2t.is_some() {
+            let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
+            mtp.ensure_ctx_seeded(ctx_seq, base_pos);
+            let committed = committed_context_rows(session.current_pos(), base_pos, ctx_seq);
+            INKLING2_DFLARE_COMMITTED_ROWS.store(committed, std::sync::atomic::Ordering::Relaxed);
+            return mtp.forward_dflash_sequential(
+                &self.embed,
+                &refs,
+                base_pos,
+                committed,
+                cur_tok,
+                depth,
+            );
         }
 
         // DSpark/dflash block: slot 0 is the anchor token (prefer Neutrino-2's
