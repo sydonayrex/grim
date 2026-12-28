@@ -2176,12 +2176,11 @@ impl Inkling2GpuKvArena {
         use grim_tensor::CoreTensorOps;
         let rocm = grim_backend_rocm::RocmDevice::shared(ordinal);
         let is_kv4 = is_k8v4 && grim_kv_arena_wants_kv4();
-        let (k_bytes, v_bytes) = if is_kv4 {
-            let nblk = hd / 32;
-            (init_cap * nkv * nblk * 20, init_cap * nkv * nblk * 20)
-        } else if is_k8v4 {
-            let nblk = hd / 32;
-            (init_cap * nkv * nblk * 36, init_cap * nkv * nblk * 20)
+        let (k_bytes, v_bytes) = if is_k8v4 {
+            let fmt = grim_memory::kv_arena::KvArenaFormat::from_env()
+                .unwrap_or(grim_memory::kv_arena::KvArenaFormat::K8V4);
+            let (kr, vr) = fmt.row_bytes(nkv, hd);
+            (init_cap * kr, init_cap * vr)
         } else if is_f32 {
             let b = init_cap * nkv * hd * 4;
             (b, b)

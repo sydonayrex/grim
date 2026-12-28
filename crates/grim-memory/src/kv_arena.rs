@@ -39,6 +39,8 @@ pub enum KvArenaFormat {
     DenseF32,
     /// Asymmetric K8 (q8_0 keys) / V4 (q4_1 values).
     K8V4,
+    /// Symmetric K4/V4 (20 B K + 20 B V per 32 elements).
+    Kv4,
 }
 
 impl KvArenaFormat {
@@ -61,6 +63,16 @@ impl KvArenaFormat {
         matches!(self, Self::K8V4)
     }
 
+    /// Resolve the canonical KV arena format from `GRIM_KV_ARENA`.
+    pub fn from_env() -> Option<Self> {
+        match std::env::var("GRIM_KV_ARENA").ok().as_deref() {
+            Some("k8v4" | "K8V4") => Some(Self::K8V4),
+            Some("kv4" | "KV4") => Some(Self::Kv4),
+            Some("f32" | "F32") => Some(Self::DenseF32),
+            _ => None,
+        }
+    }
+
     /// Bytes of one K and one V block (32 elements each) in this layout.
     pub fn block_bytes(self) -> (usize, usize) {
         match self {
@@ -69,6 +81,7 @@ impl KvArenaFormat {
                 KVQ_HEAD_BLOCK * std::mem::size_of::<f32>(),
             ),
             Self::K8V4 => (K8_BLOCK_BYTES, V4_BLOCK_BYTES),
+            Self::Kv4 => (V4_BLOCK_BYTES, V4_BLOCK_BYTES),
         }
     }
 
@@ -83,6 +96,10 @@ impl KvArenaFormat {
             Self::K8V4 => {
                 let blocks = num_kv_heads * (head_dim / KVQ_HEAD_BLOCK);
                 (blocks * K8_BLOCK_BYTES, blocks * V4_BLOCK_BYTES)
+            }
+            Self::Kv4 => {
+                let blocks = num_kv_heads * (head_dim / KVQ_HEAD_BLOCK);
+                (blocks * V4_BLOCK_BYTES, blocks * V4_BLOCK_BYTES)
             }
         }
     }
@@ -138,7 +155,7 @@ pub fn plan_arena(
         // The packed layout keeps a 1-row dummy (or the full mirror behind the
         // debug flag) for call sites that still hand `arena.k` to an
         // f32-only kernel.
-        KvArenaFormat::K8V4 => {
+        KvArenaFormat::K8V4 | KvArenaFormat::Kv4 => {
             let mirror_rows = if keep_dense_mirror { cap } else { 1 };
             ArenaAllocation {
                 k_bytes: cap * k_row,
@@ -473,7 +490,7 @@ mod tests {
                         assert_eq!(unpack_dense_f32_row(&kb).unwrap(), kr, "dense K is exact");
                         assert_eq!(unpack_dense_f32_row(&vb).unwrap(), vr, "dense V is exact");
                     }
-                    KvArenaFormat::K8V4 => {
+                    KvArenaFormat::K8V4 | KvArenaFormat::Kv4 => {
                         let kb = pack_k8_row(kr).unwrap();
                         let vb = pack_v4_row(vr).unwrap();
                         assert_eq!(kb.len(), QWEN4_N_KV * (QWEN4_HEAD_DIM / 32) * K8_BLOCK_BYTES);
