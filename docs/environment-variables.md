@@ -303,8 +303,8 @@ runtime expert formats used by the Qwen4 device-first path:
   (default unset): adds `GrimQuantOverride` entries pinning every present
   `blk.<0..=40>.ffn_{gate,up,down}_exps.weight` tensor (including `blk.40` MTP
   experts) to `GgufDType::Q3_K` or `GgufDType::IQ4_NL`, the two formats served
-  by `GRIM_QWEN4_GHOST_RAVEN`. Other values are rejected with
-  `invalid --qwen4-expert-format '<val>' (expected q3k or iq4nl)`. Output `.grim`
+  by `GRIM_QWEN4_GHOST_RAVEN`. Other values are rejected by clap's
+  `value_parser = ["q3k", "iq4nl"]` before the conversion pipeline runs. Output `.grim`
   metadata is unchanged, so `Qwen38FlashNextConfig::from_qwen4exp_metadata` is
   unaffected. Use it without `--format q3k` / `--format iq4nl` (those `--format`
   names are not in `pack_tensors`'s supported format set).
