@@ -2868,6 +2868,7 @@ dependencies = [
  "grim-models-vision",
  "grim-nn",
  "grim-quant",
+ "grim-speculative",
  "grim-tensor",
  "serde",
  "serde_json",

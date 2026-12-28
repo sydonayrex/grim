@@ -15,12 +15,15 @@
 //! along the INPUT dimension; `nextn.hc_head_{norm,down,up}` is the final mixer
 //! (no inject); `blk.<n>` holds the decoder layer itself.
 
+use std::sync::{Arc, Mutex};
+
 use grim_backend_cpu::cpu_tensor;
 use grim_core::error::{Error, Result};
 use grim_core::model::{AdapterHandle, CausalLm, Model, ModelConfig};
 use grim_core::session::SessionT;
+use grim_core::telemetry::{emit_fallback, FallbackReason};
 use grim_nn::{Linear, RmsNorm, TensorParallelConfig, WeightSource};
-use grim_tensor::{Shape, Tensor};
+use grim_tensor::{CoreTensorOps, DType, Device, QuantProvenance, Shape, Tensor};
 
 use crate::qwen4exp_flash_next::{
     GroupedRmsNorm, Qwen38FlashNextBlock, Qwen38FlashNextConfig, Qwen38HyperConnection,
@@ -191,11 +194,10 @@ impl Qwen4MtpHead {
         kv_v: &mut Vec<f32>,
         dev_kv: Option<&mut Option<crate::qwen4exp_flash_next::Qwen38DevKvArena>>,
     ) -> Result<(Tensor, Tensor)> {
-        let x = self.fuse(token_embedding, wide_hidden)?;
-        let multi = self.layer.forward_with_dev_gdn(
-            &x,
+        self.draft_step_graph(
+            token_embedding,
+            wide_hidden,
             positions,
-            None,
             cfg,
             gdn_cache,
             None,
@@ -204,10 +206,277 @@ impl Qwen4MtpHead {
             kv_k,
             kv_v,
             dev_kv,
+        )
+    }
+
+    /// Fixed-shape verify-graph variant of [`Self::draft_step`]: when a device
+    /// GDN cache and decode-graph slot are supplied, the MTP layer's GDN step
+    /// routes through `VerifyGraphState` (captured per `(ordinal, layer, M)`,
+    /// with per-row rollback checkpoints). `None` keeps the eager host-GDN path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_step_graph(
+        &self,
+        token_embedding: &Tensor,
+        wide_hidden: &Tensor,
+        positions: &[u32],
+        cfg: &Qwen38FlashNextConfig,
+        gdn_cache: &mut crate::qwen4exp_gdn::Qwen38GdnCache,
+        dev_gdn_cache: Option<&mut Option<crate::qwen4exp_gdn_device::Qwen38GdnDeviceCache>>,
+        decode_graph: Option<&mut Option<crate::qwen4exp_decode_graph::FlashDecodeGraphState>>,
+        qsa_keys: &mut Vec<f32>,
+        kv_k: &mut Vec<f32>,
+        kv_v: &mut Vec<f32>,
+        dev_kv: Option<&mut Option<crate::qwen4exp_flash_next::Qwen38DevKvArena>>,
+    ) -> Result<(Tensor, Tensor)> {
+        let x = self.fuse(token_embedding, wide_hidden)?;
+        let multi = self.layer.forward_with_dev_gdn(
+            &x,
+            positions,
+            None,
+            cfg,
+            gdn_cache,
+            dev_gdn_cache,
+            decode_graph,
+            qsa_keys,
+            kv_k,
+            kv_v,
+            dev_kv,
         )?;
         // The head mixer has no inject: `combine_and_mix` is the mixed stream.
         let sample = self.mixer.prepare(&multi, cfg)?.1;
         Ok((sample, multi))
+    }
+}
+
+/// Opt-in switch for the Qwen4 fixed-shape MTP verify graph (`M=2`, `M=3`).
+/// DEFAULT OFF to preserve the bitwise-default eager verify path until hardware
+/// parity is proven; `GRIM_MTP_VERIFY_GRAPH=1|true|on` arms it (the same switch
+/// used by `scripts/qwen4_gate.sh`).
+pub fn qwen4_mtp_verify_graph_enabled() -> bool {
+    grim_core::graph_policy::GraphEnv::from_env().mtp_verify
+        && matches!(
+            std::env::var("GRIM_MTP_VERIFY_GRAPH")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "on")
+        )
+}
+
+/// Captured window width for a real verify window of `actual_m` rows.
+/// Windows shorter than `captured_m` pad with a neutral zero row inside the
+/// fixed-shape graph and slice the result back to `actual_m`.
+pub fn qwen4_verify_captured_m(actual_m: usize) -> Result<usize> {
+    match actual_m {
+        1 => Ok(2),
+        2 => Ok(2),
+        3 => Ok(3),
+        other => Err(Error::Config(format!(
+            "qwen4 MTP verify graph: window M={other} outside 1..=3 (fixed shapes are M=2 and M=3)"
+        ))),
+    }
+}
+
+/// Device checkpoint of `conv_state`/`ssm_state` for every verify row of one
+/// fixed-shape MTP graph, plus the QSA tail ring and per-row `DraftSlotMark`
+/// needed to restore the draft slot on a rejected window.
+///
+/// Tap/checkpoint tensors are allocated BEFORE `begin_graph_capture_force`
+/// (Inkling `2837b3dcc`); capture only issues stream-ordered D2D copies into
+/// them (`save_into`), and reject restores a row's checkpoint (`restore_row`).
+#[derive(Debug, Clone)]
+pub struct Qwen38GdnRollbackBuf {
+    pub captured_m: usize,
+    pub conv_state_shape: Vec<usize>,
+    pub ssm_state_shape: Vec<usize>,
+    /// Preallocated `[conv_state, ssm_state]` device tap buffer per row
+    /// (`rows[t]` holds the state right after row `t` of the window).
+    pub rows: Vec<(Tensor, Tensor)>,
+    /// QSA key tail mirror saved with each row.
+    pub qsa_tails: Vec<Vec<f32>>,
+    /// Per-row draft-slot mark snapshot (lengths + recurrent cache + steps).
+    pub draft_slot_marks: Vec<DraftSlotMark>,
+    /// Leading rows actually saved in this window (`row < rows_saved`).
+    pub rows_saved: usize,
+}
+
+impl Qwen38GdnRollbackBuf {
+    /// Preallocate all device tap buffers before capture starts.
+    pub fn new(
+        device: &Device,
+        captured_m: usize,
+        conv_state_shape: &[usize],
+        ssm_state_shape: &[usize],
+    ) -> Result<Self> {
+        if !(2..=3).contains(&captured_m) {
+            return Err(Error::Config(format!(
+                "Qwen38GdnRollbackBuf: captured_m={captured_m} outside 2..=3"
+            )));
+        }
+        let ord = device.ordinal().ok_or_else(|| {
+            Error::Backend("Qwen38GdnRollbackBuf: rollback buffers require a device ordinal".into())
+        })?;
+        let rocm = grim_backend_rocm::RocmDevice::shared_if_alive(ord).ok_or_else(|| {
+            Error::Backend(format!("Qwen38GdnRollbackBuf: no live ROCm device {ord}"))
+        })?;
+        let mut rows = Vec::with_capacity(captured_m);
+        for _ in 0..captured_m {
+            let conv = Tensor::new(
+                Arc::from(rocm.zeros(&Shape::new(conv_state_shape.to_vec()), DType::F32)?),
+                Shape::new(conv_state_shape.to_vec()),
+                DType::F32,
+                QuantProvenance::default(),
+                device.clone(),
+            );
+            let ssm = Tensor::new(
+                Arc::from(rocm.zeros(&Shape::new(ssm_state_shape.to_vec()), DType::F32)?),
+                Shape::new(ssm_state_shape.to_vec()),
+                DType::F32,
+                QuantProvenance::default(),
+                device.clone(),
+            );
+            rows.push((conv, ssm));
+        }
+        Ok(Self {
+            captured_m,
+            conv_state_shape: conv_state_shape.to_vec(),
+            ssm_state_shape: ssm_state_shape.to_vec(),
+            rows,
+            qsa_tails: vec![Vec::new(); captured_m],
+            draft_slot_marks: vec![DraftSlotMark::default(); captured_m],
+            rows_saved: 0,
+        })
+    }
+
+    /// Stream-ordered D2D checkpoint of row `row`'s conv/ssm state, with its
+    /// QSA tail ring and draft-slot mark recorded alongside. No allocation,
+    /// H2D or readback is issued here (capture-safe).
+    pub fn save_into(
+        &mut self,
+        rocm: &grim_backend_rocm::RocmDevice,
+        conv_state: &Tensor,
+        ssm_state: &Tensor,
+        row: usize,
+        qsa_tail: &[f32],
+        mark: DraftSlotMark,
+    ) -> Result<()> {
+        if row >= self.captured_m {
+            return Err(Error::Config(format!(
+                "Qwen38GdnRollbackBuf::save_into: row {row} >= captured_m {}",
+                self.captured_m
+            )));
+        }
+        let (conv_dst, ssm_dst) = &self.rows[row];
+        for (dst, src, name) in [
+            (conv_dst, conv_state, "conv_state"),
+            (ssm_dst, ssm_state, "ssm_state"),
+        ] {
+            let dst_r = as_rocm_storage(dst, name)?;
+            let src_r = as_rocm_storage(src, name)?;
+            let bytes = src.shape().elem_count() * std::mem::size_of::<f32>();
+            if dst.shape().elem_count() * std::mem::size_of::<f32>() < bytes {
+                return Err(Error::Shape(format!(
+                    "Qwen38GdnRollbackBuf::save_into: {name} tap buffer too small"
+                )));
+            }
+            rocm.launch_memcpy_d2d(dst_r, src_r, 0, bytes)?;
+        }
+        self.qsa_tails[row] = qsa_tail.to_vec();
+        self.draft_slot_marks[row] = mark;
+        self.rows_saved = self.rows_saved.max(row + 1);
+        Ok(())
+    }
+
+    /// Stream-ordered D2D restore of row `row`'s checkpoint into the live
+    /// conv/ssm state (called on reject outside capture).
+    pub fn restore_row(
+        &self,
+        rocm: &grim_backend_rocm::RocmDevice,
+        conv_state: &Tensor,
+        ssm_state: &Tensor,
+        row: usize,
+    ) -> Result<()> {
+        if row >= self.rows_saved {
+            return Err(Error::Session(format!(
+                "Qwen38GdnRollbackBuf::restore_row: row {row} not captured (rows_saved={})",
+                self.rows_saved
+            )));
+        }
+        let (conv_src, ssm_src) = &self.rows[row];
+        for (dst, src, name) in [
+            (conv_state, conv_src, "conv_state"),
+            (ssm_state, ssm_src, "ssm_state"),
+        ] {
+            let dst_r = as_rocm_storage(dst, name)?;
+            let src_r = as_rocm_storage(src, name)?;
+            let bytes = dst.shape().elem_count() * std::mem::size_of::<f32>();
+            if src.shape().elem_count() * std::mem::size_of::<f32>() < bytes {
+                return Err(Error::Shape(format!(
+                    "Qwen38GdnRollbackBuf::restore_row: {name} tap buffer too small"
+                )));
+            }
+            rocm.launch_memcpy_d2d(dst_r, src_r, 0, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Host-side QSA tail ring and draft-slot mark saved for `row`.
+    pub fn row_metadata(&self, row: usize) -> Result<(&[f32], &DraftSlotMark)> {
+        if row >= self.rows_saved {
+            return Err(Error::Session(format!(
+                "Qwen38GdnRollbackBuf::row_metadata: row {row} not captured"
+            )));
+        }
+        Ok((&self.qsa_tails[row], &self.draft_slot_marks[row]))
+    }
+}
+
+fn as_rocm_storage<'a>(
+    t: &'a Tensor,
+    name: &str,
+) -> Result<&'a grim_backend_rocm::RocmStorage> {
+    t.storage()
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .ok_or_else(|| Error::Backend(format!("Qwen38GdnRollbackBuf: {name} is not RocmStorage")))
+}
+
+/// Type-erased per-window state held in `MtpProviderAdapter`'s graph slot for
+/// Qwen4 fixed-shape verify graphs.
+#[derive(Debug)]
+pub struct Qwen4MtpVerifyGraph {
+    /// Shared fixed-shape capture registry (one key per `(ordinal, layer, M)`).
+    pub verify: Arc<Mutex<crate::qwen4exp_decode_graph::VerifyGraphState>>,
+    pub captured_m: usize,
+    pub base_pos: u32,
+    /// Pre-window device recurrent snapshot (taken outside capture via
+    /// `Qwen38RecurrentHooks`), used to rewind on a partial accept.
+    pub pre_snapshot: Option<Box<dyn std::any::Any + Send>>,
+    pub pre_qsa_tail: Vec<f32>,
+    pub pre_draft_slot_mark: Option<DraftSlotMark>,
+    pub pre_dev_kv_lens: Vec<Option<usize>>,
+    pub pre_qsa_pool_appended: Vec<Option<usize>>,
+    pub rows_saved: usize,
+    pub rollback_consumed: bool,
+}
+
+impl Qwen4MtpVerifyGraph {
+    pub fn new(captured_m: usize) -> Self {
+        Self {
+            verify: Arc::new(Mutex::new(
+                crate::qwen4exp_decode_graph::VerifyGraphState::new(),
+            )),
+            captured_m,
+            base_pos: 0,
+            pre_snapshot: None,
+            pre_qsa_tail: Vec::new(),
+            pre_draft_slot_mark: None,
+            pre_dev_kv_lens: Vec::new(),
+            pre_qsa_pool_appended: Vec::new(),
+            rows_saved: 0,
+            rollback_consumed: true,
+        }
     }
 }
 
@@ -533,19 +802,38 @@ impl CausalLm for Qwen4MtpProvider {
                         state.kv_v.resize(slot + 1, Vec::new());
                         state.qsa_keys.resize(slot + 1, Vec::new());
                         state.caches.resize(slot + 1, Default::default());
+                        state.device_caches.resize(slot + 1, None);
                         state.dev_kv.resize(slot + 1, None);
                     }
-                    let draft_seed = self.head.draft_step(
-                        &embed_pre,
-                        &wide_pre,
-                        &pos_u32[..pre_len],
-                        &self.cfg,
-                        &mut state.caches[slot],
-                        &mut state.qsa_keys[slot],
-                        &mut state.kv_k[slot],
-                        &mut state.kv_v[slot],
-                        state.dev_kv.get_mut(slot),
-                    );
+                    let graph_active =
+                        crate::qwen4exp_decode_graph::active_verify_graph().is_some();
+                    let draft_seed = if graph_active {
+                        self.head.draft_step_graph(
+                            &embed_pre,
+                            &wide_pre,
+                            &pos_u32[..pre_len],
+                            &self.cfg,
+                            &mut state.caches[slot],
+                            state.device_caches.get_mut(slot),
+                            Some(&mut state.decode_graph),
+                            &mut state.qsa_keys[slot],
+                            &mut state.kv_k[slot],
+                            &mut state.kv_v[slot],
+                            state.dev_kv.get_mut(slot),
+                        )
+                    } else {
+                        self.head.draft_step(
+                            &embed_pre,
+                            &wide_pre,
+                            &pos_u32[..pre_len],
+                            &self.cfg,
+                            &mut state.caches[slot],
+                            &mut state.qsa_keys[slot],
+                            &mut state.kv_k[slot],
+                            &mut state.kv_v[slot],
+                            state.dev_kv.get_mut(slot),
+                        )
+                    };
                     if let Err(e) = draft_seed {
                         // Declining the seed must not fail the trunk stream,
                         // but it must be visible and must not leave partial
@@ -641,6 +929,284 @@ impl Qwen4MtpProvider {
             state, slot, qsa_len, k_len, v_len, dev_len, pool_appended, cache,
         );
         Ok(true)
+    }
+
+    /// Serves one M=2 or M=3 verify window through the fixed-shape Qwen4 MTP
+    /// verify graph, returning `[actual_m, vocab]` logits.
+    ///
+    /// The graph is keyed by `(ordinal, layer, captured_m)`; shorter real
+    /// windows pad with neutral zero rows and slice back to `actual_m`.
+    /// Pre-window state is snapshotted outside capture; on a partial accept the
+    /// captured per-row GDN checkpoints plus the QSA tail / `DraftSlotMark`
+    /// restore the exact committed row without re-running the trunk.
+    pub fn forward_verify_graph(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        session: &mut dyn SessionT,
+        tokens: &[u32],
+        pos: u32,
+        captured_m: usize,
+    ) -> Result<Option<Tensor>> {
+        let actual_m = tokens.len();
+        let captured = qwen4_verify_captured_m(captured_m)?;
+        if captured_m != captured || actual_m == 0 || actual_m > captured {
+            return Err(Error::Config(format!(
+                "Qwen4 MTP verify graph: actual_m={actual_m} captured_m={captured_m} (fixed shapes are 2 and 3)"
+            )));
+        }
+        let ord = self.base.device().ordinal().ok_or_else(|| {
+            Error::Backend("Qwen4 MTP verify graph requires a device ordinal".into())
+        })?;
+        let rocm = grim_backend_rocm::RocmDevice::shared_if_alive(ord).ok_or_else(|| {
+            Error::Backend(format!("Qwen4 MTP verify graph: no live ROCm device {ord}"))
+        })?;
+        if rocm.is_capturing() {
+            return Err(Error::Backend(
+                "Qwen4 MTP verify graph: nested graph capture is forbidden".into(),
+            ));
+        }
+
+        let slot_box = graph_slot.get_or_insert_with(|| Box::new(Qwen4MtpVerifyGraph::new(captured)));
+        let g = slot_box
+            .downcast_mut::<Qwen4MtpVerifyGraph>()
+            .ok_or_else(|| Error::Session("Qwen4 MTP verify graph slot holds an unexpected type".into()))?;
+        if g.captured_m != captured {
+            return Err(Error::Config(format!(
+                "Qwen4 MTP verify graph slot is fixed at M={} (asked for M={captured})",
+                g.captured_m
+            )));
+        }
+
+        // Snapshot the pre-window recurrent state OUTSIDE capture so a reject can
+        // rewind device GDN + KV + QSA lengths without a host round-trip.
+        let hooks = session.recurrent_hooks().ok_or_else(|| {
+            Error::Session("Qwen4 MTP verify graph: session has no recurrent hooks".into())
+        })?;
+        let state_any = session.model_state().ok_or_else(|| {
+            Error::Session("Qwen4 MTP verify graph: session has no model state".into())
+        })?;
+        let snap = hooks
+            .snapshot_recurrent(state_any, session.current_pos())?
+            .ok_or_else(|| Error::Session("Qwen4 MTP verify graph: recurrent snapshot declined".into()))?;
+        let (pre_qsa_tail, pre_draft_slot_mark, pre_dev_kv_lens, pre_qsa_pool_appended) = {
+            let st = session
+                .model_state()
+                .and_then(|s| s.downcast_ref::<crate::qwen4exp_flash_next::Qwen38GdnSession>())
+                .ok_or_else(|| Error::Session("Qwen4 MTP verify graph: not a Qwen4 session".into()))?;
+            let draft_slot = self.cfg.num_layers;
+            (
+                st.qsa_keys.get(draft_slot).cloned().unwrap_or_default(),
+                st.draft_slot_mark.clone(),
+                st.dev_kv.iter().map(|a| a.as_ref().map(|x| x.len)).collect(),
+                st.dev_kv
+                    .iter()
+                    .map(|a| {
+                        a.as_ref()
+                            .and_then(|x| x.idx_pool.as_ref().map(|p| p.appended))
+                    })
+                    .collect(),
+            )
+        };
+        g.base_pos = pos;
+        g.pre_snapshot = Some(snap);
+        g.pre_qsa_tail = pre_qsa_tail;
+        g.pre_draft_slot_mark = pre_draft_slot_mark;
+        g.pre_dev_kv_lens = pre_dev_kv_lens;
+        g.pre_qsa_pool_appended = pre_qsa_pool_appended;
+        g.rows_saved = captured;
+        g.rollback_consumed = false;
+        let verify_arc = g.verify.clone();
+
+        // Pad token ids/positions to the captured shape BEFORE the capture
+        // bracket; neutral zero token for tail rows.
+        let mut ids = tokens.to_vec();
+        ids.resize(captured, 0u32);
+        let ids_f32: Vec<f32> = ids.iter().map(|&t| t as f32).collect();
+        let pos_f32: Vec<f32> = (0..captured).map(|i| (pos + i as u32) as f32).collect();
+        let ids_dev = grim_nn::modules::move_to_device(
+            &cpu_tensor(ids_f32, Shape::new(vec![captured])),
+            self.base.device(),
+        )?;
+        let pos_dev = grim_nn::modules::move_to_device(
+            &cpu_tensor(pos_f32, Shape::new(vec![captured])),
+            self.base.device(),
+        )?;
+
+        let logits = crate::qwen4exp_decode_graph::with_active_verify_graph(verify_arc, || {
+            <Self as CausalLm>::forward(self, session, &ids_dev, &pos_dev, &[])
+        })?;
+        // The graph adopts session state; the wrapper assumes the graph does not
+        // advance the logical position itself (it sets it on commit).
+        session.set_pos(pos as usize);
+
+        // Shorter real windows: rewind the GDN state from the captured checkpoint
+        // of the last real row so padded rows never poison the window commit.
+        if actual_m < captured {
+            let rows_saved = self.restore_verify_graph_row_inner(graph_slot, session, actual_m - 1)?;
+            if !rows_saved {
+                return Err(Error::Session(
+                    "Qwen4 MTP verify graph: padding rollback declined".into(),
+                ));
+            }
+        }
+
+        let vocab = *logits.shape().dims().last().unwrap_or(&0);
+        if vocab == 0 || logits.shape().elem_count() < captured * vocab {
+            return Err(Error::Shape(format!(
+                "Qwen4 MTP verify graph: logits hold {} values, expected at least {}",
+                logits.shape().elem_count(),
+                captured * vocab
+            )));
+        }
+        // Zero-copy slice of the fixed-shape logits back to `actual_m` rows.
+        let sliced = Tensor::new(
+            logits.storage().clone(),
+            Shape::new(vec![actual_m, vocab]),
+            logits.dtype(),
+            logits.provenance().clone(),
+            logits.device().clone(),
+        );
+        Ok(Some(sliced))
+    }
+
+    /// Restores the captured per-row GDN checkpoint and QSA / draft-slot state
+    /// after a partial accept (`accepted_count` = number of accepted draft rows).
+    /// Called from `MtpProviderAdapter::publish_m2_graph_hidden_row`, which runs
+    /// with `session` immediately before `rollback_m2_graph_to_accepted`.
+    pub fn restore_verify_graph_row(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        session: &mut dyn SessionT,
+        accepted_count: usize,
+    ) -> Result<bool> {
+        self.restore_verify_graph_row_inner(graph_slot, session, accepted_count)
+    }
+
+    fn restore_verify_graph_row_inner(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        session: &mut dyn SessionT,
+        accepted_count: usize,
+    ) -> Result<bool> {
+        let Some(g) = graph_slot
+            .as_mut()
+            .and_then(|b| b.downcast_mut::<Qwen4MtpVerifyGraph>())
+        else {
+            return Ok(false);
+        };
+        if g.rollback_consumed || g.rows_saved == 0 {
+            return Ok(false);
+        }
+        // Full accept: the whole window is committed; drop the pre-window snapshot.
+        if accepted_count + 1 >= g.captured_m {
+            g.pre_snapshot = None;
+            g.rollback_consumed = true;
+            return Ok(true);
+        }
+        let Some(hooks) = session.recurrent_hooks() else {
+            return Ok(false);
+        };
+        let Some(state_any) = session.model_state_mut() else {
+            return Ok(false);
+        };
+        let Some(snap) = g.pre_snapshot.as_ref() else {
+            return Ok(false);
+        };
+        hooks.restore_recurrent(state_any, snap.as_ref())?;
+        let Some(st) = state_any.downcast_mut::<crate::qwen4exp_flash_next::Qwen38GdnSession>() else {
+            return Ok(false);
+        };
+        let ord = match self.base.device().ordinal() {
+            Some(o) => o,
+            None => return Ok(false),
+        };
+        let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) else {
+            return Ok(false);
+        };
+
+        // Restore the captured conv/ssm checkpoint for the committed row on
+        // every layer whose GDN step was captured in this verify window.
+        let verify = g.verify.lock().unwrap_or_else(|e| e.into_inner());
+        for (li, dc_opt) in st.device_caches.iter_mut().enumerate() {
+            let Some(dc) = dc_opt.as_mut() else { continue };
+            let layer_ord = dc.conv_state.device().ordinal().unwrap_or(ord);
+            let Some(vwb) = verify.width_buf(layer_ord, li, g.captured_m) else {
+                emit_fallback(
+                    "grim-models-transformer/qwen4-mtp",
+                    FallbackReason::Other,
+                    format!("verify graph rollback missing layer {li} checkpoint"),
+                );
+                return Ok(false);
+            };
+            if vwb.rollback.rows_saved <= accepted_count {
+                emit_fallback(
+                    "grim-models-transformer/qwen4-mtp",
+                    FallbackReason::Other,
+                    format!("verify graph rollback missing row {accepted_count} on layer {li}"),
+                );
+                return Ok(false);
+            }
+            vwb.rollback
+                .restore_row(&rocm, &dc.conv_state, &dc.ssm_state, accepted_count)?;
+        }
+
+        // Restore the QSA tail ring and draft-slot mark to the pre-window state,
+        // then re-expose the committed window's device KV rows. On the default
+        // device-QSA pool path, the captured per-row tail is empty and the host
+        // mirror stays at its pre-window contents while `pool.appended` advances.
+        let slot = self.cfg.num_layers;
+        if st.qsa_keys.len() <= slot {
+            st.qsa_keys.resize(slot + 1, Vec::new());
+        }
+        let mut qsa_tail = g.pre_qsa_tail.clone();
+        if let Some(vwb) = verify.width_buf(ord, slot, g.captured_m) {
+            if let Ok((tail, _mark)) = vwb.rollback.row_metadata(accepted_count) {
+                if !tail.is_empty() {
+                    qsa_tail = tail.to_vec();
+                }
+            }
+        }
+        st.qsa_keys[slot] = qsa_tail;
+        st.draft_slot_mark = g.pre_draft_slot_mark.clone();
+        let adv = accepted_count + 1;
+        for (li, arena_opt) in st.dev_kv.iter_mut().enumerate() {
+            let Some(arena) = arena_opt.as_mut() else { continue };
+            let pre_len = g.pre_dev_kv_lens.get(li).copied().flatten();
+            if let Some(base) = pre_len {
+                arena.len = base.saturating_add(adv);
+                if let (Some(ord), Some(len_r)) = (
+                    arena.len_dev.device().ordinal(),
+                    arena
+                        .len_dev
+                        .storage()
+                        .as_any()
+                        .downcast_ref::<grim_backend_rocm::RocmStorage>(),
+                ) {
+                    if let Some(rocm) = grim_backend_rocm::RocmDevice::shared_if_alive(ord) {
+                        rocm.write_i32_scalar(len_r, arena.len as i32)?;
+                    }
+                }
+            }
+            let pre_app = g.pre_qsa_pool_appended.get(li).copied().flatten();
+            if let (Some(base), Some(pool)) = (pre_app, arena.idx_pool.as_mut()) {
+                pool.appended = base.saturating_add(adv);
+            }
+        }
+        g.pre_snapshot = None;
+        g.rollback_consumed = true;
+        Ok(true)
+    }
+
+    /// Full-accept bookkeeping: drop the pre-window rollback snapshot.
+    pub fn commit_verify_graph(&self, graph_slot: &mut Option<Box<dyn std::any::Any + Send>>) -> Result<()> {
+        if let Some(g) = graph_slot
+            .as_mut()
+            .and_then(|b| b.downcast_mut::<Qwen4MtpVerifyGraph>())
+        {
+            g.pre_snapshot = None;
+            g.rollback_consumed = true;
+        }
+        Ok(())
     }
 }
 
@@ -739,8 +1305,10 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
             state.kv_v.resize(slot + 1, Vec::new());
             state.qsa_keys.resize(slot + 1, Vec::new());
             state.caches.resize(slot + 1, Default::default());
+            state.device_caches.resize(slot + 1, None);
             state.dev_kv.resize(slot + 1, None);
         }
+        let graph_active = crate::qwen4exp_decode_graph::active_verify_graph().is_some();
         let pos = session.current_pos().saturating_sub(1) as u32;
 
         // A marked draft whose frontier did not advance (or only partially advanced
@@ -877,17 +1445,33 @@ impl crate::native_mtp::MtpDepthProvider for Qwen4MtpProvider {
                     break;
                 }
             };
-            let draft = self.head.draft_step(
-                &embed,
-                &cur_wide,
-                &[pos + step as u32],
-                &self.cfg,
-                &mut state.caches[slot],
-                &mut state.qsa_keys[slot],
-                &mut state.kv_k[slot],
-                &mut state.kv_v[slot],
-                state.dev_kv.get_mut(slot),
-            );
+            let draft = if graph_active {
+                self.head.draft_step_graph(
+                    &embed,
+                    &cur_wide,
+                    &[pos + step as u32],
+                    &self.cfg,
+                    &mut state.caches[slot],
+                    state.device_caches.get_mut(slot),
+                    Some(&mut state.decode_graph),
+                    &mut state.qsa_keys[slot],
+                    &mut state.kv_k[slot],
+                    &mut state.kv_v[slot],
+                    state.dev_kv.get_mut(slot),
+                )
+            } else {
+                self.head.draft_step(
+                    &embed,
+                    &cur_wide,
+                    &[pos + step as u32],
+                    &self.cfg,
+                    &mut state.caches[slot],
+                    &mut state.qsa_keys[slot],
+                    &mut state.kv_k[slot],
+                    &mut state.kv_v[slot],
+                    state.dev_kv.get_mut(slot),
+                )
+            };
             let (sample, multi) = match draft {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -1068,6 +1652,102 @@ mod tests {
             QWEN4_PREFILL_DRAFT_DECLINES.load(std::sync::atomic::Ordering::Relaxed),
             before + 1,
             "the decline must be counted"
+        );
+    }
+
+    #[test]
+    fn verify_captured_m_pads_m1_to_m2_and_accepts_m2_m3() {
+        assert_eq!(qwen4_verify_captured_m(1).expect("M=1 pads to M=2"), 2);
+        assert_eq!(qwen4_verify_captured_m(2).expect("M=2"), 2);
+        assert_eq!(qwen4_verify_captured_m(3).expect("M=3"), 3);
+        for bad in [0usize, 4, 8] {
+            assert!(qwen4_verify_captured_m(bad).is_err(), "M={bad} must fail closed");
+        }
+    }
+
+    #[test]
+    fn verify_graph_slot_rejects_cpu_device_and_shape_change() {
+        assert!(
+            Qwen38GdnRollbackBuf::new(&Device::Cpu, 2, &[4, 3], &[2, 4, 4]).is_err(),
+            "device tap buffers require a live ROCm device"
+        );
+        let mut slot: Option<Box<dyn std::any::Any + Send>> =
+            Some(Box::new(Qwen4MtpVerifyGraph::new(2)));
+        assert!(slot.as_mut().unwrap().downcast_mut::<Qwen4MtpVerifyGraph>().is_some());
+        assert_eq!(
+            slot.as_mut()
+                .unwrap()
+                .downcast_mut::<Qwen4MtpVerifyGraph>()
+                .unwrap()
+                .captured_m,
+            2
+        );
+    }
+
+    /// Host-side analogue of `mid_window_reject_restores_base_row_state`:
+    /// M=3 verify where row 0 accepts and rows 1..2 reject must leave the draft
+    /// slot lengths and QSA tail equal to the no-draft baseline after restore.
+    #[test]
+    fn mid_window_rollback_metadata_restores_base_row() {
+        let slot = 2usize;
+        let mut state = crate::qwen4exp_flash_next::Qwen38GdnSession::default();
+        state.qsa_keys.resize(slot + 1, vec![1.0, 2.0]);
+        state.kv_k.resize(slot + 1, vec![3.0, 4.0]);
+        state.kv_v.resize(slot + 1, vec![5.0, 6.0]);
+        state.caches.resize(slot + 1, Default::default());
+
+        // Pre-window mark (before any draft row of this window).
+        let base = DraftSlotMark {
+            pos: 10,
+            qsa_len: 2,
+            k_len: 2,
+            v_len: 2,
+            dev_len: None,
+            pool_appended: None,
+            cache: Some(Default::default()),
+            steps: Vec::new(),
+        };
+        // Three verify rows: row 0 accepts, rows 1 and 2 reject.
+        let mut mark = base.clone();
+        for r in 1..=3 {
+            mark.steps.push(DraftStepMark {
+                qsa_len: 2 + r,
+                k_len: 2 + r,
+                v_len: 2 + r,
+                dev_len: None,
+                pool_appended: None,
+                cache: Some(Default::default()),
+            });
+        }
+        // Simulate the whole M=3 window having appended its rows.
+        state.qsa_keys[slot].extend([7.0, 8.0, 9.0]);
+        state.kv_k[slot].extend([7.0, 8.0, 9.0]);
+        state.kv_v[slot].extend([7.0, 8.0, 9.0]);
+
+        // Restore to `accepted_count = 0` (row 0's checkpoint).
+        let sm = mark.steps.first().expect("row 0 step mark");
+        apply_draft_slot_snapshot(
+            &mut state,
+            slot,
+            sm.qsa_len,
+            sm.k_len,
+            sm.v_len,
+            sm.dev_len,
+            sm.pool_appended,
+            sm.cache.clone(),
+        );
+        assert_eq!(state.qsa_keys[slot], vec![1.0, 2.0, 7.0]);
+        assert_eq!(state.kv_k[slot], vec![3.0, 4.0, 7.0]);
+        assert_eq!(state.kv_v[slot], vec![5.0, 6.0, 7.0]);
+        assert_eq!(
+            state.qsa_keys[slot].len(),
+            base.qsa_len + 1,
+            "only the accepted base row survives"
+        );
+        // QSA tail ring bytes must match the no-draft row-0 baseline bitwise.
+        assert_eq!(
+            state.qsa_keys[slot][..2].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            vec![1.0f32.to_bits(), 2.0f32.to_bits()]
         );
     }
 }

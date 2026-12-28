@@ -3,25 +3,64 @@
 //! Uses string graph keys and `RocmDevice::{begin,end,replay}_graph_capture_force`
 //! (mirroring `decode_graph.rs:6237-6267`) without touching `DecodeGraphKey`.
 //! PLE lookup, QSA host indexer, and host-staged MoE stay outside captured regions.
+//!
+//! Fixed-shape MTP verify graphs (M=2, M=3) are handled by [`VerifyGraphState`]:
+//! one capture per `(ordinal, layer, captured_m)` key with preallocated scratch
+//! and tap/rollback buffers (Inkling `2837b3dcc` tap-buffer rule) and per-row
+//! device checkpoints recorded inside the capture.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use grim_backend_cpu::cpu_tensor;
 use grim_core::error::{Error, Result};
-use grim_tensor::{Device, Shape, Tensor};
+use grim_tensor::{CoreTensorOps, DType, Device, QuantProvenance, Shape, Tensor};
 
+use crate::qwen4_mtp::{DraftSlotMark, Qwen38GdnRollbackBuf};
 use crate::qwen4exp_gdn_device::{gdn_decode_step_on_device, gdn_sequence_on_device, Qwen38GdnDeviceCache};
 
 static GRAPH_TAG_GEN: AtomicU64 = AtomicU64::new(1);
 
+thread_local! {
+    /// Scoped fixed-shape verify graph shared by all layers of one verify window.
+    /// `Arc<Mutex<..>>` keeps the scope guard Send-free and the state shareable
+    /// with `MtpProviderAdapter`'s type-erased graph slot without raw pointers.
+    static ACTIVE_VERIFY_GRAPH: RefCell<Option<Arc<Mutex<VerifyGraphState>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Runs `f` with `state` installed as the active fixed-shape verify graph.
+/// All per-layer GDN captures inside `f` route through [`VerifyGraphState`].
+pub fn with_active_verify_graph<T>(
+    state: Arc<Mutex<VerifyGraphState>>,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    struct Reset(Option<Arc<Mutex<VerifyGraphState>>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_VERIFY_GRAPH.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = ACTIVE_VERIFY_GRAPH.with(|slot| slot.replace(Some(state)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// The active fixed-shape verify graph for this thread, if any.
+pub fn active_verify_graph() -> Option<Arc<Mutex<VerifyGraphState>>> {
+    ACTIVE_VERIFY_GRAPH.with(|slot| slot.borrow().clone())
+}
+
 /// Returns `true` when the inner GDN fast-decode graph arm is on
-/// (`GRIM_FLASH_DECODE_GRAPH=1|true`, default off). The switch is parsed by
-/// `GraphEnv`, the one place the legacy graph switches are read (see
+/// (`GRIM_FLASH_DECODE_GRAPH=1|true`, default off), or when a fixed-shape
+/// verify window has installed its active [`VerifyGraphState`]. The switch is
+/// parsed by `GraphEnv`, the one place the legacy graph switches are read (see
 /// `grim_core::graph_policy`).
 #[inline]
 pub fn flash_decode_graph_enabled() -> bool {
-    grim_core::graph_policy::GraphEnv::from_env().flash
+    grim_core::graph_policy::GraphEnv::from_env().flash || active_verify_graph().is_some()
 }
 
 /// Tuple key for one Flash-Next GDN decode graph.
@@ -38,7 +77,7 @@ pub struct FlashGdnGraphKey {
     pub ordinal: usize,
     /// Transformer layer index.
     pub layer: usize,
-    /// Window width: 1 for decode, 2..=8 for a verify window.
+    /// Window width: 1 for decode, 2..=3 for a fixed-shape MTP verify window.
     pub seq_len: usize,
     /// Active MoE arm suffix (`_dec` / `_ver` / `_prf`): replay runs no host
     /// code, so a graph captured under one arm must never replay under another.
@@ -74,6 +113,22 @@ impl FlashGdnGraphKey {
         )
     }
 
+    /// Key for one fixed-shape MTP verify capture (`M=2` or `M=3`).
+    /// Any other width is a hard error - shorter real windows pad to `captured_m`.
+    pub fn verify(
+        tag: u64,
+        ordinal: usize,
+        layer: usize,
+        captured_m: usize,
+    ) -> Result<Self> {
+        if !(2..=3).contains(&captured_m) {
+            return Err(Error::Config(format!(
+                "FlashGdnGraphKey::verify: captured_m={captured_m} outside 2..=3"
+            )));
+        }
+        Ok(Self::current(tag, ordinal, layer, captured_m))
+    }
+
     /// The old string key, reproduced exactly. Only the string-keyed
     /// `RocmDevice` capture registry needs it.
     pub fn legacy_string(&self) -> String {
@@ -81,6 +136,110 @@ impl FlashGdnGraphKey {
             "flash_gdn_{:x}_d{}_l{}_m{}{}",
             self.tag, self.ordinal, self.layer, self.seq_len, self.moe_arm
         )
+    }
+}
+
+/// Fixed-address scratch, tap buffers and per-row device rollback checkpoints
+/// for one `(ordinal, layer, captured_m)` verify graph. All buffers are
+/// allocated BEFORE `begin_graph_capture_force` (Inkling `2837b3dcc`).
+#[derive(Debug, Clone)]
+pub struct VerifyWidthBuffers {
+    pub io: WidthBuffers,
+    /// Preallocated zero row used to pad shorter real windows to `captured_m`.
+    pub zero_pad: Tensor,
+    /// Captured per-row `conv_state`/`ssm_state` tap buffers plus QSA tail /
+    /// draft-slot metadata for rollback on reject.
+    pub rollback: Qwen38GdnRollbackBuf,
+}
+
+/// Capture registry for fixed-shape M=2/M=3 MTP verify graphs, keyed by
+/// `(ordinal, layer, captured_m)` (with the MoE arm and arena tag carried by
+/// [`FlashGdnGraphKey`]).
+#[derive(Debug, Clone, Default)]
+pub struct VerifyGraphState {
+    tag: u64,
+    width_bufs: HashMap<(usize, usize, usize), VerifyWidthBuffers>,
+    captured: HashSet<FlashGdnGraphKey>,
+    legacy_keys: HashMap<FlashGdnGraphKey, String>,
+}
+
+impl VerifyGraphState {
+    pub fn new() -> Self {
+        Self {
+            tag: GRAPH_TAG_GEN.fetch_add(1, Ordering::Relaxed),
+            width_bufs: HashMap::new(),
+            captured: HashSet::new(),
+            legacy_keys: HashMap::new(),
+        }
+    }
+
+    pub fn tag(&self) -> u64 {
+        self.tag
+    }
+
+    pub fn ensure_width(
+        &mut self,
+        device: &Device,
+        ordinal: usize,
+        layer: usize,
+        captured_m: usize,
+        conv_dim: usize,
+        n_v_heads: usize,
+        head_dim: usize,
+        conv_state_shape: &[usize],
+        ssm_state_shape: &[usize],
+    ) -> Result<&mut VerifyWidthBuffers> {
+        if !(2..=3).contains(&captured_m) {
+            return Err(Error::Config(format!(
+                "VerifyGraphState: captured_m={captured_m} outside 2..=3"
+            )));
+        }
+        let key = (ordinal, layer, captured_m);
+        if !self.width_bufs.contains_key(&key) {
+            let val_dim = n_v_heads * head_dim;
+            let zero_dim = conv_dim.max(val_dim).max(n_v_heads);
+            let zero_pad = Tensor::new(
+                Arc::from(grim_backend_rocm::RocmDevice::shared(ordinal)
+                    .zeros(&Shape::new(vec![zero_dim]), DType::F32)?),
+                Shape::new(vec![zero_dim]),
+                DType::F32,
+                QuantProvenance::default(),
+                device.clone(),
+            );
+            let rollback = Qwen38GdnRollbackBuf::new(
+                device,
+                captured_m,
+                conv_state_shape,
+                ssm_state_shape,
+            )?;
+            let vwb = VerifyWidthBuffers {
+                io: WidthBuffers::new(device, captured_m, conv_dim, n_v_heads, val_dim)?,
+                zero_pad,
+                rollback,
+            };
+            self.width_bufs.insert(key, vwb);
+        }
+        Ok(self.width_bufs.get_mut(&key).expect("inserted above"))
+    }
+
+    pub fn width_buf(
+        &self,
+        ordinal: usize,
+        layer: usize,
+        captured_m: usize,
+    ) -> Option<&VerifyWidthBuffers> {
+        self.width_bufs.get(&(ordinal, layer, captured_m))
+    }
+
+    pub fn is_captured(&self, key: FlashGdnGraphKey) -> bool {
+        self.captured.contains(&key)
+    }
+
+    fn legacy_key(&mut self, key: FlashGdnGraphKey) -> &str {
+        self.legacy_keys
+            .entry(key)
+            .or_insert_with(|| key.legacy_string())
+            .as_str()
     }
 }
 
@@ -208,6 +367,227 @@ fn as_rocm<'a>(t: &'a Tensor, name: &str) -> Result<&'a grim_backend_rocm::RocmS
         .ok_or_else(|| Error::Backend(format!("flash_decode_graph: {name} is not RocmStorage")))
 }
 
+/// Captures (on first call) or replays (on subsequent calls) one fixed-shape
+/// M=2/M=3 verify GDN step with per-row device rollback checkpoints recorded
+/// INSIDE the capture (D2D copies only; zero allocations, H2D or readbacks in
+/// the captured region). Real windows shorter than `captured_m` are padded with
+/// neutral zero rows in the preallocated input buffers and the result is sliced
+/// back to `actual_m`; the live GDN state is rewound to the last real row's
+/// checkpoint so the padding rows never poison the recurrent state.
+///
+/// Fail-closed: any missing device, nested capture, capture error or replay
+/// error returns `Err` instead of silently falling back to eager.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_or_replay_verify_gdn_step(
+    layer_idx: usize,
+    qkv: &Tensor,
+    conv_w: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+    dt_bias: &Tensor,
+    ssm_a: &Tensor,
+    ssm_norm_w: &Tensor,
+    gate: &Tensor,
+    eps: f32,
+    n_v_heads: usize,
+    n_k_heads: usize,
+    head_dim: usize,
+    actual_m: usize,
+    captured_m: usize,
+    qsa_tail: &[f32],
+    draft_mark: &DraftSlotMark,
+    cache: &mut Qwen38GdnDeviceCache,
+    state: &mut VerifyGraphState,
+) -> Result<Tensor> {
+    if !(2..=3).contains(&captured_m) || actual_m == 0 || actual_m > captured_m {
+        return Err(Error::Config(format!(
+            "verify_gdn_step: invalid window actual_m={actual_m} captured_m={captured_m} (want 1 <= actual_m <= captured_m in 2..=3)"
+        )));
+    }
+    let expected_rows = qkv.shape().dims().first().copied().unwrap_or(0);
+    if expected_rows != actual_m {
+        return Err(Error::Shape(format!(
+            "verify_gdn_step: qkv has {expected_rows} rows, expected {actual_m}"
+        )));
+    }
+    let ordinal = qkv.device().ordinal().ok_or_else(|| {
+        Error::Backend("verify_gdn_step: non-GPU tensor cannot be captured".into())
+    })?;
+    let rocm = grim_backend_rocm::RocmDevice::shared_if_alive(ordinal).ok_or_else(|| {
+        Error::Backend(format!("verify_gdn_step: no live ROCm device {ordinal}"))
+    })?;
+    if rocm.is_capturing() {
+        return Err(Error::Backend(
+            "verify_gdn_step: nested HIP graph capture is forbidden (fail-closed)".into(),
+        ));
+    }
+    let tag = state.tag();
+    let key = FlashGdnGraphKey::verify(tag, ordinal, layer_idx, captured_m)?;
+    let conv_dim = state_width_conv_dim(&cache.conv_state, actual_m, qkv.shape().elem_count());
+    let val_dim = n_v_heads * head_dim;
+    let mut vwb = state
+        .ensure_width(
+            qkv.device(),
+            ordinal,
+            layer_idx,
+            captured_m,
+            conv_dim,
+            n_v_heads,
+            head_dim,
+            cache.conv_state.shape().dims(),
+            cache.ssm_state.shape().dims(),
+        )?
+        .clone();
+    let (io, zero_pad, rollback) = (&vwb.io, &vwb.zero_pad, &mut vwb.rollback);
+
+    // Stage real rows and zero-pad the tail BEFORE the capture boundary.
+    let qkv_row_bytes = conv_dim * std::mem::size_of::<f32>();
+    let ab_row_bytes = n_v_heads * std::mem::size_of::<f32>();
+    let acc_row_bytes = val_dim * std::mem::size_of::<f32>();
+    let zero_r = as_rocm(zero_pad, "zero_pad")?;
+    let qkv_in_r = as_rocm(&io.qkv_in, "qkv_in")?;
+    let alpha_in_r = as_rocm(&io.alpha_in, "alpha_in")?;
+    let beta_in_r = as_rocm(&io.beta_in, "beta_in")?;
+    let gate_in_r = as_rocm(&io.gate_in, "gate_in")?;
+    let src_qkv_r = as_rocm(qkv, "qkv")?;
+    let src_alpha_r = as_rocm(alpha, "alpha")?;
+    let src_beta_r = as_rocm(beta, "beta")?;
+    let src_gate_r = as_rocm(gate, "gate")?;
+    rocm.launch_memcpy_d2d(qkv_in_r, src_qkv_r, 0, actual_m * qkv_row_bytes)?;
+    rocm.launch_memcpy_d2d(alpha_in_r, src_alpha_r, 0, actual_m * ab_row_bytes)?;
+    rocm.launch_memcpy_d2d(beta_in_r, src_beta_r, 0, actual_m * ab_row_bytes)?;
+    rocm.launch_memcpy_d2d(gate_in_r, src_gate_r, 0, actual_m * acc_row_bytes)?;
+    for t in actual_m..captured_m {
+        rocm.launch_memcpy_d2d_offset(qkv_in_r, t * qkv_row_bytes, zero_r, 0, qkv_row_bytes)?;
+        rocm.launch_memcpy_d2d_offset(alpha_in_r, t * ab_row_bytes, zero_r, 0, ab_row_bytes)?;
+        rocm.launch_memcpy_d2d_offset(beta_in_r, t * ab_row_bytes, zero_r, 0, ab_row_bytes)?;
+        rocm.launch_memcpy_d2d_offset(gate_in_r, t * acc_row_bytes, zero_r, 0, acc_row_bytes)?;
+    }
+
+    let legacy_key = state.legacy_key(key).to_string();
+    if state.is_captured(key) && rocm.has_captured_graph(&legacy_key) {
+        if !rocm.replay_graph_force(&legacy_key)? {
+            return Err(Error::Backend(format!(
+                "verify_gdn_step: replay missed graph {legacy_key}"
+            )));
+        }
+    } else {
+        let cap_res: Result<()> = (|| {
+            rocm.begin_graph_capture_force(&legacy_key)?;
+            let conv_w_r = as_rocm(conv_w, "conv_w")?;
+            let conv_state_r = as_rocm(&cache.conv_state, "conv_state")?;
+            let conv_out_r = as_rocm(&cache.conv_out_buf, "conv_out_buf")?;
+            let dt_r = as_rocm(dt_bias, "dt_bias")?;
+            let a_r = as_rocm(ssm_a, "ssm_a")?;
+            let ssm_state_r = as_rocm(&cache.ssm_state, "ssm_state")?;
+            let acc_r = as_rocm(&cache.acc_buf, "acc_buf")?;
+            let out_r = as_rocm(&io.out_buf, "out_buf")?;
+            let acc_seq_r = as_rocm(&io.acc_seq_buf, "acc_seq_buf")?;
+            let row_qkv_r = as_rocm(&io.row_qkv, "row_qkv")?;
+            let row_alpha_r = as_rocm(&io.row_alpha, "row_alpha")?;
+            let row_beta_r = as_rocm(&io.row_beta, "row_beta")?;
+            for t in 0..captured_m {
+                rocm.launch_memcpy_d2d_offset(
+                    row_qkv_r,
+                    0,
+                    qkv_in_r,
+                    t * qkv_row_bytes,
+                    qkv_row_bytes,
+                )?;
+                rocm.launch_memcpy_d2d_offset(
+                    row_alpha_r,
+                    0,
+                    alpha_in_r,
+                    t * ab_row_bytes,
+                    ab_row_bytes,
+                )?;
+                rocm.launch_memcpy_d2d_offset(
+                    row_beta_r,
+                    0,
+                    beta_in_r,
+                    t * ab_row_bytes,
+                    ab_row_bytes,
+                )?;
+                rocm.short_conv1d_causal_step_into(
+                    row_qkv_r,
+                    conv_w_r,
+                    None,
+                    conv_state_r,
+                    conv_out_r,
+                )?;
+                rocm.launch_kda_delta_rule_raw_into(
+                    conv_out_r,
+                    row_alpha_r,
+                    row_beta_r,
+                    dt_r,
+                    a_r,
+                    ssm_state_r,
+                    acc_r,
+                    n_v_heads,
+                    n_k_heads,
+                    head_dim,
+                    eps * head_dim as f32,
+                )?;
+                rocm.launch_memcpy_d2d(acc_seq_r, acc_r, t * acc_row_bytes, acc_row_bytes)?;
+                // Per-row captured rollback checkpoint (stream-ordered D2D).
+                rollback.save_into(
+                    &rocm,
+                    &cache.conv_state,
+                    &cache.ssm_state,
+                    t,
+                    qsa_tail,
+                    draft_mark.clone(),
+                )?;
+            }
+            rocm.rms_norm_into(
+                io.acc_seq_buf.storage().as_ref(),
+                ssm_norm_w.storage().as_ref(),
+                eps,
+                out_r,
+                &Shape::new(vec![captured_m * n_v_heads, head_dim]),
+            )?;
+            rocm.sigmoid_mul_into(io.gate_in.storage().as_ref(), out_r)?;
+            rocm.end_graph_capture_force(&legacy_key)?;
+            Ok(())
+        })();
+        if let Err(err) = cap_res {
+            let _ = rocm.end_graph_capture_force(&legacy_key);
+            return Err(Error::Backend(format!(
+                "verify_gdn_step: capture failed for {legacy_key}: {err}"
+            )));
+        }
+        state.captured.insert(key);
+        if !rocm.replay_graph_force(&legacy_key)? {
+            return Err(Error::Backend(format!(
+                "verify_gdn_step: post-capture replay missed {legacy_key}"
+            )));
+        }
+    }
+
+    // When the real window was shorter than the captured shape, the padding rows
+    // advanced the live recurrent state: rewind to the last real row's checkpoint.
+    if actual_m < captured_m {
+        rollback.restore_row(&rocm, &cache.conv_state, &cache.ssm_state, actual_m - 1)?;
+    }
+    // Zero-copy slice of the fixed-address output buffer back to `actual_m` rows.
+    Ok(Tensor::new(
+        io.out_buf.storage().clone(),
+        Shape::new(vec![actual_m, val_dim]),
+        io.out_buf.dtype(),
+        io.out_buf.provenance().clone(),
+        io.out_buf.device().clone(),
+    ))
+}
+
+fn state_width_conv_dim(conv_state: &Tensor, actual_m: usize, qkv_elems: usize) -> usize {
+    let from_qkv = qkv_elems / actual_m.max(1);
+    if from_qkv > 0 {
+        from_qkv
+    } else {
+        conv_state.shape().dims().first().copied().unwrap_or(1)
+    }
+}
+
 /// Captures (on first call) or replays (on subsequent calls) a HIP graph for one
 /// Flash-Next GDN decode/verify step (`seq_len >= 1`) using fixed per-width device I/O buffers.
 /// Falls back loudly via `[flash-decode-graph] fallback: <reason>` to eager
@@ -260,6 +640,22 @@ pub fn capture_or_replay_gdn_step(
     // layer-group capture is already recording on this device.
     if rocm.is_capturing() {
         return eager_fallback(cache);
+    }
+
+    // Fixed-shape M=2/M=3 MTP verify window: route to the capture registry with
+    // preallocated tap/rollback buffers and per-row device checkpoints. Fail
+    // closed (no eager fallback) while a verify graph scope is active.
+    if (2..=3).contains(&seq_len) {
+        if let Some(verify_arc) = active_verify_graph() {
+            let mut verify = verify_arc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            return capture_or_replay_verify_gdn_step(
+                layer_idx, qkv, conv_w, alpha, beta, dt_bias, ssm_a, ssm_norm_w, gate, eps,
+                n_v_heads, n_k_heads, head_dim, seq_len, seq_len, &[],
+                &DraftSlotMark::default(), cache, &mut verify,
+            );
+        }
     }
 
     let conv_dim = state.conv_dim;
@@ -442,7 +838,7 @@ mod tests {
         let tags = [0u64, 1, 0xdead_beef];
         let ordinals = [0usize, 1, 2];
         let layers = [0usize, 5, 39];
-        let seq_lens = [1usize, 2, 8];
+        let seq_lens = [1usize, 2, 3, 8];
         let arms = [
             MoeArmMode::Decode.key_tag(),
             MoeArmMode::Verify.key_tag(),
@@ -474,5 +870,36 @@ mod tests {
         }
         let expected = tags.len() * ordinals.len() * layers.len() * seq_lens.len() * arms.len();
         assert_eq!(seen.len(), expected, "every tuple got its own string");
+    }
+
+    /// Fixed-shape verify keys cover only M=2 and M=3; shorter windows pad to
+    /// `captured_m`, and every `(ordinal, layer, captured_m)` gets its own key.
+    #[test]
+    fn verify_graph_key_is_fixed_shape_m2_or_m3() {
+        let tag = 0x1234u64;
+        let mut keys = std::collections::HashSet::new();
+        for ordinal in [0usize, 1] {
+            for layer in [0usize, 40] {
+                for captured_m in [2usize, 3] {
+                    let key = FlashGdnGraphKey::verify(tag, ordinal, layer, captured_m)
+                        .expect("M=2 and M=3 are fixed-shape");
+                    assert_eq!(key.seq_len, captured_m);
+                    assert_eq!(key.ordinal, ordinal);
+                    assert_eq!(key.layer, layer);
+                    assert!(keys.insert(key.legacy_string()));
+                }
+            }
+        }
+        assert_eq!(keys.len(), 8);
+        for bad in [0usize, 1, 4, 8] {
+            assert!(
+                FlashGdnGraphKey::verify(tag, 0, 0, bad).is_err(),
+                "captured_m={bad} must be rejected"
+            );
+        }
+        let state = VerifyGraphState::new();
+        assert!(!state.is_captured(
+            FlashGdnGraphKey::verify(state.tag(), 0, 40, 2).expect("valid")
+        ));
     }
 }

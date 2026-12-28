@@ -216,3 +216,272 @@ fn mtp_graph_device_select_parity_past_2048() -> GrimResult<()> {
     }
     Ok(())
 }
+
+// ── Fixed-shape M=2/M=3 MTP verify graph parity + captured rollback ──────────
+
+use std::sync::Arc;
+
+use grim_core::error::Result as CoreResult;
+use grim_core::model::{AdapterHandle, CausalLm};
+use grim_core::session::SessionT;
+use grim_models_transformer::qwen4_mtp::{Qwen4MtpProvider, Qwen4MtpVerifyGraph};
+use grim_models_transformer::qwen4exp_flash_next::Qwen38GdnSession;
+use grim_speculative::{MtpProviderAdapter, SpeculativeCausalLm};
+use grim_tensor::{Device, Shape, Tensor};
+
+fn read_rocm_bytes(t: &Tensor) -> Vec<u8> {
+    t.storage()
+        .as_any()
+        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .expect("RocmStorage in GPU parity test")
+        .copy_to_host()
+        .expect("device state readback in test")
+}
+
+const QWEN4_MAIN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+);
+
+fn with_env<T>(key: &str, value: &str, f: impl FnOnce() -> T) -> T {
+    temp_env::with_var(key, Some(value), f)
+}
+
+fn gpu_device() -> Option<grim_backend_rocm::RocmDevice> {
+    grim_backend_rocm::gpu_test_enabled()
+        .then(|| grim_backend_rocm::RocmDevice::try_new(0).ok())
+        .flatten()
+}
+
+fn fixed_prompt_ids(n: usize) -> Vec<u32> {
+    [248045u32, 1156, 198, 814, 20139, 1204, 264, 94562]
+        .iter()
+        .cycle()
+        .take(n)
+        .copied()
+        .collect()
+}
+
+fn scalar_row(v: u32) -> Tensor {
+    grim_backend_cpu::cpu_tensor(vec![v as f32], Shape::new(vec![1]))
+}
+
+fn load_qwen4_mtp_provider() -> CoreResult<Option<Arc<Qwen4MtpProvider>>> {
+    if !std::path::Path::new(QWEN4_MAIN).exists() {
+        return Ok(None);
+    }
+    let model = grim_engine::model_loader::load_model_from_gguf(QWEN4_MAIN, Device::Rocm(0))?;
+    let provider = *model
+        .into_any()
+        .downcast::<Qwen4MtpProvider>()
+        .expect("Qwen4MtpProvider (GRIM_FLASH_MTP=1)");
+    Ok(Some(Arc::new(provider)))
+}
+
+fn wrap_qwen4(provider: &Arc<Qwen4MtpProvider>) -> SpeculativeCausalLm {
+    let adapter = Arc::new(MtpProviderAdapter::new(provider.clone()));
+    let mut wrapped = SpeculativeCausalLm::with_native_mtp(
+        Box::new(MtpProviderAdapter::new(provider.clone())),
+        adapter,
+    );
+    wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
+    wrapped
+}
+
+/// Greedy decode trace: `(accepted_count, emitted_token, emitted_logits_bits)`.
+/// Bitwise `f32::to_bits()` comparison only - no epsilon.
+fn run_mtp_tokens(
+    provider: &Arc<Qwen4MtpProvider>,
+    prompt: &[u32],
+    steps: usize,
+) -> CoreResult<Vec<(usize, u32, Vec<u32>)>> {
+    let wrapped = wrap_qwen4(provider);
+    let mut sess = wrapped.new_session();
+    sess.set_sampling_greedy(true);
+    let pre_ids = grim_backend_cpu::cpu_tensor(
+        prompt.iter().map(|&t| t as f32).collect(),
+        Shape::new(vec![prompt.len()]),
+    );
+    let pre_pos = grim_backend_cpu::cpu_tensor(
+        (0..prompt.len()).map(|i| i as f32).collect(),
+        Shape::new(vec![prompt.len()]),
+    );
+    wrapped.forward(sess.as_mut(), &pre_ids, &pre_pos, &[] as &[AdapterHandle])?;
+
+    let vocab = provider.cfg.vocab_size;
+    let mut tok = prompt[prompt.len() - 1];
+    let mut trace = Vec::with_capacity(steps);
+    for _ in 0..steps {
+        let pos = sess.current_pos() as u32;
+        let out = wrapped
+            .forward(
+                sess.as_mut(),
+                &scalar_row(tok),
+                &scalar_row(pos),
+                &[] as &[AdapterHandle],
+            )?
+            .to_vec_f32()?;
+        let accepted = sess.last_accepted_tokens().max(1);
+        let rows = (out.len() / vocab).max(1);
+        let last = &out[(rows - 1) * vocab..rows * vocab];
+        let emitted = last
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+        trace.push((accepted, emitted, last.iter().map(|x| x.to_bits()).collect()));
+        tok = emitted;
+    }
+    Ok(trace)
+}
+
+#[test]
+fn qwen4_verify_graph_switch_is_opt_in() {
+    assert!(!with_env("GRIM_MTP_VERIFY_GRAPH", "0", || {
+        grim_models_transformer::qwen4_mtp::qwen4_mtp_verify_graph_enabled()
+    }));
+    assert!(with_env("GRIM_MTP_VERIFY_GRAPH", "1", || {
+        grim_models_transformer::qwen4_mtp::qwen4_mtp_verify_graph_enabled()
+    }));
+}
+
+#[ignore = "requires ROCm hardware and Qwen4MoE checkpoint; GRIM_GPU_TEST=1"]
+#[test]
+fn qwen4_mtp_graph_matches_eager_m2_and_m3() -> CoreResult<()> {
+    let Some(_dev) = gpu_device() else {
+        return Ok(());
+    };
+    let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+    if !std::path::Path::new(QWEN4_MAIN).exists() {
+        eprintln!("[SKIP] Qwen4MoE checkpoint not present");
+        return Ok(());
+    }
+    for m in [2usize, 3] {
+        let depth = (m - 1).to_string();
+        let provider = with_env("GRIM_MTP_DEPTH", &depth, load_qwen4_mtp_provider)?
+            .expect("Qwen4MtpProvider loaded at the requested depth");
+        let prompt = fixed_prompt_ids(24);
+        let eager = with_env("GRIM_MTP_VERIFY_GRAPH", "0", || {
+            run_mtp_tokens(&provider, &prompt, 16)
+        })?;
+        let graph = with_env("GRIM_MTP_VERIFY_GRAPH", "1", || {
+            run_mtp_tokens(&provider, &prompt, 16)
+        })?;
+        assert_eq!(eager.len(), graph.len(), "M={m}: step count");
+        for (step, (e, g)) in eager.iter().zip(&graph).enumerate() {
+            assert_eq!(e.0, g.0, "M={m} step={step}: accepted count");
+            assert_eq!(e.1, g.1, "M={m} step={step}: emitted token");
+            assert_eq!(e.2, g.2, "M={m} step={step}: logits must be bitwise equal");
+        }
+    }
+    Ok(())
+}
+
+/// M=3 verify where row 0 accepts and rows 1..2 reject: restored draft-slot
+/// lengths and GDN conv/ssm state must equal the no-draft row-0 baseline
+/// bitwise (`to_bits()`), with no epsilon.
+#[ignore = "requires ROCm hardware and Qwen4MoE checkpoint; GRIM_GPU_TEST=1"]
+#[test]
+fn mid_window_reject_restores_base_row_state() -> CoreResult<()> {
+    let Some(_dev) = gpu_device() else {
+        return Ok(());
+    };
+    let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+    if !std::path::Path::new(QWEN4_MAIN).exists() {
+        eprintln!("[SKIP] Qwen4MoE checkpoint not present");
+        return Ok(());
+    }
+    let provider = with_env("GRIM_MTP_DEPTH", "2", || {
+        with_env("GRIM_MTP_VERIFY_GRAPH", "1", load_qwen4_mtp_provider)
+    })?
+    .expect("Qwen4MtpProvider loaded at depth 2");
+
+    let wrapped = wrap_qwen4(&provider);
+    let mut sess = wrapped.new_session();
+    sess.set_sampling_greedy(true);
+    let prompt = fixed_prompt_ids(24);
+    let pre_ids = grim_backend_cpu::cpu_tensor(
+        prompt.iter().map(|&t| t as f32).collect(),
+        Shape::new(vec![prompt.len()]),
+    );
+    let pre_pos = grim_backend_cpu::cpu_tensor(
+        (0..prompt.len()).map(|i| i as f32).collect(),
+        Shape::new(vec![prompt.len()]),
+    );
+    wrapped.forward(sess.as_mut(), &pre_ids, &pre_pos, &[] as &[AdapterHandle])?;
+
+    let pos = sess.current_pos() as u32;
+    let base_tok = prompt[prompt.len() - 1];
+    let hooks = sess.recurrent_hooks().expect("Qwen38RecurrentHooks");
+    let pre = hooks
+        .snapshot_recurrent(sess.model_state().expect("model state"), pos as usize)?
+        .expect("recurrent snapshot");
+
+    // No-draft baseline: a single eager base row at `base_tok`.
+    let _ = with_env("GRIM_MTP_VERIFY_GRAPH", "0", || {
+        wrapped.forward(
+            sess.as_mut(),
+            &scalar_row(base_tok),
+            &scalar_row(pos),
+            &[] as &[AdapterHandle],
+        )
+    })?;
+    let snapshot_states = |sess: &dyn SessionT| -> CoreResult<(Vec<Vec<u32>>, Vec<usize>, Option<usize>, Option<u32>)> {
+        let st = sess
+            .model_state()
+            .and_then(|s| s.downcast_ref::<Qwen38GdnSession>())
+            .expect("Qwen38GdnSession");
+        let mut states = Vec::new();
+        for dc_opt in &st.device_caches {
+            if let Some(dc) = dc_opt {
+                for t in [&dc.conv_state, &dc.ssm_state] {
+                    let bytes = read_rocm_bytes(t);
+                    let bits = bytes
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    states.push(bits);
+                }
+            }
+        }
+        let slot = provider.cfg.num_layers;
+        let arena = st.dev_kv.get(slot).and_then(|a| a.as_ref());
+        let kv_len = arena.map(|a| a.len);
+        let len_dev = arena.map(|a| {
+            let bytes = read_rocm_bytes(&a.len_dev);
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        });
+        Ok((
+            states,
+            vec![
+                st.qsa_keys.get(slot).map_or(0, |v| v.len()),
+                st.kv_k.get(slot).map_or(0, |v| v.len()),
+                st.kv_v.get(slot).map_or(0, |v| v.len()),
+            ],
+            kv_len,
+            len_dev,
+        ))
+    };
+    let baseline = snapshot_states(sess.as_mut())?;
+
+    // Rewind to pre-window, then run a captured M=3 verify and reject rows 1..2.
+    hooks.restore_recurrent(sess.model_state_mut().expect("model state"), pre.as_ref())?;
+    sess.set_pos(pos as usize);
+    let mut graph_slot: Option<Box<dyn std::any::Any + Send>> =
+        Some(Box::new(Qwen4MtpVerifyGraph::new(3)));
+    let window = [base_tok, 0u32, 0u32];
+    let logits = provider
+        .forward_verify_graph(&mut graph_slot, sess.as_mut(), &window, pos, 3)?
+        .expect("M=3 verify graph logits");
+    assert_eq!(logits.shape().dims(), &vec![3, provider.cfg.vocab_size]);
+
+    let restored = provider.restore_verify_graph_row(&mut graph_slot, sess.as_mut(), 0)?;
+    assert!(restored, "mid-window reject must restore row 0 checkpoint");
+    let got = snapshot_states(sess.as_mut())?;
+    assert_eq!(got.0, baseline.0, "GDN conv/ssm state must match the no-draft baseline bitwise");
+    assert_eq!(got.1, baseline.1, "draft slot qsa/k/v lengths must match baseline");
+    assert_eq!(got.2, baseline.2, "draft slot device KV length must match baseline");
+    assert_eq!(got.3, baseline.3, "draft slot device KV length scalar must match baseline");
+    Ok(())
+}

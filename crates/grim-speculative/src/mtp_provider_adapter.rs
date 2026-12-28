@@ -26,6 +26,16 @@ impl<M: CausalLm + MtpDepthProvider + 'static> MtpProviderAdapter<M> {
     pub fn inner(&self) -> &Arc<M> {
         &self.inner
     }
+
+    /// Qwen4 MTP providers implement the fixed-shape M=2/M=3 verify graph;
+    /// every other model keeps the default eager verify path.
+    fn qwen4_provider(
+        &self,
+    ) -> Option<&grim_models_transformer::qwen4_mtp::Qwen4MtpProvider> {
+        self.inner
+            .as_any()
+            .downcast_ref::<grim_models_transformer::qwen4_mtp::Qwen4MtpProvider>()
+    }
 }
 
 impl<M: CausalLm + MtpDepthProvider + 'static> grim_core::Model for MtpProviderAdapter<M> {
@@ -64,6 +74,96 @@ impl<M: CausalLm + MtpDepthProvider + 'static> CausalLm for MtpProviderAdapter<M
 impl<M: CausalLm + MtpDepthProvider + 'static> NativeMtp for MtpProviderAdapter<M> {
     fn as_causal_lm(&self) -> &dyn CausalLm {
         self.inner.as_ref()
+    }
+
+    /// Qwen4 fixed-shape M=2/M=3 verify graph (opt-in via
+    /// `GRIM_MTP_VERIFY_GRAPH=1|true|on`). Capability is false for every other
+    /// model, which keeps their eager verify path unchanged.
+    fn supports_m2_graph(&self) -> bool {
+        self.qwen4_provider().is_some_and(|_| {
+            grim_models_transformer::qwen4_mtp::qwen4_mtp_verify_graph_enabled()
+        })
+    }
+
+    /// Pads real verify windows to the fixed captured shape (M=2 for m<=2,
+    /// M=3 for m=3), replays the per-`(ordinal, layer, captured_m)` graph and
+    /// slices logits back to `tokens.len()`. Returns `Ok(None)` only when the
+    /// window is outside the supported 2..=3 range (never on a graph error).
+    fn forward_m2_graph(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        session: &mut dyn SessionT,
+        tokens: &[u32],
+        pos: u32,
+    ) -> Result<Option<Tensor>> {
+        let Some(q4) = self.qwen4_provider() else {
+            return Ok(None);
+        };
+        if !(2..=3).contains(&tokens.len()) {
+            return Ok(None);
+        }
+        let captured =
+            grim_models_transformer::qwen4_mtp::qwen4_verify_captured_m(tokens.len())?;
+        q4.forward_verify_graph(graph_slot, session, tokens, pos, captured)
+    }
+
+    /// Called by `SpeculativeCausalLm` with `session` immediately before
+    /// `rollback_m2_graph_to_accepted`: restores the captured per-row GDN
+    /// checkpoint and QSA/draft-slot state for `row`.
+    fn publish_m2_graph_hidden_row(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        session: &mut dyn SessionT,
+        row: usize,
+    ) -> Result<()> {
+        if let Some(q4) = self.qwen4_provider() {
+            q4.restore_verify_graph_row(graph_slot, session, row)?;
+        }
+        Ok(())
+    }
+
+    /// Reports whether `publish_m2_graph_hidden_row` already restored this
+    /// window's captured checkpoint (no second rollback).
+    fn rollback_m2_graph_to_accepted(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+        _base_pos: u32,
+        _accepted_tokens: usize,
+    ) -> Result<bool> {
+        if self.qwen4_provider().is_none() {
+            return Ok(false);
+        }
+        Ok(graph_slot
+            .as_mut()
+            .and_then(|b| {
+                b.downcast_mut::<grim_models_transformer::qwen4_mtp::Qwen4MtpVerifyGraph>()
+            })
+            .map(|g| g.rollback_consumed)
+            .unwrap_or(false))
+    }
+
+    fn commit_m2_graph_spec_state(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+    ) -> Result<()> {
+        if let Some(q4) = self.qwen4_provider() {
+            q4.commit_verify_graph(graph_slot)?;
+        }
+        Ok(())
+    }
+
+    /// Clear per-request rollback state while keeping the fixed-shape captures.
+    fn reset_for_new_session(
+        &self,
+        graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
+    ) -> Result<()> {
+        if let Some(g) = graph_slot.as_mut().and_then(|b| {
+            b.downcast_mut::<grim_models_transformer::qwen4_mtp::Qwen4MtpVerifyGraph>()
+        }) {
+            g.pre_snapshot = None;
+            g.rollback_consumed = true;
+        }
+        Ok(())
     }
 
     /// Repeat-penalty realign seam: forward to the Inkling2 drafter when the
