@@ -12296,6 +12296,13 @@ pub struct Inkling2MtpHead {
     step_bias: Option<Vec<f32>>,
     /// Optional Neutrino-2 `dflash` 32,826-token output head (`output.weight`).
     draft_output: Option<Linear>,
+    /// Optional Neutrino-2 `dflash` 32,826-token draft embedding table (`draft_embd.weight`).
+    draft_embd: Option<Embedding>,
+    /// Reverse lookup `target_token_id -> draft_token_id` built from `d2t`.
+    t2d: Option<std::collections::HashMap<u32, u32>>,
+    /// Per-channel context fusion weights from Neutrino-2 `dflash`
+    /// (`blk.{0..3}.ctx_mix.weight` + `markov_ctx_mix.weight`, each `[nt, H]`).
+    ctx_mix_ch: Option<Vec<Vec<f32>>>,
     layers: Vec<Inkling2MtpLayer>,
     /// Rows a sliding-window draft layer attends (sliding_window_size + 1).
     swa_window: usize,
@@ -12391,6 +12398,9 @@ impl Inkling2MtpHead {
             rec_norm: None,
             step_bias: None,
             draft_output: None,
+            draft_embd: None,
+            t2d: None,
+            ctx_mix_ch: None,
             layers,
             swa_window,
             prefill_taps: std::sync::Mutex::new(None),
@@ -12416,28 +12426,47 @@ impl Inkling2MtpHead {
         let gguf = grim_format::tprov::GgufProvider::open(path)
             .map_err(|e| grim_tensor::error::Error::Backend(format!("dspark gguf open '{path}': {e}")))?;
         let ws = WeightSource::root(&gguf, device.clone());
+        let mut cfg = cfg;
+        let is_dflash = ws.has_tensor("d2t") && ws.scoped("draft_embd").has_tensor("weight");
+        if is_dflash {
+            cfg.target_layer_ids = vec![17, 29, 41, 48];
+        }
         let h = cfg.hidden_size;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
         let nt = cfg.target_layer_ids.len().max(1);
 
-        // Assemble fuse_weight [nt, nt] from blk.{0..3}.ctx_mix.weight + markov_ctx_mix.weight.
+        // Assemble fuse_weight [nt, nt] (scalar DSpark) OR ctx_mix_ch [nt][nt*H] (per-channel dflash).
         let mut fuse_weight = vec![0.0f32; nt * nt];
+        let mut ctx_mix_ch_vec: Option<Vec<Vec<f32>>> = if is_dflash {
+            Some(Vec::with_capacity(nt))
+        } else {
+            None
+        };
         for i in 0..cfg.num_hidden_layers.min(nt) {
             let key = format!("blk.{i}.ctx_mix");
             if ws.scoped(&key).has_tensor("weight") {
-                if let Ok(row) = load_f32(&ws.scoped(&key), "weight", &[nt]) {
+                if let Some(ref mut ch) = ctx_mix_ch_vec {
+                    if let Ok(mat) = load_f32(&ws.scoped(&key), "weight", &[nt, h]) {
+                        ch.push(mat);
+                    }
+                } else if let Ok(row) = load_f32(&ws.scoped(&key), "weight", &[nt]) {
                     fuse_weight[i * nt..(i + 1) * nt].copy_from_slice(&row);
                 }
             }
         }
         if nt > cfg.num_hidden_layers && ws.scoped("markov_ctx_mix").has_tensor("weight") {
             let row_idx = cfg.num_hidden_layers;
-            if let Ok(row) = load_f32(&ws.scoped("markov_ctx_mix"), "weight", &[nt]) {
+            if let Some(ref mut ch) = ctx_mix_ch_vec {
+                if let Ok(mat) = load_f32(&ws.scoped("markov_ctx_mix"), "weight", &[nt, h]) {
+                    ch.push(mat);
+                }
+            } else if let Ok(row) = load_f32(&ws.scoped("markov_ctx_mix"), "weight", &[nt]) {
                 fuse_weight[row_idx * nt..(row_idx + 1) * nt].copy_from_slice(&row);
             }
         }
+        let ctx_mix_ch = ctx_mix_ch_vec.filter(|v| v.len() == nt);
 
         // mask_embd.weight is [7, h] (GGUF dims (2304, 7)); keep all 7 slots for per-k lookup.
         let mask_embed = if ws.scoped("mask_embd").has_tensor("weight") {
@@ -12450,7 +12479,7 @@ impl Inkling2MtpHead {
         } else {
             None
         };
-        let (dspark_markov, d2t, rec_norm, step_bias, draft_output) = if ws.scoped("joint_proj").has_tensor("weight")
+        let (dspark_markov, d2t, rec_norm, step_bias, draft_output, draft_embd, t2d) = if ws.scoped("joint_proj").has_tensor("weight")
             && ws.scoped("markov_w2").has_tensor("weight")
             && ws.scoped("markov_w1").has_tensor("weight")
         {
@@ -12478,13 +12507,19 @@ impl Inkling2MtpHead {
                     None
                 }
             };
-            (dm, None, None, None, None)
+            (dm, None, None, None, None, None, None)
         } else if ws.has_tensor("d2t") && ws.scoped("draft_embd").has_tensor("weight") {
             let d2t_vec = ws.get_raw_packed("d2t").ok().map(|raw| {
                 raw.bytes
                     .chunks_exact(4)
                     .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect::<Vec<u32>>()
+            });
+            let t2d_map = d2t_vec.as_ref().map(|v| {
+                v.iter()
+                    .enumerate()
+                    .map(|(di, &ti)| (ti, di as u32))
+                    .collect::<std::collections::HashMap<u32, u32>>()
             });
             let rec_n = load_f32(&ws.scoped("rec_norm"), "weight", &[h]).ok();
             let step_b = load_f32(&ws.scoped("token_embd_norm"), "bias", &[h]).ok();
@@ -12494,16 +12529,22 @@ impl Inkling2MtpHead {
             } else {
                 None
             };
+            let d_emb = if d_vocab > 0 {
+                Embedding::load(&ws.scoped("draft_embd"), d_vocab, h).ok()
+            } else {
+                None
+            };
             eprintln!(
-                "[neutrino] loaded dflash draft head (d2t={d_vocab}, draft_output={}, rec_norm={}, step_bias={})",
+                "[neutrino] loaded dflash draft head (d2t={d_vocab}, draft_embd={}, draft_output={}, rec_norm={}, step_bias={})",
+                d_emb.is_some(),
                 d_out.is_some(),
                 rec_n.is_some(),
                 step_b.is_some()
             );
-            (None, d2t_vec, rec_n, step_b, d_out)
+            (None, d2t_vec, rec_n, step_b, d_out, d_emb, t2d_map)
         } else {
             eprintln!("[inkling2] WARNING: DSpark GGUF missing joint_proj/markov_w1/markov_w2");
-            (None, None, None, None, None)
+            (None, None, None, None, None, None, None)
         };
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -12542,6 +12583,9 @@ impl Inkling2MtpHead {
             rec_norm,
             step_bias,
             draft_output,
+            draft_embd,
+            t2d,
+            ctx_mix_ch,
             layers,
             swa_window,
             prefill_taps: std::sync::Mutex::new(None),
@@ -13107,15 +13151,31 @@ impl Inkling2MtpHead {
 
         for (li, layer) in self.layers.iter().enumerate() {
             let mut ctx = vec![0.0f32; ctx_seq * h];
-            let row_base = li * nt;
-            let row = &self.fuse_weight[row_base..(row_base + nt).min(self.fuse_weight.len())];
-            let max_w = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let exps: Vec<f32> = row.iter().map(|&v| (v - max_w).exp()).collect();
-            let inv_sum = 1.0 / exps.iter().sum::<f32>().max(1e-12);
-            for (ti, th) in target_hiddens.iter().take(nt).enumerate() {
-                let w = exps.get(ti).copied().unwrap_or(1.0 / nt.max(1) as f32) * inv_sum;
-                for (d, &v) in ctx.iter_mut().zip(th.iter().take(ctx_seq * h)) {
-                    *d += w * v;
+            if let Some(ch_mat) = self.ctx_mix_ch.as_ref().and_then(|v| v.get(li)) {
+                // Neutrino-2 dflash per-channel fusion: rms_norm each tap state,
+                // then multiply by pre-folded `ctx_mix[li]` (`fuse_ch_weight * tap_norms`).
+                for (ti, th) in target_hiddens.iter().take(nt).enumerate() {
+                    let tn = rms_norm(&th[..ctx_seq * h], None, self.cfg.rms_norm_eps, h);
+                    let w_row = &ch_mat[ti * h..(ti + 1) * h];
+                    for r in 0..ctx_seq {
+                        let dst = &mut ctx[r * h..(r + 1) * h];
+                        let src = &tn[r * h..(r + 1) * h];
+                        for d in 0..h {
+                            dst[d] += w_row[d] * src[d];
+                        }
+                    }
+                }
+            } else {
+                let row_base = li * nt;
+                let row = &self.fuse_weight[row_base..(row_base + nt).min(self.fuse_weight.len())];
+                let max_w = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = row.iter().map(|&v| (v - max_w).exp()).collect();
+                let inv_sum = 1.0 / exps.iter().sum::<f32>().max(1e-12);
+                for (ti, th) in target_hiddens.iter().take(nt).enumerate() {
+                    let w = exps.get(ti).copied().unwrap_or(1.0 / nt.max(1) as f32) * inv_sum;
+                    for (d, &v) in ctx.iter_mut().zip(th.iter().take(ctx_seq * h)) {
+                        *d += w * v;
+                    }
                 }
             }
             if trace_on {
@@ -13367,9 +13427,17 @@ impl crate::MtpDepthProvider for Inkling2Loop {
             }
         }
 
-        // DSpark block: slot 0 is the anchor token, slots 1..=depth are mask_embed.
-        let emb_t = self.embed.forward(&[cur_tok], 1, h)?;
-        let emb_raw = emb_t.to_vec_f32()?;
+        // DSpark/dflash block: slot 0 is the anchor token (prefer Neutrino-2's
+        // own `draft_embd` table when `cur_tok` is in `d2t`), slots 1..=depth are mask_embed.
+        let emb_raw = if let (Some(de), Some(t2d)) = (&mtp.draft_embd, &mtp.t2d) {
+            if let Some(&d_id) = t2d.get(&cur_tok) {
+                de.forward(&[d_id], 1, h)?.to_vec_f32()?
+            } else {
+                self.embed.forward(&[cur_tok], 1, h)?.to_vec_f32()?
+            }
+        } else {
+            self.embed.forward(&[cur_tok], 1, h)?.to_vec_f32()?
+        };
         let emb_0 = rms_norm(&emb_raw, Some(&self.embed_norm), self.cfg.rms_norm_eps, h);
         let block_len = depth + 1;
         let mut block_embeds = Vec::with_capacity(block_len * h);
