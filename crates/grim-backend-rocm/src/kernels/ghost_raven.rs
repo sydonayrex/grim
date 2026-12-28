@@ -884,20 +884,20 @@ extern "C" __global__ void grim_ghost_raven_top1_conf_f32(
 }
 
 // QSA device-select gather-attend over the K8V4 arena, consuming cell ids
-// written by `grim_qsa_topk_select` directly from device memory (no host
-// selection readback, no f32 K/V gather buffer).
+// written by `grim_ghost_raven_qsa_block_topk_devlen` directly from device
+// memory (no host selection readback, no f32 K/V gather buffer).
 //
 // K8V4 layout (per KV head, per 32-element block):
 //   K: 36 B = [fp16 d][2 B pad][32 int8 codes]
 //   V: 20 B = [fp16 d][fp16 min][16 B u4 nibbles, low/high]
 // The dequantization and online-softmax order match
-// `grim_qsa_prefill_gather_attend_k8v4`. `ids` is `[n_ids]` with `-1` padding
-// beyond the selected count (which is produced on device by top-k select), so
-// `n_ids` can be a fixed launch-time width across graph replays.
+// `grim_qsa_prefill_gather_attend_k8v4`. `ids` is `[seq_len, id_stride]` with
+// `-1` padding beyond the selected count, so `id_stride` is a fixed
+// launch-time width across graph replays.
 extern "C" __global__ void grim_ghost_raven_qsa_gather_attend_k8v4_devidx(
     const float* __restrict__ q, const uint8_t* __restrict__ k8, const uint8_t* __restrict__ v4,
     const int32_t* __restrict__ ids, int n_ids, float* __restrict__ out,
-    int num_heads, int num_kv_heads, int head_dim, float scale)
+    int num_heads, int num_kv_heads, int head_dim, float scale, int id_stride)
 {
     const int row = blockIdx.x;
     const int kvh = blockIdx.y;
@@ -910,6 +910,7 @@ extern "C" __global__ void grim_ghost_raven_qsa_gather_attend_k8v4_devidx(
     const long long k_row_bytes = (long long)num_kv_heads * nblk * 36;
     const long long v_row_bytes = (long long)num_kv_heads * nblk * 20;
     const long long q_stride = (long long)num_heads * head_dim;
+    const int32_t* __restrict__ row_ids = ids + (long long)row * id_stride;
 
     float qv[8];
     #pragma unroll
@@ -924,7 +925,7 @@ extern "C" __global__ void grim_ghost_raven_qsa_gather_attend_k8v4_devidx(
     float m = -3.402823466e+38f;
     float l = 0.0f;
     for (int i = 0; i < n_ids; ++i) {
-        const int cell = ids[i];
+        const int cell = row_ids[i];
         if (cell < 0) continue;
         float dot = 0.0f;
         float vv[8];
@@ -958,8 +959,8 @@ extern "C" __global__ void grim_ghost_raven_qsa_gather_attend_k8v4_devidx(
         for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off);
         dot *= scale;
         const float m_new = fmaxf(m, dot);
-        const float alpha = __expf(m - m_new);
-        const float p = __expf(dot - m_new);
+        const float alpha = expf(m - m_new);
+        const float p = expf(dot - m_new);
         l = l * alpha + p;
         m = m_new;
         #pragma unroll
@@ -975,101 +976,232 @@ extern "C" __global__ void grim_ghost_raven_qsa_gather_attend_k8v4_devidx(
     }
 }
 
-// Device selection preparation: expand per-block indexer scores onto cells and
-// clear the top-k output slots. Complete-block cells inherit their block score;
-// tail cells (`cell >= n_bid * r`, no complete block) receive +inf so
-// `grim_qsa_topk_select` always emits them (matching
-// `qwen4exp_qsa::select_compression_indices`, which appends the incomplete tail
-// unconditionally outside the block budget). Clearing `out_idx` to -1 and
-// `out_count` to 0 lets a fixed-width gather scan the whole slot array safely
-// even as the per-replay count changes.
-extern "C" __global__ void grim_ghost_raven_qsa_prepare_cell_scores(
-    const float* __restrict__ block_scores,
-    float* __restrict__ cell_scores,
-    int32_t* __restrict__ out_idx,
-    int32_t* __restrict__ out_count,
-    int rows, int n_bid, int n_kv, int r, int width)
+// Capture-safe block-score kernel for the device-select chain: identical
+// arithmetic to `grim_qsa_index_score_rows`, but `complete` is read from
+// `len_dev` (the live KV count after append) instead of a baked host scalar.
+// Grid is `[max_blocks, seq_len]`, scores are `[seq_len, score_stride]`.
+extern "C" __global__ void grim_ghost_raven_qsa_index_score_devlen(
+    const float* __restrict__ keys,     // [max_blocks, idx_dim]
+    const float* __restrict__ q_rows,   // [seq_len, n_idx_h, idx_dim]
+    float* __restrict__ scores,         // [seq_len, score_stride]
+    const int* __restrict__ len_dev,    // [1] = n_kv AFTER append
+    int seq_len, int score_stride, int r, int idx_dim, int n_idx_h)
 {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total_cells = rows * n_kv;
-    if (idx < total_cells) {
-        const int row = idx / n_kv;
-        const int cell = idx - row * n_kv;
-        const int b = cell / r;
-        cell_scores[idx] = (b < n_bid)
-            ? block_scores[(long long)row * n_bid + b]
-            : __uint_as_float(0x7F800000u);
+    const int b = blockIdx.x;
+    const int t = blockIdx.y;
+    const int n_kv = len_dev[0] - seq_len + t + 1;
+    const int complete = n_kv / r;
+    if (b >= complete) return;
+    const int lane = threadIdx.x % 32;
+    const float* k = keys + (long long)b * idx_dim;
+    const float* q = q_rows + (long long)t * n_idx_h * idx_dim;
+
+    float acc = 0.0f;
+    for (int h = 0; h < n_idx_h; ++h) {
+        const float* qh = q + (long long)h * idx_dim;
+        float part = 0.0f;
+        for (int d = lane; d < idx_dim; d += 32) {
+            part += qh[d] * k[d];
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            part += __shfl_xor(part, off);
+        }
+        if (lane == 0) {
+            acc += fmaxf(part, 0.0f);
+        }
     }
-    const int total_idx = rows * width;
-    if (idx < total_idx) out_idx[idx] = -1;
-    if (idx < rows) out_count[idx] = 0;
+    if (lane == 0) {
+        scores[(long long)t * score_stride + b] = acc;
+    }
+}
+
+// Capture-safe exact block-level QSA top-k matching
+// `qwen4exp_qsa::select_compression_indices` and `grim_qsa_block_topk`:
+//   - Only complete blocks `0..complete` compete for `block_budget = top_k / r`.
+//   - Deterministic tie-breaking: higher score first, lower block_id first.
+//   - Unconditional tail `[complete * r ..= q_pos]` (clamped `< n_kv`) appended.
+//   - Output `[seq_len, width]` sorted ascending, `-1` padded past the count,
+//     and `out_count[0..seq_len]` set. `q_pos = len_dev[0] - seq_len + t`
+//     is read from the device length cell so capture replay stays exact.
+extern "C" __global__ void grim_ghost_raven_qsa_block_topk_devlen(
+    const float* __restrict__ scores,   // [seq_len, score_stride]
+    const int* __restrict__ len_dev,    // [1] = n_kv AFTER append
+    int32_t* __restrict__ out_cells,    // [seq_len, width]
+    int32_t* __restrict__ out_count,    // [seq_len]
+    int seq_len, int score_stride, int width, int top_k, int r)
+{
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int q_pos = len_dev[0] - seq_len + t;
+    const int n_kv = q_pos + 1;
+    const int complete = n_kv / r;
+    const int block_budget = top_k / r;
+    const int n_blocks = (complete > 16384) ? 16384 : complete;
+    const int k_sel = (block_budget < n_blocks) ? block_budget : n_blocks;
+    const float* __restrict__ s_row = scores + (long long)t * score_stride;
+    int32_t* __restrict__ o_row = out_cells + (long long)t * width;
+
+    __shared__ unsigned int picked[512]; // 512 * 32 = 16384 block bits
+    __shared__ float s_val[256];
+    __shared__ int s_idx[256];
+    __shared__ int s_sel_blocks[512];    // up to 512 selected blocks
+
+    for (int i = tid; i < 512; i += 256) {
+        picked[i] = 0u;
+    }
+    for (int i = tid; i < width; i += 256) {
+        o_row[i] = -1;
+    }
+    if (tid == 0) out_count[t] = 0;
+    __syncthreads();
+
+    const int k_cap = (k_sel > 512) ? 512 : k_sel;
+    int actual_blocks = 0;
+    for (int step = 0; step < k_cap; ++step) {
+        float best_v = -3.402823466e+38f;
+        int best_i = 0x7fffffff;
+        bool has_any = false;
+        for (int b = tid; b < n_blocks; b += 256) {
+            if ((picked[b >> 5] >> (b & 31)) & 1u) continue;
+            float v = s_row[b];
+            if (!isfinite(v)) continue;
+            if (!has_any || v > best_v || (v == best_v && b < best_i)) {
+                best_v = v;
+                best_i = b;
+                has_any = true;
+            }
+        }
+        s_val[tid] = has_any ? best_v : -3.402823466e+38f;
+        s_idx[tid] = has_any ? best_i : 0x7fffffff;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) {
+                int oi = s_idx[tid + off];
+                if (oi != 0x7fffffff) {
+                    float ov = s_val[tid + off];
+                    int ci = s_idx[tid];
+                    float cv = s_val[tid];
+                    if (ci == 0x7fffffff || ov > cv || (ov == cv && oi < ci)) {
+                        s_val[tid] = ov;
+                        s_idx[tid] = oi;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        int winner = s_idx[0];
+        if (winner == 0x7fffffff) break;
+        if (tid == 0) {
+            picked[winner >> 5] |= (1u << (winner & 31));
+            s_sel_blocks[actual_blocks] = winner;
+        }
+        actual_blocks += 1;
+        __syncthreads();
+    }
+
+    // Sort selected block ids ascending (insertion sort on <= 512 ints by thread 0).
+    if (tid == 0) {
+        for (int i = 1; i < actual_blocks; ++i) {
+            int key = s_sel_blocks[i];
+            int j = i - 1;
+            while (j >= 0 && s_sel_blocks[j] > key) {
+                s_sel_blocks[j + 1] = s_sel_blocks[j];
+                --j;
+            }
+            s_sel_blocks[j + 1] = key;
+        }
+        int n_out = 0;
+        for (int i = 0; i < actual_blocks; ++i) {
+            int base = s_sel_blocks[i] * r;
+            for (int j = 0; j < r; ++j) {
+                int c = base + j;
+                if (c < n_kv && n_out < width) o_row[n_out++] = c;
+            }
+        }
+        int tail_start = complete * r;
+        int tail_end = (q_pos + 1 < n_kv) ? (q_pos + 1) : n_kv;
+        for (int c = tail_start; c < tail_end && n_out < width; ++c) {
+            o_row[n_out++] = c;
+        }
+        for (int i = n_out; i < width; ++i) o_row[i] = -1;
+        out_count[t] = n_out;
+    }
 }
 
 // Capture-safe QSA indexer append + pool: identical math to
-// `grim_qsa_indexer_append_pool`, but `pos = len_dev[0] - 1` is read from the
-// device length cell (bumped by the KV append immediately before this launch)
-// instead of a baked scalar, so a captured graph stays correct as the context
-// grows on replay. Decode-shaped: one token per launch.
+// `grim_qsa_indexer_append_pool`, but `pos = len_dev[0] - seq_len + t` is read
+// from the device length cell (bumped by the KV append immediately before this
+// launch) instead of a baked scalar, so a captured graph stays correct as the
+// context grows on replay. One 256-thread block processes `seq_len` tokens in
+// causal order so the `r`-token tail reduction never races with a later token.
 extern "C" __global__ void grim_ghost_raven_qsa_append_pool_devlen(
     const float* __restrict__ k_new,
     float* __restrict__ k_tail,
     float* __restrict__ k_pooled,
     const float* __restrict__ k_norm_w,
     const int* __restrict__ len_dev,
-    int r, int idx_dim, int rotary_dim, float rms_eps, float rope_theta)
+    int seq_len, int r, int idx_dim, int rotary_dim, float rms_eps, float rope_theta)
 {
     const int tid = threadIdx.x;
-    const int pos = len_dev[0] - 1;
-    const int slot = pos % r;
-    if (tid < idx_dim) {
-        k_tail[(long long)slot * idx_dim + tid] = k_new[tid];
-    }
-    __syncthreads();
-    if ((pos + 1) % r != 0) return;
-
     __shared__ float s_vec[256];
     __shared__ float s_sq[256];
-    float val = 0.0f;
-    if (tid < idx_dim) {
-        for (int t = 0; t < r; ++t) {
-            val += k_tail[(long long)t * idx_dim + tid];
-        }
-        val /= (float)r;
-        s_vec[tid] = val;
-        s_sq[tid] = val * val;
-    } else {
-        s_sq[tid] = 0.0f;
-    }
-    __syncthreads();
+    const int half = rotary_dim / 2;
 
-    if (k_norm_w != nullptr) {
-        for (int off = 128; off > 0; off >>= 1) {
-            if (tid < off) s_sq[tid] += s_sq[tid + off];
-            __syncthreads();
-        }
-        float inv_rms = rsqrtf(s_sq[0] / (float)idx_dim + rms_eps);
+    for (int t = 0; t < seq_len; ++t) {
+        const int pos = len_dev[0] - seq_len + t;
+        const int slot = pos % r;
         if (tid < idx_dim) {
-            s_vec[tid] = s_vec[tid] * inv_rms * k_norm_w[tid];
+            k_tail[(long long)slot * idx_dim + tid] = k_new[(long long)t * idx_dim + tid];
         }
         __syncthreads();
-    }
+        if ((pos + 1) % r != 0) {
+            __syncthreads();
+            continue;
+        }
 
-    const int block_id = pos / r;
-    const float blk_pos = (float)(block_id * r);
-    const int half = rotary_dim / 2;
-    if (tid < half) {
-        float freq = powf(rope_theta, -2.0f * (float)tid / (float)rotary_dim);
-        float angle = blk_pos * freq;
-        float c = cosf(angle);
-        float s = sinf(angle);
-        float x0 = s_vec[tid];
-        float x1 = s_vec[tid + half];
-        s_vec[tid] = x0 * c - x1 * s;
-        s_vec[tid + half] = x1 * c + x0 * s;
-    }
-    __syncthreads();
-    if (tid < idx_dim) {
-        k_pooled[(long long)block_id * idx_dim + tid] = s_vec[tid];
+        float val = 0.0f;
+        if (tid < idx_dim) {
+            for (int j = 0; j < r; ++j) {
+                val += k_tail[(long long)j * idx_dim + tid];
+            }
+            val /= (float)r;
+            s_vec[tid] = val;
+            s_sq[tid] = val * val;
+        } else {
+            s_sq[tid] = 0.0f;
+        }
+        __syncthreads();
+
+        if (k_norm_w != nullptr) {
+            for (int off = 128; off > 0; off >>= 1) {
+                if (tid < off) s_sq[tid] += s_sq[tid + off];
+                __syncthreads();
+            }
+            float inv_rms = 1.0f / sqrtf(s_sq[0] / (float)idx_dim + rms_eps);
+            if (tid < idx_dim) {
+                s_vec[tid] = s_vec[tid] * inv_rms * k_norm_w[tid];
+            }
+            __syncthreads();
+        }
+
+        const int block_id = pos / r;
+        const float blk_pos = (float)(block_id * r);
+        if (tid < half) {
+            float freq = 1.0f / powf(rope_theta, (2.0f * (float)tid) / (float)rotary_dim);
+            float angle = blk_pos * freq;
+            float c = cosf(angle);
+            float s = sinf(angle);
+            float x0 = s_vec[tid];
+            float x1 = s_vec[tid + half];
+            s_vec[tid] = x0 * c - x1 * s;
+            s_vec[tid + half] = x0 * s + x1 * c;
+        }
+        __syncthreads();
+        if (tid < idx_dim) {
+            k_pooled[(long long)block_id * idx_dim + tid] = s_vec[tid];
+        }
+        __syncthreads();
     }
 }
 
@@ -1141,7 +1273,8 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_rmsnorm_q8_1",
     "grim_ghost_raven_top1_conf_f32",
     "grim_ghost_raven_qsa_gather_attend_k8v4_devidx",
-    "grim_ghost_raven_qsa_prepare_cell_scores",
+    "grim_ghost_raven_qsa_index_score_devlen",
+    "grim_ghost_raven_qsa_block_topk_devlen",
     "grim_ghost_raven_qsa_append_pool_devlen",
     "grim_ghost_raven_qsa_norm_rope_q",
 ];

@@ -164,6 +164,10 @@ pub fn compute_kernel_source() -> String {
     // GhostRaven (exact BF16 affine dot W4) and GhostCrow (fused paired-projection W4).
     s.push_str(crate::kernels::ghost_raven::GHOST_RAVEN_HIP_SRC);
     s.push_str(crate::kernels::ghost_crow::GHOST_CROW_HIP_SRC);
+    // WS2a T2.2: exact cell-level QSA top-k. Included in the aggregate TU so
+    // `launch_qsa_topk_select` can be pre-resolved and launched on the active
+    // (capture) stream rather than `launch_from_source`'s default stream.
+    s.push_str(crate::kernels::qsa_select::KERNEL_SOURCE);
     s.push_str(crate::kernels::mxfp4_gemm::KERNEL_SOURCE);
     s.push_str(crate::kernels::compressed_gemm::WEIGHT_NA16_KERNEL);
     s.push_str(crate::kernels::compressed_gemm::EMBEDDING_NA16_INT_KERNEL);
@@ -285,6 +289,8 @@ mod source_asm_self_tests {
         // Prism/Bonsai FWHT-1024 kernels live in kernels::fwht.
         assert!(src.contains("grim_fwht_smem_f32"));
         assert!(src.contains("grim_fwht_block_f32"));
+        // QSA device top-k rides in the aggregate TU for active-stream capture.
+        assert!(src.contains("grim_qsa_topk_select"));
 
     }
 

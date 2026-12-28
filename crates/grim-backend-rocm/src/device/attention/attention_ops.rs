@@ -5876,8 +5876,13 @@ pub fn launch_qsa_topk_select(
         .map_err(|_| Error::Shape(format!("qsa top-k select: n {n} exceeds i32")))?;
     let mut w_i = i32::try_from(width)
         .map_err(|_| Error::Shape(format!("qsa top-k select: width {width} exceeds i32")))?;
-    rocm.launch_from_source(
-        crate::kernels::qsa_select::KERNEL_SOURCE,
+    // Explicit active-stream launch: `launch_from_source` always used
+    // `default_stream`, so a call inside a capture bracket was not recorded in
+    // the capture graph. `qsa_select::KERNEL_SOURCE` is appended to the
+    // aggregate TU, so an eager launch pre-resolves the hipFunction for
+    // `launch_compute_kernel_on_stream` (see `launch_ghost_raven_on_stream`).
+    launch_ghost_raven_on_stream(
+        rocm,
         "grim_qsa_topk_select",
         HipDim3::new(grid.0, grid.1, grid.2),
         HipDim3::new(block.0, block.1, block.2),
@@ -5974,6 +5979,7 @@ mod qsa_select_geometry_tests {
 fn qsa_gather_devidx_geometry(
     out_shape: &Shape,
     n_idx: usize,
+    id_stride: usize,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -6017,8 +6023,14 @@ fn qsa_gather_devidx_geometry(
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(|| Error::Shape("qsa gather devidx: q bytes overflow".into()))?;
     let need_out = need_q;
-    let need_idx = n_idx
-        .checked_mul(4)
+    if id_stride < n_idx {
+        return Err(Error::Shape(format!(
+            "qsa gather devidx: id_stride {id_stride} < n_idx {n_idx}"
+        )));
+    }
+    let need_idx = rows
+        .checked_mul(id_stride)
+        .and_then(|v| v.checked_mul(4))
         .ok_or_else(|| Error::Shape("qsa gather devidx: idx bytes overflow".into()))?;
     if q_bytes < need_q {
         return Err(Error::Shape(format!(
@@ -6027,7 +6039,7 @@ fn qsa_gather_devidx_geometry(
     }
     if idx_bytes < need_idx {
         return Err(Error::Shape(format!(
-            "qsa gather devidx: idx has {idx_bytes} B < {need_idx} B for {n_idx} ids"
+            "qsa gather devidx: idx has {idx_bytes} B < {need_idx} B for {rows}x{id_stride} ids"
         )));
     }
     let nblk = head_dim / 32;
@@ -6111,6 +6123,7 @@ impl RocmDevice {
         arena_v: &dyn BackendStorage,
         idx_dev: &dyn BackendStorage,
         n_idx: usize,
+        id_stride: usize,
         out_shape: &Shape,
         num_heads: usize,
         num_kv_heads: usize,
@@ -6123,6 +6136,7 @@ impl RocmDevice {
         let Some((grid, block)) = qsa_gather_devidx_geometry(
             out_shape,
             n_idx,
+            id_stride,
             num_heads,
             num_kv_heads,
             head_dim,
@@ -6159,6 +6173,8 @@ impl RocmDevice {
         let mut hd = i32::try_from(head_dim)
             .map_err(|_| Error::Shape(format!("qsa gather devidx: head_dim {head_dim} exceeds i32")))?;
         let mut scale = 1.0f32 / (head_dim as f32).sqrt();
+        let mut ids = i32::try_from(id_stride)
+            .map_err(|_| Error::Shape(format!("qsa gather devidx: id_stride {id_stride} exceeds i32")))?;
         let mut params = [
             arg(&mut qp),
             arg(&mut kp),
@@ -6170,6 +6186,7 @@ impl RocmDevice {
             arg(&mut nkv),
             arg(&mut hd),
             arg(&mut scale),
+            arg(&mut ids),
         ];
         let kernel = "grim_ghost_raven_qsa_gather_attend_k8v4_devidx";
         launch_ghost_raven_on_stream(
@@ -6216,15 +6233,16 @@ pub fn launch_ghost_raven_qsa_append_pool_devlen(
     k_pooled: &dyn BackendStorage,
     norm_w: Option<&dyn BackendStorage>,
     len_dev: &dyn BackendStorage,
+    seq_len: usize,
     r: usize,
     idx_dim: usize,
     rotary_dim: usize,
     eps: f32,
     theta: f32,
 ) -> Result<*mut std::ffi::c_void> {
-    if r == 0 || idx_dim == 0 || idx_dim > 256 {
+    if seq_len == 0 || r == 0 || idx_dim == 0 || idx_dim > 256 {
         return Err(Error::Shape(format!(
-            "qsa append pool devlen: bad r={r} idx_dim={idx_dim}"
+            "qsa append pool devlen: bad seq_len={seq_len} r={r} idx_dim={idx_dim}"
         )));
     }
     let ptr = |t: &dyn BackendStorage, what: &str| -> Result<u64> {
@@ -6240,6 +6258,8 @@ pub fn launch_ghost_raven_qsa_append_pool_devlen(
         None => 0,
     };
     let mut lp = ptr(len_dev, "len_dev")?;
+    let mut sl = i32::try_from(seq_len)
+        .map_err(|_| Error::Shape("qsa append pool: seq_len".into()))?;
     let mut ri = i32::try_from(r).map_err(|_| Error::Shape("qsa append pool: r".into()))?;
     let mut di = i32::try_from(idx_dim).map_err(|_| Error::Shape("qsa append pool: idx_dim".into()))?;
     let mut rot = i32::try_from(rotary_dim)
@@ -6257,6 +6277,7 @@ pub fn launch_ghost_raven_qsa_append_pool_devlen(
             arg(&mut pp),
             arg(&mut wp),
             arg(&mut lp),
+            arg(&mut sl),
             arg(&mut ri),
             arg(&mut di),
             arg(&mut rot),
@@ -6325,98 +6346,156 @@ pub fn launch_ghost_raven_qsa_norm_rope_q(
     )
 }
 
-/// Launch `grim_ghost_raven_qsa_prepare_cell_scores` on the active explicit
-/// stream: expand `[rows, n_bid]` block scores to `[rows, n_kv]` cell scores
-/// (`+inf` on incomplete-tail cells) and reset the top-k output slots to `-1`.
+/// Launch `grim_ghost_raven_qsa_index_score_devlen` on the active explicit
+/// stream. `max_blocks` / `score_stride` are capacity-derived fixed scalars,
+/// while the per-row complete-block count comes from `len_dev` so a captured
+/// graph stays correct as the context grows on replay.
 #[allow(clippy::too_many_arguments)]
-pub fn launch_ghost_raven_qsa_prepare_cell_scores(
+pub fn launch_ghost_raven_qsa_index_score_devlen(
     rocm: &RocmDevice,
-    block_scores: &dyn BackendStorage,
-    cell_scores: &dyn BackendStorage,
+    keys: &dyn BackendStorage,
+    q_rows: &dyn BackendStorage,
+    scores: &dyn BackendStorage,
+    len_dev: &dyn BackendStorage,
+    seq_len: usize,
+    max_blocks: usize,
+    score_stride: usize,
+    r: usize,
+    idx_dim: usize,
+    n_idx_h: usize,
+) -> Result<*mut std::ffi::c_void> {
+    if seq_len == 0 || max_blocks == 0 || score_stride < max_blocks || r == 0
+        || idx_dim == 0 || idx_dim > 256 || n_idx_h == 0
+    {
+        return Err(Error::Shape(format!(
+            "qsa index score devlen: bad geometry seq_len={seq_len} max_blocks={max_blocks} \
+             score_stride={score_stride} r={r} idx_dim={idx_dim} n_idx_h={n_idx_h}"
+        )));
+    }
+    let need_keys = max_blocks
+        .checked_mul(idx_dim)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| Error::Shape("qsa index score devlen: keys overflow".into()))?;
+    let need_q = seq_len
+        .checked_mul(n_idx_h)
+        .and_then(|v| v.checked_mul(idx_dim))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| Error::Shape("qsa index score devlen: q_rows overflow".into()))?;
+    let need_scores = seq_len
+        .checked_mul(score_stride)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| Error::Shape("qsa index score devlen: scores overflow".into()))?;
+    let ptr = |t: &dyn BackendStorage, what: &str, need: usize| -> Result<u64> {
+        let rs = as_rocm(t)?;
+        if rs.bytes < need {
+            return Err(Error::Shape(format!(
+                "qsa index score devlen: {what} {} B < {need} B",
+                rs.bytes
+            )));
+        }
+        rs.device_ptr
+            .ok_or_else(|| Error::Backend(format!("qsa index score devlen: {what} ptr")))
+    };
+    let mut kp = ptr(keys, "keys", need_keys)?;
+    let mut qp = ptr(q_rows, "q_rows", need_q)?;
+    let mut sp = ptr(scores, "scores", need_scores)?;
+    let mut lp = ptr(len_dev, "len_dev", 4)?;
+    let mut sl = i32::try_from(seq_len)
+        .map_err(|_| Error::Shape("qsa index score devlen: seq_len exceeds i32".into()))?;
+    let mut ss = i32::try_from(score_stride)
+        .map_err(|_| Error::Shape("qsa index score devlen: score_stride exceeds i32".into()))?;
+    let mut ri = i32::try_from(r)
+        .map_err(|_| Error::Shape("qsa index score devlen: r exceeds i32".into()))?;
+    let mut di = i32::try_from(idx_dim)
+        .map_err(|_| Error::Shape("qsa index score devlen: idx_dim exceeds i32".into()))?;
+    let mut nh = i32::try_from(n_idx_h)
+        .map_err(|_| Error::Shape("qsa index score devlen: n_idx_h exceeds i32".into()))?;
+    let grid_x = u32::try_from(max_blocks)
+        .map_err(|_| Error::Shape("qsa index score devlen: grid.x exceeds u32".into()))?;
+    let grid_y = u32::try_from(seq_len)
+        .map_err(|_| Error::Shape("qsa index score devlen: grid.y exceeds u32".into()))?;
+    launch_ghost_raven_on_stream(
+        rocm,
+        "grim_ghost_raven_qsa_index_score_devlen",
+        HipDim3::new(grid_x, grid_y, 1),
+        HipDim3::new(32, 1, 1),
+        &mut [
+            arg(&mut kp), arg(&mut qp), arg(&mut sp), arg(&mut lp),
+            arg(&mut sl), arg(&mut ss), arg(&mut ri), arg(&mut di), arg(&mut nh),
+        ],
+    )
+}
+
+/// Launch `grim_ghost_raven_qsa_block_topk_devlen` on the active explicit
+/// stream: exact `select_compression_indices` block-level top-k + tail, reading
+/// `q_pos` from `len_dev` and `-1`-padding the `[seq_len, width]` output slots.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_qsa_block_topk_devlen(
+    rocm: &RocmDevice,
+    scores: &dyn BackendStorage,
+    len_dev: &dyn BackendStorage,
     out_idx: &dyn BackendStorage,
     out_count: &dyn BackendStorage,
-    rows: usize,
-    n_bid: usize,
-    n_kv: usize,
-    r: usize,
+    seq_len: usize,
+    score_stride: usize,
     width: usize,
+    top_k: usize,
+    r: usize,
 ) -> Result<*mut std::ffi::c_void> {
-    if r == 0 {
-        return Err(Error::Shape(
-            "qsa prepare cell scores: r == 0".into(),
-        ));
+    if seq_len == 0 || score_stride == 0 || width == 0 || top_k == 0 || r == 0 {
+        return Err(Error::Shape(format!(
+            "qsa block topk devlen: bad geometry seq_len={seq_len} score_stride={score_stride} \
+             width={width} top_k={top_k} r={r}"
+        )));
     }
-    let need_cells = rows
-        .checked_mul(n_kv)
+    let need_scores = seq_len
+        .checked_mul(score_stride)
         .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| Error::Shape("qsa prepare cell scores: cells overflow".into()))?;
-    let need_blocks = rows
-        .checked_mul(n_bid)
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| Error::Shape("qsa prepare cell scores: blocks overflow".into()))?;
-    let need_idx = rows
+        .ok_or_else(|| Error::Shape("qsa block topk devlen: scores overflow".into()))?;
+    let need_idx = seq_len
         .checked_mul(width)
         .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| Error::Shape("qsa prepare cell scores: idx overflow".into()))?;
-    let need_count = rows
+        .ok_or_else(|| Error::Shape("qsa block topk devlen: out_idx overflow".into()))?;
+    let need_count = seq_len
         .checked_mul(4)
-        .ok_or_else(|| Error::Shape("qsa prepare cell scores: count overflow".into()))?;
-    let bs = as_rocm(block_scores)?;
-    let cs = as_rocm(cell_scores)?;
-    let oi = as_rocm(out_idx)?;
-    let oc = as_rocm(out_count)?;
-    if bs.bytes < need_blocks {
-        return Err(Error::Shape(format!(
-            "qsa prepare cell scores: block_scores {} B < {need_blocks} B",
-            bs.bytes
-        )));
-    }
-    if cs.bytes < need_cells {
-        return Err(Error::Shape(format!(
-            "qsa prepare cell scores: cell_scores {} B < {need_cells} B",
-            cs.bytes
-        )));
-    }
-    if oi.bytes < need_idx {
-        return Err(Error::Shape(format!(
-            "qsa prepare cell scores: out_idx {} B < {need_idx} B",
-            oi.bytes
-        )));
-    }
-    if oc.bytes < need_count {
-        return Err(Error::Shape(format!(
-            "qsa prepare cell scores: out_count {} B < {need_count} B",
-            oc.bytes
-        )));
-    }
-    let total = rows * n_kv.max(rows).max(rows * width);
-    if total == 0 {
-        return Ok(std::ptr::null_mut());
-    }
-    let mut bp = bs.device_ptr.ok_or_else(|| Error::Backend("qsa prepare: block_scores ptr".into()))?;
-    let mut cp = cs.device_ptr.ok_or_else(|| Error::Backend("qsa prepare: cell_scores ptr".into()))?;
-    let mut ip = oi.device_ptr.ok_or_else(|| Error::Backend("qsa prepare: out_idx ptr".into()))?;
-    let mut np = oc.device_ptr.ok_or_else(|| Error::Backend("qsa prepare: out_count ptr".into()))?;
-    let mut rr = i32::try_from(rows).map_err(|_| Error::Shape("qsa prepare: rows exceeds i32".into()))?;
-    let mut nb = i32::try_from(n_bid).map_err(|_| Error::Shape("qsa prepare: n_bid exceeds i32".into()))?;
-    let mut nk = i32::try_from(n_kv).map_err(|_| Error::Shape("qsa prepare: n_kv exceeds i32".into()))?;
-    let mut r_i = i32::try_from(r).map_err(|_| Error::Shape("qsa prepare: r exceeds i32".into()))?;
-    let mut w_i = i32::try_from(width).map_err(|_| Error::Shape("qsa prepare: width exceeds i32".into()))?;
-    let mut params = [
-        arg(&mut bp),
-        arg(&mut cp),
-        arg(&mut ip),
-        arg(&mut np),
-        arg(&mut rr),
-        arg(&mut nb),
-        arg(&mut nk),
-        arg(&mut r_i),
-        arg(&mut w_i),
-    ];
-    let kernel = "grim_ghost_raven_qsa_prepare_cell_scores";
-    let grid = HipDim3::new((total as u32).div_ceil(256), 1, 1);
-    let block = HipDim3::new(256, 1, 1);
-    launch_ghost_raven_on_stream(rocm, kernel, grid, block, &mut params)
+        .ok_or_else(|| Error::Shape("qsa block topk devlen: out_count overflow".into()))?;
+    let ptr = |t: &dyn BackendStorage, what: &str, need: usize| -> Result<u64> {
+        let rs = as_rocm(t)?;
+        if rs.bytes < need {
+            return Err(Error::Shape(format!(
+                "qsa block topk devlen: {what} {} B < {need} B",
+                rs.bytes
+            )));
+        }
+        rs.device_ptr
+            .ok_or_else(|| Error::Backend(format!("qsa block topk devlen: {what} ptr")))
+    };
+    let mut sp = ptr(scores, "scores", need_scores)?;
+    let mut lp = ptr(len_dev, "len_dev", 4)?;
+    let mut ip = ptr(out_idx, "out_idx", need_idx)?;
+    let mut cp = ptr(out_count, "out_count", need_count)?;
+    let mut sl = i32::try_from(seq_len)
+        .map_err(|_| Error::Shape("qsa block topk devlen: seq_len exceeds i32".into()))?;
+    let mut ss = i32::try_from(score_stride)
+        .map_err(|_| Error::Shape("qsa block topk devlen: score_stride exceeds i32".into()))?;
+    let mut w = i32::try_from(width)
+        .map_err(|_| Error::Shape("qsa block topk devlen: width exceeds i32".into()))?;
+    let mut tk = i32::try_from(top_k)
+        .map_err(|_| Error::Shape("qsa block topk devlen: top_k exceeds i32".into()))?;
+    let mut ri = i32::try_from(r)
+        .map_err(|_| Error::Shape("qsa block topk devlen: r exceeds i32".into()))?;
+    let grid_y = u32::try_from(seq_len)
+        .map_err(|_| Error::Shape("qsa block topk devlen: grid.y exceeds u32".into()))?;
+    launch_ghost_raven_on_stream(
+        rocm,
+        "grim_ghost_raven_qsa_block_topk_devlen",
+        HipDim3::new(1, grid_y, 1),
+        HipDim3::new(256, 1, 1),
+        &mut [
+            arg(&mut sp), arg(&mut lp), arg(&mut ip), arg(&mut cp),
+            arg(&mut sl), arg(&mut ss), arg(&mut w), arg(&mut tk), arg(&mut ri),
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -6430,13 +6509,14 @@ mod qsa_gather_devidx_geometry_tests {
         qsa_gather_devidx_geometry(
             &Shape::new(vec![rows, heads * hd]),
             n_idx,
+            n_idx,
             heads,
             kv_heads,
             hd,
             q,
             k8,
             v4,
-            n_idx * 4,
+            rows * n_idx * 4,
         )
     }
 
@@ -6458,6 +6538,11 @@ mod qsa_gather_devidx_geometry_tests {
         assert!(geom(1, 64, 17, 2, 256).is_err());
         assert!(geom(1, 64, 24, 2, 512).is_err());
         assert!(geom(1, 64, 24, 2, 17).is_err());
+        let err = qsa_gather_devidx_geometry(
+            &Shape::new(vec![2, 16 * 256]), 64, 32, 16, 2, 256,
+            2 * 16 * 256 * 4, 2 * 8 * 36, 2 * 8 * 20, 2 * 32 * 4,
+        ).unwrap_err().to_string();
+        assert!(err.contains("id_stride"), "{err}");
     }
 }
 

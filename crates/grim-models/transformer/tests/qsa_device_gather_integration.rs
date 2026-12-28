@@ -153,72 +153,9 @@ fn qsa_device_gather_matches_host_oracle_at_1k_and_19k() -> GrimResult<()> {
     Ok(())
 }
 
-/// Host replica of fp16 round-to-nearest-even, returned as f32 - what
-/// `__float2half` + `__half2float` does to a block scale.
-fn f16_rne(x: f32) -> f32 {
-    let b = x.to_bits();
-    let sign = b & 0x8000_0000;
-    let exp = ((b >> 23) & 0xFF) as i32;
-    let man = b & 0x7F_FFFF;
-    if exp == 0xFF {
-        return x;
-    }
-    if exp == 0 {
-        return 0.0;
-    }
-    let e16 = exp - 127 + 15;
-    if e16 <= 0 {
-        // f16 subnormal (or zero): value = m * 2^-24, m in [0, 1024).
-        let unit = 2f64.powi(-24);
-        let m = ((x.abs() as f64) / unit).round_ties_even();
-        let v = (m * unit) as f32;
-        return if sign != 0 { -v } else { v };
-    }
-    let mut h = (sign >> 16) | ((e16 as u32) << 10) | (man >> 13);
-    let rem = man & 0x1FFF;
-    if rem > 0x1000 || (rem == 0x1000 && (h & 1) == 1) {
-        h += 1;
-    }
-    let sgn = h & 0x8000;
-    let e = (h >> 10) & 0x1F;
-    let m = h & 0x3FF;
-    f32::from_bits((sgn << 16) | (((e as i32) - 15 + 127) as u32) << 23 | (m << 13))
-}
-
-/// Host replica of `grim_kv_append_q81` + the K8 decode: per 32 elements,
-/// `d = amax/127` (fp16-stored), `code = rn(v/d)` clamped to int8.
-fn k8_round_trip(k: &[f32]) -> Vec<f32> {
-    let mut out = k.to_vec();
-    for chunk in out.chunks_mut(32) {
-        let amax = chunk.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
-        let d = if amax / 127.0 > 1e-30 { amax / 127.0 } else { 1e-30 };
-        let d16 = f16_rne(d);
-        for x in chunk.iter_mut() {
-            let q = (*x / d).round_ties_even().clamp(-127.0, 127.0);
-            *x = d16 * q;
-        }
-    }
-    out
-}
-
-/// Host replica of `grim_kv_append_q41` + the V4 decode: per 32 elements,
-/// `d = (max-min)/15`, `m = min` (both fp16-stored), `code = rn((v-min)/d)`.
-fn v4_round_trip(v: &[f32]) -> Vec<f32> {
-    let mut out = v.to_vec();
-    for chunk in out.chunks_mut(32) {
-        let vmin = chunk.iter().copied().fold(f32::INFINITY, f32::min);
-        let vmax = chunk.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let d = (vmax - vmin) / 15.0;
-        let inv = if d > 1e-30 { 1.0 / d } else { 0.0 };
-        let d16 = f16_rne(d);
-        let m16 = f16_rne(vmin);
-        for x in chunk.iter_mut() {
-            let q = ((*x - vmin) * inv).round_ties_even().clamp(0.0, 15.0);
-            *x = d16 * q + m16;
-        }
-    }
-    out
-}
+#[path = "common/qsa_k8v4_oracle.rs"]
+mod qsa_k8v4_oracle;
+use qsa_k8v4_oracle::{k8_round_trip, v4_round_trip};
 
 /// Regression gate for the K8V4 arena past `indexer_top_k`: `append` writes
 /// only the quantized `k_k8`/`v_v4` arenas (`arena.k`/`arena.v` are `[1,1]`
@@ -366,16 +303,16 @@ fn qsa_arena_gather_matches_host_past_2048_cells() -> GrimResult<()> {
     Ok(())
 }
 
-/// Device-side QSA topk selection + GhostRaven K8V4 devidx gather-attend
-/// parity past `indexer_top_k` (2048). Runs only on a GPU host.
+/// Device-side exact block-level QSA selection + GhostRaven K8V4 devidx
+/// gather-attend bitwise parity past `indexer_top_k` (2048). Runs only on a
+/// GPU host.
 ///
-/// The device helper asserts that `grim_qsa_topk_select` produces the exact
-/// same cell ids as `select_compression_indices`, then compares the gathered
-/// attention output against `masked_gqa_attention`. The tolerance matches the
-/// other K8V4 parity gates in this file: CPU libm `expf` and ROCm `__expf`
-/// (plus warp-shuffle dot reduction order) are not bit-identical, so bitwise
-/// equality against the host oracle is not achievable for the softmax path.
-#[ignore = "ROCm QSA device-select + gather parity past indexer_top_k"]
+/// The device helper asserts that `grim_ghost_raven_qsa_block_topk_devlen`
+/// produces the exact same cell ids as `select_compression_indices` (host
+/// `block_budget` + tail), then compares the gathered attention output against
+/// `masked_gqa_attention` over the K8V4-round-tripped host K/V (the f32 host
+/// oracle and the GPU must see identical cell values).
+#[ignore = "ROCm QSA device-select + gather bitwise parity past indexer_top_k"]
 #[test]
 fn qsa_device_select_and_gather_matches_host_beyond_2048() -> GrimResult<()> {
     let Some(dev) = grim_backend_rocm::gpu_test_enabled()
@@ -395,8 +332,8 @@ fn qsa_device_select_and_gather_matches_host_beyond_2048() -> GrimResult<()> {
         let mask = build_top_k_mask(n_kv, &sel, None)?;
         let host = masked_gqa_attention(
             &q,
-            &k,
-            &v,
+            &k8_round_trip(&k),
+            &v4_round_trip(&v),
             heads,
             kv_heads,
             hd,
@@ -408,18 +345,19 @@ fn qsa_device_select_and_gather_matches_host_beyond_2048() -> GrimResult<()> {
         let dev_out =
             qsa_device_select_and_gather_k8v4(&dev, &q, &k, &v, n_kv, heads, kv_heads, hd, top_k)?;
         assert_eq!(dev_out.len(), host.len());
-        let max_diff = dev_out
+        let mismatches = dev_out
             .iter()
             .zip(&host)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
         eprintln!(
-            "[Q4-DEV-SELECT-PARITY] n_kv={n_kv} sel={} max_abs_diff={max_diff:.6e}",
-            sel.len()
+            "[Q4-DEV-SELECT-PARITY] n_kv={n_kv} sel={} bitwise_mismatches={mismatches}/{}",
+            sel.len(),
+            host.len()
         );
-        assert!(
-            max_diff <= 1e-4,
-            "n_kv={n_kv}: device-select gather diverged from host oracle: {max_diff}"
+        assert_eq!(
+            mismatches, 0,
+            "n_kv={n_kv}: device-select gather is not bitwise equal to host oracle"
         );
     }
     Ok(())

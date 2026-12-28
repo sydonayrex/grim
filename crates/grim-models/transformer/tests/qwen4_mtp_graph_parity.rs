@@ -14,6 +14,10 @@ use grim_models_transformer::qwen4exp_flash_next::{
 };
 use grim_models_transformer::qwen4exp_qsa_blocks::qsa_graph_len_ok;
 
+#[path = "common/qsa_k8v4_oracle.rs"]
+mod qsa_k8v4_oracle;
+use qsa_k8v4_oracle::{k8_round_trip, v4_round_trip};
+
 fn lcg_signed(seed: u64, n: usize, scale: f32) -> Vec<f32> {
     let mut s = seed;
     let mut out = Vec::with_capacity(n);
@@ -42,6 +46,48 @@ fn device_select_removes_the_graph_cliff_at_2048_and_beyond() {
     assert!(!qsa_graph_len_ok(4095, cap, top_k, true));
 }
 
+#[test]
+fn block_level_selection_width_matches_host_block_budget_plus_tail() {
+    // Exact block-level rule shared by `select_compression_indices` and
+    // `grim_ghost_raven_qsa_block_topk_devlen`: only complete blocks compete
+    // for `top_k / r`; the incomplete tail is appended outside that budget.
+    let (top_k, r) = (2048usize, 4usize);
+    let width = top_k + r - 1;
+    for n_kv in [2044usize, 2052, 4096] {
+        let complete = n_kv / r;
+        let block_budget = top_k / r;
+        let expected = complete.min(block_budget) * r + (n_kv - complete * r);
+        assert!(expected <= width, "n_kv={n_kv}: expected {expected} > width {width}");
+    }
+    // At n_kv=2052 the old cell-level top-k emitted 2051 ids; the block-level
+    // kernel emits the exact host count (512 blocks * 4 cells = 2048).
+    assert_eq!((2052 / r).min(top_k / r) * r + (2052 - (2052 / r) * r), 2048);
+
+    // Verify against the real host implementation on deterministic scores.
+    let n_kv = 2052usize;
+    let n_bid = n_kv / r;
+    let scores: Vec<f32> = (0..n_bid).map(|b| ((b * 37) % n_bid) as f32).collect();
+    let blk_of: Vec<i32> = (0..n_kv).map(|c| (c / r) as i32).collect();
+    let sel = grim_models_transformer::qwen4exp_qsa::select_compression_indices(
+        &scores, &blk_of, n_kv - 1, n_kv, n_kv, r, top_k,
+    );
+    assert_eq!(sel.len(), 2048);
+    assert!(sel.windows(2).all(|w| w[0] < w[1]));
+    // Selected blocks are exactly the 512 highest scores (deterministic
+    // ascending-block tie break), expanded to their 4 cells each.
+    let mut order: Vec<usize> = (0..n_bid).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    let mut expected = Vec::new();
+    let mut keep = order[..top_k / r].to_vec();
+    keep.sort_unstable();
+    for b in keep {
+        for j in 0..r {
+            expected.push(b * r + j);
+        }
+    }
+    assert_eq!(sel, expected);
+}
+
 #[ignore = "ROCm MTP graph parity past the 2048 QSA cliff; run with GRIM_GPU_TEST=1"]
 #[test]
 fn mtp_graph_device_select_parity_past_2048() -> GrimResult<()> {
@@ -62,8 +108,8 @@ fn mtp_graph_device_select_parity_past_2048() -> GrimResult<()> {
         let mask = build_top_k_mask(n_kv, &sel, None)?;
         let host = masked_gqa_attention(
             &q,
-            &k,
-            &v,
+            &k8_round_trip(&k),
+            &v4_round_trip(&v),
             heads,
             kv_heads,
             hd,
@@ -84,16 +130,20 @@ fn mtp_graph_device_select_parity_past_2048() -> GrimResult<()> {
             top_k,
         )?;
         assert_eq!(dev_out.len(), host.len());
-        let max_diff = dev_out
+        let mismatches = dev_out
             .iter()
             .zip(&host)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
         eprintln!(
-            "[MTP-GRAPH-PARITY] n_kv={n_kv} sel={} max_abs_diff={max_diff:.6e}",
-            sel.len()
+            "[MTP-GRAPH-PARITY] n_kv={n_kv} sel={} bitwise_mismatches={mismatches}/{}",
+            sel.len(),
+            host.len()
         );
-        assert!(max_diff <= 1e-4, "n_kv={n_kv}: max_abs_diff={max_diff}");
+        assert_eq!(
+            mismatches, 0,
+            "n_kv={n_kv}: device-select gather is not bitwise equal to host oracle"
+        );
     }
     Ok(())
 }
