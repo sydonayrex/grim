@@ -158,15 +158,25 @@ pub struct VerifyWidthBuffers {
 #[derive(Debug, Clone, Default)]
 pub struct VerifyGraphState {
     tag: u64,
+    /// Fixed captured M of the active verify window (2 or 3). Every layer's
+    /// GDN step inside this scope - including the MTP draft layer - is keyed at
+    /// `(ordinal, layer, captured_m)`, never at the draft step's `seq_len`.
+    captured_m: usize,
+    /// Host-staged `(QSA tail ring, DraftSlotMark)` per verify row, built
+    /// BEFORE any capture bracket and committed to the rollback buffers after
+    /// the device checkpoints are recorded.
+    row_metadata: Vec<(Vec<f32>, DraftSlotMark)>,
     width_bufs: HashMap<(usize, usize, usize), VerifyWidthBuffers>,
     captured: HashSet<FlashGdnGraphKey>,
     legacy_keys: HashMap<FlashGdnGraphKey, String>,
 }
 
 impl VerifyGraphState {
-    pub fn new() -> Self {
+    pub fn new(captured_m: usize) -> Self {
         Self {
             tag: GRAPH_TAG_GEN.fetch_add(1, Ordering::Relaxed),
+            captured_m,
+            row_metadata: Vec::new(),
             width_bufs: HashMap::new(),
             captured: HashSet::new(),
             legacy_keys: HashMap::new(),
@@ -175,6 +185,123 @@ impl VerifyGraphState {
 
     pub fn tag(&self) -> u64 {
         self.tag
+    }
+
+    pub fn captured_m(&self) -> usize {
+        self.captured_m
+    }
+
+    /// Host-side staging of the per-row QSA tail ring and `DraftSlotMark`
+    /// snapshots for one verify window. Must be called BEFORE `begin_graph_capture_force`.
+    pub fn stage_window_metadata(
+        &mut self,
+        captured_m: usize,
+        pre_qsa_tail: &[f32],
+        pre_mark: &DraftSlotMark,
+    ) -> Result<()> {
+        if !(2..=3).contains(&captured_m) || self.captured_m != captured_m {
+            return Err(Error::Config(format!(
+                "VerifyGraphState::stage_window_metadata: captured_m={captured_m} does not match active M={}",
+                self.captured_m
+            )));
+        }
+        let mut staged = Vec::with_capacity(captured_m);
+        for row in 0..captured_m {
+            // Verify row `row` = base row + `row` accepted draft rows.
+            // `pre_mark.steps[row - 1]` is the exact draft-slot state after
+            // `row` committed drafted tokens (see `predict_mtp_tokens_after_forward`).
+            let step = if row == 0 {
+                None
+            } else {
+                pre_mark.steps.get(row - 1)
+            };
+            let mut mark = pre_mark.clone();
+            mark.pos = pre_mark.pos.saturating_add(1 + row as u32);
+            if let Some(sm) = step {
+                mark.qsa_len = sm.qsa_len;
+                mark.k_len = sm.k_len;
+                mark.v_len = sm.v_len;
+                mark.dev_len = sm.dev_len;
+                mark.pool_appended = sm.pool_appended;
+                if let Some(cache) = sm.cache.as_ref() {
+                    mark.cache = Some(cache.clone());
+                }
+            } else if row == 0 {
+                // Base row: on the default device-QSA pool path the host mirror
+                // does not advance, while the device KV arena advances by one.
+                mark.dev_len = pre_mark.dev_len.map(|v| v.saturating_add(1));
+                mark.pool_appended = pre_mark.pool_appended.map(|v| v.saturating_add(1));
+            } else {
+                // Bonus/padding row with no draft-step mark.
+                mark.qsa_len = pre_mark.qsa_len.saturating_add(1 + row);
+                mark.k_len = pre_mark.k_len.saturating_add(1 + row);
+                mark.v_len = pre_mark.v_len.saturating_add(1 + row);
+                mark.dev_len = pre_mark.dev_len.map(|v| v.saturating_add(1 + row));
+                mark.pool_appended = pre_mark.pool_appended.map(|v| v.saturating_add(1 + row));
+            }
+            mark.steps = pre_mark.steps[..pre_mark.steps.len().min(row)].to_vec();
+            staged.push((pre_qsa_tail.to_vec(), mark));
+        }
+        self.row_metadata = staged;
+        Ok(())
+    }
+
+    /// Staged host metadata for row `row` (outside capture only).
+    pub fn staged_metadata(&self, row: usize) -> Option<(&[f32], &DraftSlotMark)> {
+        self.row_metadata
+            .get(row)
+            .map(|(tail, mark)| (tail.as_slice(), mark))
+    }
+
+    /// Key for ANY GDN step inside this active verify window, including a
+    /// single-row MTP draft step: the key is keyed by `captured_m`, not by the
+    /// step's `seq_len`. Short windows pad to `captured_m` inside the graph.
+    pub fn verify_key_for_step(
+        &self,
+        ordinal: usize,
+        layer: usize,
+        seq_len: usize,
+    ) -> Result<FlashGdnGraphKey> {
+        if !(2..=3).contains(&self.captured_m)
+            || seq_len == 0
+            || seq_len > self.captured_m
+        {
+            return Err(Error::Config(format!(
+                "verify graph key: step seq_len={seq_len} outside 1..={} (fixed shapes are 2 and 3)",
+                self.captured_m
+            )));
+        }
+        FlashGdnGraphKey::verify(self.tag, ordinal, layer, self.captured_m)
+    }
+
+    /// Fail-closed checkpoint validation before a verify window commits or
+    /// exposes its rollback state. `layers` is `(ordinal, layer_idx)` for every
+    /// layer with a live device GDN cache, draft slot included.
+    pub fn validate_window_checkpoints(
+        &self,
+        captured_m: usize,
+        layers: &[(usize, usize)],
+    ) -> Result<()> {
+        if self.captured_m != captured_m {
+            return Err(Error::Config(format!(
+                "verify graph checkpoints: active M={} != window M={captured_m}",
+                self.captured_m
+            )));
+        }
+        for &(layer_ord, li) in layers {
+            let vwb = self.width_buf(layer_ord, li, captured_m).ok_or_else(|| {
+                Error::Session(format!(
+                    "verify graph checkpoints: missing layer {li} (ordinal {layer_ord}, M={captured_m})"
+                ))
+            })?;
+            if vwb.rollback.rows_saved < captured_m {
+                return Err(Error::Session(format!(
+                    "verify graph checkpoints: layer {li} saved {} of {captured_m} rows",
+                    vwb.rollback.rows_saved
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn ensure_width(
@@ -394,14 +521,18 @@ pub fn capture_or_replay_verify_gdn_step(
     head_dim: usize,
     actual_m: usize,
     captured_m: usize,
-    qsa_tail: &[f32],
-    draft_mark: &DraftSlotMark,
     cache: &mut Qwen38GdnDeviceCache,
     state: &mut VerifyGraphState,
 ) -> Result<Tensor> {
     if !(2..=3).contains(&captured_m) || actual_m == 0 || actual_m > captured_m {
         return Err(Error::Config(format!(
             "verify_gdn_step: invalid window actual_m={actual_m} captured_m={captured_m} (want 1 <= actual_m <= captured_m in 2..=3)"
+        )));
+    }
+    if state.captured_m() != captured_m {
+        return Err(Error::Config(format!(
+            "verify_gdn_step: active verify graph is fixed at M={} (asked for M={captured_m})",
+            state.captured_m()
         )));
     }
     let expected_rows = qkv.shape().dims().first().copied().unwrap_or(0);
@@ -421,23 +552,34 @@ pub fn capture_or_replay_verify_gdn_step(
             "verify_gdn_step: nested HIP graph capture is forbidden (fail-closed)".into(),
         ));
     }
-    let tag = state.tag();
-    let key = FlashGdnGraphKey::verify(tag, ordinal, layer_idx, captured_m)?;
+    let key = state.verify_key_for_step(ordinal, layer_idx, actual_m)?;
+    let legacy_key = state.legacy_key(key).to_string();
+    let graph_captured = state.is_captured(key) && rocm.has_captured_graph(&legacy_key);
+    // Stage per-row QSA tail rings and DraftSlotMark snapshots on the host
+    // BEFORE the capture bracket; no host copies/clones inside capture.
+    let staged_meta: Vec<(Vec<f32>, DraftSlotMark)> = (0..captured_m)
+        .map(|row| {
+            let (tail, mark) = state.staged_metadata(row).ok_or_else(|| {
+                Error::Session(format!(
+                    "verify_gdn_step: missing staged row metadata for row {row}"
+                ))
+            })?;
+            Ok((tail.to_vec(), mark.clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let conv_dim = state_width_conv_dim(&cache.conv_state, actual_m, qkv.shape().elem_count());
     let val_dim = n_v_heads * head_dim;
-    let mut vwb = state
-        .ensure_width(
-            qkv.device(),
-            ordinal,
-            layer_idx,
-            captured_m,
-            conv_dim,
-            n_v_heads,
-            head_dim,
-            cache.conv_state.shape().dims(),
-            cache.ssm_state.shape().dims(),
-        )?
-        .clone();
+    let vwb = state.ensure_width(
+        qkv.device(),
+        ordinal,
+        layer_idx,
+        captured_m,
+        conv_dim,
+        n_v_heads,
+        head_dim,
+        cache.conv_state.shape().dims(),
+        cache.ssm_state.shape().dims(),
+    )?;
     let (io, zero_pad, rollback) = (&vwb.io, &vwb.zero_pad, &mut vwb.rollback);
 
     // Stage real rows and zero-pad the tail BEFORE the capture boundary.
@@ -464,8 +606,8 @@ pub fn capture_or_replay_verify_gdn_step(
         rocm.launch_memcpy_d2d_offset(gate_in_r, t * acc_row_bytes, zero_r, 0, acc_row_bytes)?;
     }
 
-    let legacy_key = state.legacy_key(key).to_string();
-    if state.is_captured(key) && rocm.has_captured_graph(&legacy_key) {
+    let mut newly_captured = false;
+    if graph_captured {
         if !rocm.replay_graph_force(&legacy_key)? {
             return Err(Error::Backend(format!(
                 "verify_gdn_step: replay missed graph {legacy_key}"
@@ -529,15 +671,9 @@ pub fn capture_or_replay_verify_gdn_step(
                     eps * head_dim as f32,
                 )?;
                 rocm.launch_memcpy_d2d(acc_seq_r, acc_r, t * acc_row_bytes, acc_row_bytes)?;
-                // Per-row captured rollback checkpoint (stream-ordered D2D).
-                rollback.save_into(
-                    &rocm,
-                    &cache.conv_state,
-                    &cache.ssm_state,
-                    t,
-                    qsa_tail,
-                    draft_mark.clone(),
-                )?;
+                // Per-row captured rollback checkpoint: strictly stream-ordered
+                // D2D copies inside capture (no host metadata work here).
+                rollback.save_device_into(&rocm, &cache.conv_state, &cache.ssm_state, t)?;
             }
             rocm.rms_norm_into(
                 io.acc_seq_buf.storage().as_ref(),
@@ -556,13 +692,17 @@ pub fn capture_or_replay_verify_gdn_step(
                 "verify_gdn_step: capture failed for {legacy_key}: {err}"
             )));
         }
-        state.captured.insert(key);
+        newly_captured = true;
         if !rocm.replay_graph_force(&legacy_key)? {
             return Err(Error::Backend(format!(
                 "verify_gdn_step: post-capture replay missed {legacy_key}"
             )));
         }
     }
+    // Checkpoints are now recorded (captured+replayed or replayed). Commit the
+    // host-staged QSA tail rings and DraftSlotMarks OUTSIDE capture; this is the
+    // only place `rows_saved` advances.
+    rollback.commit_window_metadata(&staged_meta)?;
 
     // When the real window was shorter than the captured shape, the padding rows
     // advanced the live recurrent state: rewind to the last real row's checkpoint.
@@ -570,13 +710,17 @@ pub fn capture_or_replay_verify_gdn_step(
         rollback.restore_row(&rocm, &cache.conv_state, &cache.ssm_state, actual_m - 1)?;
     }
     // Zero-copy slice of the fixed-address output buffer back to `actual_m` rows.
-    Ok(Tensor::new(
+    let out = Tensor::new(
         io.out_buf.storage().clone(),
         Shape::new(vec![actual_m, val_dim]),
         io.out_buf.dtype(),
         io.out_buf.provenance().clone(),
         io.out_buf.device().clone(),
-    ))
+    );
+    if newly_captured {
+        state.captured.insert(key);
+    }
+    Ok(out)
 }
 
 fn state_width_conv_dim(conv_state: &Tensor, actual_m: usize, qkv_elems: usize) -> usize {
@@ -590,8 +734,11 @@ fn state_width_conv_dim(conv_state: &Tensor, actual_m: usize, qkv_elems: usize) 
 
 /// Captures (on first call) or replays (on subsequent calls) a HIP graph for one
 /// Flash-Next GDN decode/verify step (`seq_len >= 1`) using fixed per-width device I/O buffers.
-/// Falls back loudly via `[flash-decode-graph] fallback: <reason>` to eager
-/// `gdn_decode_step_on_device` / `gdn_sequence_on_device` on any error.
+/// While an active [`VerifyGraphState`] scope is installed, the fixed-shape verify
+/// graph takes precedence over every outer/decode-graph arm and fails closed (no
+/// eager fallback). Otherwise falls back loudly via
+/// `[flash-decode-graph] fallback: <reason>` to eager `gdn_decode_step_on_device` /
+/// `gdn_sequence_on_device` on any error.
 #[allow(clippy::too_many_arguments)]
 pub fn capture_or_replay_gdn_step(
     layer_idx: usize,
@@ -624,6 +771,21 @@ pub fn capture_or_replay_gdn_step(
             )
         }
     };
+    // Active verify graph takes precedence over EVERY outer/decode-graph arm,
+    // including `rocm.is_capturing()` (outer block graph) and non-GPU devices.
+    // No silent eager fallback: any failure here is returned to the caller.
+    if let Some(verify_arc) = active_verify_graph() {
+        let mut verify = verify_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let captured_m = verify.captured_m();
+        // Key construction is driven by `captured_m` for every layer, including
+        // the MTP draft layer at a seq_len=1 draft step.
+        verify.verify_key_for_step(qkv.device().ordinal().unwrap_or(0), layer_idx, seq_len)?;
+        return capture_or_replay_verify_gdn_step(
+            layer_idx, qkv, conv_w, alpha, beta, dt_bias, ssm_a, ssm_norm_w, gate, eps,
+            n_v_heads, n_k_heads, head_dim, seq_len, captured_m, cache, &mut verify,
+        );
+    }
+
     let ordinal = match qkv.device().ordinal() {
         Some(o) => o,
         None => return eager_fallback(cache),
@@ -640,22 +802,6 @@ pub fn capture_or_replay_gdn_step(
     // layer-group capture is already recording on this device.
     if rocm.is_capturing() {
         return eager_fallback(cache);
-    }
-
-    // Fixed-shape M=2/M=3 MTP verify window: route to the capture registry with
-    // preallocated tap/rollback buffers and per-row device checkpoints. Fail
-    // closed (no eager fallback) while a verify graph scope is active.
-    if (2..=3).contains(&seq_len) {
-        if let Some(verify_arc) = active_verify_graph() {
-            let mut verify = verify_arc
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            return capture_or_replay_verify_gdn_step(
-                layer_idx, qkv, conv_w, alpha, beta, dt_bias, ssm_a, ssm_norm_w, gate, eps,
-                n_v_heads, n_k_heads, head_dim, seq_len, seq_len, &[],
-                &DraftSlotMark::default(), cache, &mut verify,
-            );
-        }
     }
 
     let conv_dim = state.conv_dim;
@@ -897,9 +1043,105 @@ mod tests {
                 "captured_m={bad} must be rejected"
             );
         }
-        let state = VerifyGraphState::new();
+        let state = VerifyGraphState::new(2);
         assert!(!state.is_captured(
             FlashGdnGraphKey::verify(state.tag(), 0, 40, 2).expect("valid")
         ));
+    }
+
+    /// Non-GPU proof of fix #1: the MTP draft layer (`cfg.num_layers`) and every
+    /// trunk layer are keyed at `(ordinal, layer, captured_m)` regardless of the
+    /// step's `seq_len` (draft step = 1 row, padded verify window = 1..=captured_m).
+    /// The rollback lookup uses this exact key.
+    #[test]
+    fn verify_graph_key_for_draft_layer_uses_captured_m_not_step_seq_len() {
+        let ordinal = 0usize;
+        for captured_m in [2usize, 3] {
+            let state = VerifyGraphState::new(captured_m);
+            for draft_layer in [40usize, 41] {
+                for seq_len in 1..=captured_m {
+                    let key = state
+                        .verify_key_for_step(ordinal, draft_layer, seq_len)
+                        .expect("draft step inside captured window");
+                    assert_eq!(key.seq_len, captured_m, "key must be captured_m");
+                    assert_eq!(key.layer, draft_layer);
+                    assert_eq!(key.ordinal, ordinal);
+                    assert_eq!(key.tag, state.tag());
+                    assert_eq!(
+                        key.legacy_string(),
+                        format!(
+                            "flash_gdn_{:x}_d{ordinal}_l{draft_layer}_m{captured_m}{}",
+                            state.tag(),
+                            key.moe_arm
+                        )
+                    );
+                    assert!(!state.is_captured(key));
+                }
+                assert!(
+                    state.verify_key_for_step(ordinal, draft_layer, captured_m + 1).is_err(),
+                    "step wider than captured_m must fail closed"
+                );
+            }
+        }
+        assert!(VerifyGraphState::new(0).verify_key_for_step(0, 40, 1).is_err());
+    }
+
+    /// Non-GPU proof of fix #3: per-row QSA tail rings and DraftSlotMark
+    /// checkpoints are staged on the host before capture, and missing layer
+    /// checkpoints are detected before rollback/validation.
+    #[test]
+    fn verify_graph_stages_per_row_metadata_and_validates_checkpoints() {
+        let captured_m = 3usize;
+        let mut state = VerifyGraphState::new(captured_m);
+        let pre_mark = DraftSlotMark {
+            pos: 10,
+            qsa_len: 5,
+            k_len: 7,
+            v_len: 7,
+            dev_len: Some(7),
+            pool_appended: Some(7),
+            cache: None,
+            steps: vec![
+                crate::qwen4_mtp::DraftStepMark {
+                    qsa_len: 5,
+                    k_len: 8,
+                    v_len: 8,
+                    dev_len: Some(8),
+                    pool_appended: Some(8),
+                    cache: None,
+                },
+                crate::qwen4_mtp::DraftStepMark {
+                    qsa_len: 5,
+                    k_len: 9,
+                    v_len: 9,
+                    dev_len: Some(9),
+                    pool_appended: Some(9),
+                    cache: None,
+                },
+            ],
+        };
+        state
+            .stage_window_metadata(captured_m, &[1.0, 2.0], &pre_mark)
+            .expect("stage outside capture");
+        for row in 0..captured_m {
+            let (tail, mark) = state.staged_metadata(row).expect("staged row");
+            assert_eq!(tail, &[1.0, 2.0]);
+            assert_eq!(mark.pos, 11 + row as u32);
+        }
+        assert_eq!(state.staged_metadata(1).expect("row 1").1.k_len, 8);
+        assert_eq!(state.staged_metadata(2).expect("row 2").1.k_len, 9);
+        assert!(state.staged_metadata(captured_m).is_none());
+        assert!(
+            state
+                .stage_window_metadata(2, &[], &pre_mark)
+                .is_err(),
+            "wrong captured_m must fail closed"
+        );
+        assert!(
+            state
+                .validate_window_checkpoints(captured_m, &[(0, 0), (0, 40)])
+                .is_err(),
+            "missing width buffers must fail closed"
+        );
     }
 }

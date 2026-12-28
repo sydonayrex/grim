@@ -4345,6 +4345,12 @@ impl Qwen38FlashNextBlock {
                                 );
                             }
                             Err(err) => {
+                                if crate::qwen4exp_decode_graph::active_verify_graph().is_some() {
+                                    // Active fixed-shape verify graph must never
+                                    // silently fall back to eager GDN (missing
+                                    // checkpoints would leave reject unrecoverable).
+                                    return Err(err);
+                                }
                                 eprintln!("[gdn-device] fallback: {err}");
                                 *slot = None;
                             }
@@ -8847,7 +8853,13 @@ impl Qwen38FlashNext {
                     }
                 }
                 // Attempt HIP Graph capture/replay for contiguous GDN+QSA+MoE layer groups on the same GPU.
-                if use_block_graph && gdn_state.decode_steps_seen >= 1 {
+                // An active fixed-shape MTP verify graph owns every layer's GDN
+                // step (including the draft slot) and must capture its per-row
+                // rollback checkpoints; the outer block graph must not shadow it.
+                if use_block_graph
+                    && gdn_state.decode_steps_seen >= 1
+                    && crate::qwen4exp_decode_graph::active_verify_graph().is_none()
+                {
                     if let Some(ord) = is_graphable_layer(i, &gdn_state.dev_kv) {
                         let mut j = i + 1;
                         while j < self.layers.len()

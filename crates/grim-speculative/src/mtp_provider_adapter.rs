@@ -86,9 +86,11 @@ impl<M: CausalLm + MtpDepthProvider + 'static> NativeMtp for MtpProviderAdapter<
     }
 
     /// Pads real verify windows to the fixed captured shape (M=2 for m<=2,
-    /// M=3 for m=3), replays the per-`(ordinal, layer, captured_m)` graph and
-    /// slices logits back to `tokens.len()`. Returns `Ok(None)` only when the
-    /// window is outside the supported 2..=3 range (never on a graph error).
+    /// including M=1 padded to M=2; M=3 for m=3), replays the
+    /// per-`(ordinal, layer, captured_m)` graph and slices logits back to
+    /// `tokens.len()`. Returns `Ok(None)` only for non-Qwen4 models; M=0 or
+    /// M>3 windows return an explicit `Err` (fail closed, never a silent eager
+    /// fallback).
     fn forward_m2_graph(
         &self,
         graph_slot: &mut Option<Box<dyn std::any::Any + Send>>,
@@ -99,9 +101,6 @@ impl<M: CausalLm + MtpDepthProvider + 'static> NativeMtp for MtpProviderAdapter<
         let Some(q4) = self.qwen4_provider() else {
             return Ok(None);
         };
-        if !(2..=3).contains(&tokens.len()) {
-            return Ok(None);
-        }
         let captured =
             grim_models_transformer::qwen4_mtp::qwen4_verify_captured_m(tokens.len())?;
         q4.forward_verify_graph(graph_slot, session, tokens, pos, captured)
