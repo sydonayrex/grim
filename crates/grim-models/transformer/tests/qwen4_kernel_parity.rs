@@ -23,7 +23,8 @@ use grim_tensor::{
 
 use grim_models_transformer::qwen4exp_flash_next::{
     argmax_last_row_on_device, fp32_gemv_4rows_on_device, qsa_device_select_and_gather_k8v4,
-    qsa_device_select_host_indices, qwen4_device_argmax_enabled, rmsnorm_quant_q81,
+    qsa_device_select_host_indices, qwen4_device_argmax_enabled, qwen4_fused_norm_enabled,
+    rmsnorm_quant_q81,
 };
 use grim_models_transformer::qwen4exp_gdn::{
     gated_delta_net_forward, GdnParams, KdaHeadPairing, Qwen38GdnCache,
@@ -97,6 +98,23 @@ fn assert_bitwise(a: &[f32], b: &[f32], ctx: &str) {
             .zip(b)
             .find(|(x, y)| x.to_bits() != y.to_bits())
             .map(|(x, y)| (x.to_bits(), y.to_bits()))
+    );
+}
+
+/// Labelled diagnostic-only tolerance check (NOT a bitwise gate). Used where
+/// host and HIP compute the same math through different transcendental or
+/// reduction orders (e.g. host `1/sqrt` vs HIP `rsqrtf`); bitwise correctness
+/// is gated separately against the device two-pass path.
+fn assert_close_diagnostic(a: &[f32], b: &[f32], ctx: &str, tol: f32) {
+    assert_eq!(a.len(), b.len(), "{ctx}: length {} vs {}", a.len(), b.len());
+    let max_abs = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_abs <= tol,
+        "DIAGNOSTIC tolerance (not a bitwise gate) {ctx}: max |a-b| = {max_abs} > {tol}"
     );
 }
 
@@ -732,6 +750,61 @@ fn qwen4_router_4row_host_oracle_matches_kernel_order() {
     }
 }
 
+/// Non-GPU: independent sanity check that `fp32_gemv_4rows_host` computes the
+/// same dot product as a naive sequential `acc += a[i] * w[i]` reduction.
+/// Reduction order differs, so this is a labelled diagnostic tolerance only;
+/// exact kernel-order parity stays gated by `assert_bitwise` above and on GPU.
+#[test]
+fn qwen4_router_4row_host_oracle_matches_naive_dot() {
+    let (rows, n, k) = (4usize, 3usize, 512usize);
+    let a = lcg(0x41, rows * k);
+    let w = lcg(0x42, n * k);
+    let got = fp32_gemv_4rows_host(&a, &w, rows, n, k);
+    let mut naive = Vec::with_capacity(rows * n);
+    for row in 0..rows {
+        for col in 0..n {
+            let mut acc = 0.0f32;
+            for i in 0..k {
+                acc += a[row * k + i] * w[col * k + i];
+            }
+            naive.push(acc);
+        }
+    }
+    assert_close_diagnostic(
+        &got,
+        &naive,
+        "DIAGNOSTIC host kernel-order twin vs naive sequential dot (not a bitwise gate)",
+        1e-3,
+    );
+}
+
+/// Non-GPU: `GRIM_QWEN4_FUSED_NORM` is opt-in (`0` by default) until hardware
+/// bitwise parity with legacy `grim_rms_norm_decode` is proven; `=1` is the A/B
+/// arm, and `0|false|off|no` keeps the default legacy F32 bitwise path.
+#[test]
+fn qwen4_fused_norm_flag_defaults_off() {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let key = "GRIM_QWEN4_FUSED_NORM";
+    let prev = std::env::var(key).ok();
+    unsafe { std::env::remove_var(key) };
+    assert!(!qwen4_fused_norm_enabled(), "default must be legacy F32");
+    for v in ["0", "false", "off", "no"] {
+        unsafe { std::env::set_var(key, v) };
+        assert!(!qwen4_fused_norm_enabled(), "value={v}");
+    }
+    for v in ["1", "true", "on"] {
+        unsafe { std::env::set_var(key, v) };
+        assert!(qwen4_fused_norm_enabled(), "value={v}");
+    }
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+    }
+}
+
 /// Non-GPU: `fp32_gemv_4rows_on_device` must fail loudly (with a
 /// `Linear::forward` hint) rather than silently taking a different reduction
 /// order on non-ROCm storage.
@@ -813,9 +886,11 @@ fn qwen4_router_4row_gemv_is_bitwise() -> GrimResult<()> {
 }
 
 /// Gate 7: `rmsnorm_quant_q81` (used at the Qwen4 `attn_norm` / `ffn_norm`
-/// sites) is bitwise equal to the two-pass `inkling2_rmsnorm` +
-/// `inkling2_quantize_q8_1` path for every row count in the small-window arm
-/// (`1..=8`), including consecutive calls reusing the cached scratch aliases.
+/// sites) is bitwise equal (`to_bits()` / exact Q8_1 bytes) to the two-pass
+/// device `inkling2_rmsnorm` + `inkling2_quantize_q8_1` path for every row
+/// count in the small-window arm (`1..=8`), including consecutive calls
+/// reusing the cached scratch aliases. Host `1/sqrt` F32 is a labelled
+/// diagnostic tolerance only (HIP uses `rsqrtf`), never a bitwise gate.
 #[ignore = "requires GRIM_GPU_TEST=1 and a ROCm device at ordinal 0"]
 #[test]
 fn qwen4_fused_norm_q81_is_bitwise() -> GrimResult<()> {
@@ -832,11 +907,18 @@ fn qwen4_fused_norm_q81_is_bitwise() -> GrimResult<()> {
             let x = lcg(seed + rows as u64, rows * dim);
             let x_t = dev_f32(&dev, ord, &x, vec![rows, dim])?;
             let (f32_t, q81_t) = rmsnorm_quant_q81(&dev, &x_t, &w_t, rows, dim, eps)?;
+            // Diagnostic only, NOT a bitwise gate: host `1/sqrt` differs by
+            // up to 1 ULP from HIP `rsqrtf` in `grim_ghost_raven_rmsnorm_q8_1`.
+            // Strict bitwise F32 parity is gated against the device two-pass
+            // `inkling2_rmsnorm` output just below.
             let want_f32 = rmsnorm_cpu(&x, &w, rows, dim, eps);
-            assert_bitwise(
+            assert_close_diagnostic(
                 &f32_t.to_vec_f32()?,
                 &want_f32,
-                &format!("qwen4 fused norm f32 rows={rows} seed={seed:#x}"),
+                &format!(
+                    "DIAGNOSTIC host F32 (1/sqrt vs HIP rsqrtf; not a bitwise gate) rows={rows} seed={seed:#x}"
+                ),
+                1e-5,
             );
             let (two_pass_f32, _) = dev.inkling2_rmsnorm(
                 x_t.storage().as_ref(),

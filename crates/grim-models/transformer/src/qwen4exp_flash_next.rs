@@ -21,6 +21,15 @@ fn env_default_on(name: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// Standard truthy opt-in: `0|false|off|no` disables, any other set value
+/// enables, unset defaults off.
+fn env_default_off(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(false)
+}
+
 /// Returns `true` unless `GRIM_FLASH_LAST_ROW_LMHEAD` is explicitly disabled (`0`/`false`/`off`/`no`),
 /// slicing prefill `[seq_len, hidden]` to the last row before the LM head unless
 /// full logits are requested via `SessionT::full_output_logits()`.
@@ -46,18 +55,21 @@ pub fn qwen4_decode_graph_enabled() -> bool {
     env_default_on("GRIM_QWEN4_DECODE_GRAPH")
 }
 
-/// Returns `true` unless `GRIM_QWEN4_FUSED_NORM` is explicitly disabled,
-/// enabling the single-launch `grim_ghost_raven_rmsnorm_q8_1` dual-output
-/// kernel at Qwen4 block norms for small (`rows <= 8`) verify/decode windows.
+/// Opt-in (`0` by default) single-launch `grim_ghost_raven_rmsnorm_q8_1`
+/// dual-output kernel at Qwen4 block norms for small (`rows <= 8`)
+/// verify/decode windows. Set `GRIM_QWEN4_FUSED_NORM=1` as the A/B arm;
+/// default `0` preserves bitwise parity of F32 consumers with legacy
+/// `grim_rms_norm_decode` until hardware parity is proven.
 pub fn qwen4_fused_norm_enabled() -> bool {
-    env_default_on("GRIM_QWEN4_FUSED_NORM")
+    env_default_off("GRIM_QWEN4_FUSED_NORM")
 }
 
-/// Returns `false` when `GRIM_QWEN4_ROUTER_PER_ROW=1`, restoring the legacy
-/// per-row `Linear::forward` router for A/B comparison against the batched
-/// 4-wave FP32 GEMV used on verify windows (`2..=8`).
+/// Returns `false` unless `GRIM_QWEN4_ROUTER_PER_ROW` is explicitly disabled
+/// (`0|false|off|no`): the legacy per-row `Linear::forward` router is the
+/// default A/B control arm, and disabling it enables the batched 4-wave FP32
+/// GEMV used on verify windows (`2..=8`).
 pub fn qwen4_router_4row_gemv_enabled() -> bool {
-    std::env::var("GRIM_QWEN4_ROUTER_PER_ROW").as_deref() != Ok("1")
+    !env_default_on("GRIM_QWEN4_ROUTER_PER_ROW")
 }
 
 /// Fixed-address scratch for [`rmsnorm_quant_q81`] keyed by `(ordinal, rows, dim)`.
@@ -1668,9 +1680,14 @@ fn linear_decode_shared_q81(
                             &act_q81_owned
                         }
                     };
+                    // `shared` counts groups that actually launched one shared
+                    // `quantize_q8_1`; a prequant group reuses the fused norm's
+                    // Q8_1 bytes and launches no quantize, so do not count it.
                     q81_record(site, |s| {
                         s.calls += 1;
-                        s.shared += 1;
+                        if prequant.is_none() {
+                            s.shared += 1;
+                        }
                     });
                     if prequant.is_none() {
                         rocm.launch_quantize_q8_1(x_rocm, act_q81, 1, k)?;
@@ -2256,6 +2273,38 @@ impl Qwen38MoeBlock {
         self.forward_with_loras_and_q81(x, pass_loras, None)
     }
 
+    /// Policy half of the verify-window batched router arm: env switch,
+    /// `2..=8` row window, `hidden_dim % 4 == 0` kernel precondition, and
+    /// unbiased F32 gate/input shape/device agreement. Kept separate from the
+    /// ROCm storage check so non-GPU env A/B tests can pin the arm selection.
+    fn router_4row_policy(
+        &self,
+        x: &Tensor,
+        seq_len: usize,
+        num_exp: usize,
+        hidden_dim: usize,
+    ) -> bool {
+        qwen4_router_4row_gemv_enabled()
+            && (2..=8).contains(&seq_len)
+            && hidden_dim > 0
+            && hidden_dim % 4 == 0
+            && num_exp > 0
+            && x.shape().elem_count() == seq_len * hidden_dim
+            && self.gate.bias.is_none()
+            && self.gate.weight.dtype() == grim_tensor::DType::F32
+            && x.dtype() == grim_tensor::DType::F32
+            && x.device() == self.gate.weight.device()
+            && self.gate.weight.shape().dims() == [num_exp, hidden_dim]
+    }
+
+    /// Device-storage half of the verify-window batched router arm; CPU or
+    /// non-ROCm storage takes the legacy `Linear::forward` router.
+    fn router_4row_rocm_storage(&self, x: &Tensor) -> bool {
+        x.device().ordinal().is_some()
+            && x.storage().as_any().is::<RocmStorage>()
+            && self.gate.weight.storage().as_any().is::<RocmStorage>()
+    }
+
     /// Multi-row MoE forward with an optional pre-quantized Q8_1 activation
     /// produced by the fused `ffn_norm` RMSNorm+Q8_1 pass. The F32 `x` still
     /// feeds the F32 router and any non-q8_1 expert arm.
@@ -2284,18 +2333,11 @@ impl Qwen38MoeBlock {
             // Verify windows (2..=8) share one router weight load via
             // `grim_fp32_gemv_4wave_4rows_mtp`, whose per-row reduction order
             // is bitwise identical to M standalone M=1 launches. Only the
-            // unbiased F32 ROCm gate can take this arm; `GRIM_QWEN4_ROUTER_PER_ROW=1`
-            // restores the legacy per-row `Linear::forward` for A/B.
-            let router_batched = qwen4_router_4row_gemv_enabled()
-                && (2..=8).contains(&seq_len)
-                && self.gate.bias.is_none()
-                && self.gate.weight.dtype() == grim_tensor::DType::F32
-                && x.dtype() == grim_tensor::DType::F32
-                && x.device() == self.gate.weight.device()
-                && self.gate.weight.shape().dims() == [num_exp, hidden_dim]
-                && x.device().ordinal().is_some()
-                && x.storage().as_any().is::<RocmStorage>()
-                && self.gate.weight.storage().as_any().is::<RocmStorage>();
+            // unbiased F32 ROCm gate can take this arm; setting
+            // `GRIM_QWEN4_ROUTER_PER_ROW=1` restores the legacy per-row
+            // `Linear::forward` for A/B.
+            let router_batched = self.router_4row_policy(x, seq_len, num_exp, hidden_dim)
+                && self.router_4row_rocm_storage(x);
             let base = if router_batched {
                 fp32_gemv_4rows_on_device(x, &self.gate.weight, seq_len, num_exp, hidden_dim)?
             } else {
@@ -3158,7 +3200,7 @@ pub fn qsa_device_select_and_gather_k8v4(
 }
 
 /// Shared norm site for [`Qwen38FlashNextBlock`] with fused RMSNorm+Q8_1 on
-/// small ROCm verify/decode windows (`rows <= 8`, `GRIM_QWEN4_FUSED_NORM` on).
+/// small ROCm verify/decode windows (`0 < rows <= 8`, `GRIM_QWEN4_FUSED_NORM=1`).
 /// Returns the F32 normalized rows plus, when fused, the non-owning Q8_1
 /// scratch tensor that downstream q8_1 consumers can reuse without a second
 /// `launch_quantize_q8_1`. Larger rows or non-ROCm/F32 inputs take the legacy
@@ -3171,7 +3213,9 @@ fn qwen4_block_norm(
     eps: f32,
 ) -> Result<(Tensor, Option<RocmStorage>)> {
     if qwen4_fused_norm_enabled()
+        && rows > 0
         && rows <= 8
+        && dim > 0
         && dim % 32 == 0
         && x.shape().elem_count() == rows * dim
         && x.dtype() == grim_tensor::DType::F32
@@ -4138,9 +4182,9 @@ impl Qwen38FlashNextBlock {
         let seq_len = x.shape().dims()[0];
 
         // 1. Attention sub-layer with HC Prepare/Inject. For small verify/decode
-        // windows (GRIM_QWEN4_FUSED_NORM on) the input RMSNorm emits both F32
-        // normalized rows and Q8_1 activations in one launch, skipping the separate
-        // `launch_quantize_q8_1` in `linear_decode_shared_q81`.
+        // windows (GRIM_QWEN4_FUSED_NORM=1, opt-in) the input RMSNorm emits
+        // both F32 normalized rows and Q8_1 activations in one launch, skipping
+        // the separate `launch_quantize_q8_1` in `linear_decode_shared_q81`.
         let (x_norm_attn, branch_attn, attn_q81) =
             if x.shape().dims().last() == Some(&cfg.hidden_size) {
                 let (normed, q81) = qwen4_block_norm(
@@ -10325,6 +10369,57 @@ mod moe_d2d_parity_tests {
             }
         }
         out
+    }
+
+    /// Non-GPU env A/B test for the `Qwen38MoeBlock` verify-window router arm.
+    /// `GRIM_QWEN4_ROUTER_PER_ROW=0|false|off|no` enables the batched 4-row arm
+    /// for `2..=8` rows and falls back to `Linear::forward` outside; any other
+    /// value (including unset / `1` / `true`) keeps the legacy per-row router.
+    #[test]
+    fn router_4row_arm_env_ab_row_window() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let key = "GRIM_QWEN4_ROUTER_PER_ROW";
+        let prev = std::env::var(key).ok();
+        let (hidden, inter, n_exp) = (64usize, 64usize, 4usize);
+        let block = make_block(None, hidden, inter, n_exp);
+        let x_for = |rows: usize| cpu_tensor(rand_vec(rows * hidden, 0x41), Shape::new(vec![rows, hidden]));
+
+        // A/B arm on: standard truthy disabling values enable the 4-row policy.
+        for val in ["0", "false", "off", "no", "OFF"] {
+            unsafe { std::env::set_var(key, val) };
+            assert!(qwen4_router_4row_gemv_enabled(), "val={val}");
+            for rows in 0..=12usize {
+                let x = x_for(rows);
+                assert_eq!(
+                    block.router_4row_policy(&x, rows, n_exp, hidden),
+                    (2..=8).contains(&rows),
+                    "val={val} rows={rows}: wrong 4-row router arm policy"
+                );
+            }
+            // CPU storage always falls back to the legacy `Linear::forward`.
+            assert!(!block.router_4row_rocm_storage(&x_for(4)));
+        }
+        // A/B arm off: legacy per-row router for every row count.
+        for val in ["1", "true", "on", "yes", ""] {
+            unsafe { std::env::set_var(key, val) };
+            assert!(!qwen4_router_4row_gemv_enabled(), "val={val}");
+            for rows in 0..=12usize {
+                let x = x_for(rows);
+                assert!(
+                    !block.router_4row_policy(&x, rows, n_exp, hidden),
+                    "val={val} rows={rows}: expected legacy per-row router"
+                );
+            }
+        }
+        unsafe { std::env::remove_var(key) };
+        assert!(!qwen4_router_4row_gemv_enabled(), "unset defaults to per-row");
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
     }
 
     #[test]
