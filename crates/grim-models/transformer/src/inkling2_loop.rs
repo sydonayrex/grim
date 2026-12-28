@@ -6717,7 +6717,20 @@ impl Inkling2Loop {
                     let gu_all = rocm0.zeros(&Shape::new(vec![total_k, 2 * inter]), grim_tensor::DType::F32)?;
                     let rows_all = rocm0.zeros(&Shape::new(vec![total_k, hidden]), grim_tensor::DType::F32)?;
                     if expert_ptrs_enabled() {
-                        if let Some(pt) = bank.expert_ptrs.as_ref() {
+                        let layout_pair = bank
+                            .iq4nl_gpu0
+                            .as_ref()
+                            .or_else(|| bank.iq4nl_gpu1.as_ref().map(|(_, b)| b))
+                            .map(|b| (b.w13_layout, b.w2_layout));
+                        let fmt_pair = layout_pair.and_then(|(l13, l2)| {
+                            let f = |l: BankLayout| match l {
+                                BankLayout::Iq4Nl => Some(7i32),
+                                BankLayout::Q3K => Some(3i32),
+                                _ => None,
+                            };
+                            Some((f(l13)?, f(l2)?))
+                        });
+                        if let (Some((w13_fmt, w2_fmt)), Some(pt)) = (fmt_pair, bank.expert_ptrs.as_ref()) {
                             if let (
                                 Some(w13_ptrs),
                                 Some(w2_ptrs),
@@ -6735,7 +6748,7 @@ impl Inkling2Loop {
                             ) {
                                 rocm0
                                     .launch_ghost_raven_qwen4_moe_grouped(
-                                        7,
+                                        w13_fmt,
                                         x_q81_r,
                                         w13_ptrs,
                                         ids_r,
@@ -6759,7 +6772,7 @@ impl Inkling2Loop {
                                 if let Some(act_q81_r) = inkling2_rocm_storage(h_q81.as_ref()) {
                                     rocm0
                                         .launch_ghost_raven_qwen4_moe_grouped(
-                                            7,
+                                            w2_fmt,
                                             act_q81_r,
                                             w2_ptrs,
                                             ids_r,
