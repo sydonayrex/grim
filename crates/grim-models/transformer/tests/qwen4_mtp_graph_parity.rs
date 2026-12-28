@@ -392,96 +392,116 @@ fn mid_window_reject_restores_base_row_state() -> CoreResult<()> {
         eprintln!("[SKIP] Qwen4MoE checkpoint not present");
         return Ok(());
     }
-    let provider = with_env("GRIM_MTP_DEPTH", "2", || {
-        with_env("GRIM_MTP_VERIFY_GRAPH", "1", load_qwen4_mtp_provider)
-    })?
-    .expect("Qwen4MtpProvider loaded at depth 2");
+    // Keep the provider, prefill, baseline and captured window under the same
+    // `GRIM_MTP_VERIFY_GRAPH=1` switch so every step sizes `device_caches` for
+    // all 40 trunk layers plus the MTP draft slot (41 total). With the switch
+    // off, the baseline leaves `device_caches[num_layers]` as `None` and the
+    // bitwise state comparison against the restored draft slot is guaranteed
+    // to fail with a length mismatch.
+    with_env("GRIM_MTP_VERIFY_GRAPH", "1", || -> CoreResult<()> {
+        let provider =
+            with_env("GRIM_MTP_DEPTH", "2", load_qwen4_mtp_provider)?.expect("Qwen4MtpProvider loaded at depth 2");
 
-    let wrapped = wrap_qwen4(&provider);
-    let mut sess = wrapped.new_session();
-    sess.set_sampling_greedy(true);
-    let prompt = fixed_prompt_ids(24);
-    let pre_ids = grim_backend_cpu::cpu_tensor(
-        prompt.iter().map(|&t| t as f32).collect(),
-        Shape::new(vec![prompt.len()]),
-    );
-    let pre_pos = grim_backend_cpu::cpu_tensor(
-        (0..prompt.len()).map(|i| i as f32).collect(),
-        Shape::new(vec![prompt.len()]),
-    );
-    wrapped.forward(sess.as_mut(), &pre_ids, &pre_pos, &[] as &[AdapterHandle])?;
+        let wrapped = wrap_qwen4(&provider);
+        let mut sess = wrapped.new_session();
+        sess.set_sampling_greedy(true);
+        let prompt = fixed_prompt_ids(24);
+        let pre_ids = grim_backend_cpu::cpu_tensor(
+            prompt.iter().map(|&t| t as f32).collect(),
+            Shape::new(vec![prompt.len()]),
+        );
+        let pre_pos = grim_backend_cpu::cpu_tensor(
+            (0..prompt.len()).map(|i| i as f32).collect(),
+            Shape::new(vec![prompt.len()]),
+        );
+        wrapped.forward(sess.as_mut(), &pre_ids, &pre_pos, &[] as &[AdapterHandle])?;
 
-    let pos = sess.current_pos() as u32;
-    let base_tok = prompt[prompt.len() - 1];
-    let hooks = sess.recurrent_hooks().expect("Qwen38RecurrentHooks");
-    let pre = hooks
-        .snapshot_recurrent(sess.model_state().expect("model state"), pos as usize)?
-        .expect("recurrent snapshot");
+        let pos = sess.current_pos() as u32;
+        let base_tok = prompt[prompt.len() - 1];
+        let hooks = sess.recurrent_hooks().expect("Qwen38RecurrentHooks");
+        let pre = hooks
+            .snapshot_recurrent(sess.model_state().expect("model state"), pos as usize)?
+            .expect("recurrent snapshot");
 
-    // No-draft baseline: a single eager base row at `base_tok`.
-    let _ = with_env("GRIM_MTP_VERIFY_GRAPH", "0", || {
-        wrapped.forward(
+        // No-draft baseline: a single base row at `base_tok` with the draft-slot
+        // device cache initialized (41 device_caches, matching the verify window).
+        let _ = wrapped.forward(
             sess.as_mut(),
             &scalar_row(base_tok),
             &scalar_row(pos),
             &[] as &[AdapterHandle],
-        )
-    })?;
-    let snapshot_states = |sess: &dyn SessionT| -> CoreResult<(Vec<Vec<u32>>, Vec<usize>, Option<usize>, Option<u32>)> {
-        let st = sess
-            .model_state()
-            .and_then(|s| s.downcast_ref::<Qwen38GdnSession>())
-            .expect("Qwen38GdnSession");
-        let mut states = Vec::new();
-        for dc_opt in &st.device_caches {
-            if let Some(dc) = dc_opt {
-                for t in [&dc.conv_state, &dc.ssm_state] {
-                    let bytes = read_rocm_bytes(t);
-                    let bits = bytes
-                        .chunks_exact(4)
-                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect();
-                    states.push(bits);
+        )?;
+        let snapshot_states = |sess: &dyn SessionT| -> CoreResult<(Vec<Vec<u32>>, Vec<usize>, Option<usize>, Option<u32>)> {
+            let st = sess
+                .model_state()
+                .and_then(|s| s.downcast_ref::<Qwen38GdnSession>())
+                .expect("Qwen38GdnSession");
+            let mut states = Vec::new();
+            for dc_opt in &st.device_caches {
+                if let Some(dc) = dc_opt {
+                    for t in [&dc.conv_state, &dc.ssm_state] {
+                        let bytes = read_rocm_bytes(t);
+                        let bits = bytes
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        states.push(bits);
+                    }
                 }
             }
-        }
-        let slot = provider.cfg.num_layers;
-        let arena = st.dev_kv.get(slot).and_then(|a| a.as_ref());
-        let kv_len = arena.map(|a| a.len);
-        let len_dev = arena.map(|a| {
-            let bytes = read_rocm_bytes(&a.len_dev);
-            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-        });
-        Ok((
-            states,
-            vec![
-                st.qsa_keys.get(slot).map_or(0, |v| v.len()),
-                st.kv_k.get(slot).map_or(0, |v| v.len()),
-                st.kv_v.get(slot).map_or(0, |v| v.len()),
-            ],
-            kv_len,
-            len_dev,
-        ))
-    };
-    let baseline = snapshot_states(sess.as_mut())?;
+            let slot = provider.cfg.num_layers;
+            let arena = st.dev_kv.get(slot).and_then(|a| a.as_ref());
+            let kv_len = arena.map(|a| a.len);
+            let len_dev = arena.map(|a| {
+                let bytes = read_rocm_bytes(&a.len_dev);
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            });
+            Ok((
+                states,
+                vec![
+                    st.qsa_keys.get(slot).map_or(0, |v| v.len()),
+                    st.kv_k.get(slot).map_or(0, |v| v.len()),
+                    st.kv_v.get(slot).map_or(0, |v| v.len()),
+                ],
+                kv_len,
+                len_dev,
+            ))
+        };
+        let baseline = snapshot_states(sess.as_mut())?;
+        let caches = &sess
+            .model_state()
+            .and_then(|s| s.downcast_ref::<Qwen38GdnSession>())
+            .expect("Qwen38GdnSession")
+            .device_caches;
+        assert_eq!(
+            caches.len(),
+            provider.cfg.num_layers + 1,
+            "baseline must size all trunk layers plus the MTP draft slot"
+        );
+        assert!(
+            caches.iter().all(|c| c.is_some()),
+            "baseline must initialize every device cache including draft slot {}",
+            provider.cfg.num_layers
+        );
 
-    // Rewind to pre-window, then run a captured M=3 verify and reject rows 1..2.
-    hooks.restore_recurrent(sess.model_state_mut().expect("model state"), pre.as_ref())?;
-    sess.set_pos(pos as usize);
-    let mut graph_slot: Option<Box<dyn std::any::Any + Send>> =
-        Some(Box::new(Qwen4MtpVerifyGraph::new(3)));
-    let window = [base_tok, 0u32, 0u32];
-    let logits = provider
-        .forward_verify_graph(&mut graph_slot, sess.as_mut(), &window, pos, 3)?
-        .expect("M=3 verify graph logits");
-    assert_eq!(logits.shape().dims(), &vec![3, provider.cfg.vocab_size]);
+        // Rewind to pre-window, then run a captured M=3 verify and reject rows 1..2.
+        hooks.restore_recurrent(sess.model_state_mut().expect("model state"), pre.as_ref())?;
+        sess.set_pos(pos as usize);
+        let mut graph_slot: Option<Box<dyn std::any::Any + Send>> =
+            Some(Box::new(Qwen4MtpVerifyGraph::new(3)));
+        let window = [base_tok, 0u32, 0u32];
+        let logits = provider
+            .forward_verify_graph(&mut graph_slot, sess.as_mut(), &window, pos, 3)?
+            .expect("M=3 verify graph logits");
+        assert_eq!(logits.shape().dims(), &vec![3, provider.cfg.vocab_size]);
 
-    let restored = provider.restore_verify_graph_row(&mut graph_slot, sess.as_mut(), 0)?;
-    assert!(restored, "mid-window reject must restore row 0 checkpoint");
-    let got = snapshot_states(sess.as_mut())?;
-    assert_eq!(got.0, baseline.0, "GDN conv/ssm state must match the no-draft baseline bitwise");
-    assert_eq!(got.1, baseline.1, "draft slot qsa/k/v lengths must match baseline");
-    assert_eq!(got.2, baseline.2, "draft slot device KV length must match baseline");
-    assert_eq!(got.3, baseline.3, "draft slot device KV length scalar must match baseline");
-    Ok(())
+        let restored = provider.restore_verify_graph_row(&mut graph_slot, sess.as_mut(), 0)?;
+        assert!(restored, "mid-window reject must restore row 0 checkpoint");
+        let got = snapshot_states(sess.as_mut())?;
+        assert_eq!(got.0, baseline.0, "GDN conv/ssm state must match the no-draft baseline bitwise");
+        assert_eq!(got.1, baseline.1, "draft slot qsa/k/v lengths must match baseline");
+        assert_eq!(got.2, baseline.2, "draft slot device KV length must match baseline");
+        assert_eq!(got.3, baseline.3, "draft slot device KV length scalar must match baseline");
+        Ok(())
+    })
 }

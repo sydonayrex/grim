@@ -216,7 +216,12 @@ impl VerifyGraphState {
                 pre_mark.steps.get(row - 1)
             };
             let mut mark = pre_mark.clone();
-            mark.pos = pre_mark.pos.saturating_add(1 + row as u32);
+            // `DraftSlotMark.pos` is the last committed token position (the
+            // base row's position at `pre_mark.pos` plus `row` accepted draft
+            // rows), NOT `1 + row`: eager `predict_mtp_tokens_after_forward`
+            // compares `mark.pos` against `session.current_pos() - 1` to fire
+            // post-reject truncation on host-QSA fallback.
+            mark.pos = pre_mark.pos.saturating_add(row as u32);
             if let Some(sm) = step {
                 mark.qsa_len = sm.qsa_len;
                 mark.k_len = sm.k_len;
@@ -227,17 +232,21 @@ impl VerifyGraphState {
                     mark.cache = Some(cache.clone());
                 }
             } else if row == 0 {
-                // Base row: on the default device-QSA pool path the host mirror
-                // does not advance, while the device KV arena advances by one.
-                mark.dev_len = pre_mark.dev_len.map(|v| v.saturating_add(1));
-                mark.pool_appended = pre_mark.pool_appended.map(|v| v.saturating_add(1));
+                // Base row: zero accepted drafts. On the default device-QSA
+                // pool path the host mirror does not advance and the draft
+                // slot's device KV arena does not advance either (only the
+                // trunk layers commit the base row).
+                mark.dev_len = pre_mark.dev_len;
+                mark.pool_appended = pre_mark.pool_appended;
             } else {
-                // Bonus/padding row with no draft-step mark.
-                mark.qsa_len = pre_mark.qsa_len.saturating_add(1 + row);
-                mark.k_len = pre_mark.k_len.saturating_add(1 + row);
-                mark.v_len = pre_mark.v_len.saturating_add(1 + row);
-                mark.dev_len = pre_mark.dev_len.map(|v| v.saturating_add(1 + row));
-                mark.pool_appended = pre_mark.pool_appended.map(|v| v.saturating_add(1 + row));
+                // Bonus/padding row with no draft-step mark: `row` accepted
+                // draft rows (the draft slot runs `captured_m - 1` rows, not
+                // `captured_m`).
+                mark.qsa_len = pre_mark.qsa_len.saturating_add(row);
+                mark.k_len = pre_mark.k_len.saturating_add(row);
+                mark.v_len = pre_mark.v_len.saturating_add(row);
+                mark.dev_len = pre_mark.dev_len.map(|v| v.saturating_add(row));
+                mark.pool_appended = pre_mark.pool_appended.map(|v| v.saturating_add(row));
             }
             mark.steps = pre_mark.steps[..pre_mark.steps.len().min(row)].to_vec();
             staged.push((pre_qsa_tail.to_vec(), mark));
@@ -702,7 +711,7 @@ pub fn capture_or_replay_verify_gdn_step(
     // Checkpoints are now recorded (captured+replayed or replayed). Commit the
     // host-staged QSA tail rings and DraftSlotMarks OUTSIDE capture; this is the
     // only place `rows_saved` advances.
-    rollback.commit_window_metadata(&staged_meta)?;
+    rollback.commit_window_metadata(staged_meta)?;
 
     // When the real window was shorter than the captured shape, the padding rows
     // advanced the live recurrent state: rewind to the last real row's checkpoint.
@@ -1126,8 +1135,19 @@ mod tests {
         for row in 0..captured_m {
             let (tail, mark) = state.staged_metadata(row).expect("staged row");
             assert_eq!(tail, &[1.0, 2.0]);
-            assert_eq!(mark.pos, 11 + row as u32);
+            // Eager `DraftSlotMark.pos` is the last committed token position:
+            // after `row` accepted drafts, `session.current_pos() - 1` is also
+            // `pre_mark.pos + row`, so host-QSA post-reject truncation fires.
+            assert_eq!(mark.pos, 10 + row as u32);
+            let pos_after_reject = pre_mark.pos.saturating_add(row as u32);
+            assert_eq!(mark.pos, pos_after_reject, "row {row}: truncation must fire");
         }
+        assert_eq!(
+            state.staged_metadata(0).expect("row 0").1.dev_len,
+            Some(7),
+            "base row commits zero draft rows to the draft slot"
+        );
+        assert_eq!(state.staged_metadata(1).expect("row 1").1.dev_len, Some(8));
         assert_eq!(state.staged_metadata(1).expect("row 1").1.k_len, 8);
         assert_eq!(state.staged_metadata(2).expect("row 2").1.k_len, 9);
         assert!(state.staged_metadata(captured_m).is_none());
