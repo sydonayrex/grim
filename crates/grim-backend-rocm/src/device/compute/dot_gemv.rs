@@ -4416,6 +4416,67 @@ impl RocmDevice {
         )
     }
 
+    /// 4-wave (`block=128`) pointer-table GhostRaven MoE GEMV over `B_ptrs[e]`.
+    /// Dispatches `grim_ghost_raven_{iq4nl,q3k}_q81_moe_grouped_ptrs`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_ghost_raven_moe_grouped_ptrs(
+        &self,
+        fmt: i32,
+        act_q81: &RocmStorage,
+        b_ptrs: &RocmStorage,
+        expert_ids: &RocmStorage,
+        expert_weights: &RocmStorage,
+        out_storage: &RocmStorage,
+        k_top: usize,
+        n: usize,
+        k: usize,
+        input_per_expert: i32,
+        scatter_add: bool,
+        s2: f32,
+    ) -> Result<*mut c_void> {
+        let entry = match fmt {
+            7 if k % 32 == 0 => "grim_ghost_raven_iq4nl_q81_moe_grouped_ptrs",
+            3 if k % 256 == 0 => "grim_ghost_raven_q3k_q81_moe_grouped_ptrs",
+            _ => {
+                return Err(Error::Backend(format!(
+                    "launch_ghost_raven_moe_grouped_ptrs: unsupported fmt={fmt} for K={k}"
+                )));
+            }
+        };
+        let _dev_guard = crate::DeviceGuard::set(self.ordinal as i32);
+        let mut a = act_q81.device_ptr_checked()? as *mut c_void;
+        let mut b = b_ptrs.device_ptr_checked()? as *mut c_void;
+        let mut ids = expert_ids.device_ptr_checked()? as *mut c_void;
+        let mut wts = expert_weights.device_ptr_checked()? as *mut c_void;
+        let mut c = out_storage.device_ptr_checked()? as *mut c_void;
+        let mut k_top_i = k_top as i32;
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let mut ipe_i = input_per_expert;
+        let mut sa_i = if scatter_add { 1i32 } else { 0i32 };
+        let mut s2_f = s2;
+        let grid = HipDim3::new(n.div_ceil(16) as u32, k_top as u32, 1);
+        let block = HipDim3::new(128, 1, 1);
+        self.launch_compute_kernel(
+            entry,
+            grid,
+            block,
+            &mut [
+                arg(&mut a),
+                arg(&mut b),
+                arg(&mut ids),
+                arg(&mut wts),
+                arg(&mut c),
+                arg(&mut k_top_i),
+                arg(&mut n_i),
+                arg(&mut k_i),
+                arg(&mut ipe_i),
+                arg(&mut sa_i),
+                arg(&mut s2_f),
+            ],
+        )
+    }
+
     /// GhostCrow Qwen4 fused `gate+up` grouped MoE GEMV (`GRIM_QWEN4_PAIR=1`).
     ///
     /// Replaces two separate projection launches with

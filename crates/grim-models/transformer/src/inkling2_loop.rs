@@ -6747,17 +6747,20 @@ impl Inkling2Loop {
                                 inkling2_rocm_storage(rows_all.as_ref()),
                             ) {
                                 rocm0
-                                    .launch_ghost_raven_qwen4_moe_grouped(
+                                    .launch_ghost_raven_moe_grouped_ptrs(
                                         w13_fmt,
                                         x_q81_r,
                                         w13_ptrs,
                                         ids_r,
+                                        grim_backend_rocm::as_rocm(wts_dev.as_ref())
+                                            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
                                         gu_r,
-                                        seq,
-                                        k_top,
+                                        total_k,
                                         2 * inter,
                                         hidden,
-                                        true,
+                                        k_top as i32,
+                                        false,
+                                        1.0,
                                     )
                                     .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
                                 let h_q81 = rocm0.inkling2_moe_swiglu_softcap_q8_1(
@@ -6771,17 +6774,20 @@ impl Inkling2Loop {
                                 )?;
                                 if let Some(act_q81_r) = inkling2_rocm_storage(h_q81.as_ref()) {
                                     rocm0
-                                        .launch_ghost_raven_qwen4_moe_grouped(
+                                        .launch_ghost_raven_moe_grouped_ptrs(
                                             w2_fmt,
                                             act_q81_r,
                                             w2_ptrs,
                                             ids_r,
+                                            grim_backend_rocm::as_rocm(wts_dev.as_ref())
+                                                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
                                             rows_r,
-                                            seq,
-                                            k_top,
+                                            total_k,
                                             hidden,
                                             inter,
+                                            1,
                                             false,
+                                            1.0,
                                         )
                                         .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
                                     rocm0.launch_moe_rows_reduce_w_batched(
