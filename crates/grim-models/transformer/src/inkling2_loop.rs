@@ -12901,6 +12901,17 @@ impl Inkling2MtpHead {
         let mut preds = Vec::with_capacity(depth);
         let d_vocab = d2t.len();
 
+        let rocm_opt = match &self.device {
+            Device::Rocm(o) => Some(grim_backend_rocm::RocmDevice::shared(*o as usize)),
+            _ => None,
+        };
+        let argmax_out_dev = if let Some(rocm) = &rocm_opt {
+            use grim_tensor::CoreTensorOps;
+            rocm.zeros(&Shape::new(vec![1]), grim_tensor::DType::U32).ok()
+        } else {
+            None
+        };
+
         for step in 0..depth {
             let (emb_raw, t2d_hit) = if let (Some(de), Some(t2d)) = (&self.draft_embd, &self.t2d) {
                 if let Some(&d_id) = t2d.get(&cur_tok) {
@@ -12922,78 +12933,198 @@ impl Inkling2MtpHead {
             }
 
             let cur_pos = draft_pos + step;
-            for (li, layer) in self.layers.iter().enumerate() {
-                let xn = rms_norm(&x, Some(&layer.input_norm), eps, h);
-                let q_raw = linear_on_device(&self.device, &layer.q_proj, &xn, 1, h);
-                let k_self = linear_on_device(&self.device, &layer.k_proj, &xn, 1, h);
-                let v_self = linear_on_device(&self.device, &layer.v_proj, &xn, 1, h);
-                let mut q = rms_norm(&q_raw, Some(&layer.q_norm), eps, hd);
-                let mut ks = rms_norm(&k_self, Some(&layer.k_norm), eps, hd);
-                apply_rope_neox_f32(&mut q, 1, nh, hd, cur_pos, theta);
-                apply_rope_neox_f32(&mut ks, 1, nkv, hd, cur_pos, theta);
-                self_k[li].extend_from_slice(&ks);
-                self_v[li].extend_from_slice(&v_self);
+            let (draft_id, next_state) = if let Some(rocm) = &rocm_opt {
+                let x_dev = self.draft_upload(&x, 1, h)?;
+                for (li, layer) in self.layers.iter().enumerate() {
+                    let w_in = self.draft_norm_weight_tensor(&format!("in{li}"), &layer.input_norm)?;
+                    let xn = rocm.inkling2_rmsnorm(x_dev.storage().as_ref(), Some(w_in.storage().as_ref()), 1, h, eps)?;
+                    let xn_t = self.wrap_box(xn.0, 1, h);
+                    let q_dev = layer.q_proj.forward(&xn_t)?;
+                    let k_dev = layer.k_proj.forward(&xn_t)?;
+                    let v_dev = layer.v_proj.forward(&xn_t)?;
+                    let w_qn = self.draft_norm_weight_tensor(&format!("qn{li}"), &layer.q_norm)?;
+                    let w_kn = self.draft_norm_weight_tensor(&format!("kn{li}"), &layer.k_norm)?;
+                    let qn = rocm.inkling2_rmsnorm(q_dev.storage().as_ref(), Some(w_qn.storage().as_ref()), nh, hd, eps)?;
+                    let kn = rocm.inkling2_rmsnorm(k_dev.storage().as_ref(), Some(w_kn.storage().as_ref()), nkv, hd, eps)?;
+                    let mut q = self.draft_to_host(&self.wrap_box(qn.0, nh, hd));
+                    let mut ks = self.draft_to_host(&self.wrap_box(kn.0, nkv, hd));
+                    let v_self = self.draft_to_host(&v_dev);
+                    apply_rope_neox_f32(&mut q, 1, nh, hd, cur_pos, theta);
+                    apply_rope_neox_f32(&mut ks, 1, nkv, hd, cur_pos, theta);
+                    self_k[li].extend_from_slice(&ks);
+                    self_v[li].extend_from_slice(&v_self);
 
-                let total_ctx = kv.k_ctx[li].len() / kv_row;
-                let win = windows.get(li).copied().unwrap_or(1024);
-                let ctx_t0 = total_ctx.saturating_sub(win);
-                let n_self = step + 1;
-                let kc_all = &kv.k_ctx[li];
-                let vc_all = &kv.v_ctx[li];
+                    let total_ctx = kv.k_ctx[li].len() / kv_row;
+                    let win = windows.get(li).copied().unwrap_or(1024);
+                    let ctx_t0 = total_ctx.saturating_sub(win);
+                    let n_self = step + 1;
+                    let kc_all = &kv.k_ctx[li];
+                    let vc_all = &kv.v_ctx[li];
 
-                let mut attn = vec![0.0f32; nh * hd];
-                for head in 0..nh {
-                    let kv_h = head / groups;
-                    let qh = &q[head * hd..(head + 1) * hd];
-                    let mut scores = Vec::with_capacity(total_ctx - ctx_t0 + n_self);
-                    let mut best = f32::NEG_INFINITY;
-                    for t in ctx_t0..total_ctx {
-                        let khc = &kc_all[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
-                        let zc = scale * qh.iter().zip(khc).map(|(a, b)| a * b).sum::<f32>();
-                        if zc > best { best = zc; }
-                        scores.push((true, t, zc));
-                    }
-                    for t in 0..n_self {
-                        let kh = &self_k[li][t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
-                        let z = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
-                        if z > best { best = z; }
-                        scores.push((false, t, z));
-                    }
-                    let exps: Vec<f32> = scores.iter().map(|(_, _, z)| (z - best).exp()).collect();
-                    let inv = 1.0 / exps.iter().sum::<f32>().max(1e-12);
-                    for ((is_ctx, t, _), &e) in scores.iter().zip(&exps) {
-                        let w = e * inv;
-                        let vh = if *is_ctx {
-                            &vc_all[*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
-                        } else {
-                            &self_v[li][*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
-                        };
-                        for d in 0..hd {
-                            attn[head * hd + d] += w * vh[d];
+                    let mut attn = vec![0.0f32; nh * hd];
+                    for head in 0..nh {
+                        let kv_h = head / groups;
+                        let qh = &q[head * hd..(head + 1) * hd];
+                        let mut scores = Vec::with_capacity(total_ctx - ctx_t0 + n_self);
+                        let mut best = f32::NEG_INFINITY;
+                        for t in ctx_t0..total_ctx {
+                            let khc = &kc_all[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                            let zc = scale * qh.iter().zip(khc).map(|(a, b)| a * b).sum::<f32>();
+                            if zc > best { best = zc; }
+                            scores.push((true, t, zc));
+                        }
+                        for t in 0..n_self {
+                            let kh = &self_k[li][t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                            let z = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
+                            if z > best { best = z; }
+                            scores.push((false, t, z));
+                        }
+                        let exps: Vec<f32> = scores.iter().map(|(_, _, z)| (z - best).exp()).collect();
+                        let inv = 1.0 / exps.iter().sum::<f32>().max(1e-12);
+                        for ((is_ctx, t, _), &e) in scores.iter().zip(&exps) {
+                            let w = e * inv;
+                            let vh = if *is_ctx {
+                                &vc_all[*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                            } else {
+                                &self_v[li][*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                            };
+                            for d in 0..hd {
+                                attn[head * hd + d] += w * vh[d];
+                            }
                         }
                     }
+                    let attn_t = self.draft_upload(&attn, 1, nh * hd)?;
+                    let o_dev = layer.o_proj.forward(&attn_t)?;
+                    let w_pa = self.draft_norm_weight_tensor(&format!("pa{li}"), &layer.post_attn_norm)?;
+                    let mn = rocm.inkling2_add_rmsnorm(x_dev.storage().as_ref(), o_dev.storage().as_ref(), Some(w_pa.storage().as_ref()), 1, h, eps)?;
+                    let mn_t = self.wrap_box(mn.0, 1, h);
+                    let gate_dev = layer.gate_proj.forward(&mn_t)?;
+                    let up_dev = layer.up_proj.forward(&mn_t)?;
+                    let sw_dev = {
+                        use grim_tensor::CoreTensorOps;
+                        rocm.silu_mul(gate_dev.storage().as_ref(), up_dev.storage().as_ref(), &Shape::new(vec![1, inter]))?.0
+                    };
+                    let sw_t = self.wrap_box(sw_dev, 1, inter);
+                    let down_dev = layer.down_proj.forward(&sw_t)?;
+                    rocm.inkling2_add_inplace(x_dev.storage().as_ref(), down_dev.storage().as_ref(), h)?;
                 }
-                let o = linear_on_device(&self.device, &layer.o_proj, &attn, 1, nh * hd);
-                for (xi, oi) in x.iter_mut().zip(&o) {
-                    *xi += oi;
-                }
-                let mn = rms_norm(&x, Some(&layer.post_attn_norm), eps, h);
-                let gate = linear_on_device(&self.device, &layer.gate_proj, &mn, 1, h);
-                let up = linear_on_device(&self.device, &layer.up_proj, &mn, 1, h);
-                let swiglu: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| g * sigmoid(g) * u).collect();
-                let down = linear_on_device(&self.device, &layer.down_proj, &swiglu, 1, inter);
-                for (xi, di) in x.iter_mut().zip(&down) {
-                    *xi += di;
-                }
-            }
-
-            let h_normed = if let Some(ref nw) = self.norm {
-                rms_norm(&x, Some(nw), eps, h)
+                let h_normed_t = if let Some(ref nw) = self.norm {
+                    let w_fin = self.draft_norm_weight_tensor("final", nw)?;
+                    let fin = rocm.inkling2_rmsnorm(x_dev.storage().as_ref(), Some(w_fin.storage().as_ref()), 1, h, eps)?;
+                    self.wrap_box(fin.0, 1, h)
+                } else {
+                    x_dev.clone()
+                };
+                let logits_dev = d_out.forward(&h_normed_t)?;
+                let d_id = if let (Some(ao), Some(lp)) = (&argmax_out_dev, logits_dev.storage().device_ptr()) {
+                    let _ = rocm.gpu_argmax_into_dev(lp, d_vocab, ao.device_ptr().unwrap_or(0));
+                    let bytes = ao
+                        .as_any()
+                        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                        .and_then(|s| s.copy_to_host().ok())
+                        .unwrap_or_default();
+                    if bytes.len() >= 4 {
+                        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                    } else {
+                        let logits_v = logits_dev.to_vec_f32()?;
+                        argmax_first_wins(&logits_v, d_vocab)
+                    }
+                } else {
+                    let logits_v = logits_dev.to_vec_f32()?;
+                    argmax_first_wins(&logits_v, d_vocab)
+                };
+                let ns = if step + 1 < depth {
+                    if let Some(ref rn) = self.rec_norm {
+                        let w_rn = self.draft_norm_weight_tensor("rec_norm", rn)?;
+                        let st_dev = rocm.inkling2_rmsnorm(x_dev.storage().as_ref(), Some(w_rn.storage().as_ref()), 1, h, eps)?;
+                        self.draft_to_host(&self.wrap_box(st_dev.0, 1, h))
+                    } else {
+                        self.draft_to_host(&x_dev)
+                    }
+                } else {
+                    Vec::new()
+                };
+                (d_id, ns)
             } else {
-                x.clone()
+                for (li, layer) in self.layers.iter().enumerate() {
+                    let xn = rms_norm(&x, Some(&layer.input_norm), eps, h);
+                    let q_raw = linear_on_device(&self.device, &layer.q_proj, &xn, 1, h);
+                    let k_self = linear_on_device(&self.device, &layer.k_proj, &xn, 1, h);
+                    let v_self = linear_on_device(&self.device, &layer.v_proj, &xn, 1, h);
+                    let mut q = rms_norm(&q_raw, Some(&layer.q_norm), eps, hd);
+                    let mut ks = rms_norm(&k_self, Some(&layer.k_norm), eps, hd);
+                    apply_rope_neox_f32(&mut q, 1, nh, hd, cur_pos, theta);
+                    apply_rope_neox_f32(&mut ks, 1, nkv, hd, cur_pos, theta);
+                    self_k[li].extend_from_slice(&ks);
+                    self_v[li].extend_from_slice(&v_self);
+
+                    let total_ctx = kv.k_ctx[li].len() / kv_row;
+                    let win = windows.get(li).copied().unwrap_or(1024);
+                    let ctx_t0 = total_ctx.saturating_sub(win);
+                    let n_self = step + 1;
+                    let kc_all = &kv.k_ctx[li];
+                    let vc_all = &kv.v_ctx[li];
+
+                    let mut attn = vec![0.0f32; nh * hd];
+                    for head in 0..nh {
+                        let kv_h = head / groups;
+                        let qh = &q[head * hd..(head + 1) * hd];
+                        let mut scores = Vec::with_capacity(total_ctx - ctx_t0 + n_self);
+                        let mut best = f32::NEG_INFINITY;
+                        for t in ctx_t0..total_ctx {
+                            let khc = &kc_all[t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                            let zc = scale * qh.iter().zip(khc).map(|(a, b)| a * b).sum::<f32>();
+                            if zc > best { best = zc; }
+                            scores.push((true, t, zc));
+                        }
+                        for t in 0..n_self {
+                            let kh = &self_k[li][t * kv_row + kv_h * hd..t * kv_row + (kv_h + 1) * hd];
+                            let z = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
+                            if z > best { best = z; }
+                            scores.push((false, t, z));
+                        }
+                        let exps: Vec<f32> = scores.iter().map(|(_, _, z)| (z - best).exp()).collect();
+                        let inv = 1.0 / exps.iter().sum::<f32>().max(1e-12);
+                        for ((is_ctx, t, _), &e) in scores.iter().zip(&exps) {
+                            let w = e * inv;
+                            let vh = if *is_ctx {
+                                &vc_all[*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                            } else {
+                                &self_v[li][*t * kv_row + kv_h * hd..*t * kv_row + (kv_h + 1) * hd]
+                            };
+                            for d in 0..hd {
+                                attn[head * hd + d] += w * vh[d];
+                            }
+                        }
+                    }
+                    let o = linear_on_device(&self.device, &layer.o_proj, &attn, 1, nh * hd);
+                    for (xi, oi) in x.iter_mut().zip(&o) {
+                        *xi += oi;
+                    }
+                    let mn = rms_norm(&x, Some(&layer.post_attn_norm), eps, h);
+                    let gate = linear_on_device(&self.device, &layer.gate_proj, &mn, 1, h);
+                    let up = linear_on_device(&self.device, &layer.up_proj, &mn, 1, h);
+                    let swiglu: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| g * sigmoid(g) * u).collect();
+                    let down = linear_on_device(&self.device, &layer.down_proj, &swiglu, 1, inter);
+                    for (xi, di) in x.iter_mut().zip(&down) {
+                        *xi += di;
+                    }
+                }
+
+                let h_normed = if let Some(ref nw) = self.norm {
+                    rms_norm(&x, Some(nw), eps, h)
+                } else {
+                    x.clone()
+                };
+                let logits_v = linear_on_device(&self.device, d_out, &h_normed, 1, h);
+                let d_id = argmax_first_wins(&logits_v, d_vocab);
+                let ns = if step + 1 < depth {
+                    rms_norm(&x, self.rec_norm.as_deref(), eps, h)
+                } else {
+                    Vec::new()
+                };
+                (d_id, ns)
             };
-            let logits_v = linear_on_device(&self.device, d_out, &h_normed, 1, h);
-            let draft_id = argmax_first_wins(&logits_v, d_vocab);
             let next_tok = d2t.get(draft_id as usize).copied().unwrap_or(draft_id);
             if std::env::var_os("GRIM_DFLASH_STEP_TRACE").is_some() {
                 eprintln!(
@@ -13003,7 +13134,9 @@ impl Inkling2MtpHead {
             }
             preds.push(next_tok);
             cur_tok = next_tok;
-            state = rms_norm(&x, self.rec_norm.as_deref(), eps, h);
+            if step + 1 < depth {
+                state = next_state;
+            }
         }
         Ok(preds)
     }
