@@ -4300,6 +4300,13 @@ pub async fn cmd_run(
 
         // Accumulate and apply per-token stop/thinking rules. M3/native-MTP may emit multiple
         // tokens in one step; process them in order and truncate the block on stop/EOS.
+        // Cap the block at the remaining `--max-tokens` budget: a 3-token MTP
+        // commit with 2 tokens left previously overshot by one token, changing
+        // the greedy response vs plain M=1 decode.
+        let emitted_toks: Vec<u32> = emitted_toks
+            .into_iter()
+            .take(max_tokens.saturating_sub(generated))
+            .collect();
         let mut stop_generation = false;
         for next_token in emitted_toks {
             generated_tokens.push(next_token);

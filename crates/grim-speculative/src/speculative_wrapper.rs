@@ -52,7 +52,13 @@ fn mtp_verify_graph_enabled() -> bool {
 fn verify_row_history(emitted: &[u32], base_tok: u32, drafts: &[u32], row: usize) -> Vec<u32> {
     let mut h = Vec::with_capacity(emitted.len() + 1 + row);
     h.extend_from_slice(emitted);
-    h.push(base_tok);
+    // At the real verify call site `session.generated_history()` already ends
+    // with `base_tok` (the last emitted token from the previous step). Pushing
+    // it again double-counts the base in repeat-penalty history and can flip
+    // the penalized argmax away from plain decode's token.
+    if emitted.last().copied() != Some(base_tok) {
+        h.push(base_tok);
+    }
     h.extend_from_slice(&drafts[..row.min(drafts.len())]);
     h
 }
@@ -6398,6 +6404,20 @@ mod tests {
     /// Row history is `emitted + [base] + drafts[..row]`, not just `emitted`.
     /// token 5 only loses when the accepted draft `5` is included — this is the
     /// row-1 case that breaks if the draft is left out of the history.
+    #[test]
+    fn verify_row_history_does_not_double_count_base_token() {
+        // Real verify callers pass `session.generated_history()`, which already
+        // ends with `base_tok`. It must appear exactly once.
+        let h0 = verify_row_history(&[11, 12, 13], 13, &[5, 9], 0);
+        assert_eq!(h0, vec![11, 12, 13]);
+        let h1 = verify_row_history(&[11, 12, 13], 13, &[5, 9], 1);
+        assert_eq!(h1, vec![11, 12, 13, 5]);
+        let h2 = verify_row_history(&[11, 12, 13], 13, &[5, 9], 2);
+        assert_eq!(h2, vec![11, 12, 13, 5, 9]);
+        // Callers whose history does not yet contain the base still append it.
+        assert_eq!(verify_row_history(&[11, 12], 13, &[5], 0), vec![11, 12, 13]);
+    }
+
     #[test]
     fn row1_history_includes_the_preceding_draft() {
         let mut row = vec![0.0f32; 16];
