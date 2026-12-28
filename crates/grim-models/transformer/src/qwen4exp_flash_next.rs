@@ -8942,11 +8942,24 @@ impl Qwen38FlashNext {
             let mut ngram_hist = gdn_state.ngram_ctx.clone();
             ngram_hist.extend_from_slice(&ids_u32);
             let vram_trace = std::env::var_os("GRIM_VRAM_LAYER_TRACE").is_some();
-            let use_block_graph = (seq_len == 1 || seq_len == 2)
+            let graph_trace = std::env::var_os("GRIM_QWEN4_GRAPH_TRACE").is_some();
+            // T2.4 probes (both default off): M=3 block-graph capture and
+            // early capture start for MTP sessions. See docs/environment-variables.md.
+            let m3_block_graph = matches!(
+                std::env::var("GRIM_QWEN4_M3_BLOCK_GRAPH").as_deref(),
+                Ok("1") | Ok("true") | Ok("on")
+            );
+            let use_block_graph = (seq_len == 1 || seq_len == 2 || (seq_len == 3 && m3_block_graph))
                 && wide_stream
                 && qwen4_decode_graph_enabled()
                 && qwen4_fused_moe_enabled();
-            let graph_trace = std::env::var_os("GRIM_QWEN4_GRAPH_TRACE").is_some();
+            if graph_trace {
+                eprintln!(
+                    "[qwen4-graph] forward seq_len={seq_len} wide={wide_stream} seen={} use_block={use_block_graph} verify_graph={}",
+                    gdn_state.decode_steps_seen,
+                    crate::qwen4exp_decode_graph::active_verify_graph().is_some()
+                );
+            }
             let is_graphable_layer = |idx: usize, dev_kv_slice: &[Option<Qwen38DevKvArena>]| -> Option<usize> {
                 let layer = match self.layers.get(idx) {
                     Some(l) => l,
@@ -9129,7 +9142,13 @@ impl Qwen38FlashNext {
                                 let _ = rocm.set_yarn_pos_scratch_rows(&pos_u32, self.cfg.num_kv_heads);
                                 let mut just_captured = false;
                                 if !rocm.has_captured_graph(&key) {
-                                    if rocm.begin_graph_capture_force(&key).is_ok() {
+                                    let began = rocm.begin_graph_capture_force(&key);
+                                    if let Err(ref e) = began {
+                                        if graph_trace {
+                                            eprintln!("[qwen4-graph] begin_capture({key}) failed: {e}");
+                                        }
+                                    }
+                                    if began.is_ok() {
                                         let mut cur = in_buf.clone();
                                         let mut cap_ok = true;
                                         for k in i..j {
@@ -9286,7 +9305,14 @@ impl Qwen38FlashNext {
                     }
                 }
             }
-            if seq_len == 1 {
+            // T2.4 probe: MTP draft/verify windows are seq_len=2..=3 from step 0,
+            // so a plain seq_len=1 step may never occur, leaving Qwen4 block
+            // capture inactive. Opt-in; paired M=3 gain -1.8% is inside 3xMAD.
+            let early_graph = matches!(
+                std::env::var("GRIM_QWEN4_BLOCK_GRAPH_EARLY").as_deref(),
+                Ok("1") | Ok("true") | Ok("on")
+            );
+            if (seq_len == 1) || (early_graph && seq_len <= 8) {
                 gdn_state.decode_steps_seen += 1;
             }
             gdn_state.ngram_ctx =
