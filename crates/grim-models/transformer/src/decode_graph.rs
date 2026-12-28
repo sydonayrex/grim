@@ -19604,13 +19604,22 @@ impl crate::inkling2_loop::Inkling2Loop {
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|&n| n >= 64)
                 .unwrap_or(4096);
-            let mut g = self.get_or_create_decode_graph(kv_cap, seq)?;
+            let cap_seq = std::env::var("GRIM_INKLING2_GRAPH_M")
+                .or_else(|_| std::env::var("GRIM_DFLASH2_GRAPH_M"))
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .map(|n| n.max(seq))
+                .unwrap_or(seq);
+            let mut cap_tokens = tokens.to_vec();
+            cap_tokens.resize(cap_seq, *tokens.last().unwrap_or(&0));
+            let mut g = self.get_or_create_decode_graph(kv_cap, cap_seq)?;
             self.inkling2_attach_graph(session, g.buffers.max_ctx)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
             // Two executed warmups (kernel modules resolved; ring taps restored
             // by the walk's snapshot). The appended KV rows at pos..pos+seq are
             // overwritten identically by the first replay.
-            self.inkling2_forward_capture_step_n(&mut g, tokens, true)
+            self.inkling2_forward_capture_step_n(&mut g, &cap_tokens, true)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
             if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                 self.inkling2_debug_tap_digest("warmup1");
@@ -19624,7 +19633,7 @@ impl crate::inkling2_loop::Inkling2Loop {
                     warm_dbg.push(self.inkling2_read_dbg(o));
                 }
             }
-            self.inkling2_forward_capture_step_n(&mut g, tokens, true)
+            self.inkling2_forward_capture_step_n(&mut g, &cap_tokens, true)
                 .map_err(|e| grim_core::error::Error::Backend(e.to_string()))?;
             if std::env::var_os("GRIM_MTP_DEBUG").is_some() {
                 self.inkling2_debug_tap_digest("warmup2");

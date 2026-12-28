@@ -7045,99 +7045,87 @@ impl Inkling2Loop {
         // 100% on-device (GPU `R^T` rotation + `tb_moe` + `swiglu` + reduce),
         // zero host sync, HIP decode-graph capturable.
         if let (Some(ntb), Some(cb)) = (&self.layers[layer_idx].neutrino_tb, &self.trellis_codebook_dev) {
-            use grim_tensor::{CoreTensorOps, MemoryOps};
+            use grim_tensor::CoreTensorOps;
+            let total_k = seq * k_top;
             let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
-            let x_tok = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-            let a_rot_dev = rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
-            let gu_dev = rocm0.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
-            let h_rot_dev = rocm0.zeros(&Shape::new(vec![k_top, inter]), grim_tensor::DType::F32)?;
-            let out_rows = rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
-            let ids_tok = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::U32)?;
-            let wts_tok = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::F32)?;
-            let out_tok = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
-            for s in 0..seq {
-                let x_src: &dyn grim_tensor::BackendStorage = if seq == 1 {
-                    x_dev
-                } else {
-                    rocm0.copy_bytes_into(x_tok.as_ref(), 0, x_dev, s * hidden * 4, hidden * 4)?;
-                    x_tok.as_ref()
-                };
-                let (ids_src, wts_src): (&dyn grim_tensor::BackendStorage, &dyn grim_tensor::BackendStorage) = if seq == 1 {
-                    (ids_dev.as_ref(), wts_dev.as_ref())
-                } else {
-                    rocm0.copy_bytes_into(ids_tok.as_ref(), 0, ids_dev.as_ref(), s * k_top * 4, k_top * 4)?;
-                    rocm0.copy_bytes_into(wts_tok.as_ref(), 0, wts_dev.as_ref(), s * k_top * 4, k_top * 4)?;
-                    (ids_tok.as_ref(), wts_tok.as_ref())
-                };
-                crate::neutrino2_loader::dispatch_neutrino_rot_t(
-                    &rocm0,
-                    ntb,
-                    x_src,
-                    a_rot_dev.as_ref(),
-                    1,
-                    k_top as i32,
-                    false,
-                )
-                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-                crate::neutrino2_loader::dispatch_neutrino_tb_moe(
-                    &rocm0,
-                    ntb,
-                    cb.as_ref(),
-                    a_rot_dev.as_ref(),
-                    ids_src,
-                    gu_dev.as_ref(),
-                    k_top as i32,
-                    false,
-                )
-                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-                let (h_dev, _) = rocm0.inkling2_moe_swiglu_softcap(
-                    gu_dev.as_ref(),
-                    k_top,
-                    inter,
-                    1.0,
-                    self.cfg.mlp_gate_softcap,
-                    self.cfg.mlp_up_softcap,
-                    false,
-                )?;
-                crate::neutrino2_loader::dispatch_neutrino_rot_t(
-                    &rocm0,
-                    ntb,
-                    h_dev.as_ref(),
-                    h_rot_dev.as_ref(),
-                    k_top as i32,
-                    1,
-                    true,
-                )
-                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-                crate::neutrino2_loader::dispatch_neutrino_tb_moe(
-                    &rocm0,
-                    ntb,
-                    cb.as_ref(),
-                    h_rot_dev.as_ref(),
-                    ids_src,
-                    out_rows.as_ref(),
-                    k_top as i32,
-                    true,
-                )
-                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-                let out_dst: &dyn grim_tensor::BackendStorage = if seq == 1 {
-                    out0_dev.as_ref()
-                } else {
-                    out_tok.as_ref()
-                };
+            let a_rot_dev = rocm0.zeros(&Shape::new(vec![total_k, hidden]), grim_tensor::DType::F32)?;
+            let gu_dev = rocm0.zeros(&Shape::new(vec![total_k, 2 * inter]), grim_tensor::DType::F32)?;
+            let h_rot_dev = rocm0.zeros(&Shape::new(vec![total_k, inter]), grim_tensor::DType::F32)?;
+            let out_rows = rocm0.zeros(&Shape::new(vec![total_k, hidden]), grim_tensor::DType::F32)?;
+            crate::neutrino2_loader::dispatch_neutrino_rot_t(
+                &rocm0,
+                ntb,
+                x_dev,
+                a_rot_dev.as_ref(),
+                seq as i32,
+                k_top as i32,
+                false,
+            )
+            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            crate::neutrino2_loader::dispatch_neutrino_tb_moe(
+                &rocm0,
+                ntb,
+                cb.as_ref(),
+                a_rot_dev.as_ref(),
+                ids_dev.as_ref(),
+                gu_dev.as_ref(),
+                total_k as i32,
+                false,
+            )
+            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            let (h_dev, _) = rocm0.inkling2_moe_swiglu_softcap(
+                gu_dev.as_ref(),
+                total_k,
+                inter,
+                1.0,
+                self.cfg.mlp_gate_softcap,
+                self.cfg.mlp_up_softcap,
+                false,
+            )?;
+            crate::neutrino2_loader::dispatch_neutrino_rot_t(
+                &rocm0,
+                ntb,
+                h_dev.as_ref(),
+                h_rot_dev.as_ref(),
+                total_k as i32,
+                1,
+                true,
+            )
+            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            crate::neutrino2_loader::dispatch_neutrino_tb_moe(
+                &rocm0,
+                ntb,
+                cb.as_ref(),
+                h_rot_dev.as_ref(),
+                ids_dev.as_ref(),
+                out_rows.as_ref(),
+                total_k as i32,
+                true,
+            )
+            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            if seq == 1 {
                 rocm0.launch_moe_rows_reduce_w(
                     grim_backend_rocm::as_rocm(out_rows.as_ref())
                         .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
-                    grim_backend_rocm::as_rocm(wts_src)
+                    grim_backend_rocm::as_rocm(wts_dev.as_ref())
                         .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
-                    grim_backend_rocm::as_rocm(out_dst)
+                    grim_backend_rocm::as_rocm(out0_dev.as_ref())
                         .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
                     hidden,
                     k_top,
                 )?;
-                if seq > 1 {
-                    rocm0.copy_bytes_into(out0_dev.as_ref(), s * hidden * 4, out_tok.as_ref(), 0, hidden * 4)?;
-                }
+            } else {
+                rocm0.launch_moe_rows_reduce_w_batched(
+                    grim_backend_rocm::as_rocm(out_rows.as_ref())
+                        .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                    grim_backend_rocm::as_rocm(wts_dev.as_ref())
+                        .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                    grim_backend_rocm::as_rocm(out0_dev.as_ref())
+                        .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                    hidden,
+                    k_top,
+                    seq,
+                )?;
             }
             return Ok(out0_dev);
         }
@@ -8690,10 +8678,16 @@ impl Inkling2Loop {
         } else if seq > 1 && !full_logits && taps_needed {
             // Capture full-seq normed rows for taps, then keep only last row for logits.
             let (normed_all, _) = rocm0.inkling2_rmsnorm(pooled_dev.as_ref(), self.final_norm_dev.as_deref(), seq, hidden, eps)?;
-            tap_mtp(self.cfg.num_hidden_layers + self.cfg.loop_num_passes * 12, normed_all.as_ref(), &mut mtp_taps);
+            let tap48_src: &dyn grim_tensor::BackendStorage =
+                if std::env::var_os("GRIM_TAP48_PRE_NORM").is_some() {
+                    pooled_dev.as_ref()
+                } else {
+                    normed_all.as_ref()
+                };
+            tap_mtp(self.cfg.num_hidden_layers + self.cfg.loop_num_passes * 12, tap48_src, &mut mtp_taps);
             // Also directly target tap slot 48 (c_.n_visits = final normed hidden state).
             if let Some(pos48) = mtp_targets.iter().position(|&t| t == 48) {
-                if let Some(rs) = normed_all.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
+                if let Some(rs) = tap48_src.as_any().downcast_ref::<grim_backend_rocm::RocmStorage>() {
                     if let Ok(v) = rs.copy_to_host() {
                         let vals: Vec<f32> = v
                             .chunks_exact(4)
@@ -11214,7 +11208,7 @@ impl Inkling2Loop {
                 }
                 return;
             }
-            taps.push(vals);
+            taps.push(vals[..seq * self.cfg.hidden_size].to_vec());
             let _ = ord;
         }
         drop(gs_guard);
@@ -12436,7 +12430,7 @@ impl Inkling2MtpHead {
         let is_dflash = ws.has_tensor("d2t") && ws.scoped("draft_embd").has_tensor("weight");
         if is_dflash {
             // slot_idx is 1-based after `slot_idx += 1`: pass 0/1/2 exits (post L17) = 18, 30, 42; final = 48.
-            cfg.target_layer_ids = vec![17, 29, 41, 48];
+            cfg.target_layer_ids = vec![18, 30, 42, 48];
         }
         let h = cfg.hidden_size;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
@@ -12642,9 +12636,13 @@ impl Inkling2MtpHead {
             return;
         }
         let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
-        let empty_embeds = vec![0.0f32; self.cfg.hidden_size];
         let rows = refs.first().map(|r| r.len() / self.cfg.hidden_size).unwrap_or(1);
-        let _ = self.forward_draft_at(&refs, base_pos, rows, &empty_embeds);
+        if self.ctx_mix_ch.is_some() {
+            let _ = self.ingest_dflash_ctx(&refs, base_pos, rows);
+        } else {
+            let empty_embeds = vec![0.0f32; self.cfg.hidden_size];
+            let _ = self.forward_draft_at(&refs, base_pos, rows, &empty_embeds);
+        }
         let _ = cur_base_pos;
     }
 
@@ -12748,6 +12746,69 @@ impl Inkling2MtpHead {
     /// 3. Runs `depth` sequential steps (`seq=1` each) with per-layer windows `[1024, 8192, 1024]`,
     ///    causal self-KV over draft steps `0..=step`, `draft_output[32826]` + `d2t` mapping,
     ///    and `rec_norm * rms_norm(prev_h)` recurrence for `step > 0`.
+    /// Seed the `eagle3_v2` (`dflash`) context KV cache using per-channel
+    /// `ctx_mix_ch` (`blk.{0..2}.ctx_mix.weight`) + `dflare_norm` + RoPE.
+    pub fn ingest_dflash_ctx(
+        &self,
+        target_hiddens: &[&[f32]],
+        base_pos: usize,
+        committed_rows: usize,
+    ) -> Result<()> {
+        let Some(ch_all) = &self.ctx_mix_ch else {
+            return Ok(());
+        };
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let nkv = self.cfg.num_key_value_heads;
+        let hd = self.cfg.head_dim;
+        let theta = self.cfg.rope_theta;
+        let nt = self.cfg.target_layer_ids.len().min(target_hiddens.len());
+        let ctx_seq = committed_rows.max(1).min(
+            target_hiddens
+                .first()
+                .map(|t| t.len() / h)
+                .unwrap_or(0)
+                .max(1),
+        );
+        let kv_row = nkv * hd;
+        let mut kv = self.kv_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if kv.cached_len > base_pos {
+            for l in 0..kv.k_ctx.len() {
+                kv.k_ctx[l].truncate(base_pos * kv_row);
+                kv.v_ctx[l].truncate(base_pos * kv_row);
+            }
+            kv.cached_len = base_pos;
+        }
+        let normed_taps: Vec<Vec<f32>> = target_hiddens
+            .iter()
+            .take(nt)
+            .map(|th| rms_norm(&th[..ctx_seq * h], None, eps, h))
+            .collect();
+        for (li, layer) in self.layers.iter().enumerate() {
+            let mut ctx = vec![0.0f32; ctx_seq * h];
+            let ch_mat = &ch_all[li];
+            for (ti, tn) in normed_taps.iter().enumerate() {
+                let w_row = &ch_mat[ti * h..(ti + 1) * h];
+                for r in 0..ctx_seq {
+                    let dst = &mut ctx[r * h..(r + 1) * h];
+                    let src = &tn[r * h..(r + 1) * h];
+                    for d in 0..h {
+                        dst[d] += w_row[d] * src[d];
+                    }
+                }
+            }
+            let cn = rms_norm(&ctx, Some(&layer.dflare_norm), eps, h);
+            let k_ctx_new = linear_on_device(&self.device, &layer.k_proj_ctx, &cn, ctx_seq, h);
+            let v_ctx_new = linear_on_device(&self.device, &layer.v_proj_ctx, &cn, ctx_seq, h);
+            let mut kc_new = rms_norm(&k_ctx_new, Some(&layer.k_norm_ctx), eps, hd);
+            apply_rope_neox_f32(&mut kc_new, ctx_seq, nkv, hd, base_pos, theta);
+            kv.k_ctx[li].extend_from_slice(&kc_new);
+            kv.v_ctx[li].extend_from_slice(&v_ctx_new);
+        }
+        kv.cached_len = base_pos + ctx_seq;
+        Ok(())
+    }
+
     pub fn forward_dflash_sequential(
         &self,
         target_embed: &Embedding,
@@ -12841,14 +12902,14 @@ impl Inkling2MtpHead {
         let d_vocab = d2t.len();
 
         for step in 0..depth {
-            let emb_raw = if let (Some(de), Some(t2d)) = (&self.draft_embd, &self.t2d) {
+            let (emb_raw, t2d_hit) = if let (Some(de), Some(t2d)) = (&self.draft_embd, &self.t2d) {
                 if let Some(&d_id) = t2d.get(&cur_tok) {
-                    de.forward(&[d_id], 1, h)?.to_vec_f32()?
+                    (de.forward(&[d_id], 1, h)?.to_vec_f32()?, true)
                 } else {
-                    target_embed.forward(&[cur_tok], 1, h)?.to_vec_f32()?
+                    (target_embed.forward(&[cur_tok], 1, h)?.to_vec_f32()?, false)
                 }
             } else {
-                target_embed.forward(&[cur_tok], 1, h)?.to_vec_f32()?
+                (target_embed.forward(&[cur_tok], 1, h)?.to_vec_f32()?, false)
             };
             let mut x = rms_norm(&emb_raw, self.step_norm.as_deref(), eps, h);
             if let Some(ref sb) = self.step_bias {
@@ -12934,6 +12995,12 @@ impl Inkling2MtpHead {
             let logits_v = linear_on_device(&self.device, d_out, &h_normed, 1, h);
             let draft_id = argmax_first_wins(&logits_v, d_vocab);
             let next_tok = d2t.get(draft_id as usize).copied().unwrap_or(draft_id);
+            if std::env::var_os("GRIM_DFLASH_STEP_TRACE").is_some() {
+                eprintln!(
+                    "[dflash-step] base={base_pos} ctx_seq={ctx_seq} cached={} step={step} cur_tok={cur_tok} t2d_hit={t2d_hit} draft_id={draft_id} next_tok={next_tok}",
+                    kv.cached_len
+                );
+            }
             preds.push(next_tok);
             cur_tok = next_tok;
             state = rms_norm(&x, self.rec_norm.as_deref(), eps, h);
