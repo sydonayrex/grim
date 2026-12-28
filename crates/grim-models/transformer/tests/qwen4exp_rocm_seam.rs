@@ -32,7 +32,9 @@ use grim_nn::WeightSource;
 use grim_tensor::provider::{RawTensor, TensorMeta, TensorProvider};
 use grim_tensor::{CoreTensorOps, DType, Device, QuantProvenance, Shape};
 
-use grim_models_transformer::qwen4exp_flash_next::{Qwen38FlashNext, Qwen38FlashNextConfig};
+use grim_models_transformer::qwen4exp_flash_next::{
+    argmax_last_row_on_device, qwen4_device_argmax_enabled, Qwen38FlashNext, Qwen38FlashNextConfig,
+};
 
 // ---------------------------------------------------------------------------
 // Synthetic checkpoint
@@ -656,4 +658,78 @@ fn rocm_recurrent_state_is_session_scoped_and_deterministic() {
          {max_diff2}"
     );
     assert!(a1.iter().all(|x| x.is_finite()));
+}
+
+// ---------------------------------------------------------------------------
+// Device argmax seam: 4-byte D2H token vs full host logits readback
+// ---------------------------------------------------------------------------
+
+/// First index wins a tie, matching `grim_argmax_stage1` and the M=1 greedy
+/// sampler.
+fn cpu_argmax_first_tie(v: &[f32]) -> u32 {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, &x) in v.iter().enumerate() {
+        if x.is_nan() {
+            continue;
+        }
+        match best {
+            Some((_, bv)) if x <= bv => {}
+            _ => best = Some((i, x)),
+        }
+    }
+    best.map(|(i, _)| i as u32).unwrap_or(0)
+}
+
+/// CPU twin: proves the fixed logits vector and tie rule are deterministic.
+#[test]
+fn cpu_leg_argmax_seam_pins_token_and_confidence() {
+    let row: Vec<f32> = (0..4096usize)
+        .map(|i| ((i * 37) % 211) as f32 / 100.0 - 1.0)
+        .collect();
+    let mut tied = row.clone();
+    tied[128] = 7.25;
+    tied[3000] = 7.25;
+    let tok = cpu_argmax_first_tie(&tied);
+    assert_eq!(tok, 128);
+    assert_eq!(tied[tok as usize].to_bits(), 7.25f32.to_bits());
+}
+
+/// GPU leg: `argmax_last_row_on_device` must return the exact same token and
+/// bitwise winning confidence as a full host readback of the SAME device
+/// logits tensor. Any divergence in the 4-byte D2H argmax seam fails here.
+#[ignore = "requires GRIM_GPU_TEST=1 and a ROCm device at ordinal 0"]
+#[test]
+fn rocm_device_argmax_seam_is_bitwise_against_full_host_readback() {
+    if !gpu_available() {
+        return;
+    }
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let key = "GRIM_QWEN4_DEVICE_ARGMAX";
+    let prev = std::env::var(key).ok();
+    unsafe { std::env::remove_var(key) };
+    assert!(qwen4_device_argmax_enabled());
+    let _lock_gpu = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+
+    let cfg = synth_cfg(3);
+    let model = build_model(&cfg, Device::Rocm(0));
+    let mut session = model.new_session();
+    let logits = decode_n(&model, session.as_mut(), 8);
+    assert_eq!(*logits.device(), Device::Rocm(0));
+
+    let got = argmax_last_row_on_device(&logits).expect("device argmax");
+    let host = logits.to_vec_f32().expect("full host logits readback");
+    let want = cpu_argmax_first_tie(&host);
+    assert_eq!(got, want, "device argmax token != full host readback argmax");
+    assert_eq!(
+        host[got as usize].to_bits(),
+        host[want as usize].to_bits(),
+        "winning confidence must be bitwise identical"
+    );
+    unsafe {
+        match prev {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+    }
 }

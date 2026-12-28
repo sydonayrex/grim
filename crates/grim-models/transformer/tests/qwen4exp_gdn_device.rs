@@ -473,3 +473,206 @@ fn gdn_device_step_matches_host_oracle_1step_and_10step_drift() -> GrimResult<()
     );
     Ok(())
 }
+
+/// Qwen4 full GDN geometry: 48 value heads, 16 key heads, head_dim 128.
+#[test]
+fn gdn_production_geometry_pins_conv_dim() {
+    let (n_v_heads, n_k_heads, head_dim) = (48usize, 16usize, 128usize);
+    let conv_dim = 2 * (n_k_heads * head_dim) + n_v_heads * head_dim;
+    assert_eq!(conv_dim, 10240);
+    assert_eq!(
+        Qwen38GdnCache::new(n_v_heads, head_dim, head_dim, 4, conv_dim)
+            .ssm_state
+            .len(),
+        n_v_heads * head_dim * head_dim
+    );
+}
+
+/// Bitwise GDN step parity at the real Qwen4 width (conv_dim = 10240), for
+/// a 3-row `gdn_sequence_on_device` band AND sequential decode steps.
+///
+/// Unlike the 1e-5 drift gate above, this asserts `f32::to_bits()` equality on
+/// both the output and `ssm_state`; no epsilon is permitted. `#[ignore]`d so
+/// non-GPU `cargo test` passes while GPU tests remain deferred by the owner.
+#[ignore = "requires GRIM_GPU_TEST=1 and a ROCm device at ordinal 0"]
+#[test]
+fn gdn_device_step_matches_host_oracle_bitwise_at_production_width() -> GrimResult<()> {
+    if !grim_backend_rocm::gpu_test_enabled() {
+        return Ok(());
+    }
+    let Some(rocm) = grim_backend_rocm::RocmDevice::try_new(0).ok() else {
+        return Ok(());
+    };
+    let _lock = grim_backend_rocm::device::util::take_gpu_test_lock_logged();
+
+    let dev = Device::Rocm(0);
+    let (n_v_heads, n_k_heads, head_dim, taps, eps) = (48usize, 16usize, 128usize, 4usize, 1e-6f32);
+    let key_dim = n_k_heads * head_dim;
+    let val_dim = n_v_heads * head_dim;
+    let conv_dim = 2 * key_dim + val_dim;
+    let seq = 3usize;
+
+    let conv_w_vec = lcg_signed(11, conv_dim * taps, 0.2);
+    let dt_bias_vec = lcg_signed(22, n_v_heads, 0.3);
+    let ssm_a_vec: Vec<f32> = lcg_signed(33, n_v_heads, 0.25)
+        .into_iter()
+        .map(|v| -v.abs() - 0.1)
+        .collect();
+    let norm_w_vec: Vec<f32> = lcg_signed(44, head_dim, 0.5)
+        .into_iter()
+        .map(|v| 1.0 + v)
+        .collect();
+    let x = lcg_signed(0x77, seq * conv_dim, 0.3);
+    let alpha = lcg_signed(0x88, seq * n_v_heads, 0.4);
+    let beta = lcg_signed(0x99, seq * n_v_heads, 0.4);
+    let gate = lcg_signed(0xaa, seq * val_dim, 0.4);
+
+    let conv_w_cpu = cpu_tensor(conv_w_vec.clone(), Shape::new(vec![conv_dim, taps]));
+    let conv_w_dev = grim_nn::modules::move_to_device(&conv_w_cpu, &dev)?;
+    let dt_bias_dev = grim_nn::modules::move_to_device(
+        &cpu_tensor(dt_bias_vec.clone(), Shape::new(vec![n_v_heads])),
+        &dev,
+    )?;
+    let ssm_a_dev = grim_nn::modules::move_to_device(
+        &cpu_tensor(ssm_a_vec.clone(), Shape::new(vec![n_v_heads])),
+        &dev,
+    )?;
+    let norm_w_dev = grim_nn::modules::move_to_device(
+        &cpu_tensor(norm_w_vec.clone(), Shape::new(vec![head_dim])),
+        &dev,
+    )?;
+    let up = |v: &[f32], shape: Vec<usize>| {
+        grim_nn::modules::move_to_device(&cpu_tensor(v.to_vec(), Shape::new(shape)), &dev)
+    };
+    let qkv_dev = up(&x, vec![seq, conv_dim])?;
+    let alpha_dev = up(&alpha, vec![seq, n_v_heads])?;
+    let beta_dev = up(&beta, vec![seq, n_v_heads])?;
+    let gate_dev = up(&gate, vec![seq, val_dim])?;
+
+    // Host oracle, identical to the Q3 step oracle but bitwise.
+    let mut host_cache = Qwen38GdnCache::new(n_v_heads, head_dim, head_dim, taps, conv_dim);
+    let need = (taps - 1) * conv_dim;
+    let mut host_out = Vec::with_capacity(seq * val_dim);
+    for t in 0..seq {
+        let mut state_t = cpu_tensor(
+            host_cache.conv_state[..need].to_vec(),
+            Shape::new(vec![1, taps - 1, conv_dim]),
+        );
+        let qkv_b1 = cpu_tensor(
+            x[t * conv_dim..(t + 1) * conv_dim].to_vec(),
+            Shape::new(vec![1, 1, conv_dim]),
+        );
+        let conv_out =
+            grim_nn::modules::short_conv1d(&qkv_b1, &conv_w_cpu, None, Some(&mut state_t))?
+                .to_vec_f32()?;
+        let hist = state_t.to_vec_f32()?;
+        host_cache.conv_state[..need].copy_from_slice(&hist[..need]);
+        let conv_mix: Vec<f32> = conv_out.iter().map(|v| v / (1.0 + (-v).exp())).collect();
+        let mut gdn_out = vec![0.0f32; val_dim];
+        gated_delta_net_forward(
+            &GdnParams {
+                conv_mix: &conv_mix,
+                alpha: &alpha[t * n_v_heads..(t + 1) * n_v_heads],
+                beta: &beta[t * n_v_heads..(t + 1) * n_v_heads],
+                a: &ssm_a_vec,
+                dt_bias: &dt_bias_vec,
+                norm: &norm_w_vec,
+                eps,
+                n_v_heads,
+                n_k_heads,
+                head_dim,
+                conv_dim,
+                seq_len: 1,
+                pairing: KdaHeadPairing::Interleaved,
+            },
+            &mut host_cache,
+            &mut gdn_out,
+        )?;
+        for i in 0..val_dim {
+            let s = gate[t * val_dim + i];
+            host_out.push(gdn_out[i] / (1.0 + (-s).exp()));
+        }
+    }
+
+    let mut dev_cache = Qwen38GdnDeviceCache::new(&dev, conv_dim, taps, n_v_heads, head_dim)?;
+    let got = gdn_sequence_on_device(
+        &qkv_dev,
+        &conv_w_dev,
+        &alpha_dev,
+        &beta_dev,
+        &dt_bias_dev,
+        &ssm_a_dev,
+        &norm_w_dev,
+        &gate_dev,
+        eps,
+        n_v_heads,
+        n_k_heads,
+        head_dim,
+        seq,
+        &mut dev_cache,
+    )?
+    .to_vec_f32()?;
+    rocm.synchronize();
+    assert_eq!(got.len(), host_out.len());
+    let out_mismatches = got
+        .iter()
+        .zip(&host_out)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(
+        out_mismatches, 0,
+        "production-width GDN output has {out_mismatches}/{} non-bitwise elements",
+        host_out.len()
+    );
+    let ssm = dev_cache.ssm_state.to_vec_f32()?;
+    let ssm_mismatches = ssm
+        .iter()
+        .zip(&host_cache.ssm_state)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(
+        ssm_mismatches, 0,
+        "production-width GDN ssm_state has {ssm_mismatches}/{} non-bitwise elements",
+        host_cache.ssm_state.len()
+    );
+
+    // Sequential decode-step arm: `seq` calls to `gdn_decode_step_on_device`.
+    let mut step_cache = Qwen38GdnDeviceCache::new(&dev, conv_dim, taps, n_v_heads, head_dim)?;
+    let mut step_out = Vec::with_capacity(seq * val_dim);
+    for t in 0..seq {
+        let qkv = up(&x[t * conv_dim..(t + 1) * conv_dim], vec![1, conv_dim])?;
+        let a = up(&alpha[t * n_v_heads..(t + 1) * n_v_heads], vec![1, n_v_heads])?;
+        let b = up(&beta[t * n_v_heads..(t + 1) * n_v_heads], vec![1, n_v_heads])?;
+        let g = up(&gate[t * val_dim..(t + 1) * val_dim], vec![1, val_dim])?;
+        let o = gdn_decode_step_on_device(
+            &qkv,
+            &conv_w_dev,
+            &a,
+            &b,
+            &dt_bias_dev,
+            &ssm_a_dev,
+            &norm_w_dev,
+            &g,
+            eps,
+            n_v_heads,
+            n_k_heads,
+            head_dim,
+            &mut step_cache,
+        )?
+        .to_vec_f32()?;
+        step_out.extend_from_slice(&o);
+    }
+    rocm.synchronize();
+    assert_eq!(step_out.len(), host_out.len());
+    let step_mismatches = step_out
+        .iter()
+        .zip(&host_out)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(
+        step_mismatches, 0,
+        "production-width GDN step has {step_mismatches}/{} non-bitwise elements",
+        host_out.len()
+    );
+    Ok(())
+}
