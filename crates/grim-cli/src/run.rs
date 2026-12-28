@@ -4607,7 +4607,9 @@ pub async fn cmd_run(
             .downcast_ref::<grim_speculative::SpeculativeCausalLm>()
             .map(|s| s.has_active_m2_graph() || s.has_active_dflash2_graph())
             .unwrap_or(false);
-        if decode_graph.lock().unwrap().is_some() || spec_graph_active {
+        let qwen4_block_graph_active =
+            grim_models_transformer::qwen4exp_flash_next::qwen4_block_graph_replays() > 0;
+        if decode_graph.lock().unwrap().is_some() || spec_graph_active || qwen4_block_graph_active {
             eprintln!("[grim] decode-graph: active (replay path served decode steps)");
         } else if let Some(s) = graph_fallback_step {
             eprintln!(

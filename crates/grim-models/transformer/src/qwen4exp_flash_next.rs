@@ -49,6 +49,16 @@ pub fn qwen4_fused_moe_enabled() -> bool {
     env_default_on("GRIM_QWEN4_FUSED_MOE")
 }
 
+/// Number of Qwen4 block/tail HIP graph replays served in this process.
+/// Used for operator-visible graph status in the CLI.
+static QWEN4_BLOCK_GRAPH_REPLAYS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Returns the number of replayed Qwen4 block/tail decode graphs served.
+pub fn qwen4_block_graph_replays() -> u64 {
+    QWEN4_BLOCK_GRAPH_REPLAYS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Returns `true` unless `GRIM_QWEN4_DECODE_GRAPH` is explicitly disabled (`0`/`false`/`off`/`no`),
 /// capturing contiguous GDN+QSA+MoE spans and the LM-head tail into HIP decode graphs.
 pub fn qwen4_decode_graph_enabled() -> bool {
@@ -9121,6 +9131,8 @@ impl Qwen38FlashNext {
                                     && rocm.replay_graph_force(&key).unwrap_or(false)
                                 {
                                     if !just_captured {
+                                        QWEN4_BLOCK_GRAPH_REPLAYS
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         for k in i..j {
                                             if let Some(Some(arena)) = gdn_state.dev_kv.get_mut(k) {
                                                 arena.len += seq_len;
@@ -9562,6 +9574,8 @@ impl Qwen38FlashNext {
                         if rocm.has_captured_graph(&key)
                             && rocm.replay_graph_force(&key).unwrap_or(false)
                         {
+                            QWEN4_BLOCK_GRAPH_REPLAYS
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             session.set_last_hidden_state(norm_buf);
                             session.set_device_argmax(None);
                             let full_logits = session.full_output_logits()
