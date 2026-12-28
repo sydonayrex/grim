@@ -332,6 +332,134 @@ pub fn parse_trellis_codebook(bytes: &[u8]) -> Result<Vec<[i8; 4]>> {
         .collect())
 }
 
+/// Un-rotate a row stored in Neutrino-2 rotated space (`W * R` where
+/// `R = diag(s) * (Q^T ⊗ H)`). Applies `Q`, normalized Sylvester-Hadamard `H`
+/// in chunks of `h_dim = row.len() / q_dim`, and per-element sign flip `s`.
+pub fn unrotate_row(row: &mut [f32], rot_sign: &[f32], rot_q: &[f32], q_dim: usize) -> Result<()> {
+    if row.len() != rot_sign.len() {
+        return Err(Error::Backend(format!(
+            "unrotate_row: row len {} != rot_sign len {}",
+            row.len(),
+            rot_sign.len()
+        )));
+    }
+    if q_dim == 0 || row.len() % q_dim != 0 {
+        return Err(Error::Backend(format!(
+            "unrotate_row: row len {} not divisible by q_dim={q_dim}",
+            row.len()
+        )));
+    }
+    let h_dim = row.len() / q_dim;
+    if !h_dim.is_power_of_two() {
+        return Err(Error::Backend(format!(
+            "unrotate_row: h_dim={h_dim} (row_len/q_dim) must be a power of two"
+        )));
+    }
+    apply_nf_rot_q(row, rot_q, q_dim)?;
+    for chunk in row.chunks_exact_mut(h_dim) {
+        crate::hadamard::fwht_f32(chunk);
+    }
+    apply_nf_rot_sign(row, rot_sign)?;
+    Ok(())
+}
+
+/// Extract a single tile's raw `18 * rate` MSB-first bytes from the 32-row
+/// interleaved GPU `tb_data` word layout.
+///
+/// For odd rates (`5`, `7`), the first word repeats the last 16 bits in front
+/// (`words_per_tile = 18, 23, 27, 32, 36`).
+pub fn extract_interleaved_tb_tile_bytes(
+    tb_data: &[u32],
+    expert_word_offset: usize,
+    rate: u32,
+    row_in_expert: usize,
+    tile_in_row: usize,
+    tiles_per_row: usize,
+    out_bytes: &mut Vec<u8>,
+) -> Result<()> {
+    let wpt = trellis_words_per_tile(rate)
+        .ok_or_else(|| Error::Backend(format!("unsupported trellis rate {rate}")))?;
+    let row_group = row_in_expert / 32;
+    let row_in_group = row_in_expert % 32;
+    let group_stride_words = 32 * tiles_per_row * wpt;
+    let tile_group_base = expert_word_offset + row_group * group_stride_words;
+    let need_bytes = (18 * rate) as usize;
+    out_bytes.clear();
+    out_bytes.reserve(need_bytes);
+    let is_odd = (rate & 1) != 0;
+    for w in 0..wpt {
+        let word_idx = tile_group_base + (tile_in_row * wpt + w) * 32 + row_in_group;
+        let word = *tb_data.get(word_idx).ok_or_else(|| {
+            Error::Backend(format!(
+                "extract_interleaved_tb_tile_bytes: word_idx {word_idx} out of bounds (len={})",
+                tb_data.len()
+            ))
+        })?;
+        let be = word.to_be_bytes();
+        if is_odd && w == 0 {
+            out_bytes.extend_from_slice(&be[2..4]);
+        } else {
+            out_bytes.extend_from_slice(&be);
+        }
+    }
+    out_bytes.truncate(need_bytes);
+    Ok(())
+}
+
+/// Decode one expert's `[rows, cols]` matrix from 32-row interleaved `tb_data`
+/// into rotated-space `f32` values (`cols` must be a multiple of `576`).
+pub fn decode_tb_expert_rows(
+    tb_data: &[u32],
+    entry: TbIndexEntry,
+    row_scales: &[f32],
+    lut_i8: &[[i8; 4]; 1024],
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    if cols % NEUTRINO_TILE_WEIGHTS != 0 {
+        return Err(Error::Backend(format!(
+            "decode_tb_expert_rows: cols={cols} must be a multiple of {NEUTRINO_TILE_WEIGHTS}"
+        )));
+    }
+    let need = rows
+        .checked_mul(cols)
+        .ok_or_else(|| Error::Backend("decode_tb_expert_rows: size overflow".into()))?;
+    if out.len() < need {
+        return Err(Error::Backend(format!(
+            "decode_tb_expert_rows: out len {} < need {need}",
+            out.len()
+        )));
+    }
+    if row_scales.len() < rows {
+        return Err(Error::Backend(format!(
+            "decode_tb_expert_rows: row_scales len {} < rows {rows}",
+            row_scales.len()
+        )));
+    }
+    let tiles_per_row = cols / NEUTRINO_TILE_WEIGHTS;
+    let mut tile_bytes = Vec::with_capacity((18 * entry.bits) as usize);
+    let mut tile_out = [0.0f32; NEUTRINO_TILE_WEIGHTS];
+    for r in 0..rows {
+        let sc = row_scales[r];
+        for t in 0..tiles_per_row {
+            extract_interleaved_tb_tile_bytes(
+                tb_data,
+                entry.word_offset,
+                entry.bits,
+                r,
+                t,
+                tiles_per_row,
+                &mut tile_bytes,
+            )?;
+            decode_trellis_tile(&tile_bytes, entry.bits, lut_i8, sc, &mut tile_out)?;
+            let dst_off = r * cols + t * NEUTRINO_TILE_WEIGHTS;
+            out[dst_off..dst_off + NEUTRINO_TILE_WEIGHTS].copy_from_slice(&tile_out);
+        }
+    }
+    Ok(())
+}
+
 /// Returns true if a GGUF tensor-name list belongs to a Neutrino-2 packed
 /// checkpoint (`nf_table` plus at least one `nf_q3`/`nf_q4` tensor).
 pub fn is_neutrino_packed_gguf<'a>(tensor_names: impl IntoIterator<Item = &'a str>) -> bool {
@@ -571,5 +699,31 @@ mod tests {
         assert!(out.iter().all(|v| v.is_finite()));
         assert!(out.iter().any(|&v| v != 0.0));
         assert!(decode_trellis_tile(&tile, 9, cb_arr, 1.0, &mut out).is_err());
+
+        // unrotate_row preserves norm for orthogonal Q + normalized Hadamard + ±1 signs
+        let mut ur = [1.0, -2.0, 3.0, -4.0, 0.5, -1.5, 2.5, -0.5];
+        let signs = [1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0];
+        let q2 = [1.0, 0.0, 0.0, 1.0];
+        let n0: f32 = ur.iter().map(|v| v * v).sum();
+        unrotate_row(&mut ur, &signs, &q2, 2).expect("unrotate_row");
+        let n1: f32 = ur.iter().map(|v| v * v).sum();
+        assert!((n0 - n1).abs() < 1e-3, "norm drifted: {n0} vs {n1}");
+
+        // decode_tb_expert_rows over 32-row interleaved rate-4 buffer (1 tile/row)
+        let tb_data = vec![0x1234_5678u32; 32 * 18];
+        let scales = vec![1.0f32 / 36.0; 2];
+        let mut mat = vec![0.0f32; 2 * NEUTRINO_TILE_WEIGHTS];
+        decode_tb_expert_rows(
+            &tb_data,
+            TbIndexEntry { word_offset: 0, bits: 4 },
+            &scales,
+            cb_arr,
+            2,
+            NEUTRINO_TILE_WEIGHTS,
+            &mut mat,
+        )
+        .expect("decode_tb_expert_rows");
+        assert!(mat.iter().all(|v| v.is_finite()));
+        assert_eq!(&mat[..NEUTRINO_TILE_WEIGHTS], &mat[NEUTRINO_TILE_WEIGHTS..]);
     }
 }
