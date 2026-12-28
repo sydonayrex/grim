@@ -12294,6 +12294,8 @@ pub struct Inkling2MtpHead {
     /// Optional Neutrino-2 `dflash` step bias (`token_embd_norm.bias`).
     #[allow(dead_code)]
     step_bias: Option<Vec<f32>>,
+    /// Optional Neutrino-2 `dflash` 32,826-token output head (`output.weight`).
+    draft_output: Option<Linear>,
     layers: Vec<Inkling2MtpLayer>,
     /// Rows a sliding-window draft layer attends (sliding_window_size + 1).
     swa_window: usize,
@@ -12388,6 +12390,7 @@ impl Inkling2MtpHead {
             d2t: None,
             rec_norm: None,
             step_bias: None,
+            draft_output: None,
             layers,
             swa_window,
             prefill_taps: std::sync::Mutex::new(None),
@@ -12447,7 +12450,7 @@ impl Inkling2MtpHead {
         } else {
             None
         };
-        let (dspark_markov, d2t, rec_norm, step_bias) = if ws.scoped("joint_proj").has_tensor("weight")
+        let (dspark_markov, d2t, rec_norm, step_bias, draft_output) = if ws.scoped("joint_proj").has_tensor("weight")
             && ws.scoped("markov_w2").has_tensor("weight")
             && ws.scoped("markov_w1").has_tensor("weight")
         {
@@ -12475,7 +12478,7 @@ impl Inkling2MtpHead {
                     None
                 }
             };
-            (dm, None, None, None)
+            (dm, None, None, None, None)
         } else if ws.has_tensor("d2t") && ws.scoped("draft_embd").has_tensor("weight") {
             let d2t_vec = ws.get_raw_packed("d2t").ok().map(|raw| {
                 raw.bytes
@@ -12485,16 +12488,22 @@ impl Inkling2MtpHead {
             });
             let rec_n = load_f32(&ws.scoped("rec_norm"), "weight", &[h]).ok();
             let step_b = load_f32(&ws.scoped("token_embd_norm"), "bias", &[h]).ok();
+            let d_vocab = d2t_vec.as_ref().map(|v| v.len()).unwrap_or(0);
+            let d_out = if d_vocab > 0 && ws.scoped("output").has_tensor("weight") {
+                Linear::load_shape(&ws.scoped("output"), [h, d_vocab]).ok()
+            } else {
+                None
+            };
             eprintln!(
-                "[neutrino] loaded dflash draft head metadata (d2t={}, rec_norm={}, step_bias={})",
-                d2t_vec.as_ref().map(|v| v.len()).unwrap_or(0),
+                "[neutrino] loaded dflash draft head (d2t={d_vocab}, draft_output={}, rec_norm={}, step_bias={})",
+                d_out.is_some(),
                 rec_n.is_some(),
                 step_b.is_some()
             );
-            (None, d2t_vec, rec_n, step_b)
+            (None, d2t_vec, rec_n, step_b, d_out)
         } else {
             eprintln!("[inkling2] WARNING: DSpark GGUF missing joint_proj/markov_w1/markov_w2");
-            (None, None, None, None)
+            (None, None, None, None, None)
         };
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -12532,6 +12541,7 @@ impl Inkling2MtpHead {
             d2t,
             rec_norm,
             step_bias,
+            draft_output,
             layers,
             swa_window,
             prefill_taps: std::sync::Mutex::new(None),
@@ -12665,12 +12675,45 @@ impl Inkling2MtpHead {
         // OPT-IN (GRIM_DRAFT_DEVICE=1): a numeric divergence vs the host path
         // is still being hunted — acceptance measured 0.33 vs 0.67 on the host
         // path, so this is NOT default until parity is proven.
+        // Apply Neutrino-2 dflash input conditioning:
+        // norm(draft_embed) + step_bias + rec_norm * norm(last_ctx_state).
+        let adjusted_embeds: Option<Vec<f32>> =
+            if self.step_bias.is_some() || self.rec_norm.is_some() {
+                let h = self.cfg.hidden_size;
+                let eps = self.cfg.rms_norm_eps;
+                let n_rows = draft_embeds.len() / h.max(1);
+                let mut out = draft_embeds.to_vec();
+                let ctx_state = target_hiddens.last().and_then(|last| {
+                    let row_idx = committed_rows.max(1).saturating_sub(1);
+                    let off = row_idx * h;
+                    (off + h <= last.len()).then(|| rms_norm(&last[off..off + h], None, eps, h))
+                });
+                for r in 0..n_rows {
+                    let row = &mut out[r * h..(r + 1) * h];
+                    let normed = rms_norm(row, None, eps, h);
+                    row.copy_from_slice(&normed);
+                    if let Some(ref sb) = self.step_bias {
+                        for d in 0..h.min(sb.len()) {
+                            row[d] += sb[d];
+                        }
+                    }
+                    if let (Some(rn), Some(cs)) = (&self.rec_norm, &ctx_state) {
+                        for d in 0..h.min(rn.len()) {
+                            row[d] += rn[d] * cs[d];
+                        }
+                    }
+                }
+                Some(out)
+            } else {
+                None
+            };
+        let eff_embeds = adjusted_embeds.as_deref().unwrap_or(draft_embeds);
         if std::env::var("GRIM_DRAFT_DEVICE").as_deref() == Ok("1")
             && matches!(self.device, Device::Rocm(_))
         {
-            return self.forward_draft_at_device(target_hiddens, base_pos, committed_rows, draft_embeds);
+            return self.forward_draft_at_device(target_hiddens, base_pos, committed_rows, eff_embeds);
         }
-        self.forward_draft_at_host(target_hiddens, base_pos, committed_rows, draft_embeds)
+        self.forward_draft_at_host(target_hiddens, base_pos, committed_rows, eff_embeds)
     }
 
     fn draft_trace_enabled() -> bool {
@@ -13487,6 +13530,17 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                     .unwrap_or(0);
                 preds.push(next_tok);
                 cur_tok = next_tok;
+            }
+        } else if let (Some(d_out), Some(d2t)) = (&mtp.draft_output, &mtp.d2t) {
+            // Dedicated Neutrino-2 dflash step: project through the 32,826-token
+            // draft head output.weight and map draft index i -> d2t[i].
+            let d_vocab = d2t.len();
+            for k in 1..block_len {
+                let xk = &draft_hs[k * h..(k + 1) * h];
+                let logits_v = linear_on_device(&self.device, d_out, xk, 1, h);
+                let draft_id = argmax_first_wins(&logits_v, d_vocab);
+                let target_id = d2t.get(draft_id as usize).copied().unwrap_or(draft_id);
+                preds.push(target_id);
             }
         } else {
             if inkling2_draft_device_chain() && matches!(self.device, Device::Rocm(_)) {
