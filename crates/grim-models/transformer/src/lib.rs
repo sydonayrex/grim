@@ -164,6 +164,7 @@ pub mod hunyuan_vl;
 pub mod hy_v4;
 pub mod hyv3;
 pub mod inkling2_loop;
+pub mod neutrino2_loader;
 pub mod inkling_small;
 pub mod internlm2;
 pub mod interns2_mobius;

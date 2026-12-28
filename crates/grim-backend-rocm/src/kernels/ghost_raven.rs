@@ -1648,7 +1648,13 @@ extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_attn_kv4_devl
     int n_q_heads,
     int n_kv_heads,
     int head_dim,
-    float attn_scale)
+    float attn_scale,
+    const float* __restrict__ rel_q,
+    const float* __restrict__ rel_proj_t,
+    const float* __restrict__ sinks,
+    int window,
+    int d_rel,
+    int rel_extent)
 {
     const int hq = blockIdx.x;
     const int t = blockIdx.y;
@@ -1661,6 +1667,9 @@ extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_attn_kv4_devl
     const size_t kv_head_off = (size_t)hkv * (size_t)nblk * 20;
     const float* q_ptr = q + ((size_t)t * n_q_heads + hq) * head_dim;
     float* o_ptr = out + ((size_t)t * n_q_heads + hq) * head_dim;
+    const float* rel_row = (rel_q != nullptr && rel_proj_t != nullptr && d_rel > 0 && rel_extent > 0)
+        ? (rel_q + ((size_t)t * n_q_heads + hq) * d_rel)
+        : nullptr;
 
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         o_ptr[d] = 0.0f;
@@ -1677,7 +1686,10 @@ extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_attn_kv4_devl
     }
     __syncthreads();
 
-    for (int pos = 0; pos < kv_len; ++pos) {
+    const int abs_i = kv_len - (int)gridDim.y + t;
+    const int max_pos = abs_i + 1;
+    const int min_pos = (window > 0 && max_pos > window) ? (max_pos - window) : 0;
+    for (int pos = min_pos; pos < max_pos; ++pos) {
         const unsigned char* k_head = k_kv4 + (size_t)pos * kv_row_bytes + kv_head_off;
         const unsigned char* v_head = v_kv4 + (size_t)pos * kv_row_bytes + kv_head_off;
         float dot = 0.0f;
@@ -1705,9 +1717,16 @@ extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_attn_kv4_devl
             float total = 0.0f;
             const int nw = (blockDim.x + 31) >> 5;
             for (int w = 0; w < nw; ++w) total += warp_sums[w];
-            const float sc = total * attn_scale;
+            float sc = total * attn_scale;
+            const int dist = abs_i - pos;
+            if (rel_row != nullptr && dist >= 0 && dist < rel_extent) {
+                const float* p_row = rel_proj_t + (size_t)dist * d_rel;
+                float rdot = 0.0f;
+                for (int r = 0; r < d_rel; ++r) rdot = fmaf(rel_row[r], p_row[r], rdot);
+                sc += rdot;
+            }
             const float m_new = sc > s_m ? sc : s_m;
-            const float alpha = __expf(s_m - m_new);
+            const float alpha = (s_m > -1e20f) ? __expf(s_m - m_new) : 0.0f;
             const float p = __expf(sc - m_new);
             s_m = m_new;
             s_alpha = alpha;
@@ -1729,9 +1748,18 @@ extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_attn_kv4_devl
         }
         __syncthreads();
     }
-    const float inv_l = s_l > 0.0f ? (1.0f / s_l) : 0.0f;
+    float scale_o = 0.0f;
+    if (sinks != nullptr) {
+        const float sink_l = sinks[(size_t)t * n_q_heads + hq];
+        const float m_fin = s_m > sink_l ? s_m : sink_l;
+        const float alpha_s = (s_m > -1e20f) ? __expf(s_m - m_fin) : 0.0f;
+        const float denom = s_l * alpha_s + __expf(sink_l - m_fin);
+        scale_o = (denom > 0.0f) ? (alpha_s / denom) : 0.0f;
+    } else {
+        scale_o = s_l > 0.0f ? (1.0f / s_l) : 0.0f;
+    }
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-        o_ptr[d] *= inv_l;
+        o_ptr[d] *= scale_o;
     }
 }
 
@@ -1911,6 +1939,12 @@ pub fn launch_ghost_raven_attn_kv4_devlen_on_stream(
     n_kv_heads: i32,
     head_dim: i32,
     attn_scale: f32,
+    rel_q_ptr: u64,
+    rel_proj_t_ptr: u64,
+    sinks_ptr: u64,
+    window: i32,
+    d_rel: i32,
+    rel_extent: i32,
     stream: HipStream,
 ) -> Result<()> {
     let block = 128u32;
@@ -1924,6 +1958,12 @@ pub fn launch_ghost_raven_attn_kv4_devlen_on_stream(
     let mut nkv = n_kv_heads;
     let mut hd = head_dim;
     let mut sc = attn_scale;
+    let mut rqp = rel_q_ptr;
+    let mut rpp = rel_proj_t_ptr;
+    let mut skp = sinks_ptr;
+    let mut win = window;
+    let mut dr = d_rel;
+    let mut re = rel_extent;
     let mut params = [
         arg(&mut qp),
         arg(&mut kp),
@@ -1934,6 +1974,12 @@ pub fn launch_ghost_raven_attn_kv4_devlen_on_stream(
         arg(&mut nkv),
         arg(&mut hd),
         arg(&mut sc),
+        arg(&mut rqp),
+        arg(&mut rpp),
+        arg(&mut skp),
+        arg(&mut win),
+        arg(&mut dr),
+        arg(&mut re),
     ];
     match device.launch_compute_kernel_on_stream(
         "grim_ghost_raven_attn_kv4_devlen",

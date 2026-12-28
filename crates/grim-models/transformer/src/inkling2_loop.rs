@@ -878,6 +878,9 @@ pub struct Inkling2LoopLayer {
     hidden: usize,
     inter: usize,
     k: usize, // sconv kernel
+    /// Optional Neutrino-2 trellis-coded expert bank on `rocm:0`.
+    #[allow(dead_code)]
+    neutrino_tb: Option<crate::neutrino2_loader::NeutrinoTbExpertBank>,
 }
 
 struct MessageGate {
@@ -1357,6 +1360,7 @@ impl Inkling2LoopLayer {
             hidden,
             inter: cfg.moe_intermediate_size,
             k,
+            neutrino_tb: None,
         })
     }
 }
@@ -1713,6 +1717,10 @@ pub struct Inkling2Loop {
     /// the TML checkpoint ships it; calibration knob until HF parity on the real
     /// checkpoint settles the question.
     router_bias: Vec<Vec<f32>>,
+    /// Shared Neutrino-2 `trellis_codebook` (`I32 [1024]`) on `rocm:0` when loaded
+    /// from `neutrino-2-packed.gguf`.
+    #[allow(dead_code)]
+    trellis_codebook_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     router_bias_dev: Vec<Option<Box<dyn grim_tensor::BackendStorage>>>,
     /// Capture placement: GPU1 copies for loop-layer slots.
     router_bias_dev1: Vec<Option<Box<dyn grim_tensor::BackendStorage>>>,
@@ -2295,6 +2303,41 @@ impl Inkling2GpuKvArena {
         let Ok(v_dev) = rocm.from_cpu(v_flat, &shape, grim_tensor::DType::F32) else {
             return false;
         };
+        if self.is_kv4 {
+            use grim_tensor::CoreTensorOps;
+            let len_dev = match rocm.from_cpu(&[f32::from_bits(self.len as u32)], &Shape::new(vec![1]), grim_tensor::DType::F32) {
+                Ok(b) => b,
+                Err(_) => return false,
+            };
+            let stream = rocm.active_stream().cast();
+            if grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_kv4_append_devlen_on_stream(
+                &rocm,
+                k_dev.device_ptr().unwrap_or(0),
+                self.k_buf.device_ptr().unwrap_or(0),
+                len_dev.device_ptr().unwrap_or(0),
+                seq as i32,
+                self.nkv as i32,
+                self.hd as i32,
+                stream,
+            )
+            .is_err()
+                || grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_kv4_append_devlen_on_stream(
+                    &rocm,
+                    v_dev.device_ptr().unwrap_or(0),
+                    self.v_buf.device_ptr().unwrap_or(0),
+                    len_dev.device_ptr().unwrap_or(0),
+                    seq as i32,
+                    self.nkv as i32,
+                    self.hd as i32,
+                    stream,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            self.len += seq;
+            return true;
+        }
         if self.is_k8v4 {
             let nblk = self.hd / 32;
             let k_dst_off = self.len * self.nkv * nblk * 36;
@@ -2395,6 +2438,41 @@ impl Inkling2GpuKvArena {
         let rocm = grim_backend_rocm::RocmDevice::shared(self.ordinal);
         grim_backend_rocm::trace_capture_state("append_dev: entry", rocm.active_stream());
         let kv_stride = self.nkv * self.hd;
+        if self.is_kv4 {
+            use grim_tensor::CoreTensorOps;
+            let len_dev = match rocm.from_cpu(&[f32::from_bits(self.len as u32)], &Shape::new(vec![1]), grim_tensor::DType::F32) {
+                Ok(b) => b,
+                Err(_) => return false,
+            };
+            let stream = rocm.active_stream().cast();
+            if grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_kv4_append_devlen_on_stream(
+                &rocm,
+                k_dev.device_ptr().unwrap_or(0),
+                self.k_buf.device_ptr().unwrap_or(0),
+                len_dev.device_ptr().unwrap_or(0),
+                seq as i32,
+                self.nkv as i32,
+                self.hd as i32,
+                stream,
+            )
+            .is_err()
+                || grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_kv4_append_devlen_on_stream(
+                    &rocm,
+                    v_dev.device_ptr().unwrap_or(0),
+                    self.v_buf.device_ptr().unwrap_or(0),
+                    len_dev.device_ptr().unwrap_or(0),
+                    seq as i32,
+                    self.nkv as i32,
+                    self.hd as i32,
+                    stream,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            self.len += seq;
+            return true;
+        }
         if self.is_k8v4 {
             let nblk = self.hd / 32;
             let k_dst_off = self.len * self.nkv * nblk * 36;
@@ -2483,6 +2561,32 @@ impl Inkling2GpuKvArena {
                 );
             }
             return false;
+        }
+        if self.is_kv4 {
+            let rocm = grim_backend_rocm::RocmDevice::shared(self.ordinal);
+            let stream = rocm.active_stream().cast();
+            return grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_kv4_append_devlen_on_stream(
+                &rocm,
+                k_dev.device_ptr().unwrap_or(0),
+                self.k_buf.device_ptr().unwrap_or(0),
+                scaling_ptr + 4,
+                seq as i32,
+                self.nkv as i32,
+                self.hd as i32,
+                stream,
+            )
+            .is_ok()
+                && grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_kv4_append_devlen_on_stream(
+                    &rocm,
+                    v_dev.device_ptr().unwrap_or(0),
+                    self.v_buf.device_ptr().unwrap_or(0),
+                    scaling_ptr + 4,
+                    seq as i32,
+                    self.nkv as i32,
+                    self.hd as i32,
+                    stream,
+                )
+                .is_ok();
         }
         if self.is_k8v4 {
             // K8V4 graph capture is opt-in: the on-device append works, but
@@ -3022,28 +3126,325 @@ impl Inkling2Loop {
                 } else {
                     0
                 };
-                let mut tb_layers_ok = 0usize;
-                for li in 0..cfg.num_hidden_layers {
-                    let gu_ok = ws.has_tensor(&format!("blk.{li}.ffn_gate_up_exps.tb_data"))
-                        && ws.has_tensor(&format!("blk.{li}.ffn_gate_up_exps.tb_index"))
-                        && ws.has_tensor(&format!("blk.{li}.ffn_gate_up_exps.tb_scale"));
-                    let dn_ok = ws.has_tensor(&format!("blk.{li}.ffn_down_exps.tb_data"))
-                        && ws.has_tensor(&format!("blk.{li}.ffn_down_exps.tb_index"))
-                        && ws.has_tensor(&format!("blk.{li}.ffn_down_exps.tb_scale"));
-                    if gu_ok && dn_ok {
-                        tb_layers_ok += 1;
+                let trellis_codebook_dev = Some(crate::neutrino2_loader::upload_trellis_codebook(ws, 0)?);
+                let hidden = cfg.hidden_size;
+                let n_layers = cfg.num_hidden_layers;
+                let n_exp = cfg.n_routed_experts;
+                let n_loop = cfg.loop_layer_index_end - cfg.loop_layer_index_start;
+                let embed_norm = crate::neutrino2_loader::load_neutrino_f32(ws, "token_embd_norm.weight")?;
+                let final_norm = crate::neutrino2_loader::load_neutrino_f32(ws, "output_norm.weight")?;
+                let output_query = crate::neutrino2_loader::load_neutrino_f32(ws, "output_res_query.weight")?;
+                let unembed = crate::neutrino2_loader::decode_neutrino_unembed(
+                    ws,
+                    &nf_table,
+                    cfg.vocab_size,
+                    hidden,
+                    &device,
+                )?;
+                let embed = Embedding::load(
+                    &ws.scoped("model").scoped("llm").scoped("embed"),
+                    cfg.vocab_size,
+                    hidden,
+                )?;
+                let mut layers: Vec<Inkling2LoopLayer> = Vec::with_capacity(n_layers);
+                let mut attn_queries: Vec<Vec<f32>> = Vec::with_capacity(n_layers);
+                let mut mlp_queries: Vec<Vec<f32>> = Vec::with_capacity(n_layers);
+                let mut router_bias: Vec<Vec<f32>> = Vec::with_capacity(n_layers);
+                let mut message_queries: Vec<Vec<f32>> = Vec::with_capacity(n_loop);
+                let mut tb_bytes_uploaded = 0usize;
+                let rocm0 = grim_backend_rocm::RocmDevice::shared(0);
+                for li in 0..n_layers {
+                    let is_loop = li >= cfg.loop_layer_index_start && li < cfg.loop_layer_index_end;
+                    let is_full = cfg.layer_is_full.get(li).copied().unwrap_or(false);
+                    let hd = cfg.head_dim;
+                    let nq = ws
+                        .meta(&format!("blk.{li}.attn_q.nf_data"))
+                        .and_then(|m| m.shape.first().copied())
+                        .map(|rb| (rb * 32) / hd)
+                        .unwrap_or(cfg.num_attention_heads);
+                    let nkv = ws
+                        .meta(&format!("blk.{li}.attn_k.nf_data"))
+                        .and_then(|m| m.shape.first().copied())
+                        .map(|rb| (rb * 32) / hd)
+                        .unwrap_or(cfg.num_key_value_heads);
+                    let d_rel = cfg.d_rel;
+                    let rel_extent = if is_full { cfg.rel_extent } else { cfg.sliding_window_size };
+                    let k = cfg.sconv_kernel_size;
+                    let inter = cfg.moe_intermediate_size;
+                    let conv_dim = nkv * hd;
+                    let bank = crate::neutrino2_loader::load_neutrino_tb_bank(
+                        ws,
+                        li,
+                        0,
+                        inter * 2,
+                        hidden,
+                        hidden,
+                        inter,
+                    )?;
+                    tb_bytes_uploaded += (bank.gu_tb_data.shape().elem_count()
+                        + bank.dn_tb_data.shape().elem_count())
+                        * 4;
+
+                    let q_rot_sign = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_q.nf_rot_sign"))?;
+                    let q_rot_q = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_q.nf_rot_q"))?;
+                    let q_qdim = (q_rot_q.len() as f64).sqrt().round() as usize;
+                    let o_rot_sign = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_output.nf_rot_sign"))?;
+                    let o_rot_q = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_output.nf_rot_q"))?;
+                    let o_qdim = (o_rot_q.len() as f64).sqrt().round() as usize;
+
+                    let wq = crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_q"), &nf_table, nq * hd, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)?;
+                    let wk = crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_k"), &nf_table, conv_dim, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)?;
+                    let wv = crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_v"), &nf_table, conv_dim, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)?;
+                    let o_gate = crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_gate"), &nf_table, nq * hd, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)?;
+                    let wo = crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_output"), &nf_table, hidden, nq * hd, &o_rot_sign, &o_rot_q, o_qdim, &device)?;
+                    let wr = crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_rel"), &nf_table, nq * d_rel, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)?;
+                    let sink_vals = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_sink_proj.weight"))?;
+                    let sink = crate::neutrino2_loader::linear_from_f32(&sink_vals, nq, hidden, &device)?;
+
+                    let q_scale = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_q_clip.weight"))?;
+                    let rel_scale = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_rel_clip.weight"))?;
+                    // GGUF stores attn_rel_bias.weight as [rel_extent, d_rel]; transpose for CPU [d_rel, rel_extent].
+                    let rel_proj_t = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_rel_bias.weight"))?;
+                    let mut rel_proj = vec![0.0f32; d_rel * rel_extent];
+                    for e in 0..rel_extent {
+                        for d in 0..d_rel {
+                            rel_proj[d * rel_extent + e] = rel_proj_t[e * d_rel + d];
+                        }
                     }
+
+                    let k_conv_static = transpose_conv(
+                        crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_k_conv.weight"))?,
+                        conv_dim,
+                        k,
+                    );
+                    let v_conv_static = transpose_conv(
+                        crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_v_conv.weight"))?,
+                        conv_dim,
+                        k,
+                    );
+                    let (k_conv_proj, v_conv_proj) = if is_full {
+                        (
+                            Some(crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_k_conv_proj.weight"))?),
+                            Some(crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_v_conv_proj.weight"))?),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    let attn_sconv = transpose_conv(
+                        crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_post_conv.weight"))?,
+                        hidden,
+                        k,
+                    );
+                    let mlp_sconv = transpose_conv(
+                        crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.ffn_post_conv.weight"))?,
+                        hidden,
+                        k,
+                    );
+                    let (q_norm, k_norm) = if is_full {
+                        (
+                            crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_q_inp_norm.weight"))?,
+                            crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_k_inp_norm.weight"))?,
+                        )
+                    } else {
+                        let shared = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_norm.weight"))?;
+                        (shared.clone(), shared)
+                    };
+                    let mlp_norm = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.ffn_norm.weight"))?;
+                    let router_w = crate::neutrino2_loader::load_neutrino_f32_or_q80(ws, &format!("blk.{li}.ffn_gate_inp.weight"))?;
+
+                    let aq = if li == 0 {
+                        vec![0.0f32; hidden]
+                    } else {
+                        crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_res_query.weight"))
+                            .unwrap_or_else(|_| vec![0.0f32; if is_full { 3 * hidden } else { hidden }])
+                    };
+                    let mq = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.ffn_res_query.weight"))?;
+                    let rb = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.exp_probs_b.bias"))?;
+                    attn_queries.push(aq);
+                    mlp_queries.push(mq);
+                    router_bias.push(rb);
+
+                    if is_loop {
+                        let msg_q = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.loop_msg_query.weight"))?;
+                        message_queries.push(msg_q);
+                    }
+
+                    let gates = if is_loop {
+                        let rank = cfg.loop_gate_rank;
+                        let load_gate = |which: &str| -> Result<MessageGate> {
+                            use grim_tensor::CoreTensorOps;
+                            let down = crate::neutrino2_loader::load_neutrino_f32_or_q80(ws, &format!("blk.{li}.loop_{which}_ctrl_down.weight"))?;
+                            let forget = crate::neutrino2_loader::load_neutrino_f32_or_q80(ws, &format!("blk.{li}.loop_{which}_ctrl_forget.weight"))?;
+                            let gain = crate::neutrino2_loader::load_neutrino_f32_or_q80(ws, &format!("blk.{li}.loop_{which}_ctrl_gain.weight"))?;
+                            let down_t_dev = rocm0.from_cpu(&down, &Shape::new(vec![rank, 2 * hidden]), grim_tensor::DType::F32).ok();
+                            let forget_t_dev = rocm0.from_cpu(&forget, &Shape::new(vec![hidden, rank]), grim_tensor::DType::F32).ok();
+                            let gain_t_dev = rocm0.from_cpu(&gain, &Shape::new(vec![hidden, rank]), grim_tensor::DType::F32).ok();
+                            Ok(MessageGate { down, forget, gain, down_t_dev, forget_t_dev, gain_t_dev })
+                        };
+                        Some([load_gate("q")?, load_gate("k")?, load_gate("v")?, load_gate("ffn")?])
+                    } else {
+                        None
+                    };
+
+                    use grim_tensor::CoreTensorOps;
+                    let q_scale_dev = rocm0.from_cpu(&q_scale, &Shape::new(vec![nq, hd]), grim_tensor::DType::F32).ok();
+                    let rel_scale_dev = rocm0.from_cpu(&rel_scale, &Shape::new(vec![nq, d_rel]), grim_tensor::DType::F32).ok();
+                    let rel_proj_dev = rocm0.from_cpu(&rel_proj_t, &Shape::new(vec![rel_extent, d_rel]), grim_tensor::DType::F32).ok();
+                    let k_conv_static_dev = rocm0.from_cpu(&k_conv_static, &Shape::new(vec![k, conv_dim]), grim_tensor::DType::F32).ok();
+                    let v_conv_static_dev = rocm0.from_cpu(&v_conv_static, &Shape::new(vec![k, conv_dim]), grim_tensor::DType::F32).ok();
+                    let k_conv_proj_dev = k_conv_proj.as_ref().and_then(|v| {
+                        rocm0.from_cpu(v, &Shape::new(vec![nkv * k, hidden]), grim_tensor::DType::F32).ok()
+                    });
+                    let v_conv_proj_dev = v_conv_proj.as_ref().and_then(|v| {
+                        rocm0.from_cpu(v, &Shape::new(vec![nkv * k, hidden]), grim_tensor::DType::F32).ok()
+                    });
+                    let attn_sconv_dev = rocm0.from_cpu(&attn_sconv, &Shape::new(vec![k, hidden]), grim_tensor::DType::F32).ok();
+                    let mlp_sconv_dev = rocm0.from_cpu(&mlp_sconv, &Shape::new(vec![k, hidden]), grim_tensor::DType::F32).ok();
+                    let q_norm_dev = rocm0.from_cpu(&q_norm, &Shape::new(vec![hidden]), grim_tensor::DType::F32).ok();
+                    let k_norm_dev = rocm0.from_cpu(&k_norm, &Shape::new(vec![hidden]), grim_tensor::DType::F32).ok();
+                    let mlp_norm_dev = rocm0.from_cpu(&mlp_norm, &Shape::new(vec![hidden]), grim_tensor::DType::F32).ok();
+                    let router_w_t_dev = rocm0.from_cpu(&router_w, &Shape::new(vec![n_exp, hidden]), grim_tensor::DType::F32).ok();
+
+                    layers.push(Inkling2LoopLayer {
+                        wq,
+                        wk,
+                        wv,
+                        o_gate,
+                        wo,
+                        sink,
+                        q_scale,
+                        rel_scale,
+                        rel_proj,
+                        q_scale_dev,
+                        rel_scale_dev,
+                        rel_proj_dev,
+                        rel_proj_dev_gpu1: None,
+                        k_conv_static_dev,
+                        v_conv_static_dev,
+                        k_conv_proj_dev,
+                        v_conv_proj_dev,
+                        attn_sconv_dev,
+                        mlp_sconv_dev,
+                        q_norm_dev,
+                        k_norm_dev,
+                        mlp_norm_dev,
+                        router_w_t_dev,
+                        wr,
+                        k_conv_static,
+                        v_conv_static,
+                        k_conv_proj,
+                        v_conv_proj,
+                        attn_sconv,
+                        mlp_sconv,
+                        q_norm,
+                        k_norm,
+                        v_norm: Vec::new(),
+                        mlp_norm,
+                        router_w,
+                        gates,
+                        is_full,
+                        is_loop,
+                        nq,
+                        nkv,
+                        hd,
+                        d_rel,
+                        rel_extent,
+                        sliding_window: if is_full { None } else { Some(cfg.sliding_window_size) },
+                        hidden,
+                        inter,
+                        k,
+                        neutrino_tb: Some(bank),
+                    });
                 }
                 eprintln!(
-                    "[neutrino] loaded nf_table ({} f16 centroids), trellis_codebook ({cb_entries} entries), tb_layers={tb_layers_ok}/{}",
-                    nf_table.len(),
-                    cfg.num_hidden_layers
+                    "[neutrino] assembled real Ok(Inkling2Loop): {n_layers} layers, trellis_codebook ({cb_entries}), tb_banks={n_layers}/{n_layers} ({:.1} MiB on rocm:0)",
+                    tb_bytes_uploaded as f64 / (1024.0 * 1024.0)
                 );
-                return Err(grim_core::error::Error::Config(format!(
-                    "neutrino-2-packed.gguf verified ({tb_layers_ok}/{} tb layers present); \
-                     nf_data attention decode + tb_data forward dispatch remaining",
-                    cfg.num_hidden_layers
-                )));
+                let up_1d = |vals: &[f32]| -> Option<Box<dyn grim_tensor::BackendStorage>> {
+                    use grim_tensor::CoreTensorOps;
+                    rocm0.from_cpu(vals, &Shape::new(vec![vals.len()]), grim_tensor::DType::F32).ok()
+                };
+                let embed_norm_dev = up_1d(&embed_norm);
+                let final_norm_dev = up_1d(&final_norm);
+                let output_query_dev = up_1d(&output_query);
+                let attn_queries_dev: Vec<_> = attn_queries
+                    .iter()
+                    .enumerate()
+                    .map(|(li, v)| {
+                        use grim_tensor::CoreTensorOps;
+                        let shape = if li > 0 && cfg.layer_is_full.get(li).copied().unwrap_or(false) {
+                            Shape::new(vec![3, hidden])
+                        } else {
+                            Shape::new(vec![hidden])
+                        };
+                        rocm0.from_cpu(v, &shape, grim_tensor::DType::F32).ok()
+                    })
+                    .collect();
+                let mlp_queries_dev: Vec<_> = mlp_queries.iter().map(|v| up_1d(v)).collect();
+                let router_bias_dev: Vec<_> = router_bias.iter().map(|v| up_1d(v)).collect();
+                let message_queries_dev: Vec<_> = message_queries
+                    .iter()
+                    .map(|v| {
+                        use grim_tensor::CoreTensorOps;
+                        rocm0.from_cpu(v, &Shape::new(vec![4, hidden]), grim_tensor::DType::F32).ok()
+                    })
+                    .collect();
+                return Ok(Self {
+                    cfg,
+                    device,
+                    emitted_override: std::sync::Mutex::new(None),
+                    embed,
+                    embed_norm,
+                    embed_norm_dev,
+                    layers,
+                    attn_queries,
+                    attn_queries_dev,
+                    attn_queries_dev1: (0..n_layers).map(|_| None).collect(),
+                    mlp_queries,
+                    mlp_queries_dev,
+                    mlp_queries_dev1: (0..n_layers).map(|_| None).collect(),
+                    message_queries,
+                    message_queries_dev,
+                    message_queries_dev1: (0..n_loop).map(|_| None).collect(),
+                    output_query,
+                    output_query_dev,
+                    final_norm,
+                    final_norm_dev,
+                    unembed,
+                    router_bias,
+                    trellis_codebook_dev,
+                    router_bias_dev,
+                    router_bias_dev1: (0..n_layers).map(|_| None).collect(),
+                    expert_w13: Vec::new(),
+                    expert_w13_scale: Vec::new(),
+                    expert_w2: Vec::new(),
+                    expert_w2_scale: Vec::new(),
+                    expert_w13_second: Vec::new(),
+                    expert_w2_second: Vec::new(),
+                    expert_fmt: Vec::new(),
+                    expert_packed_bytes: Vec::new(),
+                    expert_placement: std::sync::Mutex::new(TieredExpertPlacement::new(
+                        grim_memory::moe_budget::TieredExpertConfig::from_env(
+                            n_layers,
+                            n_exp,
+                            vec![1; n_layers],
+                        ),
+                    )),
+                    expert_gpu_banks: Vec::new(),
+                    graph_state: std::sync::Mutex::new(None),
+                    graph_scalars_ptrs: [
+                        std::sync::atomic::AtomicU64::new(0),
+                        std::sync::atomic::AtomicU64::new(0),
+                    ],
+                    capture_scratch: std::sync::Mutex::new(Vec::new()),
+                    capture_placement: false,
+                    w13_interleaved_default: false,
+                    mtp_head: None,
+                    last_mtp_hiddens: std::sync::Mutex::new((0, 0, Vec::new())),
+                    dflash2_taps_enabled: std::sync::atomic::AtomicBool::new(false),
+                    route_hist_dev: Vec::new(),
+                    route_hist_last: std::sync::Mutex::new(None),
+                });
             }
         }
         let residency = parse_residency(std::env::var("GRIM_INKLING2_RESIDENCY").ok().as_deref())
@@ -4392,6 +4793,7 @@ impl Inkling2Loop {
             route_hist_dev,
             route_hist_last: std::sync::Mutex::new(None),
             router_bias,
+            trellis_codebook_dev: None,
             router_bias_dev,
             router_bias_dev1,
         })
@@ -4582,7 +4984,11 @@ impl Inkling2Loop {
                 } else {
                     gpu1_work.push((e, w, edev, lin13, lin2));
                 }
-            } else if !self.expert_w13[layer].bytes.is_empty() {
+            } else if self
+                .expert_w13
+                .get(layer)
+                .is_some_and(|t| !t.bytes.is_empty())
+            {
                 cpu_work.push((e, w));
             }
         }
@@ -4834,7 +5240,11 @@ impl Inkling2Loop {
                 } else {
                     gpu1_jobs.push((e, toks, edev, lin13, lin2));
                 }
-            } else if !self.expert_w13[layer].bytes.is_empty() {
+            } else if self
+                .expert_w13
+                .get(layer)
+                .is_some_and(|t| !t.bytes.is_empty())
+            {
                 cpu_jobs.push((e, toks));
             }
         }
@@ -5878,7 +6288,7 @@ impl Inkling2Loop {
         );
         if (2..=8).contains(&seq) && attn_row_exact_full {
             use grim_tensor::backend::ElementwiseOps as _;
-            use grim_tensor::MemoryOps;
+            use grim_tensor::{CoreTensorOps, MemoryOps};
             let qw = *q_in_dev.shape().dims().last().unwrap_or(&0);
             let kw = *k_in_dev.shape().dims().last().unwrap_or(&0);
             let vw = *v_in_dev.shape().dims().last().unwrap_or(&0);
@@ -5956,7 +6366,7 @@ impl Inkling2Loop {
         // in-situ call is not self-consistent (aliasing or a concurrent
         // writer); agreement means the dumped files are what is inconsistent.
         let sconv_probe = if sub_dump_dir(&rocm0).is_some() {
-            use grim_tensor::MemoryOps;
+            use grim_tensor::{CoreTensorOps, MemoryOps};
             let snap = rocm0.zeros(&Shape::new(vec![hist, kv_dim]), grim_tensor::DType::F32)?;
             rocm0.copy_bytes_into(snap.as_ref(), 0, k_st, 0, hist * kv_dim * 4)?;
             Some((snap, slot.k_sconv_len))
@@ -6128,7 +6538,7 @@ impl Inkling2Loop {
         // for the whole window, chain one file per call).
         if arena.is_f32 {
             if let Some(dir) = sub_dump_dir(&rocm0) {
-                use grim_tensor::MemoryOps;
+                use grim_tensor::{CoreTensorOps, MemoryOps};
                 rocm0.synchronize();
                 let row_elems = arena.nkv * arena.hd;
                 let row_b = row_elems * 4;
@@ -6278,7 +6688,29 @@ impl Inkling2Loop {
                 // kernel family as eager. Previously this always called the f32
                 // devlen kernel, which would reinterpret packed K8V4 bytes as
                 // f32 - silently wrong once capture placement allows K8V4.
-                if arena.is_k8v4 {
+                if arena.is_kv4 {
+                    let attn_scale = (hd as f32).sqrt().recip();
+                    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_attn_kv4_devlen_on_stream(
+                        &rocm0,
+                        q_dev.storage().device_ptr().unwrap_or(0),
+                        arena.k_buf.device_ptr().unwrap_or(0),
+                        arena.v_buf.device_ptr().unwrap_or(0),
+                        scalars_ptr,
+                        out_buf.device_ptr().unwrap_or(0),
+                        seq as i32,
+                        nq as i32,
+                        nkv as i32,
+                        hd as i32,
+                        attn_scale,
+                        wr_dev.storage().device_ptr().unwrap_or(0),
+                        rel_proj_t_ref.device_ptr().unwrap_or(0),
+                        sinks_dev.storage().device_ptr().unwrap_or(0),
+                        window.unwrap_or(0) as i32,
+                        layer.d_rel as i32,
+                        layer.rel_extent as i32,
+                        rocm0.active_stream().cast(),
+                    )?;
+                } else if arena.is_k8v4 {
                     rocm0.qkv_attention_inkling2_k8v4_devlen(
                         q_dev.storage().as_ref(), arena.k_buf.as_ref(), arena.v_buf.as_ref(),
                         Some(wr_dev.storage().as_ref()), Some(rel_proj_t_ref), Some(sinks_dev.storage().as_ref()),
@@ -6295,12 +6727,45 @@ impl Inkling2Loop {
                 } else {
                     return Err(grim_tensor::error::Error::Backend(
                         "inkling2 capture: no device-length attention kernel for the f16 arena \
-                         (use GRIM_KV_ARENA=f32 or k8v4)"
+                         (use GRIM_KV_ARENA=f32, k8v4, or kv4)"
                             .into(),
                     ));
                 }
                 out_buf
             } else {
+                if arena.is_kv4 {
+                    let out_buf = rocm0.zeros(
+                        &Shape::new(vec![seq, nq * hd]),
+                        grim_tensor::DType::F32,
+                    )?;
+                    let len_dev = rocm0.from_cpu(
+                        &[f32::from_bits(kv_len as u32)],
+                        &Shape::new(vec![1]),
+                        grim_tensor::DType::F32,
+                    )?;
+                    let attn_scale = (hd as f32).sqrt().recip();
+                    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_attn_kv4_devlen_on_stream(
+                        &rocm0,
+                        q_dev.storage().device_ptr().unwrap_or(0),
+                        arena.k_buf.device_ptr().unwrap_or(0),
+                        arena.v_buf.device_ptr().unwrap_or(0),
+                        len_dev.device_ptr().unwrap_or(0),
+                        out_buf.device_ptr().unwrap_or(0),
+                        seq as i32,
+                        nq as i32,
+                        nkv as i32,
+                        hd as i32,
+                        attn_scale,
+                        wr_dev.storage().device_ptr().unwrap_or(0),
+                        rel_proj_t_ref.device_ptr().unwrap_or(0),
+                        sinks_dev.storage().device_ptr().unwrap_or(0),
+                        window.unwrap_or(0) as i32,
+                        layer.d_rel as i32,
+                        layer.rel_extent as i32,
+                        rocm0.active_stream().cast(),
+                    )?;
+                    out_buf
+                } else {
                 let (out_st, _) = if arena.is_k8v4 {
                 rocm0.qkv_attention_inkling2_k8v4(
                     q_dev.storage().as_ref(), arena.k_buf.as_ref(), arena.v_buf.as_ref(),
@@ -6321,6 +6786,7 @@ impl Inkling2Loop {
                 )?
             };
                 out_st
+                }
             };
             out_st
         } else {
@@ -6423,7 +6889,7 @@ impl Inkling2Loop {
             );
         }
         if row_exact && seq > 1 {
-            use grim_tensor::MemoryOps;
+            use grim_tensor::{CoreTensorOps, MemoryOps};
             let row_bytes = hidden * std::mem::size_of::<f32>();
             let out = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
             for s in 0..seq {
@@ -6470,7 +6936,7 @@ impl Inkling2Loop {
             Box::new(out)
         } else if (2..=8).contains(&seq) {
             use grim_tensor::backend::ElementwiseOps as _;
-            use grim_tensor::MemoryOps;
+            use grim_tensor::{CoreTensorOps, MemoryOps};
             let out = rocm0.zeros(&Shape::new(vec![seq, n_exp]), grim_tensor::DType::F32)?;
             for s in 0..seq {
                 let (row, _h) = rocm0.narrow_rows(
@@ -6547,11 +7013,103 @@ impl Inkling2Loop {
             INKLING2_GROUPED_COVERAGE_FALLBACKS
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        // Neutrino-2 native GhostRaven trellis (`tb_data`) MoE fast path:
+        // runs directly from `layer.neutrino_tb` + `self.trellis_codebook_dev`
+        // for both prefill (`seq > 1`) and decode (`seq == 1`).
+        if let (Some(ntb), Some(cb)) = (&self.layers[layer_idx].neutrino_tb, &self.trellis_codebook_dev) {
+            use grim_tensor::{CoreTensorOps, MemoryOps};
+            let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
+            let x_host = x_dev.to_cpu_vec_f32()?;
+            let gu_dev = rocm0.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
+            let out_rows = rocm0.zeros(&Shape::new(vec![k_top, hidden]), grim_tensor::DType::F32)?;
+            let ids_tok = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::U32)?;
+            let wts_tok = rocm0.zeros(&Shape::new(vec![k_top]), grim_tensor::DType::F32)?;
+            let out_tok = rocm0.zeros(&Shape::new(vec![1, hidden]), grim_tensor::DType::F32)?;
+            let mut a_rot_buf = vec![0.0f32; k_top * hidden];
+            for s in 0..seq {
+                let mut x_rot = x_host[s * hidden..(s + 1) * hidden].to_vec();
+                crate::neutrino2_loader::rotate_input_row(
+                    &mut x_rot,
+                    &ntb.gu_rot_sign,
+                    &ntb.gu_rot_q,
+                    ntb.gu_q_dim,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                for k_i in 0..k_top {
+                    a_rot_buf[k_i * hidden..(k_i + 1) * hidden].copy_from_slice(&x_rot);
+                }
+                let a_rot_dev = rocm0.from_cpu(
+                    &a_rot_buf,
+                    &Shape::new(vec![k_top, hidden]),
+                    grim_tensor::DType::F32,
+                )?;
+                rocm0.copy_bytes_into(ids_tok.as_ref(), 0, ids_dev.as_ref(), s * k_top * 4, k_top * 4)?;
+                rocm0.copy_bytes_into(wts_tok.as_ref(), 0, wts_dev.as_ref(), s * k_top * 4, k_top * 4)?;
+                crate::neutrino2_loader::dispatch_neutrino_tb_moe(
+                    &rocm0,
+                    ntb,
+                    cb.as_ref(),
+                    a_rot_dev.as_ref(),
+                    ids_tok.as_ref(),
+                    gu_dev.as_ref(),
+                    k_top as i32,
+                    false,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                let (h_dev, _) = rocm0.inkling2_moe_swiglu_softcap(
+                    gu_dev.as_ref(),
+                    k_top,
+                    inter,
+                    1.0,
+                    self.cfg.mlp_gate_softcap,
+                    self.cfg.mlp_up_softcap,
+                    false,
+                )?;
+                let mut h_rot = h_dev.to_cpu_vec_f32()?;
+                for k_i in 0..k_top {
+                    crate::neutrino2_loader::rotate_input_row(
+                        &mut h_rot[k_i * inter..(k_i + 1) * inter],
+                        &ntb.dn_rot_sign,
+                        &ntb.dn_rot_q,
+                        ntb.dn_q_dim,
+                    )
+                    .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                }
+                let h_rot_dev = rocm0.from_cpu(
+                    &h_rot,
+                    &Shape::new(vec![k_top, inter]),
+                    grim_tensor::DType::F32,
+                )?;
+                crate::neutrino2_loader::dispatch_neutrino_tb_moe(
+                    &rocm0,
+                    ntb,
+                    cb.as_ref(),
+                    h_rot_dev.as_ref(),
+                    ids_tok.as_ref(),
+                    out_rows.as_ref(),
+                    k_top as i32,
+                    true,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                rocm0.launch_moe_rows_reduce_w(
+                    grim_backend_rocm::as_rocm(out_rows.as_ref())
+                        .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                    grim_backend_rocm::as_rocm(wts_tok.as_ref())
+                        .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                    grim_backend_rocm::as_rocm(out_tok.as_ref())
+                        .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
+                    hidden,
+                    k_top,
+                )?;
+                rocm0.copy_bytes_into(out0_dev.as_ref(), s * hidden * 4, out_tok.as_ref(), 0, hidden * 4)?;
+            }
+            return Ok(out0_dev);
+        }
         // Fast zero-host-sync grouped NVFP4 MoE GEMV path (safetensors layers 0-19:
         // 2 grouped GEMVs per token per GPU tier, no D2H router sync, no per-expert launches)
         if let Some(bank) = self.expert_gpu_banks.get(layer_idx) {
             if nvfp4_cover == Some(n_exp) {
-                use grim_tensor::MemoryOps;
+                use grim_tensor::{CoreTensorOps, MemoryOps};
                 let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                 let peer_rows = peer_rows_combine_enabled();
                 // Raw per-slot rows [k_top, hidden] (zeros for non-resident
@@ -6670,7 +7228,7 @@ impl Inkling2Loop {
         // Fast zero-host-sync grouped IQ4_NL MoE GEMV path (decode + prefill, zero D2H router sync!)
         if let Some(bank) = self.expert_gpu_banks.get(layer_idx) {
             if iq4nl_cover == Some(n_exp) {
-                use grim_tensor::MemoryOps;
+                use grim_tensor::{CoreTensorOps, MemoryOps};
                 let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
                 let gu_reuse = rocm0.zeros(&Shape::new(vec![k_top, 2 * inter]), grim_tensor::DType::F32)?;
                 let q81_row_bytes = (hidden / 32) * 36;
@@ -7034,7 +7592,7 @@ impl Inkling2Loop {
                 .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
             let dst = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
             let bytes = seq * hidden * 4;
-            use grim_tensor::MemoryOps;
+            use grim_tensor::{CoreTensorOps, MemoryOps};
             rocm0.copy_bytes_into(dst.as_ref(), 0, dev.storage().as_ref(), 0, bytes)
                 .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
             return Ok(dst);
@@ -7233,7 +7791,7 @@ impl Inkling2Loop {
         // its first append, and stale rows beyond nb are not read at all.
         if std::env::var_os("GRIM_PASS_PROBE").is_some() && !rocm0.is_capturing() {
             let blk = (|| {
-                use grim_tensor::MemoryOps;
+                use grim_tensor::{CoreTensorOps, MemoryOps};
                 let row = rocm0.zeros(&Shape::new(vec![hdim]), grim_tensor::DType::F32).ok()?;
                 let mut acc: u64 = 0xcbf29ce484222325;
                 for bi in 0..n_blocks {
@@ -8657,8 +9215,13 @@ impl Inkling2Loop {
         // HIP rejects (hipErrorStreamCaptureImplicit) and the whole step falls
         // back to eager. Fail here, with the layer list, instead of after a
         // 200 s prefill.
+        if self.trellis_codebook_dev.is_some() {
+            return Err(grim_core::error::Error::Backend(
+                "inkling2 graph: neutrino-2 tb_moe uses host R^T rotation (falling back to eager decode)".into(),
+            ));
+        }
         let host_layers: Vec<usize> = (0..self.cfg.num_hidden_layers)
-            .filter(|&i| !self.expert_w13[i].bytes.is_empty())
+            .filter(|&i| self.expert_w13.get(i).is_some_and(|t| !t.bytes.is_empty()))
             .collect();
         if !host_layers.is_empty() {
             return Err(grim_core::error::Error::Backend(format!(
@@ -9421,7 +9984,7 @@ impl Inkling2Loop {
                             sp as *const std::ffi::c_void,
                             bytes,
                             grim_backend_rocm::HipMemcpyKind::DeviceToDevice,
-                            rocm0.active_stream(),
+                            rocm0.active_stream().cast(),
                         );
                     }
                 }

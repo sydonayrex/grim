@@ -47,9 +47,10 @@ fn cpu_attn_ref(
         for hq in 0..n_q_heads {
             let hkv = hq / group;
             let q_off = (t * n_q_heads + hq) * head_dim;
-            let mut scores = vec![0.0f32; kv_len];
+            let max_pos = kv_len - seq + t + 1;
+            let mut scores = vec![0.0f32; max_pos];
             let mut m = f32::NEG_INFINITY;
-            for pos in 0..kv_len {
+            for pos in 0..max_pos {
                 let k_off = (pos * n_kv_heads + hkv) * head_dim;
                 let mut dot = 0.0f32;
                 for d in 0..head_dim {
@@ -67,7 +68,7 @@ fn cpu_attn_ref(
                 sum += *s;
             }
             let inv = 1.0 / sum;
-            for pos in 0..kv_len {
+            for pos in 0..max_pos {
                 let p = scores[pos] * inv;
                 let v_off = (pos * n_kv_heads + hkv) * head_dim;
                 for d in 0..head_dim {
@@ -153,6 +154,12 @@ fn ghost_raven_kv4_append_and_attn_parity() {
         n_kv_heads as i32,
         head_dim as i32,
         attn_scale,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         stream,
     )
     .expect("kv4 attn");

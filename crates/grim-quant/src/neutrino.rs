@@ -161,6 +161,27 @@ impl NfTable {
     pub fn centroid_f32(&self, idx: usize) -> Option<f32> {
         self.entries.get(idx).map(|&bits| f32::from_bits(bits))
     }
+
+    /// Decode a single NormalFloat centroid for `bits` in `3..=5` and `code` in `0..(1<<bits)`
+    /// from the canonical 1347-entry Neutrino-2 `nf_table` (`64 + 256 + 1024 + 3`):
+    /// - `[0..64)`: NF3 centroid pairs (`i8` in byte 0 & byte 1), factor at `[1344]` (`f32`)
+    /// - `[64..320)`: NF4 centroid pairs, factor at `[1345]` (`f32`)
+    /// - `[320..1344)`: NF5 centroid pairs, factor at `[1346]` (`f32`)
+    pub fn centroid_nf(&self, bits: u32, code: usize) -> Option<f32> {
+        if self.entries.len() < 1347 {
+            return self.centroid_f16(code % self.entries.len().max(1));
+        }
+        let (base, factor_idx) = match bits {
+            3 => (0usize, 1344usize),
+            4 => (64usize, 1345usize),
+            5 => (320usize, 1346usize),
+            _ => return None,
+        };
+        let w = *self.entries.get(base + code)?;
+        let q = (w & 0xFF) as u8 as i8 as f32;
+        let factor = f32::from_bits(*self.entries.get(factor_idx)?);
+        Some(q * factor)
+    }
 }
 
 /// Per-expert `(word_offset, rate_bits)` entry from `tb_index` / `nf_tail_index`.
@@ -190,8 +211,9 @@ pub fn parse_tb_index(bytes: &[u8]) -> Result<Vec<TbIndexEntry>> {
     Ok(out)
 }
 
-/// Apply the block-orthogonal rotation matrix `rot_q` (`[q_dim, q_dim]` row-major)
-/// across `row` in chunks of `q_dim` (e.g. `q_dim = 9` or `q_dim = 3`).
+/// Apply the transposed block-orthogonal rotation matrix `rot_q^T` (`[q_dim, q_dim]`
+/// row-major) across `row` viewed as `[q_dim, h_dim]` (`(Q^T ⊗ I_{h_dim})`, matching
+/// right-multiplication of a row vector by `R^T = (Q ⊗ H) diag(s)`).
 pub fn apply_nf_rot_q(row: &mut [f32], rot_q: &[f32], q_dim: usize) -> Result<()> {
     if q_dim == 0 || rot_q.len() != q_dim * q_dim {
         return Err(Error::Backend(format!(
@@ -206,17 +228,19 @@ pub fn apply_nf_rot_q(row: &mut [f32], rot_q: &[f32], q_dim: usize) -> Result<()
             row.len()
         )));
     }
+    let h_dim = row.len() / q_dim;
     let mut tmp = vec![0.0f32; q_dim];
-    for chunk in row.chunks_exact_mut(q_dim) {
+    for j in 0..h_dim {
         for r in 0..q_dim {
             let mut acc = 0.0f32;
-            let qr = &rot_q[r * q_dim..(r + 1) * q_dim];
             for c in 0..q_dim {
-                acc += qr[c] * chunk[c];
+                acc += rot_q[c * q_dim + r] * row[c * h_dim + j];
             }
             tmp[r] = acc;
         }
-        chunk.copy_from_slice(&tmp);
+        for r in 0..q_dim {
+            row[r * h_dim + j] = tmp[r];
+        }
     }
     Ok(())
 }
@@ -541,7 +565,7 @@ pub fn decode_nf_data_block(
                 let code = (bit_acc & mask as u64) as usize;
                 bit_acc >>= bits;
                 bit_cnt = bit_cnt.saturating_sub(bits);
-                let centroid = nf_table.centroid_f16(code % nf_table.len()).unwrap_or(0.0);
+                let centroid = nf_table.centroid_nf(bits, code).unwrap_or(0.0);
                 out[r * group + g32 * 32 + c] = centroid * sc;
             }
         }
@@ -748,13 +772,18 @@ mod tests {
         assert_eq!(entries[0], TbIndexEntry { word_offset: 0, bits: 4 });
         assert_eq!(entries[1], TbIndexEntry { word_offset: 165888, bits: 6 });
 
-        // apply_nf_rot_q with 3x3 identity-like swap preserves norm
+        // apply_nf_rot_q applies Q^T across 3 blocks of h_dim=2:
+        // Q = [[0,1,0],[-1,0,0],[0,0,1]] -> Q^T = [[0,-1,0],[1,0,0],[0,0,1]]
+        // blocks [1,2], [3,4], [5,6] -> [-3,-4], [1,2], [5,6]
         let q3 = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         let mut r6 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         apply_nf_rot_q(&mut r6, &q3, 3).expect("rot_q");
-        assert!((r6[0] - 2.0).abs() < 1e-6);
-        assert!((r6[1] + 1.0).abs() < 1e-6);
-        assert!((r6[2] - 3.0).abs() < 1e-6);
+        assert!((r6[0] + 3.0).abs() < 1e-6);
+        assert!((r6[1] + 4.0).abs() < 1e-6);
+        assert!((r6[2] - 1.0).abs() < 1e-6);
+        assert!((r6[3] - 2.0).abs() < 1e-6);
+        assert!((r6[4] - 5.0).abs() < 1e-6);
+        assert!((r6[5] - 6.0).abs() < 1e-6);
     }
 
     #[test]
@@ -822,7 +851,9 @@ mod tests {
             nf_words[i] = 0x3C00_3C00;
         }
         let mut tbl_bytes = vec![0u8; NEUTRINO_NF_TABLE_LEN * 4];
-        tbl_bytes[0..4].copy_from_slice(&0x3C00u32.to_le_bytes()); // 1.0 in f16
+        // NF4 entry 0 lives at index 64 (low byte = signed i8 = 100), factor at index 1345 = 0.01f32 -> 1.0
+        tbl_bytes[64 * 4..64 * 4 + 4].copy_from_slice(&100u32.to_le_bytes());
+        tbl_bytes[1345 * 4..1345 * 4 + 4].copy_from_slice(&0.01f32.to_le_bytes());
         let tbl = NfTable::from_le_bytes(&tbl_bytes).expect("nf_table");
         let mut nf_out = vec![0.0f32; 32 * 32];
         decode_nf_data_block(&nf_words, &tbl, 32, 4, &mut nf_out).expect("nf_data block");
