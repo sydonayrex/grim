@@ -2803,6 +2803,13 @@ pub fn qsa_device_pool_enabled() -> bool {
     env_truthy_default_on("GRIM_QSA_DEVICE_POOL")
 }
 
+/// `GRIM_QSA_BOUNDS_CHECK`: host-mirror bounds assertions, which disable the
+/// device indexer pool (`device_pool_active`) and read `qsa_keys` directly.
+#[inline]
+pub fn qsa_bounds_check_enabled() -> bool {
+    std::env::var_os("GRIM_QSA_BOUNDS_CHECK").is_some()
+}
+
 /// Gathers selected K/V rows (`sel`) on ROCm via `launch_kv_gather_f32` and runs
 /// `qkv_attention` over the gathered `[n_ids, num_kv_heads * head_dim]` buffer
 /// with `cache_offset = (n_ids - 1) as u32` so all `n_ids` gathered cells are visible.
@@ -4706,7 +4713,7 @@ impl Qwen38FlashNextBlock {
                                     // Silent fallback to host mirrors hides an
                                     // arena that stopped growing: the QSA
                                     // selection then outruns it (OOB gather).
-                                    if std::env::var_os("GRIM_QSA_BOUNDS_CHECK").is_some() {
+                                    if qsa_bounds_check_enabled() {
                                         eprintln!("[qsa-bounds] dev_kv append failed: {e}");
                                     }
                                     false
@@ -4857,7 +4864,7 @@ impl Qwen38FlashNextBlock {
                         // advanced. The mirror is still consumed by the host
                         // fallback and the bounds check, which is why both force
                         // the host path (`qwen4exp_qsa_blocks::device_pool_active`).
-                        let bounds_check = std::env::var_os("GRIM_QSA_BOUNDS_CHECK").is_some();
+                        let bounds_check = qsa_bounds_check_enabled();
                         let rocm_opt = branch_attn
                             .device()
                             .ordinal()
@@ -5670,7 +5677,7 @@ impl Qwen38FlashNextBlock {
                                         table[row * max_sel + i] = id as i32;
                                     }
                                 }
-                                if std::env::var_os("GRIM_QSA_BOUNDS_CHECK").is_some() {
+                                if qsa_bounds_check_enabled() {
                                     let max_id = table.iter().copied().max().unwrap_or(-1);
                                     // The gather source is the quantized arena: its
                                     // row count is `arena.len` (ring-mapped when it
@@ -6713,6 +6720,15 @@ impl QsaIndexerPool {
     /// Number of pooled block rows currently allocated.
     pub fn capacity_blocks(&self) -> usize {
         self.cap_blocks
+    }
+
+    /// Whether this pool's geometry and preallocated block capacity can serve
+    /// an arena of `arena_cap` KV rows without a capture-time allocation.
+    pub fn serves_capacity(&self, idx_dim: usize, r: usize, arena_cap: usize) -> bool {
+        let r = r.max(1);
+        self.idx_dim == idx_dim
+            && self.r == r
+            && self.cap_blocks >= arena_cap / r + 1
     }
 
     /// Make sure the pooled buffer holds `blocks` block rows, growing (and

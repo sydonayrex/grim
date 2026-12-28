@@ -277,48 +277,160 @@ pub fn qwen4_verify_captured_m(actual_m: usize) -> Result<usize> {
     }
 }
 
+/// Whether the process environment keeps QSA on the device-QSA pool path,
+/// where constant staged QSA tails are exact (the host `qsa_keys` mirror does
+/// not advance inside a verify window). `GRIM_QSA_BOUNDS_CHECK` reads that host
+/// mirror and disables `device_pool_active`, so it is a host-QSA trigger too.
+pub fn verify_graph_qsa_env_ok() -> bool {
+    use crate::qwen4exp_flash_next as fl;
+    fl::qsa_device_gather_enabled()
+        && !fl::qsa_host_fallback_enabled()
+        && fl::qsa_device_select_enabled()
+        && fl::qsa_device_pool_enabled()
+        && !fl::qsa_bounds_check_enabled()
+}
+
 /// Fail-closed gate for staging the same pre-window QSA tail ring for every
 /// verify row. That staging is exact only on the device-QSA pool/dense path,
 /// where the host `qsa_keys` mirror does not advance inside the window.
 /// Host-QSA selection appends raw indexer keys to `qsa_keys` per row, so a
 /// constant staged tail would corrupt rollback; refuse the verify graph.
+///
+/// Closes every host-QSA trigger: env kill-switches (including
+/// `GRIM_QSA_BOUNDS_CHECK`) and per-layer dev arena / K8V4 / device-select /
+/// indexer-pool readiness for every full-attention QSA layer plus the MTP draft
+/// slot. Fails closed when the device pool cannot serve the window.
 pub fn verify_graph_qsa_tail_staging_ok(
     st: &crate::qwen4exp_flash_next::Qwen38GdnSession,
     cfg: &Qwen38FlashNextConfig,
-    draft_slot: usize,
+    layers: &[Qwen38FlashNextBlock],
+    draft_layer: &Qwen38FlashNextBlock,
+    captured_m: usize,
 ) -> Result<()> {
     use crate::qwen4exp_flash_next as fl;
     if !fl::qsa_enabled() {
         return Ok(());
     }
-    let device_pool_path = fl::qsa_device_gather_enabled()
-        && !fl::qsa_host_fallback_enabled()
-        && fl::qsa_device_select_enabled()
-        && fl::qsa_device_pool_enabled();
-    if !device_pool_path {
+    if layers.len() != cfg.num_layers {
+        return Err(Error::Config(format!(
+            "Qwen4 MTP verify graph: {} trunk layers for num_layers={}",
+            layers.len(),
+            cfg.num_layers
+        )));
+    }
+    if !(2..=3).contains(&captured_m)
+        || captured_m > crate::qwen4exp_qsa_blocks::QSA_DEVICE_POOL_MAX_ROWS
+    {
+        return Err(Error::Config(format!(
+            "Qwen4 MTP verify graph: captured_m={captured_m} cannot be served by the device-QSA pool"
+        )));
+    }
+    if !verify_graph_qsa_env_ok() {
         return Err(Error::Config(
             "Qwen4 MTP verify graph: constant QSA tail staging requires the device-QSA pool path; \
-             host-QSA selection is active (GRIM_QSA_HOST_FALLBACK / GRIM_QSA_DEVICE_GATHER / \
-             GRIM_QSA_DEVICE_SELECT / GRIM_QSA_DEVICE_POOL)"
+             host-QSA selection or host-mirror bounds check is active \
+             (GRIM_QSA_HOST_FALLBACK / GRIM_QSA_DEVICE_GATHER / GRIM_QSA_DEVICE_SELECT / \
+              GRIM_QSA_DEVICE_POOL / GRIM_QSA_BOUNDS_CHECK)"
                 .into(),
         ));
     }
-    // Runtime predicate: when the draft-slot KV history exceeds `indexer_top_k`,
-    // QSA cannot take the dense path (`qsa_direct_dense`). It then requires the
-    // device K8V4 indexer pool; without it that layer falls into host selection
-    // and appends raw keys to `qsa_keys`, invalidating the constant staged tail.
-    let arena = st.dev_kv.get(draft_slot).and_then(|a| a.as_ref());
-    let kv_len = arena.map(|a| a.len).unwrap_or_else(|| {
-        st.kv_k
-            .get(draft_slot)
-            .map_or(0, |v| v.len() / (cfg.num_kv_heads * cfg.head_dim).max(1))
-    });
-    let k8v4 = arena.map_or(false, |a| a.k_k8.is_some() && a.v_v4.is_some());
-    if kv_len > cfg.indexer_top_k && !k8v4 {
+    let qcfgs = layers
+        .iter()
+        .map(|l| l.qsa_geometry(cfg))
+        .chain(std::iter::once(draft_layer.qsa_geometry(cfg)));
+    for (li, qcfg) in qcfgs.enumerate() {
+        let arena = st.dev_kv.get(li).and_then(|a| a.as_ref());
+        // `(appended, pool_serves_capacity)`; geometry/capacity come from
+        // `QsaIndexerPool::serves_capacity` on the live pool.
+        let pool = arena.and_then(|a| {
+            a.idx_pool.as_ref().map(|p| {
+                (
+                    p.appended,
+                    qcfg.map(|q| p.serves_capacity(q.idx_dim, q.compress_ratio, a.cap))
+                        .unwrap_or(false),
+                )
+            })
+        });
+        verify_graph_qsa_layer_ok(
+            li,
+            qcfg.is_some(),
+            arena.map(|a| {
+                (
+                    a.len,
+                    a.cap,
+                    a.k_k8.is_some(),
+                    a.v_v4.is_some(),
+                    a.qsa_sel_dev.is_some(),
+                )
+            }),
+            pool,
+            cfg,
+            captured_m,
+        )?;
+    }
+    Ok(())
+}
+
+/// Pure per-layer form of the QSA tail staging gate: `arena` carries
+/// `(len, cap, k_k8_is_some, v_v4_is_some, qsa_sel_dev_is_some)` and `pool`
+/// carries `(appended, serves_capacity)`. Every host-QSA trigger and pool
+/// serving limit is checked here, so the gate is testable without a GPU.
+pub fn verify_graph_qsa_layer_ok(
+    li: usize,
+    qsa_layer: bool,
+    arena: Option<(usize, usize, bool, bool, bool)>,
+    pool: Option<(usize, bool)>,
+    cfg: &Qwen38FlashNextConfig,
+    captured_m: usize,
+) -> Result<()> {
+    use crate::qwen4exp_flash_next as fl;
+    if !qsa_layer {
+        return Ok(()); // non-QSA layer: no indexer keys to append
+    }
+    let (len, cap, k8, v4, scratch) = arena.ok_or_else(|| {
+        Error::Session(format!(
+            "Qwen4 MTP verify graph: layer {li} has no device KV arena; \
+             host-QSA selection would append qsa_keys under capture"
+        ))
+    })?;
+    let dev_path_ready = k8 && v4 && scratch;
+    if !verify_graph_qsa_env_ok()
+        || !dev_path_ready
+        || !fl::qsa_device_select_predicate(
+            fl::qsa_device_gather_enabled(),
+            fl::qsa_host_fallback_enabled(),
+            fl::qsa_device_select_enabled(),
+            fl::qsa_enabled(),
+            true, // qsa_geometry present
+            dev_path_ready,
+            pool.is_some(),
+            captured_m,
+        )
+    {
         return Err(Error::Session(format!(
-            "Qwen4 MTP verify graph: draft slot {draft_slot} has kv_len={kv_len} > indexer_top_k={} \
-             without the device-QSA K8V4 pool; host-QSA selection would append QSA keys under capture",
-            cfg.indexer_top_k
+            "Qwen4 MTP verify graph: layer {li} lacks the K8V4 device-QSA pool/select path \
+             (len={len}, cap={cap}, k_k8={k8}, v_v4={v4}, scratch={scratch}, pool={}); \
+             host-QSA selection would append qsa_keys under capture",
+            pool.is_some()
+        )));
+    }
+    if !crate::qwen4exp_qsa_blocks::qsa_graph_len_ok(
+        len,
+        cap,
+        cfg.indexer_top_k,
+        true,
+        captured_m,
+    ) {
+        return Err(Error::Session(format!(
+            "Qwen4 MTP verify graph: layer {li} KV arena cannot serve {captured_m} rows \
+             (len={len}, cap={cap})"
+        )));
+    }
+    let (appended, serves_capacity) = pool.expect("checked by qsa_device_select_predicate");
+    if !serves_capacity || appended != len {
+        return Err(Error::Session(format!(
+            "Qwen4 MTP verify graph: layer {li} device-QSA pool cannot serve the window \
+             (appended={appended}, arena.len={len}, serves_capacity={serves_capacity})"
         )));
     }
     Ok(())
@@ -1015,6 +1127,14 @@ impl CausalLm for Qwen4MtpProvider {
                         )
                     };
                     if let Err(e) = draft_seed {
+                        if graph_active {
+                            // Under an active verify graph the captured draft
+                            // slot must match its checkpoints: declining the
+                            // seed would leave stale device state that can
+                            // still pass `validate_window_checkpoints`.
+                            session.set_model_state(Box::new(state));
+                            return Err(e);
+                        }
                         // Declining the seed must not fail the trunk stream,
                         // but it must be visible and must not leave partial
                         // draft rows behind.
@@ -1170,10 +1290,17 @@ impl Qwen4MtpProvider {
                 .and_then(|s| s.downcast_ref::<crate::qwen4exp_flash_next::Qwen38GdnSession>())
                 .ok_or_else(|| Error::Session("Qwen4 MTP verify graph: not a Qwen4 session".into()))?;
             let draft_slot = self.cfg.num_layers;
-            // Fail closed when host-QSA selection is active: the staged per-row
-            // QSA tail ring is a constant pre-window mirror, exact only when the
-            // device-QSA pool/dense path keeps the host mirror unchanged.
-            verify_graph_qsa_tail_staging_ok(st, &self.cfg, draft_slot)?;
+            // Fail closed when any host-QSA trigger is active or a layer's
+            // device-QSA pool cannot serve the window: the staged per-row QSA
+            // tail ring is a constant pre-window mirror, exact only when no
+            // layer appends raw indexer keys to `qsa_keys` under capture.
+            verify_graph_qsa_tail_staging_ok(
+                st,
+                &self.cfg,
+                &self.base.layers,
+                &self.head.layer,
+                captured,
+            )?;
             (
                 st.qsa_keys.get(draft_slot).cloned().unwrap_or_default(),
                 st.draft_slot_mark.clone(),
@@ -2109,48 +2236,64 @@ mod tests {
         assert!(state.next_verify_gdn_plan(0, draft_layer, VerifyGdnRole::DraftStep, 1).is_err());
     }
 
-    /// F2 fail-closed gate: constant QSA tail staging is allowed only on the
-    /// device-QSA pool path; host-QSA selection must reject the verify graph.
+    /// F2 fail-closed env gate: constant QSA tail staging is allowed only on
+    /// the device-QSA pool path; host-QSA selection and host-mirror bounds
+    /// checks must reject the verify graph.
     #[test]
     fn verify_graph_qsa_tail_gate_rejects_host_selection() {
         fn with_env<T>(k: &str, v: &str, f: impl FnOnce() -> T) -> T {
             temp_env::with_var(k, Some(v), f)
         }
+        let gate = verify_graph_qsa_env_ok;
         // Opt-out of QSA (dense) is always safe: the host mirror never changes.
-        let st = crate::qwen4exp_flash_next::Qwen38GdnSession::default();
-        let cfg = Qwen38FlashNextConfig::default();
-        let gate = || verify_graph_qsa_tail_staging_ok(&st, &cfg, cfg.num_layers);
-        assert!(with_env("GRIM_QWEN38_QSA", "0", || gate().is_ok()));
+        assert!(with_env("GRIM_QWEN38_QSA", "0", gate));
         for (key, value, label) in [
             ("GRIM_QSA_HOST_FALLBACK", "1", "host fallback"),
             ("GRIM_QSA_DEVICE_GATHER", "0", "host gather"),
             ("GRIM_QSA_DEVICE_SELECT", "0", "host select"),
             ("GRIM_QSA_DEVICE_POOL", "0", "no device pool"),
+            ("GRIM_QSA_BOUNDS_CHECK", "1", "host-mirror bounds check"),
         ] {
-            let ok = with_env("GRIM_QWEN38_QSA", "1", || {
-                with_env(key, value, || gate().is_ok())
-            });
+            let ok = with_env("GRIM_QWEN38_QSA", "1", || with_env(key, value, gate));
             assert!(!ok, "{label} must fail closed under verify graph");
         }
-        // Runtime predicate: with kv_len > indexer_top_k and no device K8V4
-        // pool, host-QSA selection would append keys under capture -> fail closed.
-        let mut long_st = crate::qwen4exp_flash_next::Qwen38GdnSession::default();
-        long_st.kv_k.resize(cfg.num_layers + 1, Vec::new());
-        long_st.kv_k[cfg.num_layers] = vec![0.0f32; (cfg.indexer_top_k + 1) * cfg.num_kv_heads * cfg.head_dim];
-        let long_gate = || verify_graph_qsa_tail_staging_ok(&long_st, &cfg, cfg.num_layers);
-        let runtime_reject = [
+        // Default device-QSA environment allows the constant-tail staging.
+        let defaults_ok = [
             ("GRIM_QSA_HOST_FALLBACK", "0"),
             ("GRIM_QSA_DEVICE_GATHER", "1"),
             ("GRIM_QSA_DEVICE_SELECT", "1"),
             ("GRIM_QSA_DEVICE_POOL", "1"),
         ]
         .into_iter()
-        .fold(Ok(()), |acc, (k, v)| {
-            acc.and_then(|()| temp_env::with_var(k, Some(v), long_gate))
+        .fold(true, |acc, (k, v)| {
+            acc && temp_env::with_var(k, Some(v), gate)
         });
-        assert!(runtime_reject.is_err(), "runtime host-QSA selection must fail closed");
-        // Default device-QSA environment allows the constant-tail staging for
-        // short contexts where no host selection can occur.
+        assert!(defaults_ok, "device-QSA pool path must be allowed");
+    }
+
+    /// Non-GPU proof of the per-layer QSA tail staging gate: every trigger that
+    /// forces host selection (missing dev arena, missing K8V4 / scratch / pool,
+    /// `GRIM_QSA_BOUNDS_CHECK`) or leaves the device pool unable to serve the
+    /// captured window (capacity, contiguous `appended`) must fail closed.
+    #[test]
+    fn verify_graph_qsa_layer_gate_closes_arena_k8v4_pool_and_bounds_check() {
+        let cfg = Qwen38FlashNextConfig::default();
+        let gate = |arena, pool| verify_graph_qsa_layer_ok(3, true, arena, pool, &cfg, 2);
+        let full_arena = Some((16usize, 4096usize, true, true, true));
+        let full_pool = Some((16usize, true));
+        // Non-QSA layer has no indexer keys to advance.
+        assert!(verify_graph_qsa_layer_ok(3, false, None, None, &cfg, 2).is_ok());
+        // Missing dev arena / K8V4 / device-select scratch / indexer pool.
+        assert!(gate(None, full_pool).is_err(), "missing device KV arena");
+        assert!(gate(Some((16, 4096, false, true, true)), full_pool).is_err(), "missing K8");
+        assert!(gate(Some((16, 4096, true, false, true)), full_pool).is_err(), "missing V4");
+        assert!(gate(Some((16, 4096, true, true, false)), full_pool).is_err(), "missing scratch");
+        assert!(gate(full_arena, None).is_err(), "missing device indexer pool");
+        // Pool cannot serve the window: geometry/capacity or lagging `appended`.
+        assert!(gate(full_arena, Some((16, false))).is_err(), "undersized pool capacity");
+        assert!(gate(full_arena, Some((15, true))).is_err(), "non-contiguous pool");
+        // Arena capacity cannot hold the captured window.
+        assert!(gate(Some((4095, 4096, true, true, true)), full_pool).is_err(), "arena too small");
         let defaults_ok = [
             ("GRIM_QSA_HOST_FALLBACK", "0"),
             ("GRIM_QSA_DEVICE_GATHER", "1"),
@@ -2159,9 +2302,13 @@ mod tests {
         ]
         .into_iter()
         .fold(Ok(()), |acc, (k, v)| {
-            acc.and_then(|()| temp_env::with_var(k, Some(v), gate))
+            acc.and_then(|()| temp_env::with_var(k, Some(v), || gate(full_arena, full_pool)))
         });
-        assert!(defaults_ok.is_ok(), "device-QSA pool path must be allowed");
+        assert!(defaults_ok.is_ok(), "ready device-QSA pool must be allowed");
+        let bounds_reject = temp_env::with_var("GRIM_QSA_BOUNDS_CHECK", Some("1"), || {
+            gate(full_arena, full_pool)
+        });
+        assert!(bounds_reject.is_err(), "GRIM_QSA_BOUNDS_CHECK must fail closed per layer");
     }
 
     /// Host-side analogue of `mid_window_reject_restores_base_row_state`:

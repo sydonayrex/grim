@@ -480,14 +480,11 @@ impl VerifyGraphState {
         actual_m: usize,
     ) -> Result<(FlashGdnGraphKey, VerifyGdnPlan)> {
         self.verify_key_for_step(ordinal, layer, actual_m)?;
+        let is_draft_step = self.draft_layer == Some(layer) && role == VerifyGdnRole::DraftStep;
         let plan = if self.draft_layer == Some(layer) {
             let step = match role {
                 VerifyGdnRole::PrefillSeed => 0,
-                VerifyGdnRole::DraftStep => {
-                    let s = self.draft_step_idx;
-                    self.draft_step_idx += 1;
-                    s
-                }
+                VerifyGdnRole::DraftStep => self.draft_step_idx,
                 VerifyGdnRole::Trunk => {
                     return Err(Error::Config(format!(
                         "verify graph: draft layer {layer} called without a draft role (fail-closed)"
@@ -503,6 +500,11 @@ impl VerifyGraphState {
             }
             verify_gdn_plan(role, actual_m, self.captured_m, 0)?
         };
+        // Only consume a draft-step slot after its plan validates: an invalid
+        // step must not shift the checkpoint index of the next retry.
+        if is_draft_step {
+            self.draft_step_idx += 1;
+        }
         let key = FlashGdnGraphKey::verify_for_slot(
             self.tag,
             ordinal,
@@ -1342,6 +1344,28 @@ mod tests {
             }
         }
         assert!(VerifyGraphState::new(0).verify_key_for_step(0, 40, 1).is_err());
+    }
+
+    /// A rejected draft-step plan must not consume `draft_step_idx`: otherwise
+    /// the next valid step would skip a cumulative checkpoint row.
+    #[test]
+    fn verify_gdn_plan_failure_does_not_consume_draft_step_idx() {
+        let mut state = VerifyGraphState::new(3);
+        state.set_draft_layer(40);
+        assert!(state.next_verify_gdn_plan(0, 40, VerifyGdnRole::DraftStep, 2).is_err());
+        assert!(state.next_verify_gdn_plan(0, 40, VerifyGdnRole::DraftStep, 0).is_err());
+        let (k0, p0) = state
+            .next_verify_gdn_plan(0, 40, VerifyGdnRole::DraftStep, 1)
+            .expect("step 0");
+        assert_eq!(p0.graph_slot, 2);
+        assert_eq!(k0.verify_slot, 2);
+        assert!(state.next_verify_gdn_plan(0, 40, VerifyGdnRole::DraftStep, 2).is_err());
+        let (k1, p1) = state
+            .next_verify_gdn_plan(0, 40, VerifyGdnRole::DraftStep, 1)
+            .expect("step 1");
+        assert_eq!(p1.graph_slot, 3);
+        assert_eq!(k1.verify_slot, 3);
+        assert!(state.next_verify_gdn_plan(0, 40, VerifyGdnRole::DraftStep, 1).is_err());
     }
 
     /// Non-GPU proof of fix #3: per-row QSA tail rings and DraftSlotMark
