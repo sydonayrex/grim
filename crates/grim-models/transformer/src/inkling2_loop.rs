@@ -3195,6 +3195,15 @@ impl Inkling2Loop {
             free0 / (1 << 20),
             free1 / (1 << 20)
         );
+        let reserve_mb = std::env::var("GRIM_INKLING2_GPU0_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let mut g0_expert_budget: u64 = if reserve_mb > 0 {
+            free0.saturating_sub(reserve_mb * 1024 * 1024)
+        } else {
+            u64::MAX
+        };
         let mut onecard_max_layer_bytes = 0u64;
         for i in 0..cfg.num_hidden_layers {
             let ews = root
@@ -3294,50 +3303,32 @@ impl Inkling2Loop {
             // stay on the base device unconditionally; if they do not fit, the
             // upload fails, the layer stays host-resident and the capture
             // preflight names it (host-resident experts are not capturable).
-            if capture_placement_enabled_on(&device) {
-                if !layer_is_on_secondary(&cfg, i) {
-                    let reserve_mb = std::env::var("GRIM_INKLING2_GPU0_RESERVE_MB")
-                        .ok()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    let has_gpu1 = grim_backend_rocm::vram_info_detailed(1).2 > 0;
-                    let n_exp = cfg.n_routed_experts;
-                    if reserve_mb > 0 && has_gpu1 && n_exp > 0 {
-                        let ord0 = match device {
-                            Device::Rocm(o) => o,
-                            _ => 0,
-                        };
-                        let (free0, _q0, _t0) = grim_backend_rocm::vram_info_detailed(ord0);
-                        let reserve_bytes = reserve_mb * 1024 * 1024;
-                        let bpe = ((w13.bytes.len() + w2.bytes.len()) / n_exp).max(1) as u64;
-                        let keep = if free0 > reserve_bytes {
-                            ((free0 - reserve_bytes) / bpe) as usize
-                        } else {
-                            0
-                        }
-                        .min(n_exp);
-                        let mut kept = 0usize;
-                        let mut spilled = 0usize;
-                        for e in 0..n_exp {
-                            if kept < keep {
-                                expert_placement.set_tier(i, e, ExpertPlacementTier::PrimaryGpu);
-                                kept += 1;
-                            } else {
-                                expert_placement.set_tier(i, e, ExpertPlacementTier::SecondaryGpu(1));
-                                spilled += 1;
-                            }
-                        }
-                        if spilled > 0 {
-                            eprintln!(
-                                "[inkling2] expert split L{i}: kept {kept}/{n_exp} on gpu0, spilled {spilled} to gpu1 (gpu0_free={} MiB, reserve={reserve_mb} MiB)",
-                                free0 / (1 << 20)
-                            );
-                        }
+            let has_gpu1 = grim_backend_rocm::vram_info_detailed(1).2 > 0;
+            let n_exp = cfg.n_routed_experts;
+            if reserve_mb > 0 && has_gpu1 && n_exp > 0 && !layer_is_on_secondary(&cfg, i) {
+                let bpe = ((w13.bytes.len() + w2.bytes.len()) / n_exp).max(1) as u64;
+                let keep = ((g0_expert_budget / bpe) as usize).min(n_exp);
+                g0_expert_budget = g0_expert_budget.saturating_sub(keep as u64 * bpe);
+                let mut kept = 0usize;
+                let mut spilled = 0usize;
+                for e in 0..n_exp {
+                    if kept < keep {
+                        expert_placement.set_tier(i, e, ExpertPlacementTier::PrimaryGpu);
+                        kept += 1;
                     } else {
-                        for e in 0..n_exp {
-                            expert_placement.set_tier(i, e, ExpertPlacementTier::PrimaryGpu);
-                        }
+                        expert_placement.set_tier(i, e, ExpertPlacementTier::SecondaryGpu(1));
+                        spilled += 1;
                     }
+                }
+                if spilled > 0 {
+                    eprintln!(
+                        "[inkling2] expert split L{i}: kept {kept}/{n_exp} on gpu0, spilled {spilled} to gpu1 (remaining_budget={} MiB, reserve={reserve_mb} MiB)",
+                        g0_expert_budget / (1 << 20)
+                    );
+                }
+            } else if capture_placement_enabled_on(&device) && !layer_is_on_secondary(&cfg, i) {
+                for e in 0..n_exp {
+                    expert_placement.set_tier(i, e, ExpertPlacementTier::PrimaryGpu);
                 }
             }
 
