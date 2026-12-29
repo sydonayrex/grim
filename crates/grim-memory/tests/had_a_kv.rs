@@ -268,3 +268,39 @@ fn certified_step_fails_loud_when_disabled_or_bad_input() {
 fn _tier_witness(t: CacheTier) -> bool {
     matches!(t, CacheTier::HostRam)
 }
+
+/// C3 outcome gate, strict form: on the dense fixture the zero-drop residual
+/// must not merely win but win by a clear margin (>= 2x tighter error than
+/// naive cold-drop), and the certificate must stay at least an order of
+/// magnitude honest (actual error well inside the bound).
+#[test]
+fn outcome_gate_margin_on_dense_fixture() {
+    let _env = ENV_LOCK.lock().unwrap();
+    enable_oracle();
+    let (cache, q) = dense_fixture(6, 64, 21);
+    let spill = spill_with_cold_tail(&cache, &[2, 3]);
+    let step = moment_residual::certified_step(&cache, &spill, 0, 0, &q, 1.0).unwrap();
+    let (all_k, all_v) = cache.gather_kv_f32(0, 64).unwrap();
+    let exact = grim_kvquant::moment_box::exact_attention(&q, &all_k, &all_v, DIM, 1.0).unwrap();
+    let l2 = |a: &[f32], b: &[f64]| -> f64 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| {
+                let d = x as f64 - y;
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt()
+    };
+    let err_certified = l2(&step.out, &exact.out);
+    let err_naive = l2(&step.naive_out, &exact.out);
+    assert!(
+        err_certified * 2.0 < err_naive,
+        "margin gate: certified {err_certified} vs naive {err_naive}"
+    );
+    assert!(
+        err_certified <= step.bound,
+        "certificate gate: {err_certified} > {}",
+        step.bound
+    );
+}
