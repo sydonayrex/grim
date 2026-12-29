@@ -12894,6 +12894,37 @@ struct Inkling2MarkovHead {
     vocab: usize,
 }
 
+struct DflashGraphState {
+    depth: usize,
+    dev_cap: usize,
+    ordinal: usize,
+    exec: *mut std::ffi::c_void,
+    step0_emb_dev: Box<dyn grim_tensor::BackendStorage>,
+    #[allow(dead_code)]
+    emb_tmp_dev: Box<dyn grim_tensor::BackendStorage>,
+    step_pos_dev: Box<dyn grim_tensor::BackendStorage>,
+    ctx_len_dev: Box<dyn grim_tensor::BackendStorage>,
+    draft_out_ids_dev: Box<dyn grim_tensor::BackendStorage>,
+    #[allow(dead_code)]
+    x_dev: Box<dyn grim_tensor::BackendStorage>,
+    prev_state_dev: Box<dyn grim_tensor::BackendStorage>,
+}
+
+unsafe impl Send for DflashGraphState {}
+unsafe impl Sync for DflashGraphState {}
+
+impl Drop for DflashGraphState {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            let _dg = grim_backend_rocm::device::util::DeviceGuard::set(self.ordinal as i32);
+            unsafe {
+                let _ = grim_backend_rocm::hipGraphExecDestroy(self.exec);
+            }
+            self.exec = std::ptr::null_mut();
+        }
+    }
+}
+
 struct Inkling2MtpKvCache {
     k_ctx: Vec<Vec<f32>>, // [n_layers][cached_len * nkv * hd]
     v_ctx: Vec<Vec<f32>>, // [n_layers][cached_len * nkv * hd]
@@ -12912,6 +12943,9 @@ struct Inkling2MtpKvCache {
     q_rope_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     k_rope_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     attn_out_dev: Option<Tensor>,
+    /// Captured `depth`-step `dflash` HIP graph (`GRIM_DFLASH_GRAPH=1`).
+    dflash_graph: Option<DflashGraphState>,
+    dflash_graph_failed: bool,
 }
 
 fn apply_rope_neox_f32(buf: &mut [f32], seq: usize, n_heads: usize, hd: usize, pos_start: usize, theta: f32) {
@@ -13097,6 +13131,8 @@ impl Inkling2MtpHead {
                 q_rope_dev: None,
                 k_rope_dev: None,
                 attn_out_dev: None,
+                dflash_graph: None,
+                dflash_graph_failed: false,
             }),
         })
     }
@@ -13313,6 +13349,8 @@ impl Inkling2MtpHead {
                 q_rope_dev: None,
                 k_rope_dev: None,
                 attn_out_dev: None,
+                dflash_graph: None,
+                dflash_graph_failed: false,
             }),
         })
     }
@@ -13517,6 +13555,16 @@ impl Inkling2MtpHead {
         kv.cached_len = base_pos + ctx_seq;
         Ok(())
     }
+
+/// Returns `true` when `GRIM_DFLASH_GRAPH` (Lever K: capture all `depth`
+/// `dflash` draft steps in a single `hipGraphExec_t`) is enabled (default ON).
+#[inline]
+fn dflash_graph_enabled() -> bool {
+    !matches!(
+        std::env::var("GRIM_DFLASH_GRAPH").ok().as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
 
 /// Returns `true` when `GRIM_DFLASH_GPU_CTX` (Lever J: on-device `dflash`
 /// `ctx_mix` + `dflare_norm` + `k/v_proj_ctx` + `k_norm_ctx` + `slot_rope`
@@ -13858,6 +13906,274 @@ fn dflash_gpu_ctx_enabled() -> bool {
         } else {
             false
         };
+
+        // Lever K (`GRIM_DFLASH_GRAPH=1`): capture & replay all `depth` draft
+        // steps in a single `hipGraphExec_t` when `total_ctx <= 1024` (constant
+        // base pointers on `k_ctx_dev`/`v_ctx_dev`) and `draft_embd` is F32.
+        let total_ctx_now = base_pos + ctx_seq;
+        let can_dflash_graph = rocm_opt.is_some()
+            && Self::dflash_graph_enabled()
+            && !kv.dflash_graph_failed
+            && use_dev_kv
+            && total_ctx_now <= 1024
+            && depth >= 1
+            && depth <= 8
+            && kv.ring_head_dev.is_some()
+            && kv.q_rope_dev.is_some()
+            && kv.attn_out_dev.is_some()
+            && self
+                .draft_embd
+                .as_ref()
+                .map(|de| {
+                    de.weight.dtype() == grim_tensor::DType::F32
+                        && de.weight.storage().device_ptr().is_some()
+                })
+                .unwrap_or(false);
+        if can_dflash_graph {
+            let rocm = rocm_opt.as_ref().unwrap();
+            use grim_tensor::{CoreTensorOps, MemoryOps};
+            let stream = rocm.active_stream();
+            let de = self.draft_embd.as_ref().unwrap();
+            let emb_w_ptr = de.weight.storage().device_ptr().unwrap_or(0);
+            let step_norm_ptr = if let Some(ref sn) = self.step_norm {
+                self.draft_norm_weight_tensor("step_norm", sn)?.storage().device_ptr().unwrap_or(0)
+            } else {
+                0u64
+            };
+            let step_bias_ptr = if let Some(ref sb) = self.step_bias {
+                self.draft_norm_weight_tensor("step_bias", sb)?.storage().device_ptr().unwrap_or(0)
+            } else {
+                0u64
+            };
+            let need_init = match kv.dflash_graph.as_ref() {
+                Some(g) => g.depth != depth || g.dev_cap != kv.dev_cap || g.ordinal != rocm.ordinal(),
+                None => true,
+            };
+            if need_init {
+                kv.dflash_graph = None;
+                let step0_emb_dev = rocm.zeros(&Shape::new(vec![1, h]), grim_tensor::DType::F32)?;
+                let emb_tmp_dev = rocm.zeros(&Shape::new(vec![1, h]), grim_tensor::DType::F32)?;
+                let step_pos_dev = rocm.zeros(&Shape::new(vec![8]), grim_tensor::DType::F32)?;
+                let ctx_len_dev = rocm.zeros(&Shape::new(vec![1]), grim_tensor::DType::F32)?;
+                let draft_out_ids_dev = rocm.zeros(&Shape::new(vec![8]), grim_tensor::DType::U32)?;
+                let x_dev = rocm.zeros(&Shape::new(vec![1, h]), grim_tensor::DType::F32)?;
+                let ps_dev = rocm.zeros(&Shape::new(vec![1, h]), grim_tensor::DType::F32)?;
+                let ring_head_ptr = kv.ring_head_dev.as_ref().and_then(|b| b.device_ptr()).unwrap_or(0);
+                let q_rope_ptr = kv.q_rope_dev.as_ref().and_then(|b| b.device_ptr()).unwrap_or(0);
+                let attn_out_t = kv.attn_out_dev.as_ref().unwrap().clone();
+                let attn_out_ptr = attn_out_t.storage().device_ptr().unwrap_or(0);
+                let x_t = Tensor::new(
+                    std::sync::Arc::from(rocm.zeros(&Shape::new(vec![1, h]), grim_tensor::DType::F32)?),
+                    Shape::new(vec![1, h]),
+                    grim_tensor::DType::F32,
+                    grim_tensor::QuantProvenance::default(),
+                    self.device.clone(),
+                );
+                let _ = &x_dev;
+                let run_body = || -> Result<()> {
+                    let x_ptr = x_t.storage().device_ptr().unwrap_or(0);
+                    let ps_ptr = ps_dev.device_ptr().unwrap_or(0);
+                    let out_ids_base = draft_out_ids_dev.device_ptr().unwrap_or(0);
+                    let pos_base = step_pos_dev.device_ptr().unwrap_or(0);
+                    let ctx_len_ptr = ctx_len_dev.device_ptr().unwrap_or(0);
+                    for s in 0..depth {
+                        let emb_ptr = if s == 0 {
+                            step0_emb_dev.device_ptr().unwrap_or(0)
+                        } else {
+                            let mut wp = emb_w_ptr;
+                            let mut op = emb_tmp_dev.device_ptr().unwrap_or(0);
+                            let mut ip = out_ids_base + ((s - 1) * 4) as u64;
+                            let mut dm = h as i32;
+                            let mut tot = h as i32;
+                            let mut params = [
+                                grim_backend_rocm::arg(&mut wp),
+                                grim_backend_rocm::arg(&mut op),
+                                grim_backend_rocm::arg(&mut ip),
+                                grim_backend_rocm::arg(&mut dm),
+                                grim_backend_rocm::arg(&mut tot),
+                            ];
+                            let _ = rocm.launch_compute_kernel_on_stream(
+                                "grim_embedding",
+                                grim_backend_rocm::HipDim3::new((h as u32).div_ceil(256), 1, 1),
+                                grim_backend_rocm::HipDim3::new(256, 1, 1),
+                                &mut params,
+                                stream.cast::<std::ffi::c_void>(),
+                                0,
+                            )?;
+                            emb_tmp_dev.device_ptr().unwrap_or(0)
+                        };
+                        grim_backend_rocm::kernels::dflash2::launch_dflash_step_norm_bias_add_on_stream(
+                            rocm, emb_ptr, step_norm_ptr, step_bias_ptr, ps_ptr, x_ptr, h as i32, eps, stream.cast(),
+                        )?;
+                        let pos_ptr = pos_base + (s * 4) as u64;
+                        let self_off = s * kv_row * 4;
+                        let kv_bytes = kv_row * 4;
+                        for (li, layer) in self.layers.iter().enumerate() {
+                            let w_in = self.draft_norm_weight_tensor(&format!("in{li}"), &layer.input_norm)?;
+                            let xn = rocm.inkling2_rmsnorm(x_t.storage().as_ref(), Some(w_in.storage().as_ref()), 1, h, eps)?;
+                            let xn_t = self.wrap_box(xn.0, 1, h);
+                            let q_dev = layer.q_proj.forward(&xn_t)?;
+                            let k_dev = layer.k_proj.forward(&xn_t)?;
+                            let v_dev = layer.v_proj.forward(&xn_t)?;
+                            let w_qn = self.draft_norm_weight_tensor(&format!("qn{li}"), &layer.q_norm)?;
+                            let w_kn = self.draft_norm_weight_tensor(&format!("kn{li}"), &layer.k_norm)?;
+                            let qn = rocm.inkling2_rmsnorm(q_dev.storage().as_ref(), Some(w_qn.storage().as_ref()), nh, hd, eps)?;
+                            let kn = rocm.inkling2_rmsnorm(k_dev.storage().as_ref(), Some(w_kn.storage().as_ref()), nkv, hd, eps)?;
+                            let kb = kv.k_ctx_dev[li].as_ref().unwrap();
+                            let vb = kv.v_ctx_dev[li].as_ref().unwrap();
+                            let ksb = kv.k_self_dev[li].as_ref().unwrap();
+                            let vsb = kv.v_self_dev[li].as_ref().unwrap();
+                            let win = windows.get(li).copied().unwrap_or(1024);
+                            grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream(
+                                rocm, qn.0.device_ptr().unwrap_or(0), pos_ptr, q_rope_ptr,
+                                1, nh as i32, hd as i32, theta, stream.cast(),
+                            )?;
+                            grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream(
+                                rocm, kn.0.device_ptr().unwrap_or(0), pos_ptr, ksb.device_ptr().unwrap_or(0) + self_off as u64,
+                                1, nkv as i32, hd as i32, theta, stream.cast(),
+                            )?;
+                            rocm.copy_bytes_into(vsb.as_ref(), self_off, v_dev.storage().as_ref(), 0, kv_bytes)?;
+                            grim_backend_rocm::kernels::dflash2::launch_dflash2_window_attn_splitkv_devlen_on_stream(
+                                rocm,
+                                q_rope_ptr,
+                                kb.device_ptr().unwrap_or(0),
+                                vb.device_ptr().unwrap_or(0),
+                                ksb.device_ptr().unwrap_or(0),
+                                vsb.device_ptr().unwrap_or(0),
+                                attn_out_ptr,
+                                1,
+                                win.max(1) as i32,
+                                ctx_len_ptr,
+                                ring_head_ptr,
+                                nh as i32,
+                                nkv as i32,
+                                hd as i32,
+                                stream.cast(),
+                            )?;
+                            let o_dev = layer.o_proj.forward(&attn_out_t)?;
+                            let w_pa = self.draft_norm_weight_tensor(&format!("pa{li}"), &layer.post_attn_norm)?;
+                            let mn = rocm.inkling2_add_rmsnorm(x_t.storage().as_ref(), o_dev.storage().as_ref(), Some(w_pa.storage().as_ref()), 1, h, eps)?;
+                            let mn_t = self.wrap_box(mn.0, 1, h);
+                            let gate_dev = layer.gate_proj.forward(&mn_t)?;
+                            let up_dev = layer.up_proj.forward(&mn_t)?;
+                            let sw_dev = rocm.silu_mul(gate_dev.storage().as_ref(), up_dev.storage().as_ref(), &Shape::new(vec![1, inter]))?.0;
+                            let sw_t = self.wrap_box(sw_dev, 1, inter);
+                            let down_dev = layer.down_proj.forward(&sw_t)?;
+                            rocm.inkling2_add_inplace(x_t.storage().as_ref(), down_dev.storage().as_ref(), h)?;
+                        }
+                        let h_normed_t = if let Some(ref nw) = self.norm {
+                            let w_fin = self.draft_norm_weight_tensor("final", nw)?;
+                            let fin = rocm.inkling2_rmsnorm(x_t.storage().as_ref(), Some(w_fin.storage().as_ref()), 1, h, eps)?;
+                            self.wrap_box(fin.0, 1, h)
+                        } else {
+                            x_t.clone()
+                        };
+                        let logits_dev = d_out.forward(&h_normed_t)?;
+                        let lp = logits_dev.storage().device_ptr().unwrap_or(0);
+                        let _ = rocm.gpu_argmax_into_dev(lp, d_vocab, out_ids_base + (s * 4) as u64);
+                        if s + 1 < depth {
+                            if let Some(ref rn) = self.rec_norm {
+                                let w_rn = self.draft_norm_weight_tensor("rec_norm", rn)?;
+                                let st_dev = rocm.inkling2_rmsnorm(x_t.storage().as_ref(), Some(w_rn.storage().as_ref()), 1, h, eps)?;
+                                rocm.copy_bytes_into(ps_dev.as_ref(), 0, st_dev.0.as_ref(), 0, h * 4)?;
+                            } else {
+                                rocm.copy_bytes_into(ps_dev.as_ref(), 0, x_t.storage().as_ref(), 0, h * 4)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                // Stage initial dummy scalars for warmup & capture.
+                let init_pos: Vec<f32> = (0..8).map(|s| f32::from_bits((draft_pos + s) as u32)).collect();
+                let _ = rocm.write_f32_into_async(step_pos_dev.as_ref(), &init_pos);
+                let _ = rocm.write_f32_into_async(ctx_len_dev.as_ref(), &[f32::from_bits(total_ctx_now as u32)]);
+                let _ = run_body();
+                rocm.synchronize();
+                let _dg = grim_backend_rocm::device::util::DeviceGuard::set(rocm.ordinal() as i32);
+                let beg = unsafe { grim_backend_rocm::hipStreamBeginCapture(stream.cast(), 2) };
+                if beg == 0 {
+                    let body_res = run_body();
+                    let mut graph: *mut std::ffi::c_void = std::ptr::null_mut();
+                    let end = unsafe { grim_backend_rocm::hipStreamEndCapture(stream.cast(), &mut graph) };
+                    if body_res.is_ok() && end == 0 && !graph.is_null() {
+                        let mut exec: *mut std::ffi::c_void = std::ptr::null_mut();
+                        let inst = unsafe {
+                            grim_backend_rocm::hipGraphInstantiate(
+                                &mut exec, graph, std::ptr::null_mut(), std::ptr::null_mut(), 0,
+                            )
+                        };
+                        unsafe { let _ = grim_backend_rocm::hipGraphDestroy(graph); }
+                        if inst == 0 && !exec.is_null() {
+                            kv.dflash_graph = Some(DflashGraphState {
+                                depth,
+                                dev_cap: kv.dev_cap,
+                                ordinal: rocm.ordinal(),
+                                exec,
+                                step0_emb_dev,
+                                emb_tmp_dev,
+                                step_pos_dev,
+                                ctx_len_dev,
+                                draft_out_ids_dev,
+                                x_dev,
+                                prev_state_dev: ps_dev,
+                            });
+                            eprintln!("[dflash-graph] captured depth={depth} dev_cap={}", kv.dev_cap);
+                        } else {
+                            kv.dflash_graph_failed = true;
+                            eprintln!("[dflash-graph] instantiate failed ({inst}), falling back to eager");
+                        }
+                    } else {
+                        if !graph.is_null() { unsafe { let _ = grim_backend_rocm::hipGraphDestroy(graph); } }
+                        kv.dflash_graph_failed = true;
+                        eprintln!("[dflash-graph] capture failed (body={:?} end={end}), falling back to eager", body_res.err());
+                    }
+                } else {
+                    kv.dflash_graph_failed = true;
+                    eprintln!("[dflash-graph] begin capture failed ({beg}), falling back to eager");
+                }
+            }
+            if let Some(ref g) = kv.dflash_graph {
+                // Stage step-0 embedding, positions, ctx_len, and initial state.
+                let emb0 = if let (Some(t2d), Some(de)) = (&self.t2d, &self.draft_embd) {
+                    if let Some(&d_id) = t2d.get(&cur_tok) {
+                        de.forward(&[d_id], 1, h)?.to_vec_f32()?
+                    } else {
+                        target_embed.forward(&[cur_tok], 1, h)?.to_vec_f32()?
+                    }
+                } else {
+                    target_embed.forward(&[cur_tok], 1, h)?.to_vec_f32()?
+                };
+                let _ = rocm.write_f32_into_async(g.step0_emb_dev.as_ref(), &emb0);
+                let pos_v: Vec<f32> = (0..8).map(|s| f32::from_bits((draft_pos + s) as u32)).collect();
+                let _ = rocm.write_f32_into_async(g.step_pos_dev.as_ref(), &pos_v);
+                let _ = rocm.write_f32_into_async(g.ctx_len_dev.as_ref(), &[f32::from_bits(total_ctx_now as u32)]);
+                if let Some(ref ps_src) = prev_state_dev {
+                    let _ = rocm.copy_bytes_into(g.prev_state_dev.as_ref(), 0, ps_src.storage().as_ref(), 0, h * 4);
+                } else {
+                    let _ = rocm.write_f32_into_async(g.prev_state_dev.as_ref(), &state);
+                }
+                let _dg = grim_backend_rocm::device::util::DeviceGuard::set(g.ordinal as i32);
+                let lres = unsafe { grim_backend_rocm::hipGraphLaunch(g.exec, stream.cast()) };
+                if lres == 0 {
+                    rocm.synchronize();
+                    let raw = g.draft_out_ids_dev
+                        .as_any()
+                        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+                        .and_then(|s| s.copy_to_host().ok())
+                        .unwrap_or_default();
+                    if raw.len() >= depth * 4 {
+                        for s in 0..depth {
+                            let d_id = u32::from_le_bytes([
+                                raw[s * 4], raw[s * 4 + 1], raw[s * 4 + 2], raw[s * 4 + 3],
+                            ]);
+                            let tgt_id = d2t.get(d_id as usize).copied().unwrap_or(d_id);
+                            preds.push(tgt_id);
+                        }
+                        return Ok(preds);
+                    }
+                }
+            }
+        }
 
         for step in 0..depth {
             let (emb_raw, t2d_hit) = if let (Some(de), Some(t2d)) = (&self.draft_embd, &self.t2d) {
