@@ -564,6 +564,492 @@ fn recheck_radii(b: &mut MomentBox, k_flat: &[f32], v_flat: &[f32]) -> Result<()
     Ok(())
 }
 
+// ── Theorem 1: certified partition bounds ─────────────────────────────────────
+
+/// Certified logit bounds for one block, on the softmax-scaled score
+/// `s * q^T k` (Theorem 1). All arithmetic is f64 on exact `code * scale`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockBounds {
+    /// Certified lower logit bound `s * L_J(q)` (Jensen + int8 mean slack).
+    pub lower: f64,
+    /// Certified upper logit bound `s * U(q)` (intersection of box and ball).
+    pub upper: f64,
+}
+
+fn checked_query(q: &[f32], dim: usize) -> Result<Vec<f64>, MomentError> {
+    if q.len() != dim {
+        return Err(MomentError::DimMismatch {
+            expected: dim,
+            got: q.len(),
+        });
+    }
+    let mut qf = Vec::with_capacity(dim);
+    for (i, &x) in q.iter().enumerate() {
+        if !x.is_finite() {
+            return Err(MomentError::NonFinite {
+                what: format!("q[{i}] = {x}"),
+            });
+        }
+        qf.push(x as f64);
+    }
+    Ok(qf)
+}
+
+/// Certified upper logit `s * U_b(q) = min(U_box, U_ball)` for one block
+/// against query `q` (Theorem 1, upper bound only).
+pub fn box_upper_logit(b: &MomentBox, q: &[f32], softmax_scale: f64) -> Result<f64, MomentError> {
+    let bounds = score_bounds(b, q, softmax_scale)?;
+    Ok(bounds.upper)
+}
+
+/// Full Theorem 1 bound pair `(s*L_J(q), s*U(q))` for one block.
+pub fn score_bounds(
+    b: &MomentBox,
+    q: &[f32],
+    softmax_scale: f64,
+) -> Result<BlockBounds, MomentError> {
+    if !softmax_scale.is_finite() {
+        return Err(MomentError::NonFinite {
+            what: format!("softmax_scale = {softmax_scale}"),
+        });
+    }
+    let qf = checked_query(q, b.dim)?;
+    let sk = b.k_scale as f64;
+    let kmin = b.k_min_f64();
+    let kmax = b.k_max_f64();
+    let mu = b.k_mu_f64();
+
+    // ||q||_2 and ||mu_hat||_2, fixed order.
+    let mut q_sq = 0.0f64;
+    let mut mu_sq = 0.0f64;
+    for j in 0..b.dim {
+        q_sq += qf[j] * qf[j];
+        mu_sq += mu[j] * mu[j];
+    }
+    let q_n = q_sq.sqrt();
+    let mu_n = mu_sq.sqrt();
+
+    // Box upper: q+ · k_max + q- · k_min + Higham margin on the worst-corner norm.
+    let c_d = higham_margin(b.dim);
+    let mut box_up = 0.0f64;
+    let mut corner_sq = 0.0f64;
+    for j in 0..b.dim {
+        let qp = qf[j].max(0.0);
+        let qm = qf[j].min(0.0);
+        box_up += qp * kmax[j] + qm * kmin[j];
+        let corner = kmin[j].abs().max(kmax[j].abs());
+        corner_sq += corner * corner;
+    }
+    box_up += c_d * q_n * corner_sq.sqrt();
+
+    // Ball upper: q·mu + ||q|| r_k + Higham margin on ||mu||.
+    let mut q_dot_mu = 0.0f64;
+    for j in 0..b.dim {
+        q_dot_mu += qf[j] * mu[j];
+    }
+    let ball_up = q_dot_mu + q_n * (b.r_k as f64) + c_d * q_n * mu_n;
+
+    let upper_raw = box_up.min(ball_up);
+    // Jensen lower with the int8 mean-quantization slack (1/2 sqrt(d) s_k ||q||).
+    let lower_raw = q_dot_mu - c_d * q_n * mu_n - 0.5 * (b.dim as f64).sqrt() * sk * q_n;
+    let lower_raw = lower_raw.min(upper_raw);
+    if !upper_raw.is_finite() || !lower_raw.is_finite() {
+        return Err(MomentError::NonFinite {
+            what: "score bound accumulation overflow".to_string(),
+        });
+    }
+    Ok(BlockBounds {
+        lower: softmax_scale * lower_raw,
+        upper: softmax_scale * upper_raw,
+    })
+}
+
+// ── exact partials and LSE merge ──────────────────────────────────────────────
+
+/// One split-attention partial state `(out, m, l)` in f64. `out` is the
+/// normalized weighted mean over this partial's tokens; `m` the running max
+/// logit; `l` the running sum of `exp(logit - m)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttentionPartial {
+    pub out: Vec<f64>,
+    pub m: f64,
+    pub l: f64,
+}
+
+impl AttentionPartial {
+    /// The all-masked identity: `m = -inf`, `l = 0`, zero output.
+    pub fn empty(dim: usize) -> Self {
+        Self {
+            out: vec![0.0; dim],
+            m: f64::NEG_INFINITY,
+            l: 0.0,
+        }
+    }
+
+    /// `log(sum exp(logit))` for this partial (`-inf` when empty).
+    pub fn log_z(&self) -> f64 {
+        if self.m == f64::NEG_INFINITY || self.l == 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            self.m + self.l.ln()
+        }
+    }
+
+    fn validate(&self) -> Result<(), MomentError> {
+        for (i, &x) in self.out.iter().enumerate() {
+            if !x.is_finite() {
+                return Err(MomentError::NonFinite {
+                    what: format!("partial out[{i}] = {x}"),
+                });
+            }
+        }
+        if !self.m.is_finite() && self.m != f64::NEG_INFINITY {
+            return Err(MomentError::NonFinite {
+                what: format!("partial m = {}", self.m),
+            });
+        }
+        if !self.l.is_finite() || self.l < 0.0 {
+            return Err(MomentError::NonFinite {
+                what: format!("partial l = {}", self.l),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Exact online-softmax attention over a token set, in f64 with fixed token
+/// order. Returns the `(out, m, l)` partial. Fails loud on geometry mismatch
+/// or non-finite input.
+pub fn exact_attention(
+    q: &[f32],
+    k_flat: &[f32],
+    v_flat: &[f32],
+    dim: usize,
+    softmax_scale: f64,
+) -> Result<AttentionPartial, MomentError> {
+    if !softmax_scale.is_finite() {
+        return Err(MomentError::NonFinite {
+            what: format!("softmax_scale = {softmax_scale}"),
+        });
+    }
+    let qf = checked_query(q, dim)?;
+    if k_flat.is_empty() || v_flat.is_empty() {
+        return Err(MomentError::Empty);
+    }
+    if k_flat.len() % dim != 0 || v_flat.len() != k_flat.len() {
+        return Err(MomentError::DimMismatch {
+            expected: k_flat.len(),
+            got: v_flat.len(),
+        });
+    }
+    let n = k_flat.len() / dim;
+    let mut m = f64::NEG_INFINITY;
+    let mut logits = Vec::with_capacity(n);
+    for t in 0..n {
+        let row = &k_flat[t * dim..(t + 1) * dim];
+        let mut acc = 0.0f64;
+        for j in 0..dim {
+            let x = row[j];
+            if !x.is_finite() {
+                return Err(MomentError::NonFinite {
+                    what: format!("k[{t},{j}] = {x}"),
+                });
+            }
+            acc += qf[j] * x as f64;
+        }
+        let logit = softmax_scale * acc;
+        if !logit.is_finite() {
+            return Err(MomentError::NonFinite {
+                what: format!("logit[{t}] = {logit}"),
+            });
+        }
+        m = m.max(logit);
+        logits.push(logit);
+    }
+    let mut l = 0.0f64;
+    let mut out = vec![0.0f64; dim];
+    for (t, &logit) in logits.iter().enumerate() {
+        let w = (logit - m).exp();
+        l += w;
+        let row = &v_flat[t * dim..(t + 1) * dim];
+        for (j, &x) in row.iter().enumerate() {
+            if !x.is_finite() {
+                return Err(MomentError::NonFinite {
+                    what: format!("v[{t},{j}] = {x}"),
+                });
+            }
+            out[j] += w * x as f64;
+        }
+    }
+    if l > 0.0 {
+        for x in out.iter_mut() {
+            *x /= l;
+        }
+    }
+    Ok(AttentionPartial { out, m, l })
+}
+
+/// Exact online log-sum-exp merge of partials in fixed input order (the plan
+/// §4 merge contract: fixed (tier, index) order, no reordering). Empty
+/// (`m = -inf, l = 0`) partials are the merge identity.
+pub fn merge_attention_partials(
+    partials: &[AttentionPartial],
+) -> Result<AttentionPartial, MomentError> {
+    let dim = match partials.first() {
+        Some(p) => p.out.len(),
+        None => return Err(MomentError::Empty),
+    };
+    for p in partials {
+        if p.out.len() != dim {
+            return Err(MomentError::DimMismatch {
+                expected: dim,
+                got: p.out.len(),
+            });
+        }
+        p.validate()?;
+    }
+    let mut m = f64::NEG_INFINITY;
+    for p in partials {
+        if !(p.m == f64::NEG_INFINITY && p.l == 0.0) {
+            m = m.max(p.m);
+        }
+    }
+    if m == f64::NEG_INFINITY {
+        return Ok(AttentionPartial::empty(dim));
+    }
+    let mut l = 0.0f64;
+    let mut out = vec![0.0f64; dim];
+    for p in partials {
+        if p.m == f64::NEG_INFINITY && p.l == 0.0 {
+            continue;
+        }
+        let e = (p.m - m).exp();
+        let w = p.l * e;
+        l += w;
+        for (o, &x) in out.iter_mut().zip(p.out.iter()) {
+            *o += x * w;
+        }
+    }
+    if !l.is_finite() || l <= 0.0 {
+        return Err(MomentError::NonFinite {
+            what: format!("merge l = {l}"),
+        });
+    }
+    for x in out.iter_mut() {
+        *x /= l;
+        if !x.is_finite() {
+            return Err(MomentError::NonFinite {
+                what: "merge output".to_string(),
+            });
+        }
+    }
+    Ok(AttentionPartial { out, m, l })
+}
+
+// ── certified zero-drop attention (Theorems 2 / 2b) ───────────────────────────
+
+/// Certified attention driver over one fixed geometry `(dim, softmax_scale)`.
+#[derive(Debug, Clone, Copy)]
+pub struct CertifiedAttention {
+    pub dim: usize,
+    pub softmax_scale: f64,
+}
+
+/// Result of a certified zero-drop step over `E` (exact set) plus `P`
+/// (pruned/miss blocks represented by their moment boxes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CertifiedOutput {
+    /// Zero-drop estimate `\hat{o}` (f32 view of the f64 partial output).
+    pub out: Vec<f32>,
+    /// Exact-set-only output `o_E` (what naive dropping would return).
+    pub out_exact_set: Vec<f32>,
+    /// `log Z` of the merged partial.
+    pub log_z: f64,
+    /// Theorem 2 (linear partition) error certificate.
+    pub bound_lin: f64,
+    /// Theorem 2b (self-normalized convex hull) error certificate.
+    pub bound_sn: f64,
+    /// Naive-drop error bound `alpha_max * max_b(rho_b + ||v_bar_b - o_E||)`.
+    pub naive_bound: f64,
+}
+
+impl CertifiedOutput {
+    /// The shipping certificate: `min(E_lin, E_sn)`.
+    pub fn error_bound(&self) -> f64 {
+        self.bound_lin.min(self.bound_sn)
+    }
+}
+
+impl CertifiedAttention {
+    /// Validate geometry up front; fails loud on empty dim or non-finite scale.
+    pub fn new(dim: usize, softmax_scale: f64) -> Result<Self, MomentError> {
+        if dim == 0 {
+            return Err(MomentError::Empty);
+        }
+        if !softmax_scale.is_finite() {
+            return Err(MomentError::NonFinite {
+                what: format!("softmax_scale = {softmax_scale}"),
+            });
+        }
+        Ok(Self { dim, softmax_scale })
+    }
+
+    /// Exact attention over a token set with this driver's geometry.
+    pub fn exact_attention(
+        &self,
+        q: &[f32],
+        k_flat: &[f32],
+        v_flat: &[f32],
+    ) -> Result<AttentionPartial, MomentError> {
+        exact_attention(q, k_flat, v_flat, self.dim, self.softmax_scale)
+    }
+
+    /// Certified zero-drop step (Theorems 1, 2, 2b): exact partial over the
+    /// resident set `E`, moment-box virtual partial over every pruned block,
+    /// exact LSE merge, and deterministic f64 error certificates. Boxes merge
+    /// in the given (tier, index) order — the caller owns determinism.
+    pub fn certified_attention(
+        &self,
+        q: &[f32],
+        k_flat: &[f32],
+        v_flat: &[f32],
+        boxes: &[&MomentBox],
+    ) -> Result<CertifiedOutput, MomentError> {
+        let qf = checked_query(q, self.dim)?;
+        let p_e = self.exact_attention(q, k_flat, v_flat)?;
+
+        // Per-box certified partition bounds and zero-drop weights (f64).
+        let s = self.softmax_scale;
+        let mut zb_min = Vec::with_capacity(boxes.len());
+        let mut zb_max = Vec::with_capacity(boxes.len());
+        let mut zt = Vec::with_capacity(boxes.len());
+        let mut dz = Vec::with_capacity(boxes.len());
+        let mut v_hat: Vec<Vec<f64>> = Vec::with_capacity(boxes.len());
+        let mut zt_p = 0.0f64;
+        let mut zp_min = 0.0f64;
+        let mut zp_max = 0.0f64;
+        let mut zt_v = vec![0.0f64; self.dim];
+        for b in boxes {
+            if b.dim != self.dim {
+                return Err(MomentError::DimMismatch {
+                    expected: self.dim,
+                    got: b.dim,
+                });
+            }
+            let bounds = score_bounds(b, q, s)?;
+            let n = b.n_tok as f64;
+            let zmin = n * bounds.lower.exp();
+            let zmax = n * bounds.upper.exp();
+            let mu = b.k_mu_f64();
+            let mut q_dot_mu = 0.0f64;
+            for j in 0..self.dim {
+                q_dot_mu += qf[j] * mu[j];
+            }
+            let zt_b = (n * (s * q_dot_mu).exp()).clamp(zmin, zmax);
+            let dz_b = (zmax - zt_b).max(zt_b - zmin);
+            let vh = b.v_bar_f64();
+            zt_p += zt_b;
+            zp_min += zmin;
+            zp_max += zmax;
+            for (acc, &x) in zt_v.iter_mut().zip(vh.iter()) {
+                *acc += zt_b * x;
+            }
+            zb_min.push(zmin);
+            zb_max.push(zmax);
+            zt.push(zt_b);
+            dz.push(dz_b);
+            v_hat.push(vh);
+        }
+
+        // Virtual partial for the pruned set, merged exactly like any other.
+        let p_out = if zt_p > 0.0 {
+            zt_v.iter().map(|x| x / zt_p).collect()
+        } else {
+            vec![0.0; self.dim]
+        };
+        let p_partial = AttentionPartial {
+            out: p_out.clone(),
+            m: zt_p.ln(),
+            l: zt_p,
+        };
+        let merged = merge_attention_partials(&[p_e.clone(), p_partial])?;
+
+        // Exact-set partition mass: Z_E = l_E * exp(m_E).
+        let z_e = if p_e.m == f64::NEG_INFINITY {
+            0.0
+        } else {
+            p_e.l * p_e.m.exp()
+        };
+        let ztot_min = z_e + zp_min;
+        if ztot_min <= 0.0 {
+            return Err(MomentError::NonFinite {
+                what: format!("Z_tot_min = {ztot_min}"),
+            });
+        }
+        let o_hat = &merged.out;
+        let o_e = &p_e.out;
+
+        // Theorem 2 (linear partition certificate).
+        let mut e_lin = 0.0f64;
+        for i in 0..boxes.len() {
+            let mut dev_sq = 0.0f64;
+            for (a, &x) in o_hat.iter().zip(v_hat[i].iter()) {
+                let d = a - x;
+                dev_sq += d * d;
+            }
+            e_lin += zb_max[i] * boxes[i].rho_v as f64 + dz[i] * dev_sq.sqrt();
+        }
+        let e_lin = e_lin / ztot_min;
+
+        // Theorem 2b (self-normalized convex-hull certificate).
+        let alpha_max = zp_max / (z_e + zp_max);
+        let alpha_min = zp_min / (z_e + zp_min);
+        let alpha_t = zt_p / (z_e + zt_p);
+        let d_alpha = (alpha_max - alpha_t).max(alpha_t - alpha_min);
+        let mut worst_sn = 0.0f64;
+        let mut worst_naive = 0.0f64;
+        for i in 0..boxes.len() {
+            let mut sn_sq = 0.0f64;
+            let mut nv_sq = 0.0f64;
+            for (a, &x) in p_out.iter().zip(v_hat[i].iter()) {
+                let d = a - x;
+                sn_sq += d * d;
+            }
+            for (a, &x) in o_e.iter().zip(v_hat[i].iter()) {
+                let d = a - x;
+                nv_sq += d * d;
+            }
+            worst_sn = worst_sn.max(boxes[i].rho_v as f64 + sn_sq.sqrt());
+            worst_naive = worst_naive.max(boxes[i].rho_v as f64 + nv_sq.sqrt());
+        }
+        let mut o_e_o_p = 0.0f64;
+        for (a, &x) in o_e.iter().zip(p_out.iter()) {
+            let d = a - x;
+            o_e_o_p += d * d;
+        }
+        let e_sn = alpha_max * worst_sn + d_alpha * o_e_o_p.sqrt();
+        let naive_bound = alpha_max * worst_naive;
+
+        let out = o_hat.iter().map(|x| *x as f32).collect::<Vec<f32>>();
+        for (i, &x) in out.iter().enumerate() {
+            if !x.is_finite() {
+                return Err(MomentError::NonFinite {
+                    what: format!("certified out[{i}] = {x}"),
+                });
+            }
+        }
+        let out_exact_set = o_e.iter().map(|x| *x as f32).collect::<Vec<f32>>();
+        Ok(CertifiedOutput {
+            out,
+            out_exact_set,
+            log_z: merged.log_z(),
+            bound_lin: e_lin,
+            bound_sn: e_sn,
+            naive_bound,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -773,5 +1259,186 @@ mod tests {
         assert!(matches!(dot(&bad, &b), Err(MomentError::NonFinite { .. })));
         assert!(matches!(l2_norm(&bad), Err(MomentError::NonFinite { .. })));
         assert!(matches!(dot(&a, &a), Ok(_)));
+    }
+
+    // ── Theorem 1 / 2 / 2b certificate tests (C1 second half) ─────────────────
+
+    const CDIM: usize = 32;
+    const BLOCKS: usize = 4;
+    const BTOK: usize = NTOK;
+
+    fn cert_fixture(seed: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let mut r = Lcg(seed);
+        let k = r.vec(BLOCKS * BTOK * CDIM);
+        let v = r.vec(BLOCKS * BTOK * CDIM);
+        let q = r.vec(CDIM);
+        (k, v, q)
+    }
+
+    fn block_slice(flat: &[f32], b: usize) -> &[f32] {
+        &flat[b * BTOK * CDIM..(b + 1) * BTOK * CDIM]
+    }
+
+    fn blocks_to_flat(flat: &[f32], blocks: &[usize]) -> Vec<f32> {
+        let mut out = Vec::new();
+        for &b in blocks {
+            out.extend_from_slice(block_slice(flat, b));
+        }
+        out
+    }
+
+    #[test]
+    fn score_bounds_enclose_f64_oracle() {
+        let (k, _v, q) = cert_fixture(41);
+        let cfg = MomentConfig { dim: CDIM };
+        let scale = 1.0 / (CDIM as f64).sqrt();
+        for b in 0..BLOCKS {
+            let box_ =
+                pack_moment_box(&cfg, block_slice(&k, b), block_slice(&k, b)).unwrap_in_test();
+            let bounds = score_bounds(&box_, &q, scale).unwrap_in_test();
+            assert!(bounds.lower <= bounds.upper);
+            for t in 0..BTOK {
+                let row = &block_slice(&k, b)[t * CDIM..(t + 1) * CDIM];
+                let logit = dot(row, &q).unwrap_in_test() * scale;
+                assert!(
+                    logit <= bounds.upper,
+                    "oracle logit {logit} above certified upper {}",
+                    bounds.upper
+                );
+            }
+        }
+        // Upper logit helper agrees with the bound.
+        let box_ = pack_moment_box(&cfg, block_slice(&k, 0), block_slice(&k, 0)).unwrap_in_test();
+        let up = box_upper_logit(&box_, &q, scale).unwrap_in_test();
+        let bounds = score_bounds(&box_, &q, scale).unwrap_in_test();
+        assert!((up - bounds.upper).abs() == 0.0);
+        // Geometry and finiteness fail loud.
+        assert!(matches!(
+            score_bounds(&box_, &q[..8], scale),
+            Err(MomentError::DimMismatch { .. })
+        ));
+        let mut bad_q = q.clone();
+        bad_q[0] = f32::NAN;
+        assert!(matches!(
+            score_bounds(&box_, &bad_q, scale),
+            Err(MomentError::NonFinite { .. })
+        ));
+    }
+
+    #[test]
+    fn certificate_holds_and_zero_drop_beats_naive() {
+        let (k, v, q) = cert_fixture(77);
+        let cfg = MomentConfig { dim: CDIM };
+        let scale = 1.0 / (CDIM as f64).sqrt();
+        let ca = CertifiedAttention::new(CDIM, scale).unwrap_in_test();
+
+        let resident = [0usize, 1];
+        let pruned = [2usize, 3];
+        let rk = blocks_to_flat(&k, &resident);
+        let rv = blocks_to_flat(&v, &resident);
+        let boxes: Vec<MomentBox> = pruned
+            .iter()
+            .map(|&b| {
+                pack_moment_box(&cfg, block_slice(&k, b), block_slice(&v, b)).unwrap_in_test()
+            })
+            .collect();
+        let box_refs: Vec<&MomentBox> = boxes.iter().collect();
+
+        let exact = ca.exact_attention(&q, &k, &v).unwrap_in_test();
+        let certified = ca
+            .certified_attention(&q, &rk, &rv, &box_refs)
+            .unwrap_in_test();
+        let l2 = |a: &[f32], b: &[f64]| -> f64 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| {
+                    let d = x as f64 - y;
+                    d * d
+                })
+                .sum::<f64>()
+                .sqrt()
+        };
+        let err_certified = l2(&certified.out, &exact.out);
+        let err_naive = l2(&certified.out_exact_set, &exact.out);
+
+        // Theorem 2/2b certificate holds on the actual output error.
+        assert!(
+            err_certified <= certified.error_bound(),
+            "actual error {err_certified} exceeds certified bound {}",
+            certified.error_bound()
+        );
+        // Zero-drop beats naive dropping on this dense fixture.
+        assert!(
+            err_certified < err_naive,
+            "zero-drop error {err_certified} not better than naive {err_naive}"
+        );
+        // Certificate must be sane (finite, non-negative).
+        assert!(certified.error_bound().is_finite());
+        assert!(certified.log_z.is_finite());
+    }
+
+    #[test]
+    fn lse_merge_identity_including_minus_inf() {
+        let (k, v, q) = cert_fixture(101);
+        let scale = 1.0 / (CDIM as f64).sqrt();
+        let ca = CertifiedAttention::new(CDIM, scale).unwrap_in_test();
+
+        let p1 = ca
+            .exact_attention(&q, block_slice(&k, 0), block_slice(&v, 0))
+            .unwrap_in_test();
+        let p2 = ca
+            .exact_attention(&q, block_slice(&k, 1), block_slice(&v, 1))
+            .unwrap_in_test();
+        let merged = merge_attention_partials(&[p1.clone(), p2.clone()]).unwrap_in_test();
+        let full = ca
+            .exact_attention(
+                &q,
+                block_slice(&k, 0)
+                    .iter()
+                    .chain(block_slice(&k, 1).iter())
+                    .copied()
+                    .collect::<Vec<f32>>()
+                    .as_slice(),
+                &{
+                    let mut x = block_slice(&v, 0).to_vec();
+                    x.extend_from_slice(block_slice(&v, 1));
+                    x
+                },
+            )
+            .unwrap_in_test();
+
+        assert_eq!(merged.out.len(), CDIM);
+        for i in 0..CDIM {
+            let a = merged.out[i];
+            let b = full.out[i];
+            assert!((a - b).abs() <= 1e-9 * b.abs().max(1.0));
+        }
+        assert!((merged.log_z() - full.log_z()).abs() <= 1e-9 * full.log_z().abs().max(1.0));
+
+        // -inf / empty partial is the merge identity.
+        let empty = AttentionPartial::empty(CDIM);
+        let m1 = merge_attention_partials(&[empty.clone(), p1.clone()]).unwrap_in_test();
+        assert!((m1.log_z() - p1.log_z()).abs() <= 1e-12);
+        for i in 0..CDIM {
+            assert!((m1.out[i] - p1.out[i]).abs() <= 1e-12);
+        }
+        let both = merge_attention_partials(&[empty.clone(), empty]).unwrap_in_test();
+        assert_eq!(both.m, f64::NEG_INFINITY);
+        assert_eq!(both.l, 0.0);
+        assert_eq!(both.log_z(), f64::NEG_INFINITY);
+        assert!(both.out.iter().all(|&x| x == 0.0));
+        // Mixed dims fail loud.
+        let odd = AttentionPartial::empty(CDIM + 1);
+        assert!(matches!(
+            merge_attention_partials(&[p1.clone(), odd]),
+            Err(MomentError::DimMismatch { .. })
+        ));
+        // Non-finite partial output fails loud.
+        let mut bad = p1.clone();
+        bad.out[0] = f64::NAN;
+        assert!(matches!(
+            merge_attention_partials(&[bad]),
+            Err(MomentError::NonFinite { .. })
+        ));
     }
 }
