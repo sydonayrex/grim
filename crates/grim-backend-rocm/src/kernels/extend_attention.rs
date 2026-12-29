@@ -85,6 +85,64 @@ __global__ void grim_extend_attention_chunk(
     }
 }
 
+// Tiered-KV E2 (plan §4): merge a resident partial with a VIRTUAL partial
+// `(residual_v, residual_log_z)` contributed by a cold certified moment box.
+// Same exact-LSE combine as grim_merge_attn_states, fixed operand order
+// (resident A then residual B), no atomics. The virtual partial's weight
+// follows the f64 oracle exactly: the moment-box partial carries
+// m = residual_log_z AND l = exp(residual_log_z), so its merge weight is
+// exp(residual_log_z) * exp(residual_log_z - max_lse) — not the plain
+// exp(lse - max) of an (out, lse) partial.
+__global__ void grim_merge_attn_states_residual(
+    const float* __restrict__ out_a,        // [num_tokens, num_heads, head_dim]
+    const float* __restrict__ lse_a,        // [num_tokens, num_heads]
+    const float* __restrict__ residual_v,   // [num_tokens, num_heads, head_dim]
+    const float* __restrict__ residual_log_z, // [num_tokens, num_heads]
+    float* __restrict__ out_merged,         // [num_tokens, num_heads, head_dim]
+    float* __restrict__ lse_merged,         // [num_tokens, num_heads]
+    int num_tokens,
+    int num_heads,
+    int head_dim
+) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x;
+
+    if (t >= num_tokens || h >= num_heads) return;
+
+    const int th_idx = t * num_heads + h;
+    const float lse_1 = lse_a[th_idx];
+    const float log_z = residual_log_z[th_idx];
+
+    const float max_lse = max(lse_1, log_z);
+    if (max_lse <= -1e19f) {
+        if (d < head_dim) {
+            out_merged[th_idx * head_dim + d] = 0.0f;
+        }
+        if (d == 0) {
+            lse_merged[th_idx] = -1e20f;
+        }
+        return;
+    }
+
+    // w1: resident partial weight (standard (out, lse) form).
+    const float w1 = expf(lse_1 - max_lse);
+    // w2: virtual partial weight = l * exp(m - max) with l = exp(m).
+    const float w2 = expf(log_z) * expf(log_z - max_lse);
+    const float sum_w = w1 + w2;
+
+    if (d < head_dim) {
+        const int elem_idx = th_idx * head_dim + d;
+        const float val_a = out_a[elem_idx];
+        const float val_b = residual_v[elem_idx];
+        out_merged[elem_idx] = (val_a * w1 + val_b * w2) / sum_w;
+    }
+
+    if (d == 0) {
+        lse_merged[th_idx] = max_lse + logf(sum_w);
+    }
+}
+
 // Merge Attention States Kernel (Log-Sum-Exp Combination) Merges state A (O_a, LSE_a) with state B (O_b, LSE_b) into state Out (O_out, LSE_out) using numerically exact log-sum-exp combination.
 // Grid: (num_tokens, num_heads) Block: (head_dim, 1) or (128, 1)
 __global__ void grim_merge_attn_states(

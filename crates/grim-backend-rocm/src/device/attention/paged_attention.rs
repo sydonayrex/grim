@@ -145,6 +145,76 @@ impl RocmDevice {
         )
     }
 
+    /// E2: merge a resident partial with a VIRTUAL partial from a cold
+    /// certified block — B is given as `(residual_v, residual_log_z)` instead
+    /// of `(out, lse)` (plan §4: "the moment-box residual contributes a
+    /// virtual partial"). Same exact-LSE combine, fixed operand order, no
+    /// dequantize-and-gather, no new GEMV, no atomics. Kernel:
+    /// `grim_merge_attn_states_residual` (`kernels/extend_attention.rs`);
+    /// the host f64 gate is `extend_attention::merge_residual_epilogue_f64`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_merge_attn_states_with_residual(
+        &self,
+        out_a_storage: &RocmStorage,
+        lse_a_storage: &RocmStorage,
+        residual_v_storage: &RocmStorage,
+        residual_log_z_storage: &RocmStorage,
+        out_merged_storage: &RocmStorage,
+        lse_merged_storage: &RocmStorage,
+        num_tokens: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<*mut c_void> {
+        let out_a_ptr = out_a_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("merge_attn_states_residual: out_a has no device ptr".into())
+        })?;
+        let lse_a_ptr = lse_a_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("merge_attn_states_residual: lse_a has no device ptr".into())
+        })?;
+        let res_v_ptr = residual_v_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("merge_attn_states_residual: residual_v has no device ptr".into())
+        })?;
+        let res_lz_ptr = residual_log_z_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("merge_attn_states_residual: residual_log_z has no device ptr".into())
+        })?;
+        let out_m_ptr = out_merged_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("merge_attn_states_residual: out_merged has no device ptr".into())
+        })?;
+        let lse_m_ptr = lse_merged_storage.device_ptr.ok_or_else(|| {
+            Error::Backend("merge_attn_states_residual: lse_merged has no device ptr".into())
+        })?;
+
+        let block_dim = HipDim3::new(head_dim.max(32).next_power_of_two() as u32, 1, 1);
+        let grid_dim = HipDim3::new(num_tokens as u32, num_heads as u32, 1);
+
+        let mut a_ptr = out_a_ptr;
+        let mut la_ptr = lse_a_ptr;
+        let mut rv_ptr = res_v_ptr;
+        let mut rlz_ptr = res_lz_ptr;
+        let mut m_ptr = out_m_ptr;
+        let mut lm_ptr = lse_m_ptr;
+        let mut nt = num_tokens as i32;
+        let mut nh = num_heads as i32;
+        let mut hd = head_dim as i32;
+
+        self.launch_compute_kernel(
+            "grim_merge_attn_states_residual",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut a_ptr),
+                arg(&mut la_ptr),
+                arg(&mut rv_ptr),
+                arg(&mut rlz_ptr),
+                arg(&mut m_ptr),
+                arg(&mut lm_ptr),
+                arg(&mut nt),
+                arg(&mut nh),
+                arg(&mut hd),
+            ],
+        )
+    }
+
     /// Launch Reshape and Cache into Preshuffled Layout kernel.
     pub fn launch_reshape_and_cache_preshuffled(
         &self,

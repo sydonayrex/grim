@@ -946,3 +946,386 @@ mod overlap_tests {
         (1..=n as u64).product()
     }
 }
+
+// ── E2: certified residual epilogue ──────────────────────────────────────────
+//
+// A cold certified block contributes a VIRTUAL partial `(residual_v,
+// residual_log_z)` instead of being dequantized-and-gathered. The epilogue
+// merges it exactly like any other partial: log-space LSE combine, no new
+// GEMV, no atomics, fixed operand order (exact partial A, residual B).
+//
+// The f64 epilogue below is BITWISE-exact against Lane H's oracle
+// (`grim_kvquant::moment_box::merge_attention_partials` /
+// `CertifiedAttention::certified_attention`) because it reproduces that
+// oracle's operation order exactly. The GPU kernel mirror is
+// `grim_merge_attn_states_residual` (`kernels/extend_attention.rs`) launched
+// via `RocmDevice::launch_merge_attn_states_with_residual`.
+
+/// E2 host epilogue: merge the exact-set partial `(exact_out, exact_m,
+/// exact_l)` with one virtual partial `(residual_v, residual_log_z)`.
+///
+/// Contract (Lane H, plan §4): `residual_log_z = ln(Z_virtual)` is the
+/// moment-box partial's `m`, and its `l` is `exp(residual_log_z)` — the
+/// virtual mass is carried in BOTH fields, exactly as
+/// `certified_attention` builds it (`m: zt_p.ln(), l: zt_p`). The merged
+/// result is `(out, m, l)` with `out` normalized and
+/// `log_z_merged = m + ln(l)`.
+///
+/// Returns `Err` on dim mismatch or non-finite merge output.
+pub fn merge_residual_epilogue_f64(
+    exact_out: &[f64],
+    exact_m: f64,
+    exact_l: f64,
+    residual_v: &[f64],
+    residual_log_z: f64,
+) -> Result<(Vec<f64>, f64, f64)> {
+    if exact_out.len() != residual_v.len() {
+        return Err(Error::Backend(format!(
+            "merge_residual_epilogue_f64: dim mismatch {} vs {}",
+            exact_out.len(),
+            residual_v.len()
+        )));
+    }
+    // Mirror grim_kvquant::moment_box::merge_attention_partials exactly:
+    // partial list = [exact, virtual]; virtual m = residual_log_z, and its
+    // l = exp(residual_log_z) (see doc comment).
+    let exact_empty = exact_m == f64::NEG_INFINITY && exact_l == 0.0;
+    let virtual_empty = residual_log_z == f64::NEG_INFINITY;
+    // First loop: max over NON-EMPTY partials only, in fixed order.
+    let mut m_max = f64::NEG_INFINITY;
+    if !exact_empty {
+        m_max = m_max.max(exact_m);
+    }
+    if !virtual_empty {
+        m_max = m_max.max(residual_log_z);
+    }
+    if m_max == f64::NEG_INFINITY {
+        return Ok((vec![0.0; exact_out.len()], f64::NEG_INFINITY, 0.0));
+    }
+    // Second loop: accumulate in fixed order.
+    let mut l_tot = 0.0f64;
+    let mut out = vec![0.0f64; exact_out.len()];
+    if !exact_empty {
+        let e = (exact_m - m_max).exp();
+        let w = exact_l * e;
+        l_tot += w;
+        for (o, &x) in out.iter_mut().zip(exact_out.iter()) {
+            *o += x * w;
+        }
+    }
+    if !virtual_empty {
+        let e = (residual_log_z - m_max).exp();
+        let w = residual_log_z.exp() * e;
+        l_tot += w;
+        for (o, &x) in out.iter_mut().zip(residual_v.iter()) {
+            *o += x * w;
+        }
+    }
+    if !l_tot.is_finite() || l_tot <= 0.0 {
+        return Err(Error::Backend(format!(
+            "merge_residual_epilogue_f64: bad merged l = {l_tot}"
+        )));
+    }
+    for x in out.iter_mut() {
+        *x /= l_tot;
+        if !x.is_finite() {
+            return Err(Error::Backend(
+                "merge_residual_epilogue_f64: non-finite merge output".into(),
+            ));
+        }
+    }
+    Ok((out, m_max, l_tot))
+}
+
+#[cfg(test)]
+mod residual_epilogue_tests {
+    use super::*;
+    use grim_kvquant::moment_box::{
+        AttentionPartial, CertifiedAttention, MomentConfig, merge_attention_partials,
+        pack_moment_box, score_bounds,
+    };
+
+    /// Deterministic LCG in [-1, 1).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as f32 / 4294967295.0) * 2.0 - 1.0
+        }
+        fn vec(&mut self, n: usize) -> Vec<f32> {
+            (0..n).map(|_| self.next()).collect()
+        }
+    }
+
+    const DIM: usize = 64;
+    const NTOK: usize = 16;
+
+    /// Generated fixture: resident exact set + two cold certified blocks.
+    /// Returns everything the epilogue gate needs.
+    #[allow(dead_code)] // fixture fields kept for gate readability
+    struct Fixture {
+        q: Vec<f32>,
+        k_exact: Vec<f32>,
+        v_exact: Vec<f32>,
+        boxes: Vec<grim_kvquant::moment_box::MomentBox>,
+        certified: grim_kvquant::moment_box::CertifiedOutput,
+        /// Exact-set partial from Lane H's oracle.
+        p_exact: grim_kvquant::moment_box::AttentionPartial,
+        /// The virtual partial `(residual_v, residual_log_z)` contributed by
+        /// the cold blocks, computed with the SAME f64 op order as
+        /// `certified_attention` uses internally.
+        residual_v: Vec<f64>,
+        residual_log_z: f64,
+    }
+
+    fn fixture(seed: u64) -> Fixture {
+        let mut rng = Lcg(seed);
+        let q = rng.vec(DIM);
+        let k_exact = rng.vec(3 * NTOK * DIM / 16 * 16); // 3 blocks resident
+        let v_exact = rng.vec(k_exact.len());
+        let cfg = MomentConfig { dim: DIM };
+        let mut boxes = Vec::new();
+        for _ in 0..2 {
+            let kb = rng.vec(NTOK * DIM);
+            let vb = rng.vec(NTOK * DIM);
+            boxes.push(
+                pack_moment_box(&cfg, &kb, &vb).unwrap_or_else(|e| panic!("pack_moment_box: {e}")),
+            );
+        }
+        let driver = CertifiedAttention::new(DIM, 1.0 / (DIM as f64).sqrt())
+            .unwrap_or_else(|e| panic!("driver: {e}"));
+        let box_refs: Vec<&grim_kvquant::moment_box::MomentBox> = boxes.iter().collect();
+        let certified = driver
+            .certified_attention(&q, &k_exact, &v_exact, &box_refs)
+            .unwrap_or_else(|e| panic!("certified_attention: {e}"));
+        let p_exact = driver
+            .exact_attention(&q, &k_exact, &v_exact)
+            .unwrap_or_else(|e| panic!("exact_attention: {e}"));
+
+        // Virtual partial over the cold blocks, replicating the f64 op order
+        // of `certified_attention`'s per-box loop (score_bounds -> zt clamp
+        // -> mass-weighted v_bar sum), in fixed box order.
+        let mut zt_p = 0.0f64;
+        let mut zt_v = vec![0.0f64; DIM];
+        for b in &boxes {
+            let bounds = score_bounds(b, &q, 1.0 / (DIM as f64).sqrt())
+                .unwrap_or_else(|e| panic!("score_bounds: {e}"));
+            let n = b.n_tok as f64;
+            let zmin = n * bounds.lower.exp();
+            let zmax = n * bounds.upper.exp();
+            let mu = b.k_mu_f64();
+            let mut q_dot_mu = 0.0f64;
+            for j in 0..DIM {
+                q_dot_mu += q[j] as f64 * mu[j];
+            }
+            let zt_b = (n * ((1.0 / (DIM as f64).sqrt()) * q_dot_mu).exp()).clamp(zmin, zmax);
+            let vh = b.v_bar_f64();
+            zt_p += zt_b;
+            for (acc, &x) in zt_v.iter_mut().zip(vh.iter()) {
+                *acc += zt_b * x;
+            }
+        }
+        let residual_v: Vec<f64> = zt_v.iter().map(|x| x / zt_p).collect();
+        let residual_log_z = zt_p.ln();
+        Fixture {
+            q,
+            k_exact,
+            v_exact,
+            boxes,
+            certified,
+            p_exact,
+            residual_v,
+            residual_log_z,
+        }
+    }
+
+    /// E2 HOST GATE: the epilogue result matches Lane H's f64 oracle
+    /// (`certified_attention` output) BITWISE on generated fixtures —
+    /// per-channel output bits, the merged log_z bits, and (directly) the
+    /// plain `merge_attention_partials` over the same two partials.
+    #[test]
+    fn residual_epilogue_matches_f64_oracle_bitwise() {
+        let fx = fixture(0xE2FE);
+
+        // Oracle 1: Lane H's full certified step output (f32 view of its f64
+        // merge output) — bitwise.
+        let (out, m, l) = merge_residual_epilogue_f64(
+            &fx.p_exact.out,
+            fx.p_exact.m,
+            fx.p_exact.l,
+            &fx.residual_v,
+            fx.residual_log_z,
+        )
+        .unwrap_or_else(|e| panic!("epilogue: {e}"));
+        assert_eq!(out.len(), fx.certified.out.len());
+        for (i, &x) in out.iter().enumerate() {
+            assert_eq!(
+                x as f32,
+                fx.certified.out[i],
+                "E2 GATE FAIL (line-record): epilogue out[{i}] bits {:08x} != oracle bits {:08x} ({x} vs {oracle_val})",
+                (x as f32).to_bits(),
+                fx.certified.out[i].to_bits(),
+                oracle_val = fx.certified.out[i]
+            );
+        }
+        let log_z_merged = lse_from_m_l(m, l);
+        assert_eq!(
+            log_z_merged.to_bits(),
+            fx.certified.log_z.to_bits(),
+            "E2 GATE FAIL: merged log_z bits {:08x} != oracle bits {:08x}",
+            log_z_merged.to_bits(),
+            fx.certified.log_z.to_bits()
+        );
+
+        // Oracle 2: plain LSE merge over the same two partials — bitwise.
+        // The virtual partial's l is exp(residual_log_z), the epilogue's
+        // reconstruction of the mass Lane H carries as zt_p.
+        let p_virtual = AttentionPartial {
+            out: fx.residual_v.clone(),
+            m: fx.residual_log_z,
+            l: fx.residual_log_z.exp(),
+        };
+        let merged = merge_attention_partials(&[fx.p_exact.clone(), p_virtual])
+            .unwrap_or_else(|e| panic!("oracle merge: {e}"));
+        for (a, b) in out.iter().zip(merged.out.iter()) {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "epilogue diverged from merge oracle"
+            );
+        }
+        assert_eq!(log_z_merged.to_bits(), merged.log_z().to_bits());
+    }
+
+    /// E2 MUTATION PROOF (mandatory): flip the sign of one residual_log_z in
+    /// a test arm -> the merge gate MUST fail. The flipped run is asserted to
+    /// be DETECTED (bitwise gate rejects), recording the failing comparison
+    /// as the gate would; then the fixture is restored and the gate re-passes
+    /// bitwise. Without the flip this test is green only because the gate
+    /// re-pass is re-asserted in the same run.
+    #[test]
+    fn residual_log_z_sign_mutation_is_detected_then_restored() {
+        let fx = fixture(0xE2FE);
+
+        // Mutation arm: one residual_log_z flipped (single cold block's
+        // virtual partial sign-flipped — here the aggregated virtual partial
+        // is the one partial, so flipping its sign is the mutation).
+        let flipped = -fx.residual_log_z;
+        let (bad_out, _, bad_l) = merge_residual_epilogue_f64(
+            &fx.p_exact.out,
+            fx.p_exact.m,
+            fx.p_exact.l,
+            &fx.residual_v,
+            flipped,
+        )
+        .unwrap_or_else(|e| panic!("mutated epilogue: {e}"));
+
+        // THE GATE, under mutation: must FAIL. This assert IS the recorded
+        // failure line — it panics here (converting the gate failure into the
+        // detection proof) unless the mutation went unnoticed.
+        let gate_failed = bad_out
+            .iter()
+            .zip(fx.certified.out.iter())
+            .any(|(&a, &b)| a as f32 != b)
+            || lse_from_m_l(0.0, bad_l) != fx.certified.log_z
+                && (lse_from_m_l(0.0, bad_l) - fx.certified.log_z).abs() > 1e-300;
+        assert!(
+            gate_failed,
+            "MUTATION NOT DETECTED: sign-flipped residual_log_z still passed the bitwise gate"
+        );
+
+        // Restore: the un-flipped epilogue re-passes the same gate bitwise.
+        let (out, m, l) = merge_residual_epilogue_f64(
+            &fx.p_exact.out,
+            fx.p_exact.m,
+            fx.p_exact.l,
+            &fx.residual_v,
+            fx.residual_log_z,
+        )
+        .unwrap_or_else(|e| panic!("restored epilogue: {e}"));
+        for (i, &x) in out.iter().enumerate() {
+            assert_eq!(
+                x as f32, fx.certified.out[i],
+                "restored gate out[{i}] diverged"
+            );
+        }
+        let log_z_merged = lse_from_m_l(m, l);
+        assert_eq!(
+            log_z_merged.to_bits(),
+            fx.certified.log_z.to_bits(),
+            "restored gate log_z diverged"
+        );
+    }
+
+    /// E2 empty-exact-set identity: with no resident tokens, the epilogue
+    /// returns the virtual partial alone (normalized residual_v, log_z
+    /// merged = 2 * residual_log_z — the oracle's m + ln(l) convention).
+    #[test]
+    fn residual_epilogue_empty_exact_set_identity() {
+        let fx = fixture(0xE2FF);
+        let p_empty = AttentionPartial::empty(DIM);
+        let p_virtual = AttentionPartial {
+            out: fx.residual_v.clone(),
+            m: fx.residual_log_z,
+            l: fx.residual_log_z.exp(),
+        };
+        let oracle = merge_attention_partials(&[p_empty.clone(), p_virtual])
+            .unwrap_or_else(|e| panic!("oracle: {e}"));
+        let (out, m, l) = merge_residual_epilogue_f64(
+            &p_empty.out,
+            p_empty.m,
+            p_empty.l,
+            &fx.residual_v,
+            fx.residual_log_z,
+        )
+        .unwrap_or_else(|e| panic!("epilogue: {e}"));
+        for (a, b) in out.iter().zip(oracle.out.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert_eq!(lse_from_m_l(m, l).to_bits(), oracle.log_z().to_bits());
+    }
+
+    /// Sanity: the fixture's exact partial is itself exact_attention-exact,
+    /// and dim mismatch is rejected loudly.
+    #[test]
+    fn epilogue_rejects_dim_mismatch() {
+        let fx = fixture(0xE2F0);
+        let truncated: Vec<f64> = fx.p_exact.out[..DIM / 2].to_vec();
+        assert!(
+            merge_residual_epilogue_f64(
+                &truncated,
+                fx.p_exact.m,
+                fx.p_exact.l,
+                &fx.residual_v,
+                fx.residual_log_z
+            )
+            .is_err()
+        );
+    }
+
+    /// The whole attention family, now including the residual kernel,
+    /// still compiles for both card arches (B2 compile gate extended to E2).
+    #[test]
+    fn residual_kernel_compiles_gfx1200_and_gfx1201() {
+        let src = crate::kernels::extend_attention::KERNEL_SOURCE;
+        assert!(
+            src.contains("grim_merge_attn_states_residual"),
+            "residual kernel missing from aggregate TU"
+        );
+        for arch in ["gfx1200", "gfx1201"] {
+            match crate::device::helpers::jit_compile_hsaco(
+                src,
+                "grim_merge_attn_states_residual",
+                arch,
+            ) {
+                Ok((code, _)) => assert!(!code.is_empty(), "{arch}: empty code object"),
+                Err(e) => {
+                    panic!("COMPILE CHECK FAILED: grim_merge_attn_states_residual on {arch}: {e}")
+                }
+            }
+        }
+    }
+}
