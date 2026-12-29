@@ -232,7 +232,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(c.choose(&[1.0; 8], 3, 128), 3);
-        assert_eq!(c.choose(&[1.0; 8], 3, 16), 1); // short context: no speculation
+        assert_eq!(c.choose(&[1.0; 8], 3, 16), 3); // short context: default short_cap=3
         assert!(c.choose(&[1.0; 16], 16, 4096) <= 9); // long context: max_k + 1
         assert_eq!(c.choose(&[], 0, 128), 0);
     }
@@ -243,6 +243,8 @@ mod tests {
             max_k: 8,
             ..Default::default()
         });
+        assert_eq!(c.choose(&[1.0; 8], 3, 16), 3); // default short_cap=3
+        c.short_cap = 1;
         assert_eq!(c.choose(&[1.0; 8], 3, 16), 1);
         c.short_cap = 2;
         assert_eq!(c.choose(&[1.0; 8], 3, 16), 2);
