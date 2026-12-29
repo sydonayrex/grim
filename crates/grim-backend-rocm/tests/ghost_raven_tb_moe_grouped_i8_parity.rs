@@ -246,7 +246,51 @@ fn test_ghost_raven_tb_moe_grouped_i8_parity() {
                 std::ptr::null_mut(),
             )
             .expect("tb_moe_grouped_i8_dot4");
+            let out_r4fast_dev = RocmStorage::copy_from_host(&vec![0.0f32; total_k * rows], &Shape::new(vec![total_k, rows]), DType::F32, &dev.allocator_handle(), dev.ordinal()).unwrap();
+            grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_tb_moe_grouped_i8_dot4_r4fast_on_stream(
+                &dev,
+                a_i8_dev.device_ptr_u64().unwrap(),
+                a_sc_dev.device_ptr_u64().unwrap(),
+                tb_data_dev.device_ptr_u64().unwrap(),
+                tb_idx_dev.device_ptr_u64().unwrap(),
+                tb_sc_dev.device_ptr_u64().unwrap(),
+                cb_dev.device_ptr_u64().unwrap(),
+                ge_dev.device_ptr_u64().unwrap(),
+                gc_dev.device_ptr_u64().unwrap(),
+                gs_dev.device_ptr_u64().unwrap(),
+                gn_dev.device_ptr_u64().unwrap(),
+                out_r4fast_dev.device_ptr_u64().unwrap(),
+                k_top as i32,
+                total_k as i32,
+                rows as i32,
+                cols as i32,
+                a_per_token,
+                std::ptr::null_mut(),
+            )
+            .expect("tb_moe_grouped_i8_dot4_r4fast");
             dev.synchronize();
+            let got_i8_chk = out_i8_dev
+                .copy_to_host()
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<_>>();
+            let got_r4_chk = out_r4fast_dev
+                .copy_to_host()
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<_>>();
+            let max_r4_diff = got_i8_chk
+                .iter()
+                .zip(&got_r4_chk)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("[tb_moe_r4fast] a_per_token={a_per_token} seq={seq}: max_abs_vs_i8={max_r4_diff:.3e}");
+            assert!(
+                max_r4_diff == 0.0,
+                "r4fast must be bitwise equal to i8_dot4: max_diff={max_r4_diff:.3e}"
+            );
 
             let y_ref = bytes_to_f32_vec(&out_ref_dev.copy_to_host().unwrap());
             let y_i8 = bytes_to_f32_vec(&out_i8_dev.copy_to_host().unwrap());
@@ -438,4 +482,80 @@ fn test_ghost_raven_tb_moe_vs_python_decode_words() {
         eprintln!("decode_words exact parity rate={rate}: max_abs={max_abs:.4e}");
         assert!(max_abs < 1e-4, "MISMATCH vs decode_words on rate={rate}: max_abs={max_abs:.4e}");
     }
+}
+
+#[test]
+fn test_swiglu_rot_t_tb_i8_parity() {
+    let dev = RocmDevice::shared(0);
+    let n_rows = 24usize;
+    let cols = 1152usize;
+    let q_dim = 9usize;
+    let n_tiles = cols / 576;
+    let gate_cap = 30.0f32;
+    let up_cap = 30.0f32;
+    let mut seed = 0xC1_C2_C3_C4u64;
+    let mut rand_f32 = || -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((seed >> 33) as u32) as f32 / (u32::MAX as f32) * 2.0 - 1.0) * 4.0
+    };
+    let gu: Vec<f32> = (0..n_rows * 2 * cols).map(|_| rand_f32()).collect();
+    let rs: Vec<f32> = (0..cols).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+    let mut rq = vec![0.0f32; q_dim * q_dim];
+    for i in 0..q_dim {
+        rq[i * q_dim + i] = 1.0;
+    }
+    let gu_dev = RocmStorage::copy_from_host(&gu, &Shape::new(vec![n_rows, 2 * cols]), DType::F32, &dev.allocator_handle(), dev.ordinal()).unwrap();
+    let rs_dev = RocmStorage::copy_from_host(&rs, &Shape::new(vec![cols]), DType::F32, &dev.allocator_handle(), dev.ordinal()).unwrap();
+    let rq_dev = RocmStorage::copy_from_host(&rq, &Shape::new(vec![q_dim, q_dim]), DType::F32, &dev.allocator_handle(), dev.ordinal()).unwrap();
+
+    // Reference: separate inkling2_moe_swiglu_softcap + rot_t_tb_i8
+    let (h_ref, _) = dev
+        .inkling2_moe_swiglu_softcap(&gu_dev, n_rows, cols, 1.0, gate_cap, up_cap, false)
+        .expect("ref swiglu");
+    let i8_words = (n_rows * cols) / 4;
+    let ref_i8 = RocmStorage::alloc_gpu(&Shape::new(vec![i8_words]), DType::F32, &dev.allocator_handle(), dev.ordinal()).unwrap();
+    let ref_sc = RocmStorage::alloc_gpu(&Shape::new(vec![n_rows * n_tiles]), DType::F32, &dev.allocator_handle(), dev.ordinal()).unwrap();
+    launch_ghost_raven_neutrino_rot_t_tb_i8_on_stream(
+        &dev,
+        h_ref.device_ptr().unwrap(),
+        rs_dev.device_ptr_u64().unwrap(),
+        rq_dev.device_ptr_u64().unwrap(),
+        ref_i8.device_ptr_u64().unwrap(),
+        ref_sc.device_ptr_u64().unwrap(),
+        n_rows as i32,
+        cols as i32,
+        q_dim as i32,
+        std::ptr::null_mut(),
+    )
+    .expect("ref rot_t_tb_i8");
+
+    // Fused
+    let fuse_i8 = RocmStorage::alloc_gpu(&Shape::new(vec![i8_words]), DType::F32, &dev.allocator_handle(), dev.ordinal()).unwrap();
+    let fuse_sc = RocmStorage::alloc_gpu(&Shape::new(vec![n_rows * n_tiles]), DType::F32, &dev.allocator_handle(), dev.ordinal()).unwrap();
+    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_neutrino_swiglu_rot_t_tb_i8_on_stream(
+        &dev,
+        gu_dev.device_ptr_u64().unwrap(),
+        rs_dev.device_ptr_u64().unwrap(),
+        rq_dev.device_ptr_u64().unwrap(),
+        fuse_i8.device_ptr_u64().unwrap(),
+        fuse_sc.device_ptr_u64().unwrap(),
+        n_rows as i32,
+        gate_cap,
+        up_cap,
+        cols as i32,
+        q_dim as i32,
+        std::ptr::null_mut(),
+    )
+    .expect("fused swiglu_rot_t_tb_i8");
+    dev.synchronize();
+
+    let r_i8 = ref_i8.copy_to_host().unwrap();
+    let f_i8 = fuse_i8.copy_to_host().unwrap();
+    let r_sc = bytes_to_f32_vec(&ref_sc.copy_to_host().unwrap());
+    let f_sc = bytes_to_f32_vec(&fuse_sc.copy_to_host().unwrap());
+    let max_sc = r_sc.iter().zip(&f_sc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_q = r_i8.iter().zip(&f_i8).map(|(&a, &b)| ((a as i8 as i32) - (b as i8 as i32)).abs()).max().unwrap_or(0);
+    eprintln!("[swiglu_rot_t_tb_i8] max_sc_diff={max_sc:.3e} max_i8_diff={max_q}");
+    assert!(max_sc <= 1e-5, "scale diff too large: {max_sc}");
+    assert!(max_q <= 1, "i8 diff too large: {max_q}");
 }

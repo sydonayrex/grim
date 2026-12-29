@@ -7449,25 +7449,39 @@ impl Inkling2Loop {
                     false,
                 )
                 .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-                let (h_dev, _) = rocm0.inkling2_moe_swiglu_softcap(
-                    sc.gu_dev.as_ref(),
-                    total_k,
-                    inter,
-                    1.0,
-                    self.cfg.mlp_gate_softcap,
-                    self.cfg.mlp_up_softcap,
-                    false,
-                )?;
-                crate::neutrino2_loader::dispatch_neutrino_rot_t_tb_i8(
-                    &rocm0,
-                    ntb,
-                    h_dev.as_ref(),
-                    sc.dn_i8.as_ref(),
-                    sc.dn_sc.as_ref(),
-                    total_k as i32,
-                    true,
-                )
-                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                if crate::neutrino2_loader::tb_moe_opt_enabled() {
+                    crate::neutrino2_loader::dispatch_neutrino_swiglu_rot_t_tb_i8(
+                        &rocm0,
+                        ntb,
+                        sc.gu_dev.as_ref(),
+                        sc.dn_i8.as_ref(),
+                        sc.dn_sc.as_ref(),
+                        total_k as i32,
+                        self.cfg.mlp_gate_softcap,
+                        self.cfg.mlp_up_softcap,
+                    )
+                    .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                } else {
+                    let (h_dev, _) = rocm0.inkling2_moe_swiglu_softcap(
+                        sc.gu_dev.as_ref(),
+                        total_k,
+                        inter,
+                        1.0,
+                        self.cfg.mlp_gate_softcap,
+                        self.cfg.mlp_up_softcap,
+                        false,
+                    )?;
+                    crate::neutrino2_loader::dispatch_neutrino_rot_t_tb_i8(
+                        &rocm0,
+                        ntb,
+                        h_dev.as_ref(),
+                        sc.dn_i8.as_ref(),
+                        sc.dn_sc.as_ref(),
+                        total_k as i32,
+                        true,
+                    )
+                    .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                }
                 crate::neutrino2_loader::dispatch_neutrino_tb_moe_i8(
                     &rocm0,
                     ntb,
