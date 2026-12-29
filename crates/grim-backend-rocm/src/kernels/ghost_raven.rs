@@ -2155,6 +2155,508 @@ extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_neutrino_swig
     }
 }
 
+// Carry-free SWAR 4-lane int8 negation for trellis codebook decode.
+// Exact for all signed bytes 0x00..0xFF (including 0x00 -> 0x00 and 0x80 -> 0x80).
+static __device__ __forceinline__ int gr_tb_decode_w4_swar(
+    unsigned short state,
+    const unsigned int* __restrict__ lut_lds)
+{
+    const unsigned short m = gr_tb_scramble(state);
+    const unsigned int packed = lut_lds[m & 0x03FFu];
+    const unsigned int rot_shift = ((m >> 14) & 3u) * 8u;
+    const unsigned int rpacked = rot_shift
+        ? ((packed >> rot_shift) | (packed << (32u - rot_shift)))
+        : packed;
+    const unsigned int signs = (m >> 10) & 0x0Fu;
+    const unsigned int amask = ((signs & 1u)      )
+                             | ((signs & 2u) << 7 )
+                             | ((signs & 4u) << 14)
+                             | ((signs & 8u) << 21);
+    const unsigned int smask = amask * 0xFFu;
+    const unsigned int f = rpacked ^ smask;
+    return (int)(((f & 0x7F7F7F7Fu) + amask) ^ (f & 0x80808080u));
+}
+
+template <int COUNT>
+static __device__ __forceinline__ void gr_tb_accum_step(
+    int w4,
+    int step,
+    const int (&s_a4)[8][144],
+    int count,
+    int (&sumi)[COUNT])
+{
+    if constexpr (COUNT == 1) {
+        sumi[0] = grim_sdot4(w4, s_a4[0][step], sumi[0]);
+    } else if constexpr (COUNT == 2) {
+        sumi[0] = grim_sdot4(w4, s_a4[0][step], sumi[0]);
+        sumi[1] = grim_sdot4(w4, s_a4[1][step], sumi[1]);
+    } else if constexpr (COUNT == 3) {
+        sumi[0] = grim_sdot4(w4, s_a4[0][step], sumi[0]);
+        sumi[1] = grim_sdot4(w4, s_a4[1][step], sumi[1]);
+        sumi[2] = grim_sdot4(w4, s_a4[2][step], sumi[2]);
+    } else if constexpr (COUNT == 4) {
+        sumi[0] = grim_sdot4(w4, s_a4[0][step], sumi[0]);
+        sumi[1] = grim_sdot4(w4, s_a4[1][step], sumi[1]);
+        sumi[2] = grim_sdot4(w4, s_a4[2][step], sumi[2]);
+        sumi[3] = grim_sdot4(w4, s_a4[3][step], sumi[3]);
+    } else {
+        for (int j = 0; j < count; ++j) {
+            sumi[j] = grim_sdot4(w4, s_a4[j][step], sumi[j]);
+        }
+    }
+}
+
+template <int COUNT>
+static __device__ __forceinline__ void gr_tb_decode_tile_allrates(
+    const unsigned int* __restrict__ t_base,
+    int rate,
+    int wpt,
+    const unsigned int* __restrict__ lut_lds,
+    const int (&s_a4)[8][144],
+    int count,
+    int (&sumi)[COUNT])
+{
+    if (rate == 4) {
+        unsigned int w_prev = t_base[17 * 32];
+        int step = 0;
+        for (int kw = 0; kw < 18; ++kw) {
+            const unsigned int w_cur = t_base[kw * 32];
+            const unsigned long long win =
+                ((unsigned long long)w_prev << 32) | (unsigned long long)w_cur;
+            #pragma unroll
+            for (int sub = 0; sub < 8; ++sub) {
+                const unsigned short state =
+                    (unsigned short)((win >> (28 - sub * 4)) & 0xFFFFu);
+                gr_tb_accum_step<COUNT>(gr_tb_decode_w4_swar(state, lut_lds), step++, s_a4, count, sumi);
+            }
+            w_prev = w_cur;
+        }
+    } else if (rate == 8) {
+        unsigned int w_prev = t_base[35 * 32];
+        int step = 0;
+        for (int kw = 0; kw < 36; ++kw) {
+            const unsigned int w_cur = t_base[kw * 32];
+            const unsigned long long win =
+                ((unsigned long long)w_prev << 32) | (unsigned long long)w_cur;
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const unsigned short state =
+                    (unsigned short)((win >> (24 - sub * 8)) & 0xFFFFu);
+                gr_tb_accum_step<COUNT>(gr_tb_decode_w4_swar(state, lut_lds), step++, s_a4, count, sumi);
+            }
+            w_prev = w_cur;
+        }
+    } else if (rate == 6) {
+        unsigned int w_prev = t_base[26 * 32];
+        int step = 0;
+        for (int mb = 0; mb < 9; ++mb) {
+            const int b = mb * 3;
+            const unsigned int w1 = t_base[(b + 0) * 32];
+            const unsigned int w2 = t_base[(b + 1) * 32];
+            const unsigned int w3 = t_base[(b + 2) * 32];
+            const unsigned long long win01 =
+                ((unsigned long long)w_prev << 32) | (unsigned long long)w1;
+            const unsigned long long win12 =
+                ((unsigned long long)w1 << 32) | (unsigned long long)w2;
+            const unsigned long long win23 =
+                ((unsigned long long)w2 << 32) | (unsigned long long)w3;
+            #pragma unroll
+            for (int s = 0; s < 5; ++s) {
+                const unsigned short state = (unsigned short)((win01 >> (26 - s * 6)) & 0xFFFFu);
+                gr_tb_accum_step<COUNT>(gr_tb_decode_w4_swar(state, lut_lds), step++, s_a4, count, sumi);
+            }
+            #pragma unroll
+            for (int s = 0; s < 5; ++s) {
+                const unsigned short state = (unsigned short)((win12 >> (28 - s * 6)) & 0xFFFFu);
+                gr_tb_accum_step<COUNT>(gr_tb_decode_w4_swar(state, lut_lds), step++, s_a4, count, sumi);
+            }
+            #pragma unroll
+            for (int s = 0; s < 6; ++s) {
+                const unsigned short state = (unsigned short)((win23 >> (30 - s * 6)) & 0xFFFFu);
+                gr_tb_accum_step<COUNT>(gr_tb_decode_w4_swar(state, lut_lds), step++, s_a4, count, sumi);
+            }
+            w_prev = w3;
+        }
+    } else if (rate == 5) {
+        unsigned int w_prev = t_base[0];
+        int cur_w = 1;
+        unsigned int w_cur = t_base[32];
+        int bit_pos = 16;
+        for (int step = 0; step < 144; ++step) {
+            int end_off = bit_pos + 5;
+            if (end_off > 64) {
+                end_off -= 32;
+                w_prev = w_cur;
+                cur_w = (cur_w + 1 < 23) ? (cur_w + 1) : 0;
+                w_cur = t_base[cur_w * 32];
+            }
+            const unsigned long long win =
+                ((unsigned long long)w_prev << 32) | (unsigned long long)w_cur;
+            const unsigned short state =
+                (unsigned short)((win >> (64 - end_off)) & 0xFFFFu);
+            bit_pos = end_off;
+            if (bit_pos >= 64) {
+                bit_pos -= 32;
+                w_prev = w_cur;
+                cur_w = (cur_w + 1 < 23) ? (cur_w + 1) : 0;
+                w_cur = t_base[cur_w * 32];
+            }
+            gr_tb_accum_step<COUNT>(gr_tb_decode_w4_swar(state, lut_lds), step, s_a4, count, sumi);
+        }
+    } else {
+        // rate == 7 (odd, wpt == 32)
+        unsigned int w_prev = t_base[0];
+        int cur_w = 1;
+        unsigned int w_cur = t_base[32];
+        int bit_pos = 16;
+        for (int step = 0; step < 144; ++step) {
+            int end_off = bit_pos + 7;
+            if (end_off > 64) {
+                end_off -= 32;
+                w_prev = w_cur;
+                cur_w = (cur_w + 1 < wpt) ? (cur_w + 1) : 0;
+                w_cur = t_base[cur_w * 32];
+            }
+            const unsigned long long win =
+                ((unsigned long long)w_prev << 32) | (unsigned long long)w_cur;
+            const unsigned short state =
+                (unsigned short)((win >> (64 - end_off)) & 0xFFFFu);
+            bit_pos = end_off;
+            if (bit_pos >= 64) {
+                bit_pos -= 32;
+                w_prev = w_cur;
+                cur_w = (cur_w + 1 < wpt) ? (cur_w + 1) : 0;
+                w_cur = t_base[cur_w * 32];
+            }
+            gr_tb_accum_step<COUNT>(gr_tb_decode_w4_swar(state, lut_lds), step, s_a4, count, sumi);
+        }
+    }
+}
+
+// All-rate (r=4..8) SWAR-negated expert-grouped trellis MoE GEMV with count=1..4 specialization.
+// Same 8.6 KB LDS and 128-thread launch grid as `r4fast`.
+extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_tb_moe_grouped_i8_dot4_allrates(
+    const signed char* __restrict__ A_i8,
+    const float* __restrict__ A_sc,
+    const unsigned int* __restrict__ tb_data,
+    const int* __restrict__ tb_index,
+    const float* __restrict__ tb_scale,
+    const unsigned int* __restrict__ trellis_codebook,
+    const unsigned int* __restrict__ group_expert,
+    const unsigned int* __restrict__ group_count,
+    const unsigned int* __restrict__ group_slots,
+    const unsigned int* __restrict__ group_n_active,
+    float* __restrict__ C,
+    int k_top,
+    int rows,
+    int cols,
+    int a_per_token)
+{
+    const int g = blockIdx.y;
+    if (g >= (int)group_n_active[0]) return;
+
+    const int tid = threadIdx.x;
+    const int r = blockIdx.x * 128 + tid;
+    const bool valid_r = (r < rows);
+
+    __shared__ unsigned int lut_lds[1024];
+    for (int i = tid; i < 1024; i += 128) {
+        lut_lds[i] = trellis_codebook[i];
+    }
+
+    const unsigned int e = group_expert[g];
+    const int count = (int)group_count[g];
+    const int word_off = tb_index[e * 2 + 0];
+    const int rate     = tb_index[e * 2 + 1];
+    const int wpt = gr_tb_words_per_tile(rate);
+    if (wpt == 0 || count <= 0) return;
+
+    __shared__ unsigned int s_slots[8];
+    __shared__ int s_a_rows[8];
+    if (tid < count) {
+        const unsigned int slot = group_slots[(size_t)g * 8u + tid];
+        s_slots[tid] = slot;
+        s_a_rows[tid] = a_per_token ? ((int)slot / k_top) : (int)slot;
+    }
+    __syncthreads();
+
+    const int tiles_per_row = cols / 576;
+    const int row_group = r >> 5;
+    const int row_in_group = r & 31;
+    const int group_stride = 32 * tiles_per_row * wpt;
+    const int tile_group_base = word_off + row_group * group_stride;
+    const float sc = valid_r ? tb_scale[(size_t)e * rows + r] : 0.0f;
+
+    __shared__ int s_a4[8][144];
+    __shared__ float s_asc[8];
+
+    float acc[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+
+    for (int t = 0; t < tiles_per_row; ++t) {
+        const int total_words = count * 144;
+        for (int idx = tid; idx < total_words; idx += 128) {
+            const int j = idx / 144;
+            const int w = idx - j * 144;
+            const int* a4_row = (const int*)(A_i8 + (size_t)s_a_rows[j] * cols + t * 576);
+            s_a4[j][w] = a4_row[w];
+        }
+        if (tid < count) {
+            s_asc[tid] = A_sc[(size_t)s_a_rows[tid] * tiles_per_row + t];
+        }
+        __syncthreads();
+
+        if (valid_r) {
+            const unsigned int* t_base = tb_data + tile_group_base + t * wpt * 32 + row_in_group;
+            if (count == 1) {
+                int sumi[1] = {0};
+                gr_tb_decode_tile_allrates<1>(t_base, rate, wpt, lut_lds, s_a4, 1, sumi);
+                acc[0] = fmaf((float)sumi[0], s_asc[0], acc[0]);
+            } else if (count == 2) {
+                int sumi[2] = {0, 0};
+                gr_tb_decode_tile_allrates<2>(t_base, rate, wpt, lut_lds, s_a4, 2, sumi);
+                acc[0] = fmaf((float)sumi[0], s_asc[0], acc[0]);
+                acc[1] = fmaf((float)sumi[1], s_asc[1], acc[1]);
+            } else if (count == 3) {
+                int sumi[3] = {0, 0, 0};
+                gr_tb_decode_tile_allrates<3>(t_base, rate, wpt, lut_lds, s_a4, 3, sumi);
+                acc[0] = fmaf((float)sumi[0], s_asc[0], acc[0]);
+                acc[1] = fmaf((float)sumi[1], s_asc[1], acc[1]);
+                acc[2] = fmaf((float)sumi[2], s_asc[2], acc[2]);
+            } else if (count == 4) {
+                int sumi[4] = {0, 0, 0, 0};
+                gr_tb_decode_tile_allrates<4>(t_base, rate, wpt, lut_lds, s_a4, 4, sumi);
+                acc[0] = fmaf((float)sumi[0], s_asc[0], acc[0]);
+                acc[1] = fmaf((float)sumi[1], s_asc[1], acc[1]);
+                acc[2] = fmaf((float)sumi[2], s_asc[2], acc[2]);
+                acc[3] = fmaf((float)sumi[3], s_asc[3], acc[3]);
+            } else {
+                int sumi[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                gr_tb_decode_tile_allrates<8>(t_base, rate, wpt, lut_lds, s_a4, count, sumi);
+                for (int j = 0; j < count; ++j) {
+                    acc[j] = fmaf((float)sumi[j], s_asc[j], acc[j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid_r) {
+        for (int j = 0; j < count; ++j) {
+            C[(size_t)s_slots[j] * rows + r] = acc[j] * sc;
+        }
+    }
+}
+
+// Parallel wave-shuffle FWHT helper: runs step=1..16 via `__shfl_xor` (0 LDS, 0 barriers),
+// then runs step=32..h_dim/2 across ALL `q_dim` blocks simultaneously (2-3 barriers total).
+static __device__ __forceinline__ void gr_fwht_parallel_256(
+    float* __restrict__ s_buf,
+    int cols,
+    int q_dim,
+    int h_dim,
+    int tid)
+{
+    // Steps 1, 2, 4, 8, 16 inside each 32-lane wave (bit-identical butterfly pairs).
+    for (int i = tid; i < cols; i += 256) {
+        float v = s_buf[i];
+        const int lane = tid & 31;
+        #pragma unroll
+        for (int step = 1; step < 32; step <<= 1) {
+            const float partner = __shfl_xor(v, step);
+            v = ((lane & step) == 0) ? (v + partner) : (partner - v);
+        }
+        s_buf[i] = v;
+    }
+    __syncthreads();
+
+    // Remaining steps (32, 64, [128]) in parallel across all `q_dim` blocks!
+    const int half_h = h_dim >> 1;
+    const int total_pairs = q_dim * half_h;
+    for (int step = 32; step < h_dim; step <<= 1) {
+        for (int tp = tid; tp < total_pairs; tp += 256) {
+            const int b = tp / half_h;
+            const int p = tp - b * half_h;
+            const int pair = p / step;
+            const int off = p - pair * step;
+            const int i0 = b * h_dim + pair * (step << 1) + off;
+            const int i1 = i0 + step;
+            const float a = s_buf[i0];
+            const float bv = s_buf[i1];
+            s_buf[i0] = a + bv;
+            s_buf[i1] = a - bv;
+        }
+        __syncthreads();
+    }
+
+    const float inv_sqrt_h = rsqrtf((float)h_dim);
+    for (int i = tid; i < cols; i += 256) {
+        s_buf[i] *= inv_sqrt_h;
+    }
+    __syncthreads();
+}
+
+// Fast wave-shuffle FWHT + `R^T x` rotation + per-576-tile symmetric `int8` quant.
+extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_neutrino_rot_t_tb_i8_fast(
+    const float* __restrict__ src,
+    const float* __restrict__ rot_sign,
+    const float* __restrict__ rot_q,
+    signed char* __restrict__ dst_i8,
+    float* __restrict__ dst_sc,
+    int cols,
+    int q_dim)
+{
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int h_dim = cols / q_dim;
+    __shared__ float s_buf[4096];
+    const float* x_row = src + (size_t)row * cols;
+    for (int i = tid; i < cols; i += 256) {
+        s_buf[i] = x_row[i] * rot_sign[i];
+    }
+    __syncthreads();
+
+    gr_fwht_parallel_256(s_buf, cols, q_dim, h_dim, tid);
+
+    __shared__ float s_out[4096];
+    for (int j = tid; j < h_dim; j += 256) {
+        float v[16];
+        for (int c = 0; c < q_dim; ++c) {
+            v[c] = s_buf[c * h_dim + j];
+        }
+        for (int r = 0; r < q_dim; ++r) {
+            float acc = 0.0f;
+            const float* qr = rot_q + r * q_dim;
+            for (int c = 0; c < q_dim; ++c) {
+                acc = fmaf(qr[c], v[c], acc);
+            }
+            s_out[r * h_dim + j] = acc;
+        }
+    }
+    __syncthreads();
+
+    const int n_tiles = cols / 576;
+    __shared__ float s_wave[8];
+    signed char* d_i8 = dst_i8 + (size_t)row * cols;
+    float* d_sc = dst_sc + (size_t)row * n_tiles;
+
+    for (int t = 0; t < n_tiles; ++t) {
+        const float* tile = s_out + t * 576;
+        float amax = 0.0f;
+        for (int i = tid; i < 576; i += 256) {
+            float av = fabsf(tile[i]);
+            if (av > amax) amax = av;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float o = __shfl_xor(amax, off);
+            if (o > amax) amax = o;
+        }
+        if ((tid & 31) == 0) s_wave[tid >> 5] = amax;
+        __syncthreads();
+        float g_amax = s_wave[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (s_wave[w] > g_amax) g_amax = s_wave[w];
+        }
+        const float sc = g_amax * (1.0f / 127.0f);
+        const float inv = (g_amax > 0.0f) ? (127.0f / g_amax) : 0.0f;
+        if (tid == 0) d_sc[t] = sc;
+        signed char* dst_t = d_i8 + t * 576;
+        for (int i = tid; i < 576; i += 256) {
+            int q = __float2int_rn(tile[i] * inv);
+            q = max(-127, min(127, q));
+            dst_t[i] = (signed char)q;
+        }
+        __syncthreads();
+    }
+}
+
+// Fast fused softcapped SwiGLU + wave-shuffle FWHT + `R^T x` + symmetric `int8` quant.
+// Preserves exact `g / gate_cap` and `u / up_cap` divisions (Lever C invariant).
+extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_neutrino_swiglu_rot_t_tb_i8_fast(
+    const float* __restrict__ gu_src,
+    const float* __restrict__ rot_sign,
+    const float* __restrict__ rot_q,
+    signed char* __restrict__ dst_i8,
+    float* __restrict__ dst_sc,
+    float gate_cap,
+    float up_cap,
+    int cols,
+    int q_dim)
+{
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int h_dim = cols / q_dim;
+    __shared__ float s_buf[4096];
+    const float* g_row = gu_src + (size_t)row * (2 * cols);
+    for (int i = tid; i < cols; i += 256) {
+        const float g = g_row[i];
+        const float u = g_row[cols + i];
+        const float gc = tanhf(g / gate_cap) * gate_cap;
+        const float uc = tanhf(u / up_cap) * up_cap;
+        const float sig = 1.0f / (1.0f + expf(-g));
+        s_buf[i] = (gc * sig * uc) * rot_sign[i];
+    }
+    __syncthreads();
+
+    gr_fwht_parallel_256(s_buf, cols, q_dim, h_dim, tid);
+
+    __shared__ float s_out[4096];
+    for (int j = tid; j < h_dim; j += 256) {
+        float v[16];
+        for (int c = 0; c < q_dim; ++c) {
+            v[c] = s_buf[c * h_dim + j];
+        }
+        for (int r = 0; r < q_dim; ++r) {
+            float acc = 0.0f;
+            const float* qr = rot_q + r * q_dim;
+            for (int c = 0; c < q_dim; ++c) {
+                acc = fmaf(qr[c], v[c], acc);
+            }
+            s_out[r * h_dim + j] = acc;
+        }
+    }
+    __syncthreads();
+
+    const int n_tiles = cols / 576;
+    __shared__ float s_wave[8];
+    signed char* d_i8 = dst_i8 + (size_t)row * cols;
+    float* d_sc = dst_sc + (size_t)row * n_tiles;
+
+    for (int t = 0; t < n_tiles; ++t) {
+        const float* tile = s_out + t * 576;
+        float amax = 0.0f;
+        for (int i = tid; i < 576; i += 256) {
+            float av = fabsf(tile[i]);
+            if (av > amax) amax = av;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float o = __shfl_xor(amax, off);
+            if (o > amax) amax = o;
+        }
+        if ((tid & 31) == 0) s_wave[tid >> 5] = amax;
+        __syncthreads();
+        float g_amax = s_wave[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (s_wave[w] > g_amax) g_amax = s_wave[w];
+        }
+        const float sc = g_amax * (1.0f / 127.0f);
+        const float inv = (g_amax > 0.0f) ? (127.0f / g_amax) : 0.0f;
+        if (tid == 0) d_sc[t] = sc;
+        signed char* dst_t = d_i8 + t * 576;
+        for (int i = tid; i < 576; i += 256) {
+            int q = __float2int_rn(tile[i] * inv);
+            q = max(-127, min(127, q));
+            dst_t[i] = (signed char)q;
+        }
+        __syncthreads();
+    }
+}
+
 // Low-LDS (`8.6 KB`, same 128-thread grid as `i8_dot4`) expert-grouped trellis MoE GEMV
 // with branchless decode and unrolled `rate == 4` fast path.
 extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_tb_moe_grouped_i8_dot4_r4fast(
@@ -4253,9 +4755,12 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_tb_moe_grouped",
     "grim_ghost_raven_tb_group_slots",
     "grim_ghost_raven_neutrino_rot_t_tb_i8",
+    "grim_ghost_raven_neutrino_rot_t_tb_i8_fast",
     "grim_ghost_raven_neutrino_swiglu_rot_t_tb_i8",
+    "grim_ghost_raven_neutrino_swiglu_rot_t_tb_i8_fast",
     "grim_ghost_raven_tb_moe_grouped_i8_dot4",
     "grim_ghost_raven_tb_moe_grouped_i8_dot4_r4fast",
+    "grim_ghost_raven_tb_moe_grouped_i8_dot4_allrates",
     "grim_ghost_raven_attn_kv4_devlen",
     "grim_ghost_raven_kv4_append_devlen",
     "grim_ghost_raven_neutrino_rot_t",
@@ -4953,6 +5458,167 @@ pub fn launch_ghost_raven_neutrino_swiglu_rot_t_tb_i8_on_stream(
         Err(e) if format!("{e}").contains("not pre-resolved") => device
             .launch_compute_kernel(
                 "grim_ghost_raven_neutrino_swiglu_rot_t_tb_i8",
+                HipDim3::new(n_rows.max(1) as u32, 1, 1),
+                HipDim3::new(256, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_ghost_raven_tb_moe_grouped_i8_dot4_allrates` (SWAR r=4..8 + count=1..4 unrolled).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_tb_moe_grouped_i8_dot4_allrates_on_stream(
+    device: &RocmDevice,
+    a_i8_ptr: u64,
+    a_sc_ptr: u64,
+    tb_data_ptr: u64,
+    tb_index_ptr: u64,
+    tb_scale_ptr: u64,
+    codebook_ptr: u64,
+    group_expert_ptr: u64,
+    group_count_ptr: u64,
+    group_slots_ptr: u64,
+    group_n_active_ptr: u64,
+    out_ptr: u64,
+    k_top: i32,
+    total_k: i32,
+    rows: i32,
+    cols: i32,
+    a_per_token: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let grid_x = ((rows + 127) / 128).max(1) as u32;
+    let grid_y = total_k.max(1) as u32;
+    let mut ai = a_i8_ptr;
+    let mut asc = a_sc_ptr;
+    let mut dp = tb_data_ptr;
+    let mut ip = tb_index_ptr;
+    let mut sp = tb_scale_ptr;
+    let mut cp = codebook_ptr;
+    let mut ge = group_expert_ptr;
+    let mut gc = group_count_ptr;
+    let mut gs = group_slots_ptr;
+    let mut gn = group_n_active_ptr;
+    let mut op = out_ptr;
+    let mut kt = k_top;
+    let mut rr = rows;
+    let mut cc = cols;
+    let mut apt = a_per_token;
+    let mut params = [
+        arg(&mut ai), arg(&mut asc), arg(&mut dp), arg(&mut ip), arg(&mut sp),
+        arg(&mut cp), arg(&mut ge), arg(&mut gc), arg(&mut gs), arg(&mut gn),
+        arg(&mut op), arg(&mut kt), arg(&mut rr), arg(&mut cc), arg(&mut apt),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_tb_moe_grouped_i8_dot4_allrates",
+        HipDim3::new(grid_x, grid_y, 1),
+        HipDim3::new(128, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_tb_moe_grouped_i8_dot4_allrates",
+                HipDim3::new(grid_x, grid_y, 1),
+                HipDim3::new(128, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_ghost_raven_neutrino_rot_t_tb_i8_fast` (wave-shuffle FWHT).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_neutrino_rot_t_tb_i8_fast_on_stream(
+    device: &RocmDevice,
+    src_ptr: u64,
+    rot_sign_ptr: u64,
+    rot_q_ptr: u64,
+    dst_i8_ptr: u64,
+    dst_sc_ptr: u64,
+    n_rows: i32,
+    cols: i32,
+    q_dim: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let mut sp = src_ptr;
+    let mut rs = rot_sign_ptr;
+    let mut rq = rot_q_ptr;
+    let mut di = dst_i8_ptr;
+    let mut ds = dst_sc_ptr;
+    let mut cc = cols;
+    let mut qd = q_dim;
+    let mut params = [
+        arg(&mut sp), arg(&mut rs), arg(&mut rq), arg(&mut di),
+        arg(&mut ds), arg(&mut cc), arg(&mut qd),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_neutrino_rot_t_tb_i8_fast",
+        HipDim3::new(n_rows.max(1) as u32, 1, 1),
+        HipDim3::new(256, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_neutrino_rot_t_tb_i8_fast",
+                HipDim3::new(n_rows.max(1) as u32, 1, 1),
+                HipDim3::new(256, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_ghost_raven_neutrino_swiglu_rot_t_tb_i8_fast` (wave-shuffle FWHT).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_neutrino_swiglu_rot_t_tb_i8_fast_on_stream(
+    device: &RocmDevice,
+    gu_src_ptr: u64,
+    rot_sign_ptr: u64,
+    rot_q_ptr: u64,
+    dst_i8_ptr: u64,
+    dst_sc_ptr: u64,
+    n_rows: i32,
+    gate_cap: f32,
+    up_cap: f32,
+    cols: i32,
+    q_dim: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let mut gp = gu_src_ptr;
+    let mut rs = rot_sign_ptr;
+    let mut rq = rot_q_ptr;
+    let mut di = dst_i8_ptr;
+    let mut ds = dst_sc_ptr;
+    let mut gc = gate_cap;
+    let mut uc = up_cap;
+    let mut cc = cols;
+    let mut qd = q_dim;
+    let mut params = [
+        arg(&mut gp), arg(&mut rs), arg(&mut rq), arg(&mut di), arg(&mut ds),
+        arg(&mut gc), arg(&mut uc), arg(&mut cc), arg(&mut qd),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_neutrino_swiglu_rot_t_tb_i8_fast",
+        HipDim3::new(n_rows.max(1) as u32, 1, 1),
+        HipDim3::new(256, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_neutrino_swiglu_rot_t_tb_i8_fast",
                 HipDim3::new(n_rows.max(1) as u32, 1, 1),
                 HipDim3::new(256, 1, 1),
                 &mut params,
