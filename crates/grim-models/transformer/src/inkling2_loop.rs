@@ -2741,6 +2741,16 @@ fn sconv_batch_rb_enabled() -> bool {
     )
 }
 
+/// Returns `true` when `GRIM_INKLING2_EXACT_FUSE` (Lever I: bitwise-exact
+/// `sconv_static + residual_add` fusion) is enabled (default ON).
+#[inline]
+fn exact_fuse_enabled() -> bool {
+    !matches!(
+        std::env::var("GRIM_INKLING2_EXACT_FUSE").ok().as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
 /// Returns `true` when `GRIM_GRAPH_ZERO_COPY_V2` (Lever F: skip legacy dead
 /// `ring_snap_dev` copies, zero-copy `RocmStorageView` slicing of `m_pooled` /
 /// `pooled`, uninitialized `alloc_f32_fast` for overwritten loop buffers, and
@@ -8551,11 +8561,17 @@ impl Inkling2Loop {
         } else {
             0u64
         };
-        let (h_conv, _) = rocm0.inkling2_sconv_static_devseq_snap(
+        let is_boundary = layer_idx % cfg.n_layers_per_attn_res_block == 0;
+        let fuse_attn_add = !is_boundary
+            && exact_fuse_enabled()
+            && dbg_bank.is_none()
+            && std::env::var_os("GRIM_INKLING2_SUB_DUMP").is_none();
+        let (h_conv, _) = rocm0.inkling2_sconv_static_devseq_snap_add(
             h_attn.as_ref(),
             layer.attn_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("attn_sconv_dev".into()))?,
             slot.attn_sconv_dev.as_deref().unwrap(),
             seq, hdim, layer.k, slot.attn_sconv_len, attn_sconv_sptr, attn_snap_ptr, attn_rec_ptr,
+            if fuse_attn_add { Some(hidden_dev) } else { None },
         )?;
         slot.attn_sconv_len = (slot.attn_sconv_len + seq).min(hist);
         if let Some(dir) = sub_dump_dir(&rocm0) {
@@ -8579,7 +8595,6 @@ impl Inkling2Loop {
 
 
         // 4. Block-boundary bookkeeping on GPU 0 (zero host copy!)
-        let is_boundary = layer_idx % cfg.n_layers_per_attn_res_block == 0;
         let new_n_blocks = if is_boundary {
             rocm0.copy_bytes_into(block_states_dev, n_blocks * row_bytes, hidden_dev, 0, row_bytes)?;
             // Capturable boundary tap: pure D2D copy of the written block's row 0
@@ -8605,7 +8620,9 @@ impl Inkling2Loop {
             }
             n_blocks + 1
         } else {
-            rocm0.inkling2_add_inplace(h_conv.as_ref(), hidden_dev, seq * hdim)?;
+            if !fuse_attn_add {
+                rocm0.inkling2_add_inplace(h_conv.as_ref(), hidden_dev, seq * hdim)?;
+            }
             n_blocks
         };
 
@@ -8698,14 +8715,18 @@ impl Inkling2Loop {
             }
             (0, 0)
         };
-        let (mlp_out, _) = rocm0.inkling2_sconv_static_devseq_snap(
+        let fuse_mlp_add = exact_fuse_enabled();
+        let (mlp_out, _) = rocm0.inkling2_sconv_static_devseq_snap_add(
             mlp_raw.as_ref(),
             layer.mlp_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("mlp_sconv_dev".into()))?,
             slot.mlp_sconv_dev.as_deref().unwrap(),
             seq, hdim, layer.k, slot.mlp_sconv_len, attn_sconv_sptr, mlp_snap_ptr, mlp_rec_ptr,
+            if fuse_mlp_add { Some(h_conv.as_ref()) } else { None },
         )?;
         slot.mlp_sconv_len = (slot.mlp_sconv_len + seq).min(hist);
-        rocm0.inkling2_add_inplace(mlp_out.as_ref(), h_conv.as_ref(), seq * hdim)?;
+        if !fuse_mlp_add {
+            rocm0.inkling2_add_inplace(mlp_out.as_ref(), h_conv.as_ref(), seq * hdim)?;
+        }
         if let Some(dir) = sub_dump_dir(&rocm0) {
             let p = dump_pass();
             let last = positions.last().copied().unwrap_or(0);

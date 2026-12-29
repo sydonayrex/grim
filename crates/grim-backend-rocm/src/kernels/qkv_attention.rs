@@ -12634,7 +12634,8 @@ extern "C" __global__ void grim_inkling2_sconv_static(
     int seq, int dim, int k, int prev_len,
     const int* __restrict__ scalars,
     float* __restrict__ snap_dst,
-    float* __restrict__ rec_dst
+    float* __restrict__ rec_dst,
+    const float* __restrict__ residual_add
 ) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= dim) return;
@@ -12663,7 +12664,11 @@ extern "C" __global__ void grim_inkling2_sconv_static(
             }
             acc += src * w_static[(long long)tap * dim + c];
         }
-        out[(long long)s * dim + c] = acc * norm;
+        float v = acc * norm;
+        if (residual_add != nullptr) {
+            v = v + residual_add[(long long)s * dim + c];
+        }
+        out[(long long)s * dim + c] = v;
     }
     // Update ring state to last min(prev_len + eff_seq, hist) rows
     const int eff_seq = (scalars != nullptr && scalars[2] >= 0 && scalars[2] < seq) ? scalars[2] : seq;

@@ -5021,18 +5021,51 @@ impl RocmDevice {
         snap_dst_ptr: u64,
         rec_dst_ptr: u64,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let x_s = asr!(self, x)?;
-        let w_s = asr!(self, w_static)?;
-        let st_s = asr!(self, state)?;
-        let mut xptr = x_s
-            .device_ptr
+        self.inkling2_sconv_static_devseq_snap_add(
+            x,
+            w_static,
+            state,
+            seq,
+            dim,
+            k,
+            prev_len,
+            scalars_ptr,
+            snap_dst_ptr,
+            rec_dst_ptr,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_sconv_static_devseq_snap_add(
+        &self,
+        x: &dyn BackendStorage,
+        w_static: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        seq: usize,
+        dim: usize,
+        k: usize,
+        prev_len: usize,
+        scalars_ptr: u64,
+        snap_dst_ptr: u64,
+        rec_dst_ptr: u64,
+        residual_add: Option<&dyn BackendStorage>,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let mut xptr = x
+            .device_ptr()
             .ok_or_else(|| Error::Backend("sconv_static: x ptr".into()))?;
-        let mut wptr = w_s
-            .device_ptr
+        let mut wptr = w_static
+            .device_ptr()
             .ok_or_else(|| Error::Backend("sconv_static: w ptr".into()))?;
-        let mut sptr = st_s
-            .device_ptr
+        let mut sptr = state
+            .device_ptr()
             .ok_or_else(|| Error::Backend("sconv_static: state ptr".into()))?;
+        let mut res_ptr: u64 = match residual_add {
+            Some(r) => r
+                .device_ptr()
+                .ok_or_else(|| Error::Backend("sconv_static: residual_add ptr".into()))?,
+            None => 0u64,
+        };
         let out_shape = Shape::new(vec![seq, dim]);
         let storage = RocmStorage::alloc_gpu(
             &out_shape,
@@ -5067,6 +5100,7 @@ impl RocmDevice {
                 arg(&mut scptr),
                 arg(&mut snptr),
                 arg(&mut rcptr),
+                arg(&mut res_ptr),
             ],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
