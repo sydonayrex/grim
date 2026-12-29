@@ -12836,6 +12836,18 @@ impl Inkling2MtpHead {
         } else {
             None
         };
+        let dflash_iq4nl = is_dflash
+            && std::env::var("GRIM_DFLASH_IQ4NL").ok().as_deref() != Some("0");
+        let load_dflash_lin = |lws: &WeightSource<'_>, in_f: usize, out_f: usize| -> Result<Linear> {
+            if dflash_iq4nl && in_f % 32 == 0 {
+                if let Ok(vals) = load_f32(lws, "weight", &[out_f, in_f]) {
+                    if let Ok(lin) = crate::neutrino2_loader::linear_q40_from_f32(&vals, out_f, in_f, &device) {
+                        return Ok(lin);
+                    }
+                }
+            }
+            Ok(Linear::load_shape(lws, [in_f, out_f])?)
+        };
         let (dspark_markov, d2t, rec_norm, step_bias, draft_output, draft_embd, t2d, markov_ctx_norm, step_norm) = if ws.scoped("joint_proj").has_tensor("weight")
             && ws.scoped("markov_w2").has_tensor("weight")
             && ws.scoped("markov_w1").has_tensor("weight")
@@ -12884,7 +12896,7 @@ impl Inkling2MtpHead {
             let mcn = load_f32(&ws.scoped("markov_ctx_norm"), "weight", &[h]).ok();
             let d_vocab = d2t_vec.as_ref().map(|v| v.len()).unwrap_or(0);
             let d_out = if d_vocab > 0 && ws.scoped("output").has_tensor("weight") {
-                Linear::load_shape(&ws.scoped("output"), [h, d_vocab]).ok()
+                load_dflash_lin(&ws.scoped("output"), h, d_vocab).ok()
             } else {
                 None
             };
@@ -12916,18 +12928,18 @@ impl Inkling2MtpHead {
                 input_norm: load_f32(&lws.scoped("attn_norm"), "weight", &[h])?,
                 dflare_norm: load_f32(&lws.scoped("ctx_norm"), "weight", &[h])?,
                 post_attn_norm: load_f32(&lws.scoped("ffn_norm"), "weight", &[h])?,
-                q_proj: Linear::load_shape(&lws.scoped("attn_q"), [h, q_dim])?,
-                k_proj: Linear::load_shape(&lws.scoped("attn_k"), [h, kv_dim])?,
-                k_proj_ctx: Linear::load_shape(&lws.scoped("attn_k_ctx"), [h, kv_dim])?,
-                v_proj: Linear::load_shape(&lws.scoped("attn_v"), [h, kv_dim])?,
-                v_proj_ctx: Linear::load_shape(&lws.scoped("attn_v_ctx"), [h, kv_dim])?,
-                o_proj: Linear::load_shape(&lws.scoped("attn_output"), [q_dim, h])?,
+                q_proj: load_dflash_lin(&lws.scoped("attn_q"), h, q_dim)?,
+                k_proj: load_dflash_lin(&lws.scoped("attn_k"), h, kv_dim)?,
+                k_proj_ctx: load_dflash_lin(&lws.scoped("attn_k_ctx"), h, kv_dim)?,
+                v_proj: load_dflash_lin(&lws.scoped("attn_v"), h, kv_dim)?,
+                v_proj_ctx: load_dflash_lin(&lws.scoped("attn_v_ctx"), h, kv_dim)?,
+                o_proj: load_dflash_lin(&lws.scoped("attn_output"), q_dim, h)?,
                 q_norm: load_f32(&lws.scoped("attn_q_norm"), "weight", &[cfg.head_dim])?,
                 k_norm: load_f32(&lws.scoped("attn_k_norm"), "weight", &[cfg.head_dim])?,
                 k_norm_ctx: load_f32(&lws.scoped("attn_k_ctx_norm"), "weight", &[cfg.head_dim])?,
-                gate_proj: Linear::load_shape(&lws.scoped("ffn_gate"), [h, inter])?,
-                up_proj: Linear::load_shape(&lws.scoped("ffn_up"), [h, inter])?,
-                down_proj: Linear::load_shape(&lws.scoped("ffn_down"), [inter, h])?,
+                gate_proj: load_dflash_lin(&lws.scoped("ffn_gate"), h, inter)?,
+                up_proj: load_dflash_lin(&lws.scoped("ffn_up"), h, inter)?,
+                down_proj: load_dflash_lin(&lws.scoped("ffn_down"), inter, h)?,
                 swa: i % 2 == 0,
             });
         }
