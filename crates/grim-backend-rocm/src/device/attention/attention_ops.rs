@@ -4747,14 +4747,28 @@ impl RocmDevice {
         dim: usize,
         eps: f32,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let x_s = asr!(self, x)?;
-        let mut xptr = x_s
-            .device_ptr
+        if x.device_ordinal() as usize != self.ordinal {
+            return Err(Error::Backend(format!(
+                "rmsnorm: x on device {}, expected {}",
+                x.device_ordinal(),
+                self.ordinal
+            )));
+        }
+        let mut xptr = x
+            .device_ptr()
             .ok_or_else(|| Error::Backend("rmsnorm: x ptr".into()))?;
         let mut wptr: u64 = match w {
-            Some(ws) => asr!(self, ws)?
-                .device_ptr
-                .ok_or_else(|| Error::Backend("rmsnorm: w ptr".into()))?,
+            Some(ws) => {
+                if ws.device_ordinal() as usize != self.ordinal {
+                    return Err(Error::Backend(format!(
+                        "rmsnorm: w on device {}, expected {}",
+                        ws.device_ordinal(),
+                        self.ordinal
+                    )));
+                }
+                ws.device_ptr()
+                    .ok_or_else(|| Error::Backend("rmsnorm: w ptr".into()))?
+            }
             None => 0,
         };
         let out_shape = Shape::new(vec![rows, dim]);
@@ -5067,13 +5081,21 @@ impl RocmDevice {
         dim: usize,
         eps: f32,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let h_s = asr!(self, h)?;
-        let m_s = asr!(self, m)?;
-        let mut hptr = h_s
-            .device_ptr
+        if h.device_ordinal() as usize != self.ordinal
+            || m.device_ordinal() as usize != self.ordinal
+        {
+            return Err(Error::Backend(format!(
+                "rmsnorm_pair_concat: device mismatch (h={}, m={}, expected={})",
+                h.device_ordinal(),
+                m.device_ordinal(),
+                self.ordinal
+            )));
+        }
+        let mut hptr = h
+            .device_ptr()
             .ok_or_else(|| Error::Backend("rmsnorm_pair_concat: h ptr".into()))?;
-        let mut mptr = m_s
-            .device_ptr
+        let mut mptr = m
+            .device_ptr()
             .ok_or_else(|| Error::Backend("rmsnorm_pair_concat: m ptr".into()))?;
         let out_shape = Shape::new(vec![seq, 2 * dim]);
         let storage = RocmStorage::alloc_gpu(
@@ -5488,21 +5510,31 @@ impl RocmDevice {
         a: &dyn BackendStorage,
         n_elems: usize,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
-        let h_s = asr!(self, h)?;
-        let m_s = asr!(self, m)?;
-        let f_s = asr!(self, f)?;
-        let a_s = asr!(self, a)?;
-        let mut hptr = h_s
-            .device_ptr
+        if h.device_ordinal() as usize != self.ordinal
+            || m.device_ordinal() as usize != self.ordinal
+            || f.device_ordinal() as usize != self.ordinal
+            || a.device_ordinal() as usize != self.ordinal
+        {
+            return Err(Error::Backend(format!(
+                "msg_gate: device mismatch (h={}, m={}, f={}, a={}, expected={})",
+                h.device_ordinal(),
+                m.device_ordinal(),
+                f.device_ordinal(),
+                a.device_ordinal(),
+                self.ordinal
+            )));
+        }
+        let mut hptr = h
+            .device_ptr()
             .ok_or_else(|| Error::Backend("msg_gate: h ptr".into()))?;
-        let mut mptr = m_s
-            .device_ptr
+        let mut mptr = m
+            .device_ptr()
             .ok_or_else(|| Error::Backend("msg_gate: m ptr".into()))?;
-        let mut fptr = f_s
-            .device_ptr
+        let mut fptr = f
+            .device_ptr()
             .ok_or_else(|| Error::Backend("msg_gate: f ptr".into()))?;
-        let mut aptr = a_s
-            .device_ptr
+        let mut aptr = a
+            .device_ptr()
             .ok_or_else(|| Error::Backend("msg_gate: a ptr".into()))?;
         let storage = RocmStorage::alloc_gpu(
             h.shape(),
