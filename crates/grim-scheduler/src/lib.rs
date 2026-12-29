@@ -829,9 +829,310 @@ pub fn plan_hybrid_attention_step(
             Some(CacheTier::Gpu) | Some(CacheTier::NvMeWeightStream) | None => {
                 device_blocks.push(id)
             }
+            // Peer-GPU resident (D2D partial pass on the far card, tiered-KV
+            // plan §3/§4) → device side.
+            Some(CacheTier::PeerGpu) => device_blocks.push(id),
         }
     }
     (device_blocks, host_blocks)
+}
+
+// ── Tiered-KV residency planning (Lane P / B3) ───────────────────────────────
+//
+// `plan_hybrid_attention_step` stays as the back-compat two-bucket seam; the
+// tiered path below returns per-tier groups in FIXED ascending block order so
+// the downstream exact-LSE merge is deterministic (no HashMap iteration
+// anywhere in the plan path).
+
+/// Per-tier attention plan for one decode step. Groups are in fixed ascending
+/// block order; `plan_hash` is FNV-1a over the (tier, block-id) stream, so the
+/// same input always yields the same plan AND the same hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TieredAttentionPlan {
+    /// Hot tier: KV on the compute card (or fresh/weight-stream allocs).
+    pub hot: Vec<grim_kvtransport::BlockId>,
+    /// Warm/peer tier: KV resident on the secondary GPU, attended D2D.
+    pub peer: Vec<grim_kvtransport::BlockId>,
+    /// Cool tier: pinned host RAM.
+    pub cool: Vec<grim_kvtransport::BlockId>,
+    /// Cold tier: NVMe.
+    pub cold: Vec<grim_kvtransport::BlockId>,
+    /// FNV-1a 64-bit hash over the ordered (tier, block-id) stream.
+    pub plan_hash: u64,
+}
+
+impl TieredAttentionPlan {
+    fn group_hash(&self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        fn mix(mut h: u64, tier: u8, id: grim_kvtransport::BlockId) -> u64 {
+            for b in [
+                tier,
+                id as u8,
+                (id >> 8) as u8,
+                (id >> 16) as u8,
+                (id >> 24) as u8,
+            ] {
+                h ^= b as u64;
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+            h
+        }
+        let mut h = FNV_OFFSET;
+        for &id in &self.hot {
+            h = mix(h, 0, id);
+        }
+        for &id in &self.peer {
+            h = mix(h, 1, id);
+        }
+        for &id in &self.cool {
+            h = mix(h, 2, id);
+        }
+        for &id in &self.cold {
+            h = mix(h, 3, id);
+        }
+        h
+    }
+}
+
+/// Per-tier plan for a decode step, with groups in fixed ascending block order
+/// (deterministic, no HashMap iteration) and a stable plan hash. Unknown tiers
+/// (`None` for fresh allocs) and weight-stream blocks count as hot.
+pub fn plan_tiered_attention_step(
+    physical_ids: &[grim_kvtransport::BlockId],
+    spill: &grim_kvtransport::SharedSpillManager,
+) -> TieredAttentionPlan {
+    use grim_kvtransport::CacheTier;
+
+    // Fixed ascending order: deterministic regardless of caller's input order.
+    let mut ids: Vec<grim_kvtransport::BlockId> = physical_ids.to_vec();
+    ids.sort_unstable();
+    let mut plan = TieredAttentionPlan {
+        hot: Vec::new(),
+        peer: Vec::new(),
+        cool: Vec::new(),
+        cold: Vec::new(),
+        plan_hash: 0,
+    };
+    for id in ids {
+        match spill.get_tier(id) {
+            Some(CacheTier::PeerGpu) => plan.peer.push(id),
+            Some(CacheTier::HostRam) => plan.cool.push(id),
+            Some(CacheTier::NvMe) => plan.cold.push(id),
+            // Hot tier: explicit Gpu, fresh allocs, weight-stream blocks.
+            Some(CacheTier::Gpu) | Some(CacheTier::NvMeWeightStream) | None => plan.hot.push(id),
+        }
+    }
+    plan.plan_hash = plan.group_hash();
+    plan
+}
+
+// ── KV VRAM budget + heat ledger (two per-card budgets, one ledger) ──────────
+//
+// NOTE (Lane P report): NO pre-existing VRAM budget/heat-ledger type for KV
+// residency existed in grim-memory or grim-scheduler (`moe_budget` covers MoE
+// expert tiers, not KV). This is the minimal deterministic in-crate stub so
+// Lane G/F can attach the real ledger later; every decision is a pure function
+// of (budget, block heat, lookahead).
+
+/// Per-card KV residency budgets (tiered-KV plan §3: two per-card budgets, one
+/// ledger — NOT a global LRU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvVramBudget {
+    /// Blocks allowed on the hot (compute) card's KV segment.
+    pub hot_capacity_blocks: usize,
+    /// Blocks allowed in the peer card's KV arena.
+    pub peer_capacity_blocks: usize,
+}
+
+impl Default for KvVramBudget {
+    fn default() -> Self {
+        Self {
+            hot_capacity_blocks: 4096,
+            peer_capacity_blocks: 4096,
+        }
+    }
+}
+
+impl KvVramBudget {
+    /// Constant fallback used before Lane M's A2 peer-BW probe publishes arena
+    /// sizing defaults (plan B3 dependency note).
+    pub fn fallback() -> Self {
+        Self::default()
+    }
+}
+
+/// One residency action emitted by the ledger for a step. Deterministic:
+/// victims and promotees are chosen by (ascending heat, ascending block id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TierAction {
+    /// Block stays where it is.
+    Stay(grim_kvtransport::BlockId),
+    /// Demote a hot-resident block (budget exceeded): to the peer card first,
+    /// else cool, else cold.
+    Demote(grim_kvtransport::BlockId, DemoteTarget),
+    /// Promote a block up one tier (hot budget freed / one-step lookahead).
+    Promote(grim_kvtransport::BlockId, DemoteTarget),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemoteTarget {
+    /// Peer GPU card (D2D).
+    Peer,
+    /// Pinned host RAM.
+    Cool,
+    /// NVMe.
+    Cold,
+}
+
+/// Deterministic KV budget ledger: two per-card budgets + per-block heat.
+/// Decisions are pure functions of (budget, block heat, lookahead).
+#[derive(Debug, Clone)]
+pub struct KvBudgetLedger {
+    budget: KvVramBudget,
+    /// Per-block access heat (BTreeMap: ascending iteration).
+    heat: std::collections::BTreeMap<grim_kvtransport::BlockId, u32>,
+    hot_resident: std::collections::BTreeSet<grim_kvtransport::BlockId>,
+    peer_resident: std::collections::BTreeSet<grim_kvtransport::BlockId>,
+}
+
+impl KvBudgetLedger {
+    pub fn new(budget: KvVramBudget) -> Self {
+        Self {
+            budget,
+            heat: std::collections::BTreeMap::new(),
+            hot_resident: std::collections::BTreeSet::new(),
+            peer_resident: std::collections::BTreeSet::new(),
+        }
+    }
+
+    pub fn budget(&self) -> &KvVramBudget {
+        &self.budget
+    }
+
+    pub fn heat_of(&self, block_id: grim_kvtransport::BlockId) -> u32 {
+        self.heat.get(&block_id).copied().unwrap_or(0)
+    }
+
+    pub fn hot_resident_count(&self) -> usize {
+        self.hot_resident.len()
+    }
+
+    pub fn peer_resident_count(&self) -> usize {
+        self.peer_resident.len()
+    }
+
+    pub fn is_peer_resident(&self, block_id: grim_kvtransport::BlockId) -> bool {
+        self.peer_resident.contains(&block_id)
+    }
+
+    /// Release blocks whose sequence finished / KV was freed. Frees hot-card
+    /// budget so the next `step` can promote peer-resident blocks back
+    /// (tiered-KV plan §3: promotion on free / one-step lookahead). Heat is
+    /// retained — a freed block that returns keeps its history.
+    pub fn release(&mut self, ids: &[grim_kvtransport::BlockId]) {
+        for id in ids {
+            self.hot_resident.remove(id);
+            self.peer_resident.remove(id);
+        }
+    }
+
+    /// One ledger step: `accessed` blocks get heat +1 and are (re)admitted to
+    /// the hot card; `lookahead` blocks are predicted needed next step.
+    /// Returns the residency actions in deterministic order:
+    ///   1. Demotions — while the hot card is over budget, the least-hot
+    ///      hot-resident block not accessed or lookahead-marked this step
+    ///      (tie-break: lowest block id) demotes to peer if the peer budget has
+    ///      room, else to cool, else to cold.
+    ///   2. Promotions — while the hot card has free budget, the hottest
+    ///      peer-resident block promotes back to hot (lookahead-marked blocks
+    ///      first; one tier per step; tie-break: lowest block id).
+    pub fn step(
+        &mut self,
+        accessed: &[grim_kvtransport::BlockId],
+        lookahead: &[grim_kvtransport::BlockId],
+    ) -> Vec<TierAction> {
+        // Heat accounting for accessed blocks (ascending id order).
+        let mut accessed_ids: Vec<grim_kvtransport::BlockId> = accessed.to_vec();
+        accessed_ids.sort_unstable();
+        accessed_ids.dedup();
+        for id in &accessed_ids {
+            *self.heat.entry(*id).or_insert(0) += 1;
+            self.hot_resident.insert(*id);
+            self.peer_resident.remove(id);
+        }
+        let lookahead_set: std::collections::BTreeSet<grim_kvtransport::BlockId> =
+            lookahead.iter().copied().collect();
+
+        let mut actions = Vec::new();
+
+        // 1. Demote while the hot card is over budget.
+        while self.hot_resident.len() > self.budget.hot_capacity_blocks {
+            let Some(victim) = self.demote_victim(&accessed_ids, &lookahead_set) else {
+                break; // everything hot is hot-right-now: keep (deterministic no-op)
+            };
+            let target = if self.peer_resident.len() < self.budget.peer_capacity_blocks {
+                DemoteTarget::Peer
+            } else {
+                DemoteTarget::Cool
+            };
+            self.hot_resident.remove(&victim);
+            if target == DemoteTarget::Peer {
+                self.peer_resident.insert(victim);
+            }
+            // Cool/cold targets are bookkeeping-only in this stub — Lane G/F
+            // attach the real spill path here.
+            actions.push(TierAction::Demote(victim, target));
+        }
+
+        // 2. Promote while the hot card has free budget (free / one-step
+        //    lookahead). Prefer lookahead-marked, then highest heat.
+        while self.hot_resident.len() < self.budget.hot_capacity_blocks
+            && !self.peer_resident.is_empty()
+        {
+            let Some(promotee) = self.promote_candidate(&lookahead_set) else {
+                break;
+            };
+            self.peer_resident.remove(&promotee);
+            self.hot_resident.insert(promotee);
+            actions.push(TierAction::Promote(promotee, DemoteTarget::Peer));
+        }
+
+        // Blocks untouched this step Stay (explicit, for plan consumers).
+        for &id in &accessed_ids {
+            actions.push(TierAction::Stay(id));
+        }
+        actions
+    }
+
+    /// Deterministic demotion victim: least heat, lowest id, excluding blocks
+    /// accessed or lookahead-marked this step.
+    fn demote_victim(
+        &self,
+        accessed: &[grim_kvtransport::BlockId],
+        lookahead: &std::collections::BTreeSet<grim_kvtransport::BlockId>,
+    ) -> Option<grim_kvtransport::BlockId> {
+        self.hot_resident
+            .iter()
+            .filter(|id| !accessed.contains(id) && !lookahead.contains(id))
+            .copied()
+            .min_by_key(|id| (self.heat_of(*id), *id))
+    }
+
+    /// Deterministic promotion candidate: hottest peer-resident block,
+    /// lookahead-marked first, tie-break lowest id.
+    fn promote_candidate(
+        &self,
+        lookahead: &std::collections::BTreeSet<grim_kvtransport::BlockId>,
+    ) -> Option<grim_kvtransport::BlockId> {
+        self.peer_resident.iter().copied().min_by_key(|id| {
+            (
+                !lookahead.contains(id),
+                std::cmp::Reverse(self.heat_of(*id)),
+                *id,
+            )
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1683,11 +1984,7 @@ mod token_bytes_tests {
     /// in order, and the boundaries are the cumulative byte lengths.
     #[test]
     fn pieces_are_contiguous_and_boundaries_are_cumulative() {
-        let tb = TokenBytes::from_pieces(vec![
-            b"Hello".to_vec(),
-            b" wor".to_vec(),
-            b"ld".to_vec(),
-        ]);
+        let tb = TokenBytes::from_pieces(vec![b"Hello".to_vec(), b" wor".to_vec(), b"ld".to_vec()]);
         assert_eq!(tb.len(), 3);
         assert_eq!(tb.bytes(), b"Hello world");
         assert_eq!(tb.piece(0), Some(b"Hello".as_slice()));
@@ -1698,11 +1995,10 @@ mod token_bytes_tests {
             (0..=3).map(|i| tb.boundary(i)).collect::<Vec<_>>(),
             vec![Some(0), Some(5), Some(9), Some(11)]
         );
-        assert_eq!(tb.pieces().collect::<Vec<_>>(), vec![
-            b"Hello".as_slice(),
-            b" wor".as_slice(),
-            b"ld".as_slice()
-        ]);
+        assert_eq!(
+            tb.pieces().collect::<Vec<_>>(),
+            vec![b"Hello".as_slice(), b" wor".as_slice(), b"ld".as_slice()]
+        );
     }
 
     /// Boundary queries distinguish real token seams from interior offsets.
