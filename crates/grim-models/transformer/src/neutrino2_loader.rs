@@ -798,3 +798,252 @@ pub fn dispatch_neutrino_tb_moe(
     )
     .map_err(|e| Error::Config(format!("neutrino2: tb_moe launch failed: {e}")))
 }
+
+/// Device-resident Neutrino-2 `nf_data` matrix (NF3/NF4/NF5 bit-sliced blocks)
+/// for direct GhostRaven GEMV without host-side dequant/re-quant to Q8_0.
+pub struct NeutrinoNfLinear {
+    pub w_nf_dev: std::sync::Arc<dyn BackendStorage>,
+    pub rot_sign_dev: std::sync::Arc<dyn BackendStorage>,
+    pub rot_q_dev: std::sync::Arc<dyn BackendStorage>,
+    pub rows: usize,
+    pub cols: usize,
+    pub bits: usize,
+    pub group_size: usize,
+    pub q_dim: usize,
+    /// Optional low-rank correction `corr_a [rows, rank]` and `corr_b [rank, cols]` (f32 on device).
+    pub corr_a_dev: Option<std::sync::Arc<dyn BackendStorage>>,
+    pub corr_b_dev: Option<std::sync::Arc<dyn BackendStorage>>,
+    pub corr_a_lin: Option<Linear>,
+    pub corr_b_lin: Option<Linear>,
+    pub corr_rank: usize,
+}
+
+/// Upload the shared Neutrino-2 `nf_table` (`I32 [1347]`) to ROCm device memory once.
+pub fn upload_nf_table(
+    ws: &WeightSource<'_>,
+    device_ordinal: usize,
+) -> Result<std::sync::Arc<dyn BackendStorage>> {
+    let raw = ws.get_raw_packed("nf_table")?;
+    let rocm = grim_backend_rocm::RocmDevice::shared(device_ordinal);
+    let words_f32: Vec<f32> = raw
+        .bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_bits(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+        .collect();
+    let stor = grim_backend_rocm::RocmStorage::copy_from_host(
+        &words_f32,
+        &Shape::new(vec![words_f32.len()]),
+        DType::F32,
+        &rocm.allocator_handle(),
+        rocm.ordinal(),
+    )
+    .map_err(|e| Error::Config(format!("neutrino2: upload_nf_table failed: {e}")))?;
+    Ok(std::sync::Arc::new(stor))
+}
+
+/// Load a Neutrino-2 `{base_name}.nf_data` matrix directly onto ROCm device memory
+/// in its native NF3/NF4/NF5 bit-sliced layout (no host dequant/re-quant).
+#[allow(clippy::too_many_arguments)]
+pub fn load_neutrino_nf_linear(
+    ws: &WeightSource<'_>,
+    base_name: &str,
+    rows: usize,
+    cols: usize,
+    rot_sign: &[f32],
+    rot_q: &[f32],
+    q_dim: usize,
+    device_ordinal: usize,
+) -> Result<NeutrinoNfLinear> {
+    let data_name = format!("{base_name}.nf_data");
+    let meta = ws
+        .meta(&data_name)
+        .ok_or_else(|| Error::Config(format!("neutrino2: missing {data_name}")))?;
+    let dims = &meta.shape;
+    if dims.len() != 3 {
+        return Err(Error::Config(format!(
+            "neutrino2: {data_name} expected 3D shape, got {dims:?}"
+        )));
+    }
+    let n_groups = dims[1];
+    let words_per_block = dims[2];
+    if n_groups == 0 || cols % n_groups != 0 {
+        return Err(Error::Config(format!(
+            "neutrino2: {data_name} cols={cols} not divisible by n_groups={n_groups} (dims={dims:?})"
+        )));
+    }
+    let group_size = cols / n_groups;
+    let bits = (words_per_block.saturating_sub(16)) / group_size;
+
+    let raw = ws.get_raw_packed(&data_name)?;
+    let words_f32: Vec<f32> = raw
+        .bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_bits(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+        .collect();
+
+    let rocm = grim_backend_rocm::RocmDevice::shared(device_ordinal);
+    let w_nf_dev = grim_backend_rocm::RocmStorage::copy_from_host(
+        &words_f32,
+        &Shape::new(vec![words_f32.len()]),
+        DType::F32,
+        &rocm.allocator_handle(),
+        rocm.ordinal(),
+    )
+    .map_err(|e| Error::Config(format!("neutrino2: upload {data_name} failed: {e}")))?;
+
+    let rot_sign_dev = grim_backend_rocm::RocmStorage::copy_from_host(
+        rot_sign,
+        &Shape::new(vec![rot_sign.len()]),
+        DType::F32,
+        &rocm.allocator_handle(),
+        rocm.ordinal(),
+    )
+    .map_err(|e| Error::Config(format!("neutrino2: upload {data_name} rot_sign failed: {e}")))?;
+
+    let rot_q_dev = grim_backend_rocm::RocmStorage::copy_from_host(
+        rot_q,
+        &Shape::new(vec![rot_q.len()]),
+        DType::F32,
+        &rocm.allocator_handle(),
+        rocm.ordinal(),
+    )
+    .map_err(|e| Error::Config(format!("neutrino2: upload {data_name} rot_q failed: {e}")))?;
+
+    let mut corr_a_dev: Option<std::sync::Arc<dyn BackendStorage>> = None;
+    let mut corr_b_dev: Option<std::sync::Arc<dyn BackendStorage>> = None;
+    let mut corr_a_lin: Option<Linear> = None;
+    let mut corr_b_lin: Option<Linear> = None;
+    let mut corr_rank = 0usize;
+    let corr_a_name = format!("{base_name}.corr_a");
+    let corr_b_name = format!("{base_name}.corr_b");
+    if ws.has_tensor(&corr_a_name) && ws.has_tensor(&corr_b_name) {
+        let a_raw = ws.get_raw_packed(&corr_a_name)?;
+        let b_raw = ws.get_raw_packed(&corr_b_name)?;
+        let a_vals: Vec<f32> = a_raw
+            .bytes
+            .chunks_exact(2)
+            .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        let b_vals: Vec<f32> = b_raw
+            .bytes
+            .chunks_exact(2)
+            .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        if rows > 0 && cols > 0 && a_vals.len() % rows == 0 && b_vals.len() % cols == 0 {
+            let rank = a_vals.len() / rows;
+            if b_vals.len() == rank * cols {
+                corr_rank = rank;
+                let a_arc: std::sync::Arc<dyn BackendStorage> = std::sync::Arc::new(
+                    grim_backend_rocm::RocmStorage::copy_from_host(
+                        &a_vals,
+                        &Shape::new(vec![rows, rank]),
+                        DType::F32,
+                        &rocm.allocator_handle(),
+                        rocm.ordinal(),
+                    )
+                    .map_err(|e| Error::Config(format!("neutrino2: upload {corr_a_name}: {e}")))?,
+                );
+                let b_arc: std::sync::Arc<dyn BackendStorage> = std::sync::Arc::new(
+                    grim_backend_rocm::RocmStorage::copy_from_host(
+                        &b_vals,
+                        &Shape::new(vec![rank, cols]),
+                        DType::F32,
+                        &rocm.allocator_handle(),
+                        rocm.ordinal(),
+                    )
+                    .map_err(|e| Error::Config(format!("neutrino2: upload {corr_b_name}: {e}")))?,
+                );
+                let mut a_l = Linear::from_tensor(
+                    Tensor::new(
+                        a_arc.clone(),
+                        Shape::new(vec![rows, rank]),
+                        DType::F32,
+                        QuantProvenance::default(),
+                        Device::Rocm(rocm.ordinal()),
+                    ),
+                    None,
+                );
+                a_l.alias_transpose_to_weight();
+                let mut b_l = Linear::from_tensor(
+                    Tensor::new(
+                        b_arc.clone(),
+                        Shape::new(vec![rank, cols]),
+                        DType::F32,
+                        QuantProvenance::default(),
+                        Device::Rocm(rocm.ordinal()),
+                    ),
+                    None,
+                );
+                b_l.alias_transpose_to_weight();
+                corr_a_dev = Some(a_arc);
+                corr_b_dev = Some(b_arc);
+                corr_a_lin = Some(a_l);
+                corr_b_lin = Some(b_l);
+            }
+        }
+    }
+
+    Ok(NeutrinoNfLinear {
+        w_nf_dev: std::sync::Arc::new(w_nf_dev),
+        rot_sign_dev: std::sync::Arc::new(rot_sign_dev),
+        rot_q_dev: std::sync::Arc::new(rot_q_dev),
+        rows,
+        cols,
+        bits,
+        group_size,
+        q_dim,
+        corr_a_dev,
+        corr_b_dev,
+        corr_a_lin,
+        corr_b_lin,
+        corr_rank,
+    })
+}
+
+/// Dispatch on-device `R^T x` rotation for a `NeutrinoNfLinear` input activation.
+pub fn dispatch_neutrino_nf_rot_t(
+    rocm: &grim_backend_rocm::RocmDevice,
+    lin: &NeutrinoNfLinear,
+    src: &dyn BackendStorage,
+    dst: &dyn BackendStorage,
+    n_rows: i32,
+) -> Result<()> {
+    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_neutrino_rot_t_on_stream(
+        rocm,
+        src.device_ptr().unwrap_or(0),
+        lin.rot_sign_dev.device_ptr().unwrap_or(0),
+        lin.rot_q_dev.device_ptr().unwrap_or(0),
+        dst.device_ptr().unwrap_or(0),
+        n_rows,
+        lin.cols as i32,
+        lin.q_dim as i32,
+        1,
+        rocm.active_stream().cast(),
+    )
+    .map_err(|e| Error::Config(format!("neutrino2: nf rot_t launch failed: {e}")))
+}
+
+/// Dispatch `grim_ghost_raven_nf_gemv_f32` for a `NeutrinoNfLinear` on the active stream.
+pub fn dispatch_neutrino_nf_gemv(
+    rocm: &grim_backend_rocm::RocmDevice,
+    lin: &NeutrinoNfLinear,
+    nf_table_dev: &dyn BackendStorage,
+    x_rot: &dyn BackendStorage,
+    out: &dyn BackendStorage,
+    seq: i32,
+) -> Result<()> {
+    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_nf_gemv_f32_on_stream(
+        rocm,
+        lin.w_nf_dev.device_ptr().unwrap_or(0),
+        nf_table_dev.device_ptr().unwrap_or(0),
+        x_rot.device_ptr().unwrap_or(0),
+        out.device_ptr().unwrap_or(0),
+        lin.rows as i32,
+        lin.cols as i32,
+        lin.bits as i32,
+        lin.group_size as i32,
+        seq,
+        rocm.active_stream().cast(),
+    )
+    .map_err(|e| Error::Config(format!("neutrino2: nf gemv launch failed: {e}")))
+}

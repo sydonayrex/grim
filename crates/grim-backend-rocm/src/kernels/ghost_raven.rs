@@ -1852,7 +1852,7 @@ extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_neutrino_rot_
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const int h_dim = cols / q_dim;
-    __shared__ float s_buf[2304];
+    __shared__ float s_buf[4096];
     const float* x_row = src + (size_t)row * cols;
     for (int i = tid; i < cols; i += blockDim.x) {
         s_buf[i] = x_row[i] * rot_sign[i];
@@ -1897,6 +1897,102 @@ extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_neutrino_rot_
             }
         }
     }
+}
+
+// GhostRaven NF3/NF4/NF5 bit-sliced GEMV (wave32-native).
+//
+// Each wave32 owns one 32-row block `rb`: `lane = threadIdx.x & 31` owns
+// output row `rb * 32 + lane`. Zero cross-lane shuffle reduction needed.
+// Block layout in `w_nf` (I32): `[16 f16-pair scale words][group_size * bits code words]`
+// where codes are interleaved across the 32 rows (fully coalesced wave32 loads).
+// `grid.x = ceil(n_row_blocks / 8)` (8 waves = 256 threads per CTA), `grid.y = seq`.
+extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_nf_gemv_f32(
+    const unsigned int* __restrict__ w_nf,
+    const unsigned int* __restrict__ nf_table,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int rows,
+    int cols,
+    int bits,
+    int group_size)
+{
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int rb = blockIdx.x * 8 + warp;
+    const int out_row = rb * 32 + lane;
+    const int seq_idx = blockIdx.y;
+
+    // Decode the active NF3/NF4/NF5 codebook (8/16/32 centroids) into LDS once per CTA.
+    __shared__ float s_cent[32];
+    if (tid < 32) {
+        int base = 0;
+        int fidx = 1344;
+        if (bits == 4) {
+            base = 64;
+            fidx = 1345;
+        } else if (bits == 5) {
+            base = 320;
+            fidx = 1346;
+        }
+        const int n_codes = 1 << bits;
+        if (tid < n_codes) {
+            const signed char q = (signed char)(nf_table[base + tid] & 0xFFu);
+            const float factor = __int_as_float((int)nf_table[fidx]);
+            s_cent[tid] = (float)q * factor;
+        } else {
+            s_cent[tid] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    if (out_row >= rows) return;
+
+    const int n_groups = cols / group_size;
+    const int groups_of_32 = group_size >> 5;
+    const int words_per_block = 16 + group_size * bits;
+    const unsigned int mask = (1u << bits) - 1u;
+    const float* x_row = x + (size_t)seq_idx * cols;
+
+    float acc = 0.0f;
+    for (int gb = 0; gb < n_groups; ++gb) {
+        const size_t block_idx = (size_t)rb * n_groups + gb;
+        const unsigned int* blk = w_nf + block_idx * words_per_block;
+
+        // 16 u32 words hold 32 f16 row scales (2 per word, low then high).
+        const unsigned int sc_word = blk[lane >> 1];
+        const unsigned short sc_h = (lane & 1)
+            ? (unsigned short)(sc_word >> 16)
+            : (unsigned short)(sc_word & 0xFFFFu);
+        const float sc = __half2float(__ushort_as_half(sc_h));
+
+        const unsigned int* codes = blk + 16;
+        const int col_base = gb * group_size;
+        float blk_acc = 0.0f;
+
+        for (int g32 = 0; g32 < groups_of_32; ++g32) {
+            unsigned long long bit_acc = 0ull;
+            int bit_cnt = 0;
+            int w_pos = 0;
+            const int g_col = col_base + (g32 << 5);
+            const int c_off = g32 * bits * 32 + lane;
+            for (int c = 0; c < 32; ++c) {
+                while (bit_cnt < bits && w_pos < bits) {
+                    const unsigned int w = codes[c_off + w_pos * 32];
+                    bit_acc |= ((unsigned long long)w) << bit_cnt;
+                    bit_cnt += 32;
+                    w_pos += 1;
+                }
+                const unsigned int code = (unsigned int)(bit_acc & mask);
+                bit_acc >>= bits;
+                bit_cnt -= bits;
+                blk_acc = fmaf(s_cent[code], x_row[g_col + c], blk_acc);
+            }
+        }
+        acc = fmaf(blk_acc, sc, acc);
+    }
+
+    y[(size_t)seq_idx * rows + out_row] = acc;
 }
 
 // GhostRaven KV4 symmetric quantize+append (20 B per 32 elements:
@@ -3250,6 +3346,7 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_attn_kv4_devlen",
     "grim_ghost_raven_kv4_append_devlen",
     "grim_ghost_raven_neutrino_rot_t",
+    "grim_ghost_raven_nf_gemv_f32",
     // Expert-run MoE kernels (GRIM_MOE_EXPERT_RUN=1).
     "grim_ghost_raven_iq3s_q81_moe_expert_run",
     "grim_ghost_raven_iq3xxs_q81_moe_expert_run",
@@ -3343,6 +3440,63 @@ pub fn launch_ghost_raven_neutrino_rot_t_on_stream(
         Err(e) if format!("{e}").contains("not pre-resolved") => device
             .launch_compute_kernel(
                 "grim_ghost_raven_neutrino_rot_t",
+                grid,
+                block,
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_ghost_raven_nf_gemv_f32` (wave32-native NF3/NF4/NF5 bit-sliced GEMV).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_nf_gemv_f32_on_stream(
+    device: &RocmDevice,
+    w_nf_ptr: u64,
+    nf_table_ptr: u64,
+    x_ptr: u64,
+    y_ptr: u64,
+    rows: i32,
+    cols: i32,
+    bits: i32,
+    group_size: i32,
+    seq: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let n_row_blocks = ((rows + 31) / 32).max(1) as u32;
+    let grid = HipDim3::new((n_row_blocks + 7) / 8, seq.max(1) as u32, 1);
+    let block = HipDim3::new(256, 1, 1);
+    let mut wp = w_nf_ptr;
+    let mut tp = nf_table_ptr;
+    let mut xp = x_ptr;
+    let mut yp = y_ptr;
+    let mut r = rows;
+    let mut c = cols;
+    let mut b = bits;
+    let mut gs = group_size;
+    let mut params = [
+        arg(&mut wp),
+        arg(&mut tp),
+        arg(&mut xp),
+        arg(&mut yp),
+        arg(&mut r),
+        arg(&mut c),
+        arg(&mut b),
+        arg(&mut gs),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_nf_gemv_f32",
+        grid,
+        block,
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_nf_gemv_f32",
                 grid,
                 block,
                 &mut params,
