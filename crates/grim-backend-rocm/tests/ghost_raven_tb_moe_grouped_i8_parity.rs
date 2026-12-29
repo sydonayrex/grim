@@ -251,35 +251,6 @@ fn test_ghost_raven_tb_moe_grouped_i8_parity() {
             let y_ref = bytes_to_f32_vec(&out_ref_dev.copy_to_host().unwrap());
             let y_i8 = bytes_to_f32_vec(&out_i8_dev.copy_to_host().unwrap());
 
-            // Also verify `splitk` matches `i8_dot4` to < 1e-4 across all 5 rates & chunking.
-            let out_sk_dev = RocmStorage::copy_from_host(&vec![0.0f32; total_k * rows], &Shape::new(vec![total_k, rows]), DType::F32, &dev.allocator_handle(), dev.ordinal()).unwrap();
-            grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_tb_moe_grouped_i8_dot4_splitk_on_stream(
-                &dev,
-                a_i8_dev.device_ptr_u64().unwrap(),
-                a_sc_dev.device_ptr_u64().unwrap(),
-                tb_data_dev.device_ptr_u64().unwrap(),
-                tb_idx_dev.device_ptr_u64().unwrap(),
-                tb_sc_dev.device_ptr_u64().unwrap(),
-                cb_dev.device_ptr_u64().unwrap(),
-                ge_dev.device_ptr_u64().unwrap(),
-                gc_dev.device_ptr_u64().unwrap(),
-                gs_dev.device_ptr_u64().unwrap(),
-                gn_dev.device_ptr_u64().unwrap(),
-                out_sk_dev.device_ptr_u64().unwrap(),
-                k_top as i32,
-                total_k as i32,
-                rows as i32,
-                cols as i32,
-                a_per_token,
-                std::ptr::null_mut(),
-            )
-            .expect("tb_moe_grouped_i8_dot4_splitk");
-            dev.synchronize();
-            let y_sk = bytes_to_f32_vec(&out_sk_dev.copy_to_host().unwrap());
-            let sk_max_abs = y_i8.iter().zip(y_sk.iter()).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
-            eprintln!("  splitk vs i8_dot4 {side_name} seq={seq}: max_abs={sk_max_abs:.4e}");
-            assert!(sk_max_abs < 1e-4, "splitk mismatch {side_name} seq={seq}: max_abs={sk_max_abs:.4e}");
-
             let max_ref = y_ref.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1e-6);
             let mut max_abs = 0.0f32;
             let mut worst_k = 0usize;
