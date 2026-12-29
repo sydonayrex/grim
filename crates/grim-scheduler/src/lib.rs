@@ -847,6 +847,13 @@ pub fn plan_hybrid_attention_step(
 /// Per-tier attention plan for one decode step. Groups are in fixed ascending
 /// block order; `plan_hash` is FNV-1a over the (tier, block-id) stream, so the
 /// same input always yields the same plan AND the same hash.
+///
+/// NOTE on plan-hash conventions: this is a PER-TIER residency plan hash (full
+/// 64-bit block ids mixed with a tier tag). It is intentionally a DIFFERENT
+/// plan type from grim-memory's `moment_residual` plan hash, which hashes a
+/// hit/miss plan keyed by (logical index, pid). The two hashes must never be
+/// compared or conflated by the ladder — each is only ever compared against
+/// hashes of its own plan type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TieredAttentionPlan {
     /// Hot tier: KV on the compute card (or fresh/weight-stream allocs).
@@ -866,12 +873,19 @@ impl TieredAttentionPlan {
         const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
         const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
         fn mix(mut h: u64, tier: u8, id: grim_kvtransport::BlockId) -> u64 {
+            // Mix ALL 8 bytes of the block id (previously only the low 32
+            // bits collided for ids differing above bit 32).
+            let id64 = id as u64;
             for b in [
                 tier,
-                id as u8,
-                (id >> 8) as u8,
-                (id >> 16) as u8,
-                (id >> 24) as u8,
+                id64 as u8,
+                (id64 >> 8) as u8,
+                (id64 >> 16) as u8,
+                (id64 >> 24) as u8,
+                (id64 >> 32) as u8,
+                (id64 >> 40) as u8,
+                (id64 >> 48) as u8,
+                (id64 >> 56) as u8,
             ] {
                 h ^= b as u64;
                 h = h.wrapping_mul(FNV_PRIME);
@@ -981,7 +995,10 @@ pub enum DemoteTarget {
     Peer,
     /// Pinned host RAM.
     Cool,
-    /// NVMe.
+    /// NVMe — pressure escalation: emitted only when BOTH the peer arena and
+    /// the cool (pinned host) pool are at capacity. The stub sizes the cool
+    /// pool as `hot_capacity_blocks` (the host pool is provisioned like the
+    /// hot card's KV segment); the real ledger (Lane G/F) replaces this.
     Cold,
 }
 
@@ -994,6 +1011,9 @@ pub struct KvBudgetLedger {
     heat: std::collections::BTreeMap<grim_kvtransport::BlockId, u32>,
     hot_resident: std::collections::BTreeSet<grim_kvtransport::BlockId>,
     peer_resident: std::collections::BTreeSet<grim_kvtransport::BlockId>,
+    /// Bookkeeping for the cool (pinned host) tier; bounded by
+    /// `hot_capacity_blocks` in this stub (see [`DemoteTarget::Cold`]).
+    cool_resident: std::collections::BTreeSet<grim_kvtransport::BlockId>,
 }
 
 impl KvBudgetLedger {
@@ -1003,6 +1023,7 @@ impl KvBudgetLedger {
             heat: std::collections::BTreeMap::new(),
             hot_resident: std::collections::BTreeSet::new(),
             peer_resident: std::collections::BTreeSet::new(),
+            cool_resident: std::collections::BTreeSet::new(),
         }
     }
 
@@ -1022,6 +1043,10 @@ impl KvBudgetLedger {
         self.peer_resident.len()
     }
 
+    pub fn cool_resident_count(&self) -> usize {
+        self.cool_resident.len()
+    }
+
     pub fn is_peer_resident(&self, block_id: grim_kvtransport::BlockId) -> bool {
         self.peer_resident.contains(&block_id)
     }
@@ -1034,6 +1059,7 @@ impl KvBudgetLedger {
         for id in ids {
             self.hot_resident.remove(id);
             self.peer_resident.remove(id);
+            self.cool_resident.remove(id);
         }
     }
 
@@ -1043,8 +1069,13 @@ impl KvBudgetLedger {
     ///   1. Demotions — while the hot card is over budget, the least-hot
     ///      hot-resident block not accessed or lookahead-marked this step
     ///      (tie-break: lowest block id) demotes to peer if the peer budget has
-    ///      room, else to cool, else to cold.
-    ///   2. Promotions — while the hot card has free budget, the hottest
+    ///      room, else to cool if the cool pool has room, else to cold
+    ///      (pressure escalation).
+    ///   2. Re-admission promotions — an accessed block that WAS peer-resident
+    ///      physically moved tiers, so a `TierAction::Promote` is emitted for
+    ///      it: the caller must run a D2D promote or the ledger's view and the
+    ///      hardware's residency silently diverge.
+    ///   3. Budget promotions — while the hot card has free budget, the hottest
     ///      peer-resident block promotes back to hot (lookahead-marked blocks
     ///      first; one tier per step; tie-break: lowest block id).
     pub fn step(
@@ -1056,10 +1087,17 @@ impl KvBudgetLedger {
         let mut accessed_ids: Vec<grim_kvtransport::BlockId> = accessed.to_vec();
         accessed_ids.sort_unstable();
         accessed_ids.dedup();
+        // Blocks that were peer-resident and are re-admitted to hot this step:
+        // a physical D2D promote is required, so a Promote action MUST be
+        // emitted (previously the ledger silently moved them, diverging from
+        // the hardware).
+        let mut readmitted_from_peer: Vec<grim_kvtransport::BlockId> = Vec::new();
         for id in &accessed_ids {
             *self.heat.entry(*id).or_insert(0) += 1;
+            if self.peer_resident.remove(id) {
+                readmitted_from_peer.push(*id);
+            }
             self.hot_resident.insert(*id);
-            self.peer_resident.remove(id);
         }
         let lookahead_set: std::collections::BTreeSet<grim_kvtransport::BlockId> =
             lookahead.iter().copied().collect();
@@ -1073,19 +1111,36 @@ impl KvBudgetLedger {
             };
             let target = if self.peer_resident.len() < self.budget.peer_capacity_blocks {
                 DemoteTarget::Peer
-            } else {
+            } else if self.cool_resident.len() < self.budget.hot_capacity_blocks {
                 DemoteTarget::Cool
+            } else {
+                // Peer AND cool at capacity: escalate to cold (NVMe).
+                DemoteTarget::Cold
             };
             self.hot_resident.remove(&victim);
-            if target == DemoteTarget::Peer {
-                self.peer_resident.insert(victim);
+            match target {
+                DemoteTarget::Peer => {
+                    self.cool_resident.remove(&victim);
+                    self.peer_resident.insert(victim);
+                }
+                DemoteTarget::Cool => {
+                    self.cool_resident.insert(victim);
+                }
+                DemoteTarget::Cold => {
+                    self.cool_resident.remove(&victim);
+                }
             }
             // Cool/cold targets are bookkeeping-only in this stub — Lane G/F
             // attach the real spill path here.
             actions.push(TierAction::Demote(victim, target));
         }
 
-        // 2. Promote while the hot card has free budget (free / one-step
+        // 2. Re-admission promotions (physical tier moves for accessed blocks).
+        for id in readmitted_from_peer {
+            actions.push(TierAction::Promote(id, DemoteTarget::Peer));
+        }
+
+        // 3. Promote while the hot card has free budget (free / one-step
         //    lookahead). Prefer lookahead-marked, then highest heat.
         while self.hot_resident.len() < self.budget.hot_capacity_blocks
             && !self.peer_resident.is_empty()

@@ -277,3 +277,152 @@ fn cache_tier_peer_gpu_roundtrip_in_plan() {
     assert_eq!(plan.peer, vec![9]);
     assert!(plan.hot.is_empty());
 }
+
+// ── Fix-lane regression tests (cross-review Lane P) ──────────────────────────
+
+/// P1: an accessed block that was PEER-resident must emit TierAction::Promote —
+/// the ledger moved it to hot internally, so the caller needs to know a
+/// physical D2D promote is required. On the old code the action stream only
+/// contained [Demote, Stay] and the divergence was silent.
+#[test]
+fn ledger_emits_promote_when_peer_resident_block_is_readmitted() {
+    let budget = KvVramBudget {
+        hot_capacity_blocks: 2,
+        peer_capacity_blocks: 2,
+    };
+    let mut ledger = KvBudgetLedger::new(budget);
+    ledger.step(&[0, 1, 2], &[]); // protected: hot = {0,1,2}
+    let _ = ledger.step(&[2], &[]); // demote 0 → peer
+    assert!(ledger.is_peer_resident(0));
+
+    let actions = ledger.step(&[0], &[]); // access the peer-resident block
+    let promotes: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            TierAction::Promote(id, DemoteTarget::Peer) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        promotes,
+        vec![0],
+        "re-admitting a peer-resident block must emit Promote"
+    );
+    assert!(!ledger.is_peer_resident(0), "ledger must move it to hot");
+}
+
+/// P1 invariant: the ledger's internal sets always agree with a replay of its
+/// own action stream from an empty state (no release() in this scenario).
+#[test]
+fn ledger_sets_agree_with_emitted_action_stream() {
+    let budget = KvVramBudget {
+        hot_capacity_blocks: 2,
+        peer_capacity_blocks: 2,
+    };
+    let mut ledger = KvBudgetLedger::new(budget);
+    let mut replay_hot: std::collections::BTreeSet<usize> = Default::default();
+    let mut replay_peer: std::collections::BTreeSet<usize> = Default::default();
+    let mut replay_cool: std::collections::BTreeSet<usize> = Default::default();
+
+    for step in [vec![0usize, 1, 2], vec![2], vec![0], vec![1], vec![]] {
+        let actions = ledger.step(&step, &[]);
+        // Accessed blocks are already hot-resident (physically on the hot
+        // card — their Stay action covers them); only the Demote/Promote
+        // actions below describe physical tier moves.
+        for &id in &step {
+            replay_hot.insert(id);
+            replay_peer.remove(&id);
+        }
+        for a in &actions {
+            match *a {
+                TierAction::Demote(id, DemoteTarget::Peer) => {
+                    assert!(replay_hot.remove(&id), "demoted block must be hot");
+                    replay_peer.insert(id);
+                }
+                TierAction::Demote(id, DemoteTarget::Cool) => {
+                    assert!(replay_hot.remove(&id), "demoted block must be hot");
+                    replay_cool.insert(id);
+                }
+                TierAction::Demote(id, DemoteTarget::Cold) => {
+                    assert!(replay_hot.remove(&id), "demoted block must be hot");
+                    replay_cool.remove(&id);
+                }
+                TierAction::Promote(id, _) => {
+                    // Idempotent: the re-admission pre-seed above may already
+                    // have moved the id; the action must still converge.
+                    replay_peer.remove(&id);
+                    replay_hot.insert(id);
+                }
+                TierAction::Stay(_) => {}
+            }
+        }
+        assert_eq!(
+            ledger.hot_resident_count(),
+            replay_hot.len(),
+            "hot set diverged from action stream"
+        );
+        assert_eq!(
+            ledger.peer_resident_count(),
+            replay_peer.len(),
+            "peer set diverged from action stream"
+        );
+        assert_eq!(
+            ledger.cool_resident_count(),
+            replay_cool.len(),
+            "cool set diverged from action stream"
+        );
+        for id in replay_hot.iter() {
+            assert!(!ledger.is_peer_resident(*id));
+        }
+    }
+}
+
+/// P2 (item 8): DemoteTarget::Cold is REACHABLE — pressure escalation fires
+/// when both the peer arena and the cool pool are at capacity (the stub sizes
+/// the cool pool as hot_capacity_blocks).
+#[test]
+fn ledger_esculates_to_cold_when_peer_and_cool_are_full() {
+    let budget = KvVramBudget {
+        hot_capacity_blocks: 1,
+        peer_capacity_blocks: 1,
+    };
+    let mut ledger = KvBudgetLedger::new(budget);
+    ledger.step(&[0, 1, 2], &[]); // protected: hot = {0,1,2}
+    let actions = ledger.step(&[3], &[]); // victims 0,1,2 (heat 1, id order)
+    let demotes: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            TierAction::Demote(id, t) => Some((*id, *t)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        demotes,
+        vec![
+            (0, DemoteTarget::Peer),
+            (1, DemoteTarget::Cool),
+            (2, DemoteTarget::Cold),
+        ],
+        "demote ladder: peer → cool → cold under escalating pressure"
+    );
+    assert_eq!(ledger.peer_resident_count(), 1);
+    assert_eq!(ledger.cool_resident_count(), 1);
+    assert_eq!(ledger.hot_resident_count(), 1);
+}
+
+/// P2 (item 9): the plan hash must mix ALL 8 bytes of the block id — two ids
+/// that differ only above bit 32 (same tier) must hash differently. On the old
+/// low-32-bit-only mixing, these two plans hashed identically.
+#[test]
+fn plan_hash_mixes_full_block_id_bytes() {
+    let spill = make_spill(64);
+    // Both ids are unmanaged (None tier) → both land in `hot`.
+    let low = plan_tiered_attention_step(&[0usize], &spill);
+    let high = plan_tiered_attention_step(&[1usize << 32], &spill);
+    assert_eq!(low.hot, vec![0]);
+    assert_eq!(high.hot, vec![1usize << 32]);
+    assert_ne!(
+        low.plan_hash, high.plan_hash,
+        "ids differing above bit 32 must produce different plan hashes"
+    );
+}
