@@ -197,13 +197,17 @@ impl MomentBox {
             return Err(MomentError::Empty);
         }
         let n_tok = u16::from_le_bytes([buf[10], buf[11]]);
+        if n_tok == 0 {
+            // A zero-token box certifies a zero partition mass (bound = 0
+            // silently); refuse it loudly instead.
+            return Err(MomentError::Empty);
+        }
         let k_scale = f32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
         let v_scale = f32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
         let r_k = f32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
         let rho_v = f32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]);
         // Recompute the fixed section size honestly (8 fields before codes).
-        let _ = fixed;
-        let total = 28 + 4 * dim;
+        let total = fixed + 4 * dim;
         if buf.len() != total {
             return Err(MomentError::DimMismatch {
                 expected: total,
@@ -233,13 +237,24 @@ impl MomentBox {
             });
         }
         let mut it = codes.into_iter();
+        let (Some(k_min), Some(k_max), Some(k_mu), Some(v_bar)) = (
+            it.next(),
+            it.next(),
+            it.next(),
+            it.next(),
+        ) else {
+            return Err(MomentError::DimMismatch {
+                expected: 4,
+                got: 0,
+            });
+        };
         Ok(Self {
             dim,
             n_tok,
-            k_min: it.next().unwrap_or_default(),
-            k_max: it.next().unwrap_or_default(),
-            k_mu: it.next().unwrap_or_default(),
-            v_bar: it.next().unwrap_or_default(),
+            k_min,
+            k_max,
+            k_mu,
+            v_bar,
             k_scale,
             v_scale,
             r_k,
@@ -718,8 +733,9 @@ impl AttentionPartial {
 }
 
 /// Exact online-softmax attention over a token set, in f64 with fixed token
-/// order. Returns the `(out, m, l)` partial. Fails loud on geometry mismatch
-/// or non-finite input.
+/// order. Returns the `(out, m, l)` partial; an empty token set returns the
+/// all-masked identity partial (the plan §4 merge identity). Fails loud on
+/// geometry mismatch or non-finite input.
 pub fn exact_attention(
     q: &[f32],
     k_flat: &[f32],
@@ -733,8 +749,10 @@ pub fn exact_attention(
         });
     }
     let qf = checked_query(q, dim)?;
+    // Plan §4: an empty token set is the all-masked identity partial, not an
+    // error — an all-cold step (zero resident tokens) must still merge.
     if k_flat.is_empty() || v_flat.is_empty() {
-        return Err(MomentError::Empty);
+        return Ok(AttentionPartial::empty(dim));
     }
     if k_flat.len() % dim != 0 || v_flat.len() != k_flat.len() {
         return Err(MomentError::DimMismatch {
@@ -1228,6 +1246,14 @@ mod tests {
         let mut corrupt = bytes.clone();
         corrupt[0] ^= 0xFF;
         assert!(MomentBox::from_bytes(&corrupt).is_err());
+        // A zero-token record certifies bound = 0 silently; reject loudly.
+        let mut zero = bytes.clone();
+        zero[10] = 0;
+        zero[11] = 0;
+        assert!(matches!(
+            MomentBox::from_bytes(&zero),
+            Err(MomentError::Empty)
+        ));
     }
 
     #[test]
@@ -1375,6 +1401,61 @@ mod tests {
         // Certificate must be sane (finite, non-negative).
         assert!(certified.error_bound().is_finite());
         assert!(certified.log_z.is_finite());
+    }
+
+    #[test]
+    fn all_cold_step_merges_empty_exact_partial_as_identity() {
+        // P0: an all-cold step (0 exact tokens, boxes only) must merge the
+        // empty resident partial as the merge identity, not error.
+        let (k, v, q) = cert_fixture(131);
+        let scale = 1.0 / (CDIM as f64).sqrt();
+        let ca = CertifiedAttention::new(CDIM, scale).unwrap_in_test();
+
+        // Empty exact set is the identity partial.
+        let empty = ca.exact_attention(&q, &[], &[]).unwrap_in_test();
+        assert_eq!(empty.m, f64::NEG_INFINITY);
+        assert_eq!(empty.l, 0.0);
+        assert!(empty.out.iter().all(|&x| x == 0.0));
+
+        // Box-only certified step: output equals the box-only oracle (the
+        // count-weighted softmax mixture of the stored box means).
+        let cfg = MomentConfig { dim: CDIM };
+        let boxes: Vec<MomentBox> = (0..BLOCKS)
+            .map(|b| pack_moment_box(&cfg, block_slice(&k, b), block_slice(&v, b)).unwrap_in_test())
+            .collect();
+        let refs: Vec<&MomentBox> = boxes.iter().collect();
+        let cold = ca.certified_attention(&q, &[], &[], &refs).unwrap_in_test();
+
+        let qf: Vec<f64> = q.iter().map(|&x| x as f64).collect();
+        let mut z = 0.0f64;
+        let mut acc = vec![0.0f64; CDIM];
+        for b in &boxes {
+            let mu = b.k_mu_f64();
+            let mut d = 0.0f64;
+            for j in 0..CDIM {
+                d += qf[j] * mu[j];
+            }
+            let zb = (b.n_tok as f64) * (scale * d).exp();
+            z += zb;
+            let vbar = b.v_bar_f64();
+            for (a, &x) in acc.iter_mut().zip(vbar.iter()) {
+                *a += zb * x;
+            }
+        }
+        for j in 0..CDIM {
+            let want = acc[j] / z;
+            assert!(
+                (cold.out[j] as f64 - want).abs() <= 0.02,
+                "all-cold out[{j}] {} vs box-only oracle {want}",
+                cold.out[j]
+            );
+        }
+        // Naive drop over an empty exact set returns zeros.
+        assert!(cold.out_exact_set.iter().all(|&x| x == 0.0));
+        // Certificate stays finite and positive on the all-cold step.
+        assert!(cold.error_bound().is_finite());
+        assert!(cold.error_bound() > 0.0);
+        assert!(cold.log_z.is_finite());
     }
 
     #[test]
