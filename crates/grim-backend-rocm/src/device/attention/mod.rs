@@ -2,6 +2,9 @@
 //! by kernel family (RoPE, flash decode, paged attention).
 
 mod attention_ops;
+/// Lane G tiered-KV seam (plan §4): peer partial merge (B2), overlap
+/// execution (D2), certified residual epilogue (E2).
+pub mod extend_attention;
 pub mod fa_config;
 mod flash_decode;
 mod paged_attention;

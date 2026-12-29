@@ -290,6 +290,8 @@ grim-nn = { workspace = true }
 grim-autograd = { workspace = true }
 grim-backend-cpu = { path = "../grim-backend-cpu" }
 grim-kvquant = { path = "../grim-kvquant" }
+# Lane G tiered-KV seam host tests: P's HostMockPeerArena (plan §6 B2).
+grim-kvtransport = { path = "../grim-kvtransport" }
 # Reading real checkpoint tensors out of a GGUF, for the Q6_K gates that check
 # the device kernels against llama.cpp on actual model weights.
 grim-format = { workspace = true }

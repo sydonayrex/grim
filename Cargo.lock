@@ -2470,6 +2470,7 @@ dependencies = [
  "grim-graph",
  "grim-hip-sys",
  "grim-kvquant",
+ "grim-kvtransport",
  "grim-memory",
  "grim-nn",
  "grim-quant",
