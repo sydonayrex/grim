@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use grim_backend_cpu::storage::CpuStorage;
 use grim_core::kv_cache::KvCache;
 use grim_kvtransport::{CacheTier, SharedSpillManager};
-use grim_memory::{moment_residual, moment_residual::HadAttentionPlan, PagedKvCache};
+use grim_memory::{PagedKvCache, moment_residual, moment_residual::HadAttentionPlan};
 use grim_tensor::{DType, Device, QuantProvenance, Shape, Tensor};
 
 const KVH: usize = 1;
@@ -261,6 +261,125 @@ fn certified_step_fails_loud_when_disabled_or_bad_input() {
     assert!(moment_residual::certified_step(&cache, &spill, 0, 0, &bad, 1.0).is_err());
     // Unknown layer fails loud.
     assert!(moment_residual::certified_step(&cache, &spill, 7, 0, &q, 1.0).is_err());
+}
+
+/// P0: an ALL-cold step (0 exact tokens, every block boxed) must merge the
+/// empty resident partial as the plan §4 identity instead of erroring, and its
+/// output must match the box-only oracle for the same boxes.
+#[test]
+fn all_cold_step_merges_identity_and_matches_box_only_oracle() {
+    use grim_kvquant::moment_box::{CertifiedAttention, MomentBox, MomentConfig, pack_moment_box};
+    let _env = ENV_LOCK.lock().unwrap();
+    enable_oracle();
+    let (cache, q) = dense_fixture(6, 32, 55);
+    let spill = spill_with_cold_tail(&cache, &[0, 1]);
+    let plan: HadAttentionPlan = moment_residual::plan_attention_step(&cache, &spill);
+    assert!(plan.resident_blocks.is_empty(), "fixture must be all-cold");
+    assert_eq!(plan.miss_blocks.len(), 2);
+
+    let step = moment_residual::certified_step(&cache, &spill, 0, 0, &q, 1.0).unwrap();
+    assert_eq!(step.resident_tokens, 0);
+    assert_eq!(step.boxed_tokens, 32);
+    // Naive cold-drop over an empty exact set is the zero output.
+    assert!(step.naive_out.iter().all(|&x| x == 0.0));
+    assert!(step.log_z.is_finite());
+    assert!(step.bound.is_finite() && step.bound > 0.0);
+
+    // Box-only oracle: the same boxes fed to the certified driver with an
+    // empty exact set must reproduce the step output exactly.
+    let cfg = MomentConfig { dim: DIM };
+    let boxes: Vec<MomentBox> = plan
+        .miss_blocks
+        .iter()
+        .map(|&pid| {
+            let (ks, vs) = cache.layer_block_slice(0, pid).unwrap();
+            pack_moment_box(&cfg, &ks[..16 * DIM], &vs[..16 * DIM]).unwrap()
+        })
+        .collect();
+    let ca = CertifiedAttention::new(DIM, 1.0).unwrap();
+    let refs: Vec<&MomentBox> = boxes.iter().collect();
+    let oracle = ca.certified_attention(&q, &[], &[], &refs).unwrap();
+    assert_eq!(step.out, oracle.out, "all-cold step vs box-only oracle");
+    assert_eq!(step.log_z, oracle.log_z);
+}
+
+/// P0 regression: token counts must come from the block's LOGICAL position,
+/// never from the physical id. Truncate + re-append after pool re-allocation
+/// produces a non-identity logical_to_physical map; indexing by physical id
+/// reads the wrong slot's token count (silent garbage tail).
+#[test]
+fn certification_survives_non_identity_logical_to_physical() {
+    let _env = ENV_LOCK.lock().unwrap();
+    enable_oracle();
+    let (mut cache, q) = dense_fixture(6, 64, 61);
+    // 64 tokens = 4 blocks, table [0,1,2,3]. Roll back to 16 tokens (frees
+    // 3,2,1; the pool free list front is 4) and append 17 more: the append
+    // continues past the rolled-back cursor and re-allocates from the free
+    // list, producing the NON-IDENTITY map [0,4,5,3,2,1] over 6 logical
+    // blocks (81 committed tokens, logical 5 a 1-token tail). The stale
+    // slots make physical-id-indexed token counts read the wrong block.
+    cache.rollback_to(16).unwrap();
+    let mut r = Lcg(404);
+    let mut k2 = Vec::with_capacity(17 * DIM);
+    let mut v2 = Vec::with_capacity(17 * DIM);
+    for _ in 0..17 {
+        for d in 0..HD {
+            let n = r.next();
+            let k = 6.0 * q_normalized_at(&q, d) + 0.05 * n;
+            k2.push(k);
+            v2.push(0.5 * k + 0.1 * r.next());
+        }
+    }
+    cache
+        .append_kv_layer(0, &tensor(k2, &[17, DIM]), &tensor(v2, &[17, DIM]))
+        .unwrap();
+    let table: Vec<usize> = cache
+        .block_table()
+        .unwrap()
+        .iter()
+        .map(|&x| x as usize)
+        .collect();
+    assert_eq!(
+        table,
+        vec![0, 4, 5, 3, 2, 1],
+        "mapping must be non-identity"
+    );
+    for pos in 0..5 {
+        assert_eq!(cache.block_num_tokens(pos).unwrap(), 16, "pos {pos}");
+    }
+    assert_eq!(cache.block_num_tokens(5).unwrap(), 1);
+
+    // Demote logical blocks 1, 2, 3 (pids 4, 5, 3): the boxed set spans the
+    // non-identity mapping.
+    let spill = spill_with_cold_tail(&cache, &[1, 2, 3]);
+    let step = moment_residual::certified_step(&cache, &spill, 0, 0, &q, 1.0).unwrap();
+    assert_eq!(step.resident_tokens, 33, "logical 0, 4, 5");
+    assert_eq!(step.boxed_tokens, 48, "16 tokens each for logical 1, 2, 3");
+
+    // Certified output must still track the f64 exact oracle over all 81
+    // tokens — indexing by physical id would read the wrong slot's count.
+    let (all_k, all_v) = cache.gather_kv_f32(0, 81).unwrap();
+    let exact = grim_kvquant::moment_box::exact_attention(&q, &all_k, &all_v, DIM, 1.0).unwrap();
+    let l2 = |a: &[f32], b: &[f64]| -> f64 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| {
+                let d = x as f64 - y;
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt()
+    };
+    let err_certified = l2(&step.out, &exact.out);
+    let err_naive = l2(&step.naive_out, &exact.out);
+    assert!(err_certified <= step.bound, "certificate gate");
+    assert!(err_certified < err_naive, "zero-drop must beat naive drop");
+}
+
+/// Unit direction of `q` at dimension `d` (the fixture's key direction).
+fn q_normalized_at(q: &[f32], d: usize) -> f32 {
+    let norm: f32 = q.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+    q[d] / norm
 }
 
 // Keep the import used even if only referenced above.

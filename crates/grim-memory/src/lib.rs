@@ -1838,6 +1838,11 @@ impl PagedKvCache {
         &self.table.logical_to_physical
     }
 
+    /// Paged-attention page size (tokens per physical block).
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
     /// Check if any blocks in this sequence have been spilled to HostRam/NvMe;
     /// if so, re-promote them into GPU residency and copy contents back to pages.
     pub fn check_and_repromote_blocks(&mut self, _layer: usize, stride: usize) -> Result<()> {

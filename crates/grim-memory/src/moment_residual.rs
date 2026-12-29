@@ -12,8 +12,8 @@
 
 use grim_core::error::{Error, Result};
 
-use crate::{PagedKvCache, BLOCK_SIZE};
-use grim_kvquant::moment_box::{pack_moment_box, CertifiedAttention, MomentBox, MomentConfig};
+use crate::PagedKvCache;
+use grim_kvquant::moment_box::{CertifiedAttention, MomentBox, MomentConfig, pack_moment_box};
 use grim_kvtransport::{CacheTier, SharedSpillManager};
 
 /// Environment gate for the host oracle.
@@ -39,10 +39,22 @@ pub struct HadAttentionPlan {
     /// Physical block ids on cool/cold tiers (host RAM / NVMe) — these become
     /// certified moment boxes in the step.
     pub miss_blocks: Vec<usize>,
+    /// Table position (logical index) of each entry in `resident_blocks`,
+    /// parallel by index. Token counts must key off THIS, never the pid.
+    pub resident_logical: Vec<usize>,
+    /// Table position (logical index) of each entry in `miss_blocks`,
+    /// parallel by index.
+    pub miss_logical: Vec<usize>,
     /// FNV-1a hash over (marker, block id) pairs in ascending logical order.
     pub plan_hash: u64,
 }
 
+/// FNV-1a over the plan bytes. Hash convention NOTE (intentional divergence):
+/// this is a HIT/MISS plan hash — (marker, logical index, FULL 8 pid bytes)
+/// per block, in ascending logical order. `grim-scheduler`'s
+/// `TieredAttentionPlan` hashes (tier, pid) instead: hit/miss plan vs
+/// per-tier plan. Unification is deferred to the ladder wiring; callers must
+/// not compare hashes across the two planners.
 fn fnv1a64(bytes: &[u8]) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -73,13 +85,17 @@ fn tier_is_resident(tier: Option<CacheTier>) -> bool {
 pub fn plan_attention_step(cache: &PagedKvCache, spill: &SharedSpillManager) -> HadAttentionPlan {
     let mut resident_blocks = Vec::new();
     let mut miss_blocks = Vec::new();
+    let mut resident_logical = Vec::new();
+    let mut miss_logical = Vec::new();
     let mut hash_bytes = Vec::new();
     for (logical, &pid) in cache.table.physical_ids().iter().enumerate() {
         let miss = !tier_is_resident(spill.get_tier(pid));
         if miss {
             miss_blocks.push(pid);
+            miss_logical.push(logical);
         } else {
             resident_blocks.push(pid);
+            resident_logical.push(logical);
         }
         // Marker byte distinguishes the partition without a second pass.
         hash_bytes.push(if miss { 1u8 } else { 0u8 });
@@ -89,6 +105,8 @@ pub fn plan_attention_step(cache: &PagedKvCache, spill: &SharedSpillManager) -> 
     HadAttentionPlan {
         resident_blocks,
         miss_blocks,
+        resident_logical,
+        miss_logical,
         plan_hash: fnv1a64(&hash_bytes),
     }
 }
@@ -145,8 +163,8 @@ pub fn certified_step(
     let mut resident_k = Vec::new();
     let mut resident_v = Vec::new();
     let mut resident_tokens = 0usize;
-    for &pid in &plan.resident_blocks {
-        let (k, v) = block_head_rows(cache, layer, head, pid, q.len())?;
+    for (&logical, &pid) in plan.resident_logical.iter().zip(&plan.resident_blocks) {
+        let (k, v) = block_head_rows(cache, layer, head, logical, pid, q.len())?;
         resident_tokens += k.len() / q.len();
         resident_k.extend_from_slice(&k);
         resident_v.extend_from_slice(&v);
@@ -154,8 +172,8 @@ pub fn certified_step(
 
     let mut boxes = Vec::new();
     let mut boxed_tokens = 0usize;
-    for &pid in &plan.miss_blocks {
-        let (k, v) = block_head_rows(cache, layer, head, pid, q.len())?;
+    for (&logical, &pid) in plan.miss_logical.iter().zip(&plan.miss_blocks) {
+        let (k, v) = block_head_rows(cache, layer, head, logical, pid, q.len())?;
         let n = k.len() / q.len();
         let cfg = MomentConfig { dim: q.len() };
         let b: MomentBox = pack_moment_box(&cfg, &k, &v).map_err(map_err)?;
@@ -186,29 +204,46 @@ pub fn certified_step(
     })
 }
 
-/// Extract per-token rows for one head of one physical block, in fixed token
-/// order, honoring the block's real token count (tail blocks).
+/// Extract per-token rows for one head of one block, in fixed token order,
+/// honoring the block's real token count (tail blocks). The token count comes
+/// from the block's LOGICAL table position (`logical`) — `block_num_tokens`
+/// indexes by table position while `layer_block_slice` indexes by physical
+/// page offset, so the physical id (`pid`) is passed ONLY to the slice
+/// accessor. A truncate + pool re-alloc gives a non-identity
+/// logical_to_physical map; conflating the two silently reads another slot's
+/// token count.
 fn block_head_rows(
     cache: &PagedKvCache,
     layer: usize,
     head: usize,
-    block_id: usize,
+    logical: usize,
+    pid: usize,
     dim: usize,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     let (k_slice, v_slice) = cache
-        .layer_block_slice(layer, block_id)
-        .ok_or_else(|| Error::KvCache(format!("no paged KV for layer {layer} block {block_id}")))?;
-    let stride = k_slice.len() / BLOCK_SIZE.max(1);
+        .layer_block_slice(layer, pid)
+        .ok_or_else(|| Error::KvCache(format!("no paged KV for layer {layer} block {pid}")))?;
+    // Stride divisor is the cache's actual page size, not a hardcoded
+    // BLOCK_SIZE (page size is a per-cache construction parameter).
+    let stride = k_slice.len() / cache.page_size().max(1);
     if stride % dim != 0 || head * dim >= stride {
         return Err(Error::KvCache(format!(
-            "block {block_id} stride {stride} does not fit head {head} dim {dim}"
+            "block {pid} stride {stride} does not fit head {head} dim {dim}"
         )));
     }
-    let n_tok = cache
-        .block_num_tokens(block_id)
-        .unwrap_or(BLOCK_SIZE)
-        .min(BLOCK_SIZE)
-        .max(1);
+    // Fail loud on a mismatch: a fallback default would certify the wrong
+    // block contents silently.
+    let n_tok = cache.block_num_tokens(logical).ok_or_else(|| {
+        Error::KvCache(format!(
+            "no token count for logical block {logical} (pid {pid})"
+        ))
+    })?;
+    if n_tok == 0 || n_tok > cache.page_size() {
+        return Err(Error::KvCache(format!(
+            "logical block {logical} (pid {pid}) token count {n_tok} outside 1..={}",
+            cache.page_size()
+        )));
+    }
     let mut k = Vec::with_capacity(n_tok * dim);
     let mut v = Vec::with_capacity(n_tok * dim);
     for t in 0..n_tok {
