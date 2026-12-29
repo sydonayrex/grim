@@ -12632,7 +12632,9 @@ extern "C" __global__ void grim_inkling2_sconv_static(
     float* __restrict__ state,
     float* __restrict__ out,
     int seq, int dim, int k, int prev_len,
-    const int* __restrict__ scalars
+    const int* __restrict__ scalars,
+    float* __restrict__ snap_dst,
+    float* __restrict__ rec_dst
 ) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= dim) return;
@@ -12641,9 +12643,11 @@ extern "C" __global__ void grim_inkling2_sconv_static(
     float ring[8];
     for (int i = 0; i < hist && i < 8; ++i) {
         ring[i] = (i < prev_len) ? state[(long long)i * dim + c] : 0.0f;
+        if (snap_dst != nullptr) snap_dst[(long long)i * dim + c] = state[(long long)i * dim + c];
     }
     for (int s = 0; s < seq; ++s) {
         const float cur = x[(long long)s * dim + c];
+        if (rec_dst != nullptr) rec_dst[(long long)s * dim + c] = cur;
         float acc = cur;
         for (int tap = 0; tap < k; ++tap) {
             float src = 0.0f;
@@ -12772,7 +12776,9 @@ extern "C" __global__ void grim_inkling2_sconv_static_l2_clip(
     float* __restrict__ out,
     int seq, int num_heads, int head_dim, int k, int prev_len,
     float threshold,
-    const int* __restrict__ scalars
+    const int* __restrict__ scalars,
+    float* __restrict__ snap_dst,
+    float* __restrict__ rec_dst
 ) {
     const int h = blockIdx.x;
     if (h >= num_heads) return;
@@ -12789,9 +12795,11 @@ extern "C" __global__ void grim_inkling2_sconv_static_l2_clip(
         float ring[8];
         for (int i = 0; i < hist && i < 8; ++i) {
             ring[i] = (i < prev_len) ? state[(long long)i * dim + c] : 0.0f;
+            if (snap_dst != nullptr) snap_dst[(long long)i * dim + c] = state[(long long)i * dim + c];
         }
         for (int s = 0; s < seq; ++s) {
             const float cur = x[(long long)s * dim + c];
+            if (rec_dst != nullptr) rec_dst[(long long)s * dim + c] = cur;
             float acc = cur;
             for (int tap = 0; tap < k; ++tap) {
                 float src = 0.0f;
@@ -12855,7 +12863,9 @@ extern "C" __global__ void grim_inkling2_sconv_dynamic(
     float* __restrict__ state,
     float* __restrict__ out,
     int seq, int heads, int head_dim, int k, int prev_len,
-    const int* __restrict__ scalars
+    const int* __restrict__ scalars,
+    float* __restrict__ snap_dst,
+    float* __restrict__ rec_dst
 ) {
     const int dim = heads * head_dim;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -12866,9 +12876,11 @@ extern "C" __global__ void grim_inkling2_sconv_dynamic(
     float ring[8];
     for (int i = 0; i < hist && i < 8; ++i) {
         ring[i] = (i < prev_len) ? state[(long long)i * dim + c] : 0.0f;
+        if (snap_dst != nullptr) snap_dst[(long long)i * dim + c] = state[(long long)i * dim + c];
     }
     for (int s = 0; s < seq; ++s) {
         const float cur = x[(long long)s * dim + c];
+        if (rec_dst != nullptr) rec_dst[(long long)s * dim + c] = cur;
         float acc = cur;
         const float* t_row = taps + ((long long)s * heads + h) * k;
         for (int tap = 0; tap < k; ++tap) {
@@ -12899,6 +12911,51 @@ extern "C" __global__ void grim_inkling2_sconv_dynamic(
             if (back <= prev_len) val = ring[prev_len - back];
         }
         state[(long long)i * dim + c] = val;
+    }
+}
+
+struct GrimSconvRestoreDesc {
+    float* ring;
+    const float* snap;
+    const float* rec;
+    int dim;
+    int hist;
+    int old_len;
+    int rec_seq;
+    int _pad;
+};
+
+// Batched exact short-conv ring rollback: 1 CTA per ring replaces up to 576 copyBuffer calls.
+extern "C" __global__ void grim_inkling2_sconv_restore_batch(
+    const GrimSconvRestoreDesc* __restrict__ descs,
+    int n_descs,
+    int keep
+) {
+    const int di = blockIdx.x;
+    if (di >= n_descs) return;
+    const GrimSconvRestoreDesc d = descs[di];
+    if (d.ring == nullptr || d.snap == nullptr || d.rec == nullptr || d.dim <= 0) return;
+    const int k_clamped = (keep < d.rec_seq) ? keep : d.rec_seq;
+    int new_len = d.old_len + k_clamped;
+    if (new_len > d.hist) new_len = d.hist;
+    const int tid = threadIdx.x;
+    for (int lag = 0; lag < new_len; ++lag) {
+        const int t = k_clamped - new_len + lag;
+        const float* src_row;
+        if (t < 0) {
+            int sr = d.old_len + t;
+            if (sr < 0) sr = 0;
+            src_row = d.snap + (long long)sr * d.dim;
+        } else {
+            int sr = t;
+            int max_sr = (d.rec_seq > 0) ? (d.rec_seq - 1) : 0;
+            if (sr > max_sr) sr = max_sr;
+            src_row = d.rec + (long long)sr * d.dim;
+        }
+        float* dst_row = d.ring + (long long)lag * d.dim;
+        for (int c = tid; c < d.dim; c += blockDim.x) {
+            dst_row[c] = src_row[c];
+        }
     }
 }
 

@@ -2730,6 +2730,17 @@ struct SconvRollbackBuf {
     hist: usize,
 }
 
+/// Returns `true` when `GRIM_SCONV_BATCH_RB` (Lever D: fused sconv snapshot +
+/// 1-launch batched rollback + zero-copy `wo_dev` + reusable `dflash` scratch)
+/// is enabled (default ON; `0|false|off|no` opts out).
+#[inline]
+fn sconv_batch_rb_enabled() -> bool {
+    !matches!(
+        std::env::var("GRIM_SCONV_BATCH_RB").ok().as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
 /// Returns `true` when `GRIM_INKLING2_ZERO_COPY` is enabled (default ON; `0` opts out).
 #[inline]
 fn inkling2_zero_copy_enabled() -> bool {
@@ -2758,6 +2769,31 @@ fn alloc_f32_fast(
 }
 
 impl SconvRollbackBuf {
+    fn ensure_alloc(
+        slot_rb: &mut Option<Self>,
+        rocm: &grim_backend_rocm::RocmDevice,
+        old_len: usize,
+        seq: usize,
+        dim: usize,
+        hist: usize,
+    ) -> Result<(u64, u64)> {
+        use grim_tensor::CoreTensorOps;
+        let needs_alloc = match slot_rb.as_ref() {
+            Some(rb) => rb.dim != dim || rb.hist != hist || rb.rec_seq < seq,
+            None => true,
+        };
+        if needs_alloc {
+            let cap_seq = seq.max(8);
+            let snap = rocm.zeros(&Shape::new(vec![hist, dim]), grim_tensor::DType::F32)?;
+            let rec = rocm.zeros(&Shape::new(vec![cap_seq, dim]), grim_tensor::DType::F32)?;
+            *slot_rb = Some(Self { snap, rec, old_len, rec_seq: seq, dim, hist });
+        }
+        let rb = slot_rb.as_mut().unwrap();
+        rb.old_len = old_len;
+        rb.rec_seq = seq;
+        Ok((rb.snap.device_ptr().unwrap_or(0), rb.rec.device_ptr().unwrap_or(0)))
+    }
+
     fn save_into(
         slot_rb: &mut Option<Self>,
         rocm: &grim_backend_rocm::RocmDevice,
@@ -2811,6 +2847,72 @@ impl SconvRollbackBuf {
             }
         }
         Ok(new_len)
+    }
+}
+
+fn restore_sconv_slots_batch(
+    slots: &mut [Inkling2LoopSlotState],
+    default_ord: usize,
+    keep: usize,
+    replay_lens: Option<(&[(usize, usize, usize, usize, usize)], usize)>,
+) {
+    use grim_backend_rocm::device::attention::SconvRestoreDesc;
+    let mut by_ord: std::collections::BTreeMap<usize, Vec<SconvRestoreDesc>> =
+        std::collections::BTreeMap::new();
+    for (si, slot) in slots.iter_mut().enumerate() {
+        let ord = slot.capture_ord.unwrap_or(default_ord);
+        let lens_opt = replay_lens.and_then(|(tbl, rec_rows)| {
+            tbl.iter().find(|e| e.0 == si).map(|e| (*e, rec_rows))
+        });
+        if replay_lens.is_some() && lens_opt.is_none() {
+            continue;
+        }
+        let mut push_one =
+            |rb_opt: &mut Option<SconvRollbackBuf>,
+             ring_opt: Option<&dyn grim_tensor::BackendStorage>,
+             len_out: &mut usize,
+             override_old: Option<(usize, usize)>| {
+                let (Some(rb), Some(ring)) = (rb_opt.as_mut(), ring_opt) else {
+                    return;
+                };
+                if let Some((old_l, rec_r)) = override_old {
+                    rb.old_len = old_l;
+                    rb.rec_seq = rec_r;
+                }
+                let k_clamped = keep.min(rb.rec_seq);
+                let new_len = (rb.old_len + k_clamped).min(rb.hist);
+                let (Some(rp), Some(sp), Some(cp)) = (
+                    ring.device_ptr(),
+                    rb.snap.device_ptr(),
+                    rb.rec.device_ptr(),
+                ) else {
+                    return;
+                };
+                by_ord.entry(ord).or_default().push(SconvRestoreDesc {
+                    ring: rp,
+                    snap: sp,
+                    rec: cp,
+                    dim: rb.dim as i32,
+                    hist: rb.hist as i32,
+                    old_len: rb.old_len as i32,
+                    rec_seq: rb.rec_seq as i32,
+                    _pad: 0,
+                });
+                *len_out = new_len;
+            };
+        let (o1, o2, o3, o4) = if let Some((l0, rr)) = lens_opt {
+            (Some((l0.1, rr)), Some((l0.2, rr)), Some((l0.3, rr)), Some((l0.4, rr)))
+        } else {
+            (None, None, None, None)
+        };
+        push_one(&mut slot.k_sconv_rb, slot.k_sconv_dev.as_deref(), &mut slot.k_sconv_len, o1);
+        push_one(&mut slot.v_sconv_rb, slot.v_sconv_dev.as_deref(), &mut slot.v_sconv_len, o2);
+        push_one(&mut slot.attn_sconv_rb, slot.attn_sconv_dev.as_deref(), &mut slot.attn_sconv_len, o3);
+        push_one(&mut slot.mlp_sconv_rb, slot.mlp_sconv_dev.as_deref(), &mut slot.mlp_sconv_len, o4);
+    }
+    for (ord, descs) in by_ord {
+        let s_dev = grim_backend_rocm::RocmDevice::shared(ord);
+        let _ = s_dev.inkling2_sconv_restore_batch(&descs, keep);
     }
 }
 
@@ -6413,7 +6515,7 @@ impl Inkling2Loop {
         seq: usize,
         positions: &[u32],
         slot: &mut Inkling2LoopSlotState,
-    ) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
+    ) -> grim_tensor::error::Result<std::sync::Arc<dyn grim_tensor::BackendStorage>> {
         self.attention_gpu_row(
             rocm0, base_ord, layer, layer_idx, q_in_dev, k_in_dev, v_in_dev, seq, positions, slot, None,
         )
@@ -6433,7 +6535,7 @@ impl Inkling2Loop {
         positions: &[u32],
         slot: &mut Inkling2LoopSlotState,
         row_off: Option<usize>,
-    ) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
+    ) -> grim_tensor::error::Result<std::sync::Arc<dyn grim_tensor::BackendStorage>> {
         use grim_tensor::CoreTensorOps;
         // Verify-window attention mode (`GRIM_INKLING2_ATTN_ROW_EXACT`):
         // - `full`: legacy recursion (runs all 7 dense projections at M=1 per row).
@@ -6494,7 +6596,7 @@ impl Inkling2Loop {
                     layer.hidden * 4,
                 )?;
             }
-            return Ok(out);
+            return Ok(std::sync::Arc::from(out));
         }
         let (nq, nkv, hd) = (layer.nq, layer.nkv, layer.hd);
         let kv_dim = nkv * hd;
@@ -6603,10 +6705,18 @@ impl Inkling2Loop {
             None
         };
         // Also record during capture: replays must refresh the rollback buffers.
-        if seq > 1 {
-            let _ = SconvRollbackBuf::save_into(&mut slot.k_sconv_rb, rocm0, k_st, k_lin.storage().as_ref(), slot.k_sconv_len, seq, kv_dim, hist);
-            let _ = SconvRollbackBuf::save_into(&mut slot.v_sconv_rb, rocm0, v_st, v_lin.storage().as_ref(), slot.v_sconv_len, seq, kv_dim, hist);
-        }
+        let use_fused_snap = seq > 1 && sconv_batch_rb_enabled();
+        let (k_snap_ptr, k_rec_ptr, v_snap_ptr, v_rec_ptr) = if use_fused_snap {
+            let (ks, kr) = SconvRollbackBuf::ensure_alloc(&mut slot.k_sconv_rb, rocm0, slot.k_sconv_len, seq, kv_dim, hist).unwrap_or((0, 0));
+            let (vs, vr) = SconvRollbackBuf::ensure_alloc(&mut slot.v_sconv_rb, rocm0, slot.v_sconv_len, seq, kv_dim, hist).unwrap_or((0, 0));
+            (ks, kr, vs, vr)
+        } else {
+            if seq > 1 {
+                let _ = SconvRollbackBuf::save_into(&mut slot.k_sconv_rb, rocm0, k_st, k_lin.storage().as_ref(), slot.k_sconv_len, seq, kv_dim, hist);
+                let _ = SconvRollbackBuf::save_into(&mut slot.v_sconv_rb, rocm0, v_st, v_lin.storage().as_ref(), slot.v_sconv_len, seq, kv_dim, hist);
+            }
+            (0, 0, 0, 0)
+        };
         // A1: pre-conv ring state, keyed by the call's first position (multi's
         // pre state at p equals chain's row call at p).
         if let Some(dir) = sub_dump_dir(&rocm0) {
@@ -6641,15 +6751,15 @@ impl Inkling2Loop {
             let vp_w = layer.v_conv_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("v_conv_proj_dev".into()))?;
             let k_taps = rocm_linear_f32(rocm0, k_in_dev.storage().as_ref(), kp_w, seq, nkv * layer.k)?;
             let v_taps = rocm_linear_f32(rocm0, v_in_dev.storage().as_ref(), vp_w, seq, nkv * layer.k)?;
-            let (kc, _) = rocm0.inkling2_sconv_dynamic_devseq(k_lin.storage().as_ref(), k_taps.as_ref(), ks_w, k_st, seq, nkv, hd, layer.k, slot.k_sconv_len, sconv_sptr)?;
-            let (vc, _) = rocm0.inkling2_sconv_dynamic_devseq(v_lin.storage().as_ref(), v_taps.as_ref(), vs_w, v_st, seq, nkv, hd, layer.k, slot.v_sconv_len, sconv_sptr)?;
+            let (kc, _) = rocm0.inkling2_sconv_dynamic_devseq_snap(k_lin.storage().as_ref(), k_taps.as_ref(), ks_w, k_st, seq, nkv, hd, layer.k, slot.k_sconv_len, sconv_sptr, k_snap_ptr, k_rec_ptr)?;
+            let (vc, _) = rocm0.inkling2_sconv_dynamic_devseq_snap(v_lin.storage().as_ref(), v_taps.as_ref(), vs_w, v_st, seq, nkv, hd, layer.k, slot.v_sconv_len, sconv_sptr, v_snap_ptr, v_rec_ptr)?;
             (kc, vc, false)
         } else {
-            let (kc, _) = rocm0.inkling2_sconv_static_l2_clip_devseq(
+            let (kc, _) = rocm0.inkling2_sconv_static_l2_clip_devseq_snap(
                 k_lin.storage().as_ref(), ks_w, k_st, seq, nkv, hd, layer.k, slot.k_sconv_len,
-                self.cfg.qk_l2_clip_threshold, sconv_sptr,
+                self.cfg.qk_l2_clip_threshold, sconv_sptr, k_snap_ptr, k_rec_ptr,
             )?;
-            let (vc, _) = rocm0.inkling2_sconv_static_devseq(v_lin.storage().as_ref(), vs_w, v_st, seq, kv_dim, layer.k, slot.v_sconv_len, sconv_sptr)?;
+            let (vc, _) = rocm0.inkling2_sconv_static_devseq_snap(v_lin.storage().as_ref(), vs_w, v_st, seq, kv_dim, layer.k, slot.v_sconv_len, sconv_sptr, v_snap_ptr, v_rec_ptr)?;
             (kc, vc, true)
         };
         slot.k_sconv_len = (slot.k_sconv_len + seq).min(hist);
@@ -7146,14 +7256,17 @@ impl Inkling2Loop {
         } else {
             layer.wo.forward(&attn_tensor)?
         };
-        // Return GPU-resident storage directly (clone Arc -> copy only if needed; here clone via D2D or take storage)
-        let out_bytes = seq * layer.hidden * 4;
-        let dst = alloc_f32_fast(rocm0, &Shape::new(vec![seq, layer.hidden]))?;
-        {
-            use grim_tensor::MemoryOps;
-            rocm0.copy_bytes_into(dst.as_ref(), 0, wo_dev.storage().as_ref(), 0, out_bytes)?;
+        if sconv_batch_rb_enabled() {
+            Ok(wo_dev.storage().clone())
+        } else {
+            let out_bytes = seq * layer.hidden * 4;
+            let dst = alloc_f32_fast(rocm0, &Shape::new(vec![seq, layer.hidden]))?;
+            {
+                use grim_tensor::MemoryOps;
+                rocm0.copy_bytes_into(dst.as_ref(), 0, wo_dev.storage().as_ref(), 0, out_bytes)?;
+            }
+            Ok(std::sync::Arc::from(dst))
         }
-        Ok(dst)
     }
 
     /// 100% GPU-resident MoE for ROCm: router matmul on GPU 0, GPU gather/scatter on GPU 0 & GPU 1.
@@ -8390,9 +8503,14 @@ impl Inkling2Loop {
             slot.attn_sconv_len = 0;
         }
         // Also record during capture: replays must refresh the rollback buffers.
-        if seq > 1 {
-            let _ = SconvRollbackBuf::save_into(&mut slot.attn_sconv_rb, &rocm0, slot.attn_sconv_dev.as_deref().unwrap(), h_attn.as_ref(), slot.attn_sconv_len, seq, hdim, hist);
-        }
+        let (attn_snap_ptr, attn_rec_ptr) = if seq > 1 && sconv_batch_rb_enabled() {
+            SconvRollbackBuf::ensure_alloc(&mut slot.attn_sconv_rb, &rocm0, slot.attn_sconv_len, seq, hdim, hist).unwrap_or((0, 0))
+        } else {
+            if seq > 1 {
+                let _ = SconvRollbackBuf::save_into(&mut slot.attn_sconv_rb, &rocm0, slot.attn_sconv_dev.as_deref().unwrap(), h_attn.as_ref(), slot.attn_sconv_len, seq, hdim, hist);
+            }
+            (0, 0)
+        };
         let attn_sconv_sptr = if rocm0.is_capturing()
             || self.graph_state.try_lock().map(|g| g.is_some()).unwrap_or(true)
         {
@@ -8401,11 +8519,11 @@ impl Inkling2Loop {
         } else {
             0u64
         };
-        let (h_conv, _) = rocm0.inkling2_sconv_static_devseq(
+        let (h_conv, _) = rocm0.inkling2_sconv_static_devseq_snap(
             h_attn.as_ref(),
             layer.attn_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("attn_sconv_dev".into()))?,
             slot.attn_sconv_dev.as_deref().unwrap(),
-            seq, hdim, layer.k, slot.attn_sconv_len, attn_sconv_sptr,
+            seq, hdim, layer.k, slot.attn_sconv_len, attn_sconv_sptr, attn_snap_ptr, attn_rec_ptr,
         )?;
         slot.attn_sconv_len = (slot.attn_sconv_len + seq).min(hist);
         if let Some(dir) = sub_dump_dir(&rocm0) {
@@ -8539,14 +8657,19 @@ impl Inkling2Loop {
             slot.mlp_sconv_len = 0;
         }
         // Also record during capture: replays must refresh the rollback buffers.
-        if seq > 1 {
-            let _ = SconvRollbackBuf::save_into(&mut slot.mlp_sconv_rb, &rocm0, slot.mlp_sconv_dev.as_deref().unwrap(), mlp_raw.as_ref(), slot.mlp_sconv_len, seq, hdim, hist);
-        }
-        let (mlp_out, _) = rocm0.inkling2_sconv_static_devseq(
+        let (mlp_snap_ptr, mlp_rec_ptr) = if seq > 1 && sconv_batch_rb_enabled() {
+            SconvRollbackBuf::ensure_alloc(&mut slot.mlp_sconv_rb, &rocm0, slot.mlp_sconv_len, seq, hdim, hist).unwrap_or((0, 0))
+        } else {
+            if seq > 1 {
+                let _ = SconvRollbackBuf::save_into(&mut slot.mlp_sconv_rb, &rocm0, slot.mlp_sconv_dev.as_deref().unwrap(), mlp_raw.as_ref(), slot.mlp_sconv_len, seq, hdim, hist);
+            }
+            (0, 0)
+        };
+        let (mlp_out, _) = rocm0.inkling2_sconv_static_devseq_snap(
             mlp_raw.as_ref(),
             layer.mlp_sconv_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("mlp_sconv_dev".into()))?,
             slot.mlp_sconv_dev.as_deref().unwrap(),
-            seq, hdim, layer.k, slot.mlp_sconv_len, attn_sconv_sptr,
+            seq, hdim, layer.k, slot.mlp_sconv_len, attn_sconv_sptr, mlp_snap_ptr, mlp_rec_ptr,
         )?;
         slot.mlp_sconv_len = (slot.mlp_sconv_len + seq).min(hist);
         rocm0.inkling2_add_inplace(mlp_out.as_ref(), h_conv.as_ref(), seq * hdim)?;
@@ -8683,6 +8806,7 @@ impl Inkling2Loop {
                     );
                 }
             }
+            let use_batch_rb = sconv_batch_rb_enabled() && sconv_keep.is_some();
             for slot in state.slots.iter_mut() {
                 if let Some(ref mut arena) = slot.gpu_kv {
                     if arena.len > target_len {
@@ -8695,20 +8819,27 @@ impl Inkling2Loop {
                 if slot.k8v4_cache.len() > target_len {
                     slot.k8v4_cache.truncate(target_len);
                 }
+                if !use_batch_rb {
+                    if let Some(keep) = sconv_keep {
+                        let s_dev = grim_backend_rocm::RocmDevice::shared(slot.capture_ord.unwrap_or(0));
+                        if let (Some(rb), Some(ring)) = (slot.k_sconv_rb.as_ref(), slot.k_sconv_dev.as_deref()) {
+                            if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.k_sconv_len = nl; }
+                        }
+                        if let (Some(rb), Some(ring)) = (slot.v_sconv_rb.as_ref(), slot.v_sconv_dev.as_deref()) {
+                            if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.v_sconv_len = nl; }
+                        }
+                        if let (Some(rb), Some(ring)) = (slot.attn_sconv_rb.as_ref(), slot.attn_sconv_dev.as_deref()) {
+                            if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.attn_sconv_len = nl; }
+                        }
+                        if let (Some(rb), Some(ring)) = (slot.mlp_sconv_rb.as_ref(), slot.mlp_sconv_dev.as_deref()) {
+                            if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.mlp_sconv_len = nl; }
+                        }
+                    }
+                }
+            }
+            if use_batch_rb {
                 if let Some(keep) = sconv_keep {
-                    let s_dev = grim_backend_rocm::RocmDevice::shared(slot.capture_ord.unwrap_or(0));
-                    if let (Some(rb), Some(ring)) = (slot.k_sconv_rb.as_ref(), slot.k_sconv_dev.as_deref()) {
-                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.k_sconv_len = nl; }
-                    }
-                    if let (Some(rb), Some(ring)) = (slot.v_sconv_rb.as_ref(), slot.v_sconv_dev.as_deref()) {
-                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.v_sconv_len = nl; }
-                    }
-                    if let (Some(rb), Some(ring)) = (slot.attn_sconv_rb.as_ref(), slot.attn_sconv_dev.as_deref()) {
-                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.attn_sconv_len = nl; }
-                    }
-                    if let (Some(rb), Some(ring)) = (slot.mlp_sconv_rb.as_ref(), slot.mlp_sconv_dev.as_deref()) {
-                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.mlp_sconv_len = nl; }
-                    }
+                    restore_sconv_slots_batch(&mut state.slots, 0, keep, None);
                 }
             }
             if seq > 1 {
@@ -11491,52 +11622,61 @@ impl Inkling2Loop {
         if exact {
             let rec_rows = gs.last_replay_rows;
             let keep = keep.min(rec_rows);
+            let use_batch_rb = sconv_batch_rb_enabled();
+            if use_batch_rb {
+                restore_sconv_slots_batch(
+                    &mut gs.slots,
+                    gs.ordinal,
+                    keep,
+                    Some((&gs.pre_replay_lens, rec_rows)),
+                );
+            }
             for (si, slot) in gs.slots.iter_mut().enumerate() {
                 let Some(l0) = gs.pre_replay_lens.iter().find(|e| e.0 == si) else {
                     continue;
                 };
-                let s_dev = grim_backend_rocm::RocmDevice::shared(
-                    slot.capture_ord.unwrap_or(gs.ordinal),
-                );
-                // The rb host fields are walk-time values; the true pre-window
-                // lens come from the last replay's record.
-                for (rb, l) in [
-                    (slot.k_sconv_rb.as_mut(), l0.1),
-                    (slot.v_sconv_rb.as_mut(), l0.2),
-                    (slot.attn_sconv_rb.as_mut(), l0.3),
-                    (slot.mlp_sconv_rb.as_mut(), l0.4),
-                ] {
-                    if let Some(rb) = rb {
-                        rb.old_len = l;
-                        rb.rec_seq = rec_rows;
+                if !use_batch_rb {
+                    let s_dev = grim_backend_rocm::RocmDevice::shared(
+                        slot.capture_ord.unwrap_or(gs.ordinal),
+                    );
+                    for (rb, l) in [
+                        (slot.k_sconv_rb.as_mut(), l0.1),
+                        (slot.v_sconv_rb.as_mut(), l0.2),
+                        (slot.attn_sconv_rb.as_mut(), l0.3),
+                        (slot.mlp_sconv_rb.as_mut(), l0.4),
+                    ] {
+                        if let Some(rb) = rb {
+                            rb.old_len = l;
+                            rb.rec_seq = rec_rows;
+                        }
                     }
-                }
-                if let (Some(rb), Some(ring)) =
-                    (slot.k_sconv_rb.as_ref(), slot.k_sconv_dev.as_deref())
-                {
-                    if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) {
-                        slot.k_sconv_len = nl;
+                    if let (Some(rb), Some(ring)) =
+                        (slot.k_sconv_rb.as_ref(), slot.k_sconv_dev.as_deref())
+                    {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) {
+                            slot.k_sconv_len = nl;
+                        }
                     }
-                }
-                if let (Some(rb), Some(ring)) =
-                    (slot.v_sconv_rb.as_ref(), slot.v_sconv_dev.as_deref())
-                {
-                    if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) {
-                        slot.v_sconv_len = nl;
+                    if let (Some(rb), Some(ring)) =
+                        (slot.v_sconv_rb.as_ref(), slot.v_sconv_dev.as_deref())
+                    {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) {
+                            slot.v_sconv_len = nl;
+                        }
                     }
-                }
-                if let (Some(rb), Some(ring)) =
-                    (slot.attn_sconv_rb.as_ref(), slot.attn_sconv_dev.as_deref())
-                {
-                    if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) {
-                        slot.attn_sconv_len = nl;
+                    if let (Some(rb), Some(ring)) =
+                        (slot.attn_sconv_rb.as_ref(), slot.attn_sconv_dev.as_deref())
+                    {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) {
+                            slot.attn_sconv_len = nl;
+                        }
                     }
-                }
-                if let (Some(rb), Some(ring)) =
-                    (slot.mlp_sconv_rb.as_ref(), slot.mlp_sconv_dev.as_deref())
-                {
-                    if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) {
-                        slot.mlp_sconv_len = nl;
+                    if let (Some(rb), Some(ring)) =
+                        (slot.mlp_sconv_rb.as_ref(), slot.mlp_sconv_dev.as_deref())
+                    {
+                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) {
+                            slot.mlp_sconv_len = nl;
+                        }
                     }
                 }
                 let kv_pre = slot.gpu_kv.as_ref().map(|a| a.len);
@@ -12130,6 +12270,7 @@ impl CausalLm for Inkling2Loop {
                     );
                 }
             }
+            let use_batch_rb = sconv_batch_rb_enabled() && sconv_keep.is_some();
             for slot in state.slots.iter_mut() {
                 if let Some(ref mut arena) = slot.gpu_kv {
                     if arena.len > target_len {
@@ -12142,20 +12283,27 @@ impl CausalLm for Inkling2Loop {
                 if slot.k8v4_cache.len() > target_len {
                     slot.k8v4_cache.truncate(target_len);
                 }
+                if !use_batch_rb {
+                    if let Some(keep) = sconv_keep {
+                        let s_dev = grim_backend_rocm::RocmDevice::shared(slot.capture_ord.unwrap_or(0));
+                        if let (Some(rb), Some(ring)) = (slot.k_sconv_rb.as_ref(), slot.k_sconv_dev.as_deref()) {
+                            if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.k_sconv_len = nl; }
+                        }
+                        if let (Some(rb), Some(ring)) = (slot.v_sconv_rb.as_ref(), slot.v_sconv_dev.as_deref()) {
+                            if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.v_sconv_len = nl; }
+                        }
+                        if let (Some(rb), Some(ring)) = (slot.attn_sconv_rb.as_ref(), slot.attn_sconv_dev.as_deref()) {
+                            if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.attn_sconv_len = nl; }
+                        }
+                        if let (Some(rb), Some(ring)) = (slot.mlp_sconv_rb.as_ref(), slot.mlp_sconv_dev.as_deref()) {
+                            if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.mlp_sconv_len = nl; }
+                        }
+                    }
+                }
+            }
+            if use_batch_rb {
                 if let Some(keep) = sconv_keep {
-                    let s_dev = grim_backend_rocm::RocmDevice::shared(slot.capture_ord.unwrap_or(0));
-                    if let (Some(rb), Some(ring)) = (slot.k_sconv_rb.as_ref(), slot.k_sconv_dev.as_deref()) {
-                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.k_sconv_len = nl; }
-                    }
-                    if let (Some(rb), Some(ring)) = (slot.v_sconv_rb.as_ref(), slot.v_sconv_dev.as_deref()) {
-                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.v_sconv_len = nl; }
-                    }
-                    if let (Some(rb), Some(ring)) = (slot.attn_sconv_rb.as_ref(), slot.attn_sconv_dev.as_deref()) {
-                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.attn_sconv_len = nl; }
-                    }
-                    if let (Some(rb), Some(ring)) = (slot.mlp_sconv_rb.as_ref(), slot.mlp_sconv_dev.as_deref()) {
-                        if let Ok(nl) = rb.restore_at(&s_dev, ring, keep) { slot.mlp_sconv_len = nl; }
-                    }
+                    restore_sconv_slots_batch(&mut state.slots, 0, keep, None);
                 }
             }
             if seq > 1 {
@@ -12670,6 +12818,12 @@ struct Inkling2MtpKvCache {
     v_self_dev: Vec<Option<Box<dyn grim_tensor::BackendStorage>>>,
     dev_cap: usize,
     self_cap: usize,
+    /// Reusable draft step scratch buffers (`GRIM_SCONV_BATCH_RB=1`).
+    argmax_out_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
+    ring_head_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
+    q_rope_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
+    k_rope_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
+    attn_out_dev: Option<Tensor>,
 }
 
 fn apply_rope_neox_f32(buf: &mut [f32], seq: usize, n_heads: usize, hd: usize, pos_start: usize, theta: f32) {
@@ -12850,6 +13004,11 @@ impl Inkling2MtpHead {
                 v_self_dev: (0..n_layers).map(|_| None).collect(),
                 dev_cap: 0,
                 self_cap: 0,
+                argmax_out_dev: None,
+                ring_head_dev: None,
+                q_rope_dev: None,
+                k_rope_dev: None,
+                attn_out_dev: None,
             }),
         })
     }
@@ -13061,6 +13220,11 @@ impl Inkling2MtpHead {
                 v_self_dev: (0..n_layers).map(|_| None).collect(),
                 dev_cap: 0,
                 self_cap: 0,
+                argmax_out_dev: None,
+                ring_head_dev: None,
+                q_rope_dev: None,
+                k_rope_dev: None,
+                attn_out_dev: None,
             }),
         })
     }
@@ -13362,9 +13526,31 @@ impl Inkling2MtpHead {
             Device::Rocm(o) => Some(grim_backend_rocm::RocmDevice::shared(*o as usize)),
             _ => None,
         };
+        let use_reuse_scratch = sconv_batch_rb_enabled();
         let argmax_out_dev = if let Some(rocm) = &rocm_opt {
             use grim_tensor::CoreTensorOps;
-            rocm.zeros(&Shape::new(vec![1]), grim_tensor::DType::U32).ok()
+            if use_reuse_scratch {
+                if kv.argmax_out_dev.is_none() {
+                    kv.argmax_out_dev = rocm.zeros(&Shape::new(vec![1]), grim_tensor::DType::U32).ok();
+                }
+                if kv.ring_head_dev.is_none() {
+                    kv.ring_head_dev = rocm.from_cpu(&[f32::from_bits(0u32)], &Shape::new(vec![1]), grim_tensor::DType::F32).ok();
+                }
+                if kv.q_rope_dev.is_none() {
+                    kv.q_rope_dev = rocm.zeros(&Shape::new(vec![nh, hd]), grim_tensor::DType::F32).ok();
+                }
+                if kv.k_rope_dev.is_none() {
+                    kv.k_rope_dev = rocm.zeros(&Shape::new(vec![nkv, hd]), grim_tensor::DType::F32).ok();
+                }
+                if kv.attn_out_dev.is_none() {
+                    if let Ok(b) = rocm.zeros(&Shape::new(vec![1, nh * hd]), grim_tensor::DType::F32) {
+                        kv.attn_out_dev = Some(self.wrap_box(b, 1, nh * hd));
+                    }
+                }
+                None
+            } else {
+                rocm.zeros(&Shape::new(vec![1]), grim_tensor::DType::U32).ok()
+            }
         } else {
             None
         };
@@ -13446,6 +13632,7 @@ impl Inkling2MtpHead {
             false
         };
 
+        let mut prev_state_dev: Option<Tensor> = None;
         for step in 0..depth {
             let (emb_raw, t2d_hit) = if let (Some(de), Some(t2d)) = (&self.draft_embd, &self.t2d) {
                 if let Some(&d_id) = t2d.get(&cur_tok) {
@@ -13462,18 +13649,33 @@ impl Inkling2MtpHead {
                     x[d] += sb[d];
                 }
             }
-            for d in 0..h {
-                x[d] += state[d];
+            if !(use_reuse_scratch && prev_state_dev.is_some()) {
+                for d in 0..h {
+                    x[d] += state[d];
+                }
             }
 
             let cur_pos = draft_pos + step;
             let (draft_id, next_state) = if let Some(rocm) = &rocm_opt {
                 use grim_tensor::{CoreTensorOps, MemoryOps};
                 let x_dev = self.draft_upload(&x, 1, h)?;
+                if use_reuse_scratch {
+                    if let Some(ref ps_dev) = prev_state_dev {
+                        rocm.inkling2_add_inplace(x_dev.storage().as_ref(), ps_dev.storage().as_ref(), h)?;
+                    }
+                }
                 let pos_dev = rocm.from_cpu(&[f32::from_bits(cur_pos as u32)], &Shape::new(vec![1]), grim_tensor::DType::F32)?;
                 let pos_ptr = pos_dev.device_ptr().unwrap_or(0);
-                let ring_head_dev = rocm.from_cpu(&[f32::from_bits(0u32)], &Shape::new(vec![1]), grim_tensor::DType::F32)?;
-                let ring_head_ptr = ring_head_dev.device_ptr().unwrap_or(0);
+                let ring_head_local = if use_reuse_scratch && kv.ring_head_dev.is_some() {
+                    None
+                } else {
+                    Some(rocm.from_cpu(&[f32::from_bits(0u32)], &Shape::new(vec![1]), grim_tensor::DType::F32)?)
+                };
+                let ring_head_ptr = if use_reuse_scratch {
+                    kv.ring_head_dev.as_ref().and_then(|b| b.device_ptr()).unwrap_or(0)
+                } else {
+                    ring_head_local.as_ref().and_then(|b| b.device_ptr()).unwrap_or(0)
+                };
                 let stream = rocm.active_stream().cast();
                 for (li, layer) in self.layers.iter().enumerate() {
                     let w_in = self.draft_norm_weight_tensor(&format!("in{li}"), &layer.input_norm)?;
@@ -13517,9 +13719,28 @@ impl Inkling2MtpHead {
                         let ctx_t0 = total_ctx.saturating_sub(win);
                         let ctx_len = (total_ctx - ctx_t0) as u32;
                         let ctx_len_dev = rocm.from_cpu(&[f32::from_bits(ctx_len)], &Shape::new(vec![1]), grim_tensor::DType::F32)?;
-                        let q_rope = rocm.zeros(&Shape::new(vec![nh, hd]), grim_tensor::DType::F32)?;
-                        let k_rope = rocm.zeros(&Shape::new(vec![nkv, hd]), grim_tensor::DType::F32)?;
-                        let attn_out = rocm.zeros(&Shape::new(vec![1, nh * hd]), grim_tensor::DType::F32)?;
+                        let (q_rope_owned, k_rope_owned, attn_out_owned) = if use_reuse_scratch
+                            && kv.q_rope_dev.is_some()
+                            && kv.k_rope_dev.is_some()
+                            && kv.attn_out_dev.is_some()
+                        {
+                            (None, None, None)
+                        } else {
+                            (
+                                Some(rocm.zeros(&Shape::new(vec![nh, hd]), grim_tensor::DType::F32)?),
+                                Some(rocm.zeros(&Shape::new(vec![nkv, hd]), grim_tensor::DType::F32)?),
+                                Some(rocm.zeros(&Shape::new(vec![1, nh * hd]), grim_tensor::DType::F32)?),
+                            )
+                        };
+                        let q_rope: &dyn grim_tensor::BackendStorage = q_rope_owned
+                            .as_deref()
+                            .unwrap_or_else(|| kv.q_rope_dev.as_deref().unwrap());
+                        let k_rope: &dyn grim_tensor::BackendStorage = k_rope_owned
+                            .as_deref()
+                            .unwrap_or_else(|| kv.k_rope_dev.as_deref().unwrap());
+                        let attn_out_ref: &dyn grim_tensor::BackendStorage = attn_out_owned
+                            .as_deref()
+                            .unwrap_or_else(|| kv.attn_out_dev.as_ref().unwrap().storage().as_ref());
                         grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream(
                             rocm, qn.0.device_ptr().unwrap_or(0), pos_ptr, q_rope.device_ptr().unwrap_or(0),
                             1, nh as i32, hd as i32, theta, stream,
@@ -13530,7 +13751,7 @@ impl Inkling2MtpHead {
                         )?;
                         let self_off = step * kv_row * 4;
                         let kv_bytes = kv_row * 4;
-                        rocm.copy_bytes_into(ksb.as_ref(), self_off, k_rope.as_ref(), 0, kv_bytes)?;
+                        rocm.copy_bytes_into(ksb.as_ref(), self_off, k_rope, 0, kv_bytes)?;
                         rocm.copy_bytes_into(vsb.as_ref(), self_off, v_dev.storage().as_ref(), 0, kv_bytes)?;
                         let base_off_bytes = (ctx_t0 * kv_row * 4) as u64;
                         grim_backend_rocm::kernels::dflash2::launch_dflash2_window_attn_splitkv_devlen_on_stream(
@@ -13540,7 +13761,7 @@ impl Inkling2MtpHead {
                             vb.device_ptr().unwrap_or(0) + base_off_bytes,
                             ksb.device_ptr().unwrap_or(0),
                             vsb.device_ptr().unwrap_or(0),
-                            attn_out.device_ptr().unwrap_or(0),
+                            attn_out_ref.device_ptr().unwrap_or(0),
                             1,
                             win.max(1) as i32,
                             ctx_len_dev.device_ptr().unwrap_or(0),
@@ -13550,7 +13771,11 @@ impl Inkling2MtpHead {
                             hd as i32,
                             stream,
                         )?;
-                        self.wrap_box(attn_out, 1, nh * hd)
+                        if let Some(ao) = attn_out_owned {
+                            self.wrap_box(ao, 1, nh * hd)
+                        } else {
+                            kv.attn_out_dev.as_ref().unwrap().clone()
+                        }
                     } else {
                         let mut q = self.draft_to_host(&self.wrap_box(qn.0, nh, hd));
                         let mut ks = self.draft_to_host(&self.wrap_box(kn.0, nkv, hd));
@@ -13641,7 +13866,12 @@ impl Inkling2MtpHead {
                     x_dev.clone()
                 };
                 let logits_dev = d_out.forward(&h_normed_t)?;
-                let d_id = if let (Some(ao), Some(lp)) = (&argmax_out_dev, logits_dev.storage().device_ptr()) {
+                let ao_ref: Option<&dyn grim_tensor::BackendStorage> = if use_reuse_scratch {
+                    kv.argmax_out_dev.as_deref()
+                } else {
+                    argmax_out_dev.as_deref()
+                };
+                let d_id = if let (Some(ao), Some(lp)) = (ao_ref, logits_dev.storage().device_ptr()) {
                     let _ = rocm.gpu_argmax_into_dev(lp, d_vocab, ao.device_ptr().unwrap_or(0));
                     let bytes = ao
                         .as_any()
@@ -13662,11 +13892,21 @@ impl Inkling2MtpHead {
                     if let Some(ref rn) = self.rec_norm {
                         let w_rn = self.draft_norm_weight_tensor("rec_norm", rn)?;
                         let st_dev = rocm.inkling2_rmsnorm(x_dev.storage().as_ref(), Some(w_rn.storage().as_ref()), 1, h, eps)?;
-                        self.draft_to_host(&self.wrap_box(st_dev.0, 1, h))
+                        let st_t = self.wrap_box(st_dev.0, 1, h);
+                        if use_reuse_scratch {
+                            prev_state_dev = Some(st_t);
+                            Vec::new()
+                        } else {
+                            self.draft_to_host(&st_t)
+                        }
+                    } else if use_reuse_scratch {
+                        prev_state_dev = Some(x_dev);
+                        Vec::new()
                     } else {
                         self.draft_to_host(&x_dev)
                     }
                 } else {
+                    prev_state_dev = None;
                     Vec::new()
                 };
                 (d_id, ns)

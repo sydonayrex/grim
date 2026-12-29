@@ -14,6 +14,20 @@ use crate::{
     hipFreeAsync, linear_launch, upload_device_buffer,
 };
 
+/// Device descriptor for `grim_inkling2_sconv_restore_batch` (must match HIP layout).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SconvRestoreDesc {
+    pub ring: u64,
+    pub snap: u64,
+    pub rec: u64,
+    pub dim: i32,
+    pub hist: i32,
+    pub old_len: i32,
+    pub rec_seq: i32,
+    pub _pad: i32,
+}
+
 impl AttentionOps for RocmDevice {
     /// SageAttention dispatch. The GPU entry existed without trait wiring, so callers always hit the
     /// Unimplemented default and fell back to the F32 qkv path; this makes the kernel reachable.
@@ -4974,6 +4988,25 @@ impl RocmDevice {
         prev_len: usize,
         scalars_ptr: u64,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.inkling2_sconv_static_devseq_snap(
+            x, w_static, state, seq, dim, k, prev_len, scalars_ptr, 0, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_sconv_static_devseq_snap(
+        &self,
+        x: &dyn BackendStorage,
+        w_static: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        seq: usize,
+        dim: usize,
+        k: usize,
+        prev_len: usize,
+        scalars_ptr: u64,
+        snap_dst_ptr: u64,
+        rec_dst_ptr: u64,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         let x_s = asr!(self, x)?;
         let w_s = asr!(self, w_static)?;
         let st_s = asr!(self, state)?;
@@ -5001,6 +5034,8 @@ impl RocmDevice {
         let mut kk = k as i32;
         let mut pl = prev_len as i32;
         let mut scptr = scalars_ptr;
+        let mut snptr = snap_dst_ptr;
+        let mut rcptr = rec_dst_ptr;
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let stream = self.launch_compute_kernel(
             "grim_inkling2_sconv_static",
@@ -5016,6 +5051,8 @@ impl RocmDevice {
                 arg(&mut kk),
                 arg(&mut pl),
                 arg(&mut scptr),
+                arg(&mut snptr),
+                arg(&mut rcptr),
             ],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
@@ -5138,6 +5175,27 @@ impl RocmDevice {
         threshold: f32,
         scalars_ptr: u64,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.inkling2_sconv_static_l2_clip_devseq_snap(
+            x, w_static, state, seq, num_heads, head_dim, k, prev_len, threshold, scalars_ptr, 0, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_sconv_static_l2_clip_devseq_snap(
+        &self,
+        x: &dyn BackendStorage,
+        w_static: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        seq: usize,
+        num_heads: usize,
+        head_dim: usize,
+        k: usize,
+        prev_len: usize,
+        threshold: f32,
+        scalars_ptr: u64,
+        snap_dst_ptr: u64,
+        rec_dst_ptr: u64,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         let x_s = asr!(self, x)?;
         let w_s = asr!(self, w_static)?;
         let st_s = asr!(self, state)?;
@@ -5168,6 +5226,8 @@ impl RocmDevice {
         let mut pl = prev_len as i32;
         let mut thr = threshold;
         let mut scptr = scalars_ptr;
+        let mut snptr = snap_dst_ptr;
+        let mut rcptr = rec_dst_ptr;
         let block_x = (head_dim as u32).clamp(1, 128).next_power_of_two().min(128);
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let stream = self.launch_compute_kernel(
@@ -5186,6 +5246,8 @@ impl RocmDevice {
                 arg(&mut pl),
                 arg(&mut thr),
                 arg(&mut scptr),
+                arg(&mut snptr),
+                arg(&mut rcptr),
             ],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
@@ -5224,6 +5286,27 @@ impl RocmDevice {
         prev_len: usize,
         scalars_ptr: u64,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        self.inkling2_sconv_dynamic_devseq_snap(
+            x, taps, w_static, state, seq, heads, head_dim, k, prev_len, scalars_ptr, 0, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_sconv_dynamic_devseq_snap(
+        &self,
+        x: &dyn BackendStorage,
+        taps: &dyn BackendStorage,
+        w_static: &dyn BackendStorage,
+        state: &dyn BackendStorage,
+        seq: usize,
+        heads: usize,
+        head_dim: usize,
+        k: usize,
+        prev_len: usize,
+        scalars_ptr: u64,
+        snap_dst_ptr: u64,
+        rec_dst_ptr: u64,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         let x_s = asr!(self, x)?;
         let t_s = asr!(self, taps)?;
         let w_s = asr!(self, w_static)?;
@@ -5257,6 +5340,8 @@ impl RocmDevice {
         let mut kk = k as i32;
         let mut pl = prev_len as i32;
         let mut scptr = scalars_ptr;
+        let mut snptr = snap_dst_ptr;
+        let mut rcptr = rec_dst_ptr;
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let stream = self.launch_compute_kernel(
             "grim_inkling2_sconv_dynamic",
@@ -5274,9 +5359,52 @@ impl RocmDevice {
                 arg(&mut kk),
                 arg(&mut pl),
                 arg(&mut scptr),
+                arg(&mut snptr),
+                arg(&mut rcptr),
             ],
         )?;
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Batched short-conv ring rollback: 1 kernel launch restores all rings described by `descs`.
+    pub fn inkling2_sconv_restore_batch(
+        &self,
+        descs: &[SconvRestoreDesc],
+        keep: usize,
+    ) -> Result<()> {
+        if descs.is_empty() {
+            return Ok(());
+        }
+        let raw_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                descs.as_ptr() as *const u8,
+                std::mem::size_of_val(descs),
+            )
+        };
+        let dt = grim_tensor::dtype::DType {
+            arith: grim_tensor::dtype::ArithType::U8,
+            storage: grim_tensor::dtype::Storage::Native,
+        };
+        let desc_dev = RocmStorage::copy_from_host_raw_bytes(
+            raw_bytes,
+            &Shape::new(vec![raw_bytes.len()]),
+            dt,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut dptr = desc_dev
+            .device_ptr
+            .ok_or_else(|| Error::Backend("sconv_restore_batch: desc ptr".into()))?;
+        let mut n = descs.len() as i32;
+        let mut k = keep as i32;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let _ = self.launch_compute_kernel(
+            "grim_inkling2_sconv_restore_batch",
+            crate::HipDim3::new(descs.len() as u32, 1, 1),
+            crate::HipDim3::new(256, 1, 1),
+            &mut [arg(&mut dptr), arg(&mut n), arg(&mut k)],
+        )?;
+        Ok(())
     }
 
     /// Elementwise in-place residual add `dst += src` on GPU.
