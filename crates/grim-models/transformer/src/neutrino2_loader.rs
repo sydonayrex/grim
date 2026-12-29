@@ -1022,27 +1022,51 @@ pub fn dispatch_neutrino_tb_moe_i8(
             1i32,
         )
     };
-    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_tb_moe_grouped_i8_dot4_on_stream(
-        rocm,
-        a_i8.device_ptr().unwrap_or(0),
-        a_sc.device_ptr().unwrap_or(0),
-        tb_data.device_ptr().unwrap_or(0),
-        tb_index.device_ptr().unwrap_or(0),
-        tb_scale.device_ptr().unwrap_or(0),
-        codebook.device_ptr().unwrap_or(0),
-        group_expert.device_ptr().unwrap_or(0),
-        group_count.device_ptr().unwrap_or(0),
-        group_slots.device_ptr().unwrap_or(0),
-        group_n_active.device_ptr().unwrap_or(0),
-        out.device_ptr().unwrap_or(0),
-        k_top,
-        total_k,
-        rows,
-        cols,
-        a_per_token,
-        rocm.active_stream().cast(),
-    )
-    .map_err(|e| Error::Config(format!("neutrino2: tb_moe_i8 launch failed: {e}")))
+    let use_splitk = std::env::var("GRIM_TB_FAST_SPLITK").ok().as_deref() != Some("0");
+    let res = if use_splitk {
+        grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_tb_moe_grouped_i8_dot4_splitk_on_stream(
+            rocm,
+            a_i8.device_ptr().unwrap_or(0),
+            a_sc.device_ptr().unwrap_or(0),
+            tb_data.device_ptr().unwrap_or(0),
+            tb_index.device_ptr().unwrap_or(0),
+            tb_scale.device_ptr().unwrap_or(0),
+            codebook.device_ptr().unwrap_or(0),
+            group_expert.device_ptr().unwrap_or(0),
+            group_count.device_ptr().unwrap_or(0),
+            group_slots.device_ptr().unwrap_or(0),
+            group_n_active.device_ptr().unwrap_or(0),
+            out.device_ptr().unwrap_or(0),
+            k_top,
+            total_k,
+            rows,
+            cols,
+            a_per_token,
+            rocm.active_stream().cast(),
+        )
+    } else {
+        grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_tb_moe_grouped_i8_dot4_on_stream(
+            rocm,
+            a_i8.device_ptr().unwrap_or(0),
+            a_sc.device_ptr().unwrap_or(0),
+            tb_data.device_ptr().unwrap_or(0),
+            tb_index.device_ptr().unwrap_or(0),
+            tb_scale.device_ptr().unwrap_or(0),
+            codebook.device_ptr().unwrap_or(0),
+            group_expert.device_ptr().unwrap_or(0),
+            group_count.device_ptr().unwrap_or(0),
+            group_slots.device_ptr().unwrap_or(0),
+            group_n_active.device_ptr().unwrap_or(0),
+            out.device_ptr().unwrap_or(0),
+            k_top,
+            total_k,
+            rows,
+            cols,
+            a_per_token,
+            rocm.active_stream().cast(),
+        )
+    };
+    res.map_err(|e| Error::Config(format!("neutrino2: tb_moe_i8 launch failed: {e}")))
 }
 
 /// Device-resident Neutrino-2 `nf_data` matrix (NF3/NF4/NF5 bit-sliced blocks)
