@@ -87,6 +87,8 @@ pub use conversation_checkpoint::{
 };
 
 /// Heterogeneous KV layer grouping and layout metadata.
+pub mod moment_residual;
+
 pub mod layer_groups;
 
 pub use layer_groups::{LayerGroupIdentity, LayerGroupRegistry};
