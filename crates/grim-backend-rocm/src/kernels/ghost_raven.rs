@@ -2929,6 +2929,123 @@ extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_attn_kv4_devl
     }
 }
 
+// Register-accumulated 1-wave (32-lane) KV4 attention for `head_dim == 128`, `d_rel <= 32`.
+// Each lane holds `q_reg[4]` and `o_acc[4]` in registers (`d = b*32 + lane`), eliminating
+// per-token HBM `o_ptr` RMW and all 3 `__syncthreads()` per KV position.
+extern "C" __global__ void __launch_bounds__(32) grim_ghost_raven_attn_kv4_devlen_wave(
+    const float* __restrict__ q,
+    const unsigned char* __restrict__ k_kv4,
+    const unsigned char* __restrict__ v_kv4,
+    const int* __restrict__ kv_len_dev,
+    float* __restrict__ out,
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    float attn_scale,
+    const float* __restrict__ rel_q,
+    const float* __restrict__ rel_proj_t,
+    const float* __restrict__ sinks,
+    int window,
+    int d_rel,
+    int rel_extent)
+{
+    const int hq = blockIdx.x;
+    const int t = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (hq >= n_q_heads) return;
+
+    const int group = n_q_heads / n_kv_heads;
+    const int hkv = hq / group;
+    const int kv_len = *kv_len_dev;
+    const size_t kv_row_bytes = (size_t)n_kv_heads * 80u;
+    const size_t kv_head_off = (size_t)hkv * 80u;
+    const float* q_ptr = q + ((size_t)t * n_q_heads + hq) * 128u;
+    float* o_ptr = out + ((size_t)t * n_q_heads + hq) * 128u;
+
+    if (kv_len <= 0) {
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) o_ptr[b * 32 + lane] = 0.0f;
+        return;
+    }
+
+    float q_reg[4];
+    float o_acc[4];
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        q_reg[b] = q_ptr[b * 32 + lane];
+        o_acc[b] = 0.0f;
+    }
+
+    const int has_rel = (rel_q != nullptr && rel_proj_t != nullptr && d_rel > 0 && rel_extent > 0);
+    const float rel_reg = (has_rel && lane < d_rel)
+        ? rel_q[((size_t)t * n_q_heads + hq) * (size_t)d_rel + lane]
+        : 0.0f;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    const int abs_i = kv_len - (int)gridDim.y + t;
+    const int max_pos = abs_i + 1;
+    const int min_pos = (window > 0 && max_pos > window) ? (max_pos - window) : 0;
+
+    for (int pos = min_pos; pos < max_pos; ++pos) {
+        const unsigned char* k_head = k_kv4 + (size_t)pos * kv_row_bytes + kv_head_off;
+        const unsigned char* v_head = v_kv4 + (size_t)pos * kv_row_bytes + kv_head_off;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const unsigned char* kb = k_head + b * 20;
+            const float ks = *(const float*)kb;
+            const unsigned char byte = kb[4 + (lane >> 1)];
+            const int qn = (lane & 1) ? ((byte >> 4) & 0x0F) : (byte & 0x0F);
+            dot = fmaf(q_reg[b], (float)(qn - 8) * ks, dot);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor(dot, off);
+        }
+        float sc = dot * attn_scale;
+        const int dist = abs_i - pos;
+        if (has_rel && dist >= 0 && dist < rel_extent) {
+            float rdot = (lane < d_rel)
+                ? (rel_reg * rel_proj_t[(size_t)dist * (size_t)d_rel + lane])
+                : 0.0f;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                rdot += __shfl_xor(rdot, off);
+            }
+            sc += rdot;
+        }
+        const float m_new = (sc > m) ? sc : m;
+        const float alpha = (m > -1e20f) ? __expf(m - m_new) : 0.0f;
+        const float p = __expf(sc - m_new);
+        m = m_new;
+        l = l * alpha + p;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const unsigned char* vb = v_head + b * 20;
+            const float vs = *(const float*)vb;
+            const unsigned char byte = vb[4 + (lane >> 1)];
+            const int qn = (lane & 1) ? ((byte >> 4) & 0x0F) : (byte & 0x0F);
+            o_acc[b] = fmaf(p, (float)(qn - 8) * vs, o_acc[b] * alpha);
+        }
+    }
+
+    float scale_o = 0.0f;
+    if (sinks != nullptr) {
+        const float sink_l = sinks[(size_t)t * n_q_heads + hq];
+        const float m_fin = (m > sink_l) ? m : sink_l;
+        const float alpha_s = (m > -1e20f) ? __expf(m - m_fin) : 0.0f;
+        const float denom = l * alpha_s + __expf(sink_l - m_fin);
+        scale_o = (denom > 0.0f) ? (alpha_s / denom) : 0.0f;
+    } else {
+        scale_o = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    }
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        o_ptr[b * 32 + lane] = o_acc[b] * scale_o;
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_neutrino_rot_t(
     const float* __restrict__ src,
     const float* __restrict__ rot_sign,
@@ -4762,6 +4879,7 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_tb_moe_grouped_i8_dot4_r4fast",
     "grim_ghost_raven_tb_moe_grouped_i8_dot4_allrates",
     "grim_ghost_raven_attn_kv4_devlen",
+    "grim_ghost_raven_attn_kv4_devlen_wave",
     "grim_ghost_raven_kv4_append_devlen",
     "grim_ghost_raven_neutrino_rot_t",
     "grim_ghost_raven_neutrino_rot_t_i8",
@@ -5114,7 +5232,17 @@ pub fn launch_ghost_raven_attn_kv4_devlen_on_stream(
     rel_extent: i32,
     stream: HipStream,
 ) -> Result<()> {
-    let block = 128u32;
+    let use_wave = head_dim == 128
+        && d_rel <= 32
+        && !matches!(
+            std::env::var("GRIM_KV4_ATTN_WAVE").ok().as_deref(),
+            Some("0" | "false" | "off" | "no")
+        );
+    let (kname, block) = if use_wave {
+        ("grim_ghost_raven_attn_kv4_devlen_wave", 32u32)
+    } else {
+        ("grim_ghost_raven_attn_kv4_devlen", 128u32)
+    };
     let grid = HipDim3::new(n_q_heads.max(1) as u32, seq.max(1) as u32, 1);
     let mut qp = q_ptr;
     let mut kp = k_kv4_ptr;
@@ -5149,7 +5277,7 @@ pub fn launch_ghost_raven_attn_kv4_devlen_on_stream(
         arg(&mut re),
     ];
     match device.launch_compute_kernel_on_stream(
-        "grim_ghost_raven_attn_kv4_devlen",
+        kname,
         grid,
         HipDim3::new(block, 1, 1),
         &mut params,
@@ -5159,7 +5287,7 @@ pub fn launch_ghost_raven_attn_kv4_devlen_on_stream(
         Ok(_) => Ok(()),
         Err(e) if format!("{e}").contains("not pre-resolved") => device
             .launch_compute_kernel(
-                "grim_ghost_raven_attn_kv4_devlen",
+                kname,
                 grid,
                 HipDim3::new(block, 1, 1),
                 &mut params,
