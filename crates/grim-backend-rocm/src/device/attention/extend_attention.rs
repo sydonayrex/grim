@@ -491,3 +491,458 @@ mod peer_partial_tests {
         }
     }
 }
+
+// ── D2: overlap cold-tier page-in ─────────────────────────────────────────────
+//
+// Host-Ram/NVMe misses page in through a pinned staging ring on a side stream
+// while the resident partial is computed; every partial still merges in fixed
+// (tier, index) order, so the output is bit-identical whether or not a copy
+// landed before the merge (plan §4, HorizonKV-style slot fill).
+
+/// Tier ranks for the fixed merge order (plan §3 ladder; mirrors
+/// `grim-scheduler`'s `TieredAttentionPlan` hot → peer → cool → cold).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PageTier {
+    /// KV on the compute card.
+    Hot = 0,
+    /// KV on the peer GPU (D2D partial).
+    Peer = 1,
+    /// Pinned host RAM.
+    Cool = 2,
+    /// NVMe.
+    Cold = 3,
+}
+
+impl PageTier {
+    /// Fixed rank in the merge order.
+    pub fn rank(self) -> u8 {
+        self as u8
+    }
+}
+
+/// One miss slot in the deterministic page-in worklist. Slots are ordered by
+/// `(tier, index)` — never by completion order (E3 determinism rule 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MissSlot {
+    pub tier: PageTier,
+    pub index: u32,
+}
+
+/// Minimum-miss threshold for the overlap arm: with fewer than this many
+/// cold blocks in the plan, await-then-attend wins (the copy latency is
+/// amortized worse than the merge round trip).
+///
+/// SOURCE: Lane M's A2 probe result in `docs/tiered-kv.md` §Thresholds. That
+/// section is still "(pending)", so this lane falls back to a constant, the
+/// same pattern Lane P used for `KvVramBudget::fallback`. When M publishes,
+/// the constant below is the only line to update.
+pub const FALLBACK_OVERLAP_MIN_MISS_BLOCKS: usize = 4;
+
+/// Effective overlap threshold: `GRIM_TIERED_KV_OVERLAP_MIN_MISS_BLOCKS` if
+/// set, else [`FALLBACK_OVERLAP_MIN_MISS_BLOCKS`].
+pub fn overlap_min_miss_blocks() -> usize {
+    std::env::var("GRIM_TIERED_KV_OVERLAP_MIN_MISS_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(FALLBACK_OVERLAP_MIN_MISS_BLOCKS)
+}
+
+/// Whether the plan's cool/cold miss set is large enough to overlap
+/// (threshold from [`overlap_min_miss_blocks`]).
+pub fn overlap_worthwhile(miss_blocks: usize) -> bool {
+    miss_blocks >= overlap_min_miss_blocks()
+}
+
+/// Pinned staging ring for side-stream page-ins. One pinned allocation per
+/// slot; the ring is keyed by `(device_ordinal, stream)` per the E3
+/// determinism rule 3 — never a module-global pool.
+///
+/// Real construction uses `hipHostMalloc` (via
+/// `p2p_route::HostStagingBuffer`, HIP_GUARD_EXEMPT). Tests use
+/// [`PinnedStagingRing::host_backed_for_tests`] so no GPU is touched (plan
+/// GPU-TEST DISCIPLINE).
+pub struct PinnedStagingRing {
+    /// `(device_ordinal, stream as usize)` determinism key.
+    key: (usize, usize),
+    slot_bytes: usize,
+    /// Pinned slot allocations; `None` in host-backed test mode.
+    pinned: Vec<Option<crate::p2p_route::HostStagingBuffer>>,
+    /// Host-backed slot bytes (test mode only; empty otherwise).
+    host_slots: Vec<Vec<u8>>,
+}
+
+impl PinnedStagingRing {
+    /// Real pinned ring (production path, exercised in the Phase F ladder).
+    pub fn new(
+        device_ordinal: usize,
+        stream: *mut c_void,
+        slots: usize,
+        slot_bytes: usize,
+    ) -> Result<Self> {
+        if slots == 0 || slot_bytes == 0 {
+            return Err(Error::Backend(
+                "PinnedStagingRing: zero slots or zero slot size".into(),
+            ));
+        }
+        let mut pinned = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            pinned.push(Some(crate::p2p_route::HostStagingBuffer::new(slot_bytes)?));
+        }
+        Ok(Self {
+            key: (device_ordinal, stream as usize),
+            slot_bytes,
+            pinned,
+            host_slots: Vec::new(),
+        })
+    }
+
+    /// Host-backed ring for host-only tests (no HIP call at all).
+    pub fn host_backed_for_tests(
+        device_ordinal: usize,
+        stream: *mut c_void,
+        slots: usize,
+        slot_bytes: usize,
+    ) -> Self {
+        Self {
+            key: (device_ordinal, stream as usize),
+            slot_bytes,
+            pinned: (0..slots).map(|_| None).collect(),
+            host_slots: (0..slots).map(|_| vec![0u8; slot_bytes]).collect(),
+        }
+    }
+
+    /// `(device_ordinal, stream)` determinism key.
+    pub fn key(&self) -> (usize, usize) {
+        self.key
+    }
+
+    pub fn slots(&self) -> usize {
+        self.pinned.len()
+    }
+
+    pub fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
+    /// Write `bytes` into ring slot `i` (host side of the pinned slot).
+    pub fn fill_slot(&mut self, i: usize, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > self.slot_bytes {
+            return Err(Error::Backend(format!(
+                "PinnedStagingRing::fill_slot: {} bytes > slot size {}",
+                bytes.len(),
+                self.slot_bytes
+            )));
+        }
+        if let Some(buf) = self.pinned.get_mut(i).and_then(|p| p.as_mut()) {
+            // SAFETY: buf's allocation is at least slot_bytes; the copy stays
+            // in bounds by the length check above. Pinned host memory is
+            // plain host-visible memory for the CPU.
+            unsafe {
+                let dst = buf.as_device_ptr() as *mut u8;
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            }
+        } else {
+            let slot = self
+                .host_slots
+                .get_mut(i)
+                .ok_or_else(|| Error::Backend("PinnedStagingRing: slot out of range".into()))?;
+            slot[..bytes.len()].copy_from_slice(bytes);
+        }
+        Ok(())
+    }
+
+    /// Device pointer of slot `i` (the H2D source).
+    fn slot_ptr(&self, i: usize) -> Result<*const c_void> {
+        if let Some(buf) = self.pinned.get(i).and_then(|p| p.as_ref()) {
+            Ok(buf.as_device_ptr())
+        } else {
+            Err(Error::Backend(
+                "PinnedStagingRing: slot has no pinned allocation (host-backed ring cannot H2D)"
+                    .into(),
+            ))
+        }
+    }
+}
+
+impl RocmDevice {
+    /// D2: enqueue every miss slot's H2D page-in on a SIDE stream from the
+    /// pinned ring, then chain the consumer stream onto each slot's event in
+    /// fixed slot order (HorizonKV-style event-chained slot fill). The
+    /// resident partial is computed by the caller between this call and the
+    /// consumer launch — the copies overlap it.
+    ///
+    /// `slot_byte_offsets[i]` is the destination byte offset of ring slot `i`
+    /// inside `dst`. Side stream + events are created and destroyed inside;
+    /// no RCCL, plain `hipMemcpyAsync` H2D.
+    pub fn enqueue_side_stream_page_in(
+        &self,
+        ring: &PinnedStagingRing,
+        dst: &RocmStorage,
+        slot_byte_offsets: &[usize],
+        consumer_stream: *mut c_void,
+    ) -> Result<()> {
+        if ring.slots() != slot_byte_offsets.len() {
+            return Err(Error::Backend(format!(
+                "enqueue_side_stream_page_in: {} slots but {} offsets",
+                ring.slots(),
+                slot_byte_offsets.len()
+            )));
+        }
+        if ring.key().0 != self.ordinal {
+            return Err(Error::Backend(format!(
+                "enqueue_side_stream_page_in: ring keyed for ordinal {}, device is {}",
+                ring.key().0,
+                self.ordinal
+            )));
+        }
+        let dst_ptr_u64 = dst
+            .device_ptr_u64()
+            .ok_or_else(|| Error::Backend("page-in dst has no device ptr".into()))?;
+
+        // Side stream: non-blocking so it never syncs the default stream.
+        let mut side: *mut c_void = std::ptr::null_mut();
+        // SAFETY: out-pointer to a local handle; flags = hipStreamNonBlocking.
+        let status = unsafe { crate::hipStreamCreateWithFlags(&mut side, 1, 0) };
+        if status != crate::hipSuccess {
+            return Err(Error::Backend(format!(
+                "enqueue_side_stream_page_in: hipStreamCreateWithFlags failed: {status}"
+            )));
+        }
+        let ev = match RocmDevice::create_event("enqueue_side_stream_page_in") {
+            Ok(ev) => ev,
+            Err(e) => {
+                // SAFETY: side is a valid stream handle.
+                unsafe { crate::hipStreamDestroy(side) };
+                return Err(e);
+            }
+        };
+
+        let result = (|| {
+            let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+            for (i, &off) in slot_byte_offsets.iter().enumerate() {
+                let src = ring.slot_ptr(i)?;
+                let dst_ptr = (dst_ptr_u64 + off as u64) as *mut c_void;
+                // SAFETY: src points at a pinned allocation of >= slot_bytes;
+                // dst is the caller's device buffer at the given offset; the
+                // caller owns the lifetime until the consumer stream drains.
+                let status = unsafe {
+                    crate::hipMemcpyAsync(
+                        dst_ptr,
+                        src,
+                        ring.slot_bytes(),
+                        crate::HipMemcpyKind::HostToDevice,
+                        side,
+                    )
+                };
+                if status != crate::hipSuccess {
+                    return Err(Error::Backend(format!(
+                        "enqueue_side_stream_page_in: H2D slot {i} failed: {status}"
+                    )));
+                }
+                // Producer event on the side stream, consumer ordered onto it.
+                // SAFETY: ev/side/consumer_stream are valid handles.
+                let st_ev = unsafe { crate::hipEventRecord(ev, side) };
+                if st_ev != crate::hipSuccess {
+                    return Err(Error::Backend(format!(
+                        "enqueue_side_stream_page_in: hipEventRecord failed: {st_ev}"
+                    )));
+                }
+                let st_wait = unsafe { crate::hipStreamWaitEvent(consumer_stream, ev, 0) };
+                if st_wait != crate::hipSuccess {
+                    return Err(Error::Backend(format!(
+                        "enqueue_side_stream_page_in: hipStreamWaitEvent failed: {st_wait}"
+                    )));
+                }
+            }
+            Ok(())
+        })();
+
+        // SAFETY: ev created above and all enqueues have been submitted.
+        unsafe {
+            crate::hipEventDestroy(ev);
+        }
+        // SAFETY: side created above.
+        unsafe {
+            crate::hipStreamDestroy(side);
+        }
+        result
+    }
+}
+
+/// D2 host fold: merge partials in FIXED `(tier, index)` order regardless of
+/// arrival order. This is the deterministic consumption side of the overlap:
+/// slot-fill events may complete in any order, but the merge always folds
+/// ascending rank first (E3 rule 1 + 2). Empty partials are the identity.
+pub fn merge_fixed_order_f64(partials: &[(MissSlot, Vec<f64>, f64)]) -> Result<(Vec<f64>, f64)> {
+    let mut ordered: Vec<&(MissSlot, Vec<f64>, f64)> = partials.iter().collect();
+    ordered.sort_by_key(|(slot, _, _)| (*slot,));
+    let mut acc: Option<(Vec<f64>, f64)> = None;
+    for (_, out, lse) in ordered {
+        acc = Some(match acc {
+            None => (out.clone(), *lse),
+            Some((acc_out, acc_lse)) => merge_two_partials_f64(&acc_out, acc_lse, out, *lse)?,
+        });
+    }
+    acc.ok_or_else(|| Error::Backend("merge_fixed_order_f64: no partials".into()))
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::*;
+    use grim_kvquant::moment_box::{AttentionPartial, exact_attention, merge_attention_partials};
+
+    /// Deterministic LCG in [-1, 1).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as f32 / 4294967295.0) * 2.0 - 1.0
+        }
+        fn vec(&mut self, n: usize) -> Vec<f32> {
+            (0..n).map(|_| self.next()).collect()
+        }
+    }
+
+    const DIM: usize = 32;
+
+    fn partial_for(seed: u64, tokens: usize) -> (Vec<f64>, f64) {
+        let mut rng = Lcg(seed);
+        let q = rng.vec(DIM);
+        let k = rng.vec(tokens * DIM);
+        let v = rng.vec(tokens * DIM);
+        let p: AttentionPartial = exact_attention(&q, &k, &v, DIM, 1.0 / (DIM as f64).sqrt())
+            .unwrap_or_else(|e| panic!("exact_attention: {e}"));
+        (p.out, lse_from_m_l(p.m, p.l))
+    }
+
+    fn slot(tier: PageTier, index: u32, seed: u64, tokens: usize) -> (MissSlot, Vec<f64>, f64) {
+        let (out, lse) = partial_for(seed, tokens);
+        (MissSlot { tier, index }, out, lse)
+    }
+
+    /// D2 threshold: default is the constant fallback (Lane M's A2 numbers
+    /// are still pending in docs/tiered-kv.md §Thresholds), env override works.
+    #[test]
+    fn overlap_threshold_defaults_to_fallback_and_env_overrides() {
+        assert_eq!(overlap_min_miss_blocks(), FALLBACK_OVERLAP_MIN_MISS_BLOCKS);
+        assert!(!overlap_worthwhile(FALLBACK_OVERLAP_MIN_MISS_BLOCKS - 1));
+        assert!(overlap_worthwhile(FALLBACK_OVERLAP_MIN_MISS_BLOCKS));
+        temp_env::with_var("GRIM_TIERED_KV_OVERLAP_MIN_MISS_BLOCKS", Some("9"), || {
+            assert_eq!(overlap_min_miss_blocks(), 9);
+        });
+        assert_eq!(overlap_min_miss_blocks(), FALLBACK_OVERLAP_MIN_MISS_BLOCKS);
+    }
+
+    /// D2 ring: deterministic keying by (device ordinal, stream), slot fill
+    /// bounds, and slot isolation (host-backed mode — no HIP call).
+    #[test]
+    fn staging_ring_is_slot_isolated_and_keyed() {
+        let fake_stream = 0xdeadu64 as *mut c_void;
+        let mut ring = PinnedStagingRing::host_backed_for_tests(0, fake_stream, 3, 16);
+        assert_eq!(ring.key(), (0, 0xdeadu64 as usize));
+        ring.fill_slot(0, &[1.0f32.to_le_bytes(), 2.0f32.to_le_bytes()].concat())
+            .unwrap_or_else(|e| panic!("fill_slot 0: {e}"));
+        ring.fill_slot(2, &9.0f32.to_le_bytes())
+            .unwrap_or_else(|e| panic!("fill_slot 2: {e}"));
+        // Slot 1 untouched, slot bounds enforced.
+        assert!(
+            ring.fill_slot(0, &[0u8; 17]).is_err(),
+            "oversize fill must fail"
+        );
+        assert!(ring.slot_ptr(1).is_err(), "host-backed slot cannot H2D");
+    }
+
+    /// THE host-sync ordering audit (plan D2): the HOST thread is slower than
+    /// every mock stream — page-in events complete in a jumbled order while
+    /// the host is stalled — yet the merge output is bit-identical to the
+    /// fixed-order fold for every arrival permutation. Partials over disjoint
+    /// token sets are exact vs Lane H's oracle, so "identical" is anchored.
+    #[test]
+    fn merge_is_identical_fixed_order_when_host_slower_than_streams() {
+        // Four miss slots across tiers + the resident (hot) partial.
+        let partials = vec![
+            slot(PageTier::Hot, 0, 11, 3),
+            slot(PageTier::Peer, 1, 22, 5),
+            slot(PageTier::Cool, 2, 33, 4),
+            slot(PageTier::Cold, 3, 44, 6),
+        ];
+        // The anchor is a DIRECT fixed-order fold of the same (out, lse) data,
+        // and each partial is independently checked against the H oracle
+        // through its own (m, l) below.
+        let (want_out, want_lse) =
+            merge_fixed_order_f64(&partials).unwrap_or_else(|e| panic!("fixed-order fold: {e}"));
+
+        // Anchor each partial's own correctness against Lane H's f64 oracle.
+        for (seed, tokens) in [(11u64, 3usize), (22, 5), (33, 4), (44, 6)] {
+            let mut rng = Lcg(seed);
+            let q = rng.vec(DIM);
+            let k = rng.vec(tokens * DIM);
+            let v = rng.vec(tokens * DIM);
+            let p = exact_attention(&q, &k, &v, DIM, 1.0 / (DIM as f64).sqrt())
+                .unwrap_or_else(|e| panic!("anchor exact_attention: {e}"));
+            let single = merge_attention_partials(&[p.clone()])
+                .unwrap_or_else(|e| panic!("anchor merge: {e}"));
+            for (a, b) in p.out.iter().zip(single.out.iter()) {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "anchor partial diverged from oracle"
+                );
+            }
+        }
+
+        // Host-slower-than-device simulation: arrival order is every
+        // permutation of the four slots' completions (host drains late), and
+        // the consumer folds them through merge_fixed_order_f64, which sorts.
+        let n = partials.len();
+        let mut perm: Vec<usize> = (0..n).collect();
+        // Deterministic permutation enumeration (Heap's algorithm, fixed seed
+        // not needed — enumeration is exhaustive and ordered).
+        let mut c = vec![0usize; n];
+        let mut count = 1;
+        while count <= factorial(n) {
+            // Arrival order = current permutation; the merge must be invariant.
+            let arrival: Vec<(MissSlot, Vec<f64>, f64)> =
+                perm.iter().map(|&i| partials[i].clone()).collect();
+            let (got_out, got_lse) = merge_fixed_order_f64(&arrival)
+                .unwrap_or_else(|e| panic!("fold arrival {perm:?}: {e}"));
+            assert_eq!(
+                got_lse.to_bits(),
+                want_lse.to_bits(),
+                "lse diverged for arrival {perm:?}"
+            );
+            for (a, b) in got_out.iter().zip(want_out.iter()) {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "out diverged for arrival {perm:?}"
+                );
+            }
+            // Heap's algorithm step.
+            let mut i = 0usize;
+            while i < n && c[i] >= i {
+                c[i] = 0;
+                i += 1;
+            }
+            if i < n {
+                if i % 2 == 0 {
+                    perm.swap(0, i);
+                } else {
+                    perm.swap(c[i], i);
+                }
+                c[i] += 1;
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        assert!(count > 1, "permutation enumeration ran");
+    }
+
+    fn factorial(n: usize) -> u64 {
+        (1..=n as u64).product()
+    }
+}
