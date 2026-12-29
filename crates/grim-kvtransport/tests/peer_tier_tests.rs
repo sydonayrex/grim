@@ -226,3 +226,205 @@ fn nvme_demote_then_peer_demote_transitions() {
         "peer tier wins once committed"
     );
 }
+
+// ── Fix-lane regression tests (cross-review Lane P) ──────────────────────────
+
+/// P0: demote_to_peer → demote_to_host must release the arena slot. On the
+/// old code peer_used_bytes never dropped (permanent slot leak).
+#[test]
+fn demote_to_peer_then_host_releases_peer_slot() {
+    let mut mgr = make_manager();
+    mgr.set_peer_arena(mock_arena(4));
+    let (k, v) = sample_block(21);
+    mgr.demote_to_peer(1, &k, &v).unwrap();
+    assert_eq!(mgr.peer_used_bytes(), 2 * BLOCK_BYTES);
+    mgr.demote_to_host(1, k.clone(), v.clone()).unwrap();
+    assert_eq!(
+        mgr.peer_used_bytes(),
+        0,
+        "leaving the peer tier must release the arena slot"
+    );
+    assert_eq!(mgr.get_tier(1), Some(CacheTier::HostRam));
+}
+
+/// P0: the promote_from_peer seam — tier returns to Gpu, the peer slot is
+/// released, and the data round-trips so the caller can write it to hot.
+#[test]
+fn promote_from_peer_releases_slot_and_returns_data() {
+    let mut mgr = make_manager();
+    mgr.set_peer_arena(mock_arena(4));
+    let (k, v) = sample_block(23);
+    mgr.demote_to_peer(2, &k, &v).unwrap();
+    let (rk, rv) = mgr.promote_from_peer(2).unwrap().expect("promoted data");
+    assert_eq!(rk, k);
+    assert_eq!(rv, v);
+    assert_eq!(mgr.get_tier(2), Some(CacheTier::Gpu));
+    assert_eq!(mgr.peer_used_bytes(), 0);
+    // Non-peer ids promote to Ok(None), not an error.
+    assert!(mgr.promote_from_peer(999).unwrap().is_none());
+}
+
+/// P0: demote_to_peer → evict releases the slot (any tier, not just
+/// evict-while-PeerGpu via the tier map).
+#[test]
+fn evict_after_peer_demote_releases_slot() {
+    let mut mgr = make_manager();
+    mgr.set_peer_arena(mock_arena(4));
+    let (k, v) = sample_block(25);
+    mgr.demote_to_peer(3, &k, &v).unwrap();
+    mgr.evict(3);
+    assert_eq!(mgr.peer_used_bytes(), 0);
+}
+
+/// P0: a full demote → promote → re-demote cycle must succeed with correct
+/// accounting (the slot released by the promote must be reusable).
+#[test]
+fn re_demote_after_promote_succeeds() {
+    let mut mgr = make_manager();
+    mgr.set_peer_arena(mock_arena(1)); // single-slot arena
+    let (k, v) = sample_block(27);
+    mgr.demote_to_peer(4, &k, &v).unwrap();
+    mgr.promote_from_peer(4).unwrap().unwrap();
+    assert_eq!(mgr.peer_used_bytes(), 0);
+    mgr.demote_to_peer(4, &k, &v).unwrap();
+    assert_eq!(mgr.get_tier(4), Some(CacheTier::PeerGpu));
+    assert_eq!(mgr.peer_used_bytes(), 2 * BLOCK_BYTES);
+}
+
+/// P0 fix 3: an uncommitted receipt must be a hard error in every build —
+/// no tier change, no phase pollution past the commit point.
+#[test]
+fn uncommitted_receipt_fails_demote_without_tier_change() {
+    use grim_core::error::Result;
+    use grim_kvtransport::{PeerBufferHandle, PeerCopyPhase, PeerCopyReceipt};
+
+    /// Mock backend that copies like the host mock but always reports an
+    /// UNCOMMITTED receipt (a broken commit-phase implementation).
+    struct UncommittedArena(HostMockPeerArena);
+    impl PeerKvArena for UncommittedArena {
+        fn ordinal(&self) -> i32 {
+            self.0.ordinal()
+        }
+        fn capacity_bytes(&self) -> usize {
+            self.0.capacity_bytes()
+        }
+        fn used_bytes(&self) -> usize {
+            self.0.used_bytes()
+        }
+        fn slot_handle(&self, id: usize) -> Option<Arc<dyn PeerBufferHandle>> {
+            self.0.slot_handle(id)
+        }
+        fn demote(&self, id: usize, src: &[u8]) -> Result<PeerCopyReceipt> {
+            let mut r = self.0.demote(id, src)?;
+            r.committed = false;
+            Ok(r)
+        }
+        fn retrieve(&self, id: usize, dst: &mut [u8]) -> Result<PeerCopyReceipt> {
+            self.0.retrieve(id, dst)
+        }
+        fn release(&self, id: usize) -> Result<bool> {
+            self.0.release(id)
+        }
+        fn phases(&self) -> Vec<PeerCopyPhase> {
+            self.0.phases()
+        }
+    }
+
+    let arena = std::sync::Arc::new(UncommittedArena(HostMockPeerArena::new(
+        1,
+        4 * 2 * BLOCK_BYTES,
+    )));
+    let mut mgr = make_manager();
+    mgr.set_peer_arena(arena);
+    let (k, v) = sample_block(29);
+    let err = mgr.demote_to_peer(5, &k, &v).expect_err("must fail loud");
+    assert!(
+        format!("{err}").contains("uncommitted"),
+        "error must name the uncommitted receipt: {err}"
+    );
+    assert_eq!(
+        mgr.get_tier(5),
+        None,
+        "uncommitted demote must not book a PeerGpu tier"
+    );
+    assert_eq!(
+        mgr.peer_used_bytes(),
+        2 * BLOCK_BYTES,
+        "slot bytes reserved"
+    );
+}
+
+/// P2 fix 7 (PROBE6): replacing the arena releases the old arena's slots for
+/// PeerGpu-tier blocks.
+#[test]
+fn set_peer_arena_replacement_releases_old_arena_slots() {
+    let old = mock_arena(4);
+    let mut mgr = make_manager();
+    mgr.set_peer_arena(old.clone());
+    let (k, v) = sample_block(31);
+    mgr.demote_to_peer(6, &k, &v).unwrap();
+    mgr.set_peer_arena(mock_arena(4));
+    assert_eq!(
+        old.used_bytes(),
+        0,
+        "replaced arena must not keep booked slots"
+    );
+    assert_eq!(
+        mgr.peer_used_bytes(),
+        0,
+        "new arena starts empty; peer residency is invalidated"
+    );
+    assert_eq!(
+        mgr.get_tier(6),
+        None,
+        "tier reset: the bytes lived in the replaced arena"
+    );
+}
+
+/// P2 fix 6: demote_to_peer clears stale NVMe entries and files (no tier
+/// desync, no orphan spill files).
+#[test]
+fn demote_to_peer_clears_stale_nvme_entries_and_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "grim_peer_tier_nvme_clear_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut mgr = LocalSpillManager::new(dir.clone(), BLOCK_ELEMS).unwrap();
+    mgr.set_peer_arena(mock_arena(4));
+    let (k, v) = sample_block(33);
+    mgr.demote_to_host(7, k.clone(), v.clone()).unwrap();
+    mgr.demote_to_nvme(7).unwrap();
+    let nvme_path = dir.join("kv_block_7.bin");
+    assert!(nvme_path.exists());
+    mgr.demote_to_peer(7, &k, &v).unwrap();
+    assert_eq!(mgr.get_tier(7), Some(CacheTier::PeerGpu));
+    assert!(
+        !nvme_path.exists(),
+        "stale NVMe spill file must be deleted, not orphaned"
+    );
+    assert!(
+        mgr.retrieve_from_peer(7).unwrap().is_some(),
+        "peer tier remains the live copy"
+    );
+}
+
+/// P2 fix 5: re-demoting the same id with a SMALLER payload must keep
+/// used_bytes correct (the old `delta - old_len` arithmetic underflowed the
+/// capacity check and could corrupt used_bytes).
+#[test]
+fn mock_arena_re_demote_with_smaller_payload_keeps_accounting() {
+    let arena = HostMockPeerArena::new(1, 1024);
+    arena.demote(1, &[0u8; 512]).unwrap();
+    assert_eq!(arena.used_bytes(), 512);
+    arena.demote(1, &[0u8; 128]).unwrap();
+    assert_eq!(
+        arena.used_bytes(),
+        128,
+        "re-demote with a smaller payload replaces, not accumulates"
+    );
+    arena.demote(1, &[0u8; 900]).unwrap();
+    assert_eq!(arena.used_bytes(), 900);
+}

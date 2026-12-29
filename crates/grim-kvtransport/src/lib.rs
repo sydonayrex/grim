@@ -83,6 +83,9 @@ impl LocalSpillManager {
             )));
         }
         self.host_ram_cache.insert(block_id, (k, v));
+        // Tier exit: if the arena still holds a slot for this id (the
+        // demote-from-peer path), release it — P0 slot-leak fix.
+        self.release_peer_slot_if_held(block_id);
         self.block_tiers.insert(block_id, CacheTier::HostRam);
         Ok(())
     }
@@ -90,15 +93,70 @@ impl LocalSpillManager {
     /// Attach (or replace) the peer-GPU KV arena backend. Real HIP backends
     /// live in the GPU lanes (Lane G wires `grim-backend-rocm` buffers to
     /// [`PeerKvArena`]); host-mocked tests use [`HostMockPeerArena`].
+    ///
+    /// Replacement semantics (probe PROBE6): slots held by `PeerGpu`-tier
+    /// blocks in the OLD arena are released, so a replaced arena never leaks
+    /// its occupancy. Peer residency is invalidated for those blocks — their
+    /// bytes live in the old arena — and their tier resets to unmanaged
+    /// (`None`); callers must re-demote them into the new arena.
     pub fn set_peer_arena(&mut self, arena: Arc<dyn PeerKvArena>) {
+        let peer_ids: Vec<BlockId> = self
+            .block_tiers
+            .iter()
+            .filter(|(_, t)| **t == CacheTier::PeerGpu)
+            .map(|(&id, _)| id)
+            .collect();
+        if let Some(old) = self.peer_arena.take() {
+            for id in peer_ids {
+                if let Err(e) = old.release(id) {
+                    eprintln!(
+                        "[grim-kvtransport] set_peer_arena: releasing block {id} in the \
+                         replaced arena failed: {e}"
+                    );
+                }
+                self.block_tiers.remove(&id);
+            }
+        }
         self.peer_arena = Some(arena);
+    }
+
+    /// Releases the peer arena slot for `block_id` whenever the arena holds
+    /// one, regardless of the block's current bookkeeping tier. Every
+    /// transition that moves a block off [`CacheTier::PeerGpu`] must call
+    /// this: the tier map does not own the arena slot, and skipping the
+    /// release leaks peer occupancy permanently (P0 slot-leak fix). Release
+    /// failures are surfaced (logged), never silently swallowed with
+    /// `let _ =`.
+    fn release_peer_slot_if_held(&self, block_id: BlockId) {
+        if let Some(arena) = self.peer_arena.as_ref() {
+            if let Err(e) = arena.release(block_id) {
+                eprintln!("[grim-kvtransport] peer slot release for block {block_id} failed: {e}");
+            }
+        }
+    }
+
+    /// Removes stale NVMe entries (raw, compressed, packed) for `block_id`,
+    /// deleting the spill files. Called when a block re-enters a tier that
+    /// supersedes its NVMe copy, so no orphan files or tier-map/physical
+    /// desync remain.
+    fn clear_nvme_entries(&mut self, block_id: BlockId) {
+        if let Some(path) = self.nvme_cache.remove(&block_id) {
+            let _ = fs::remove_file(path);
+        }
+        if let Some(path) = self.nvme_compressed.remove(&block_id) {
+            let _ = fs::remove_file(path);
+        }
+        if let Some(path) = self.nvme_packed.remove(&block_id) {
+            let _ = fs::remove_file(path);
+        }
     }
 
     /// Demotes a block from GPU memory to the peer GPU card (D2D copy into the
     /// peer arena, event-chained on a side stream: pin control metadata →
     /// record producer event → async peer copy → consumer wait → commit slot).
     /// Tier becomes [`CacheTier::PeerGpu`] only after the backend commits the
-    /// slot state.
+    /// slot state. An uncommitted receipt is a hard error in every build — the
+    /// tier must never claim PeerGpu for bytes that were not committed.
     pub fn demote_to_peer(&mut self, block_id: BlockId, k: &[f32], v: &[f32]) -> Result<()> {
         if k.len() != self.block_elems || v.len() != self.block_elems {
             return Err(Error::KvCache(format!(
@@ -120,15 +178,44 @@ impl LocalSpillManager {
             bytes.extend_from_slice(&f.to_le_bytes());
         }
         let receipt = arena.demote(block_id, &bytes)?;
-        debug_assert!(receipt.committed, "peer slot must be committed on success");
+        if !receipt.committed {
+            // Hard error, not debug_assert: an uncommitted slot must not be
+            // booked as peer-resident in release builds either.
+            return Err(Error::KvCache(format!(
+                "demote_to_peer: backend returned an uncommitted receipt for block \
+                 {block_id} (event {})",
+                receipt.producer_event
+            )));
+        }
 
         // Peer tier is exclusive per block id, mirroring the raw/compressed
-        // host maps' mutual exclusivity.
+        // host maps' mutual exclusivity: drop superseded host copies AND any
+        // stale NVMe spill files for this id.
         self.host_ram_cache.remove(&block_id);
         self.compressed_host.remove(&block_id);
         self.packed_host.remove(&block_id);
+        self.clear_nvme_entries(block_id);
         self.block_tiers.insert(block_id, CacheTier::PeerGpu);
         Ok(())
+    }
+
+    /// Promotes a peer-resident block back to the hot (compute) card: the tier
+    /// returns to [`CacheTier::Gpu`] and the peer arena slot is released
+    /// (probe-confirmed leak seam: promotion used to leave the slot booked
+    /// forever). The block's contents are read back and returned so the caller
+    /// can write them into the hot card's KV segments — the read is
+    /// non-destructive to the returned data.
+    /// Returns `Ok(None)` when the block is not in the peer tier.
+    pub fn promote_from_peer(&mut self, block_id: BlockId) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        if self.block_tiers.get(&block_id).copied() != Some(CacheTier::PeerGpu) {
+            return Ok(None);
+        }
+        let data = self.retrieve_from_peer(block_id)?.ok_or_else(|| {
+            Error::KvCache("promote_from_peer: peer tier bookkeeping desync".into())
+        })?;
+        self.release_peer_slot_if_held(block_id);
+        self.block_tiers.insert(block_id, CacheTier::Gpu);
+        Ok(Some(data))
     }
 
     /// Retrieves a block's contents from the peer GPU arena (D2D read-back).
@@ -201,6 +288,9 @@ impl LocalSpillManager {
             }
 
             self.nvme_cache.insert(block_id, file_path);
+            // Tier exit from PeerGpu (host→NVMe after a peer residency):
+            // release the arena slot — P0 slot-leak fix.
+            self.release_peer_slot_if_held(block_id);
             self.block_tiers.insert(block_id, CacheTier::NvMe);
         }
         Ok(())
@@ -275,6 +365,8 @@ impl LocalSpillManager {
         self.host_ram_cache.remove(&block_id);
         self.nvme_cache.remove(&block_id);
         self.compressed_host.insert(block_id, blob);
+        // Tier exit from PeerGpu: release the arena slot — P0 slot-leak fix.
+        self.release_peer_slot_if_held(block_id);
         self.block_tiers.insert(block_id, CacheTier::HostRam);
         Ok(())
     }
@@ -307,6 +399,8 @@ impl LocalSpillManager {
             return Err(Error::KvCache(format!("atomic rename failed: {e}")));
         }
         self.nvme_compressed.insert(block_id, file_path);
+        // Tier exit from PeerGpu: release the arena slot — P0 slot-leak fix.
+        self.release_peer_slot_if_held(block_id);
         self.block_tiers.insert(block_id, CacheTier::NvMe);
         Ok(())
     }
@@ -354,6 +448,8 @@ impl LocalSpillManager {
         self.nvme_cache.remove(&block_id);
         self.nvme_compressed.remove(&block_id);
         self.packed_host.insert(block_id, (format, bytes));
+        // Tier exit from PeerGpu: release the arena slot — P0 slot-leak fix.
+        self.release_peer_slot_if_held(block_id);
         self.block_tiers.insert(block_id, CacheTier::HostRam);
         Ok(())
     }
@@ -391,6 +487,8 @@ impl LocalSpillManager {
             return Err(Error::KvCache(format!("atomic rename failed: {e}")));
         }
         self.nvme_packed.insert(block_id, file_path);
+        // Tier exit from PeerGpu: release the arena slot — P0 slot-leak fix.
+        self.release_peer_slot_if_held(block_id);
         self.block_tiers.insert(block_id, CacheTier::NvMe);
         Ok(())
     }
@@ -434,13 +532,12 @@ impl LocalSpillManager {
         Ok(None)
     }
 
-    /// Evicts / deletes a block entirely from tiered caches.
+    /// Evicts / deletes a block entirely from tiered caches. Eviction is
+    /// total: the peer arena slot is released whenever the arena holds one
+    /// for this id (any tier), and release errors are surfaced via the
+    /// [`Self::release_peer_slot_if_held`] diagnostics rather than dropped.
     pub fn evict(&mut self, block_id: BlockId) {
-        if self.block_tiers.get(&block_id).copied() == Some(CacheTier::PeerGpu) {
-            if let Some(arena) = self.peer_arena.as_ref() {
-                let _ = arena.release(block_id);
-            }
-        }
+        self.release_peer_slot_if_held(block_id);
         self.block_tiers.remove(&block_id);
         self.host_ram_cache.remove(&block_id);
         self.compressed_host.remove(&block_id);
@@ -512,6 +609,13 @@ impl SharedSpillManager {
     /// non-destructive). See [`LocalSpillManager::retrieve_from_peer`].
     pub fn retrieve_from_peer(&self, block_id: BlockId) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
         self.inner.write().retrieve_from_peer(block_id)
+    }
+
+    /// Promotes a peer-resident block back to the hot card (tier → Gpu, peer
+    /// slot released, contents returned). See
+    /// [`LocalSpillManager::promote_from_peer`].
+    pub fn promote_from_peer(&self, block_id: BlockId) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        self.inner.write().promote_from_peer(block_id)
     }
 
     /// Peer arena occupancy in bytes (0 when no arena is attached).
@@ -654,18 +758,34 @@ pub trait PeerKvArena: Send + Sync {
 /// Implements the full event-chained phase protocol so tests can assert copy
 /// ordering without a live GPU (live D2D validation is Lane F's ablation
 /// ladder, rung F2).
+///
+/// The phase log is a bounded ring ([`HOST_MOCK_PHASE_LOG_CAP`], oldest
+/// entries dropped first): long-running fixtures must not grow it without
+/// bound. Ordering tests use few operations, so the cap never bites them.
 pub struct HostMockPeerArena {
     ordinal: i32,
     capacity_bytes: usize,
     inner: Mutex<HostMockPeerInner>,
 }
 
+/// Cap on the mock arena's observed-phase log (ring behavior beyond this).
+pub const HOST_MOCK_PHASE_LOG_CAP: usize = 8192;
+
 #[derive(Default)]
 struct HostMockPeerInner {
     slots: HashMap<BlockId, (u64, Vec<u8>)>, // (producer_event, bytes)
     used_bytes: usize,
     next_event: u64,
-    phases: Vec<PeerCopyPhase>,
+    phases: std::collections::VecDeque<PeerCopyPhase>,
+}
+
+impl HostMockPeerInner {
+    fn log_phase(&mut self, phase: PeerCopyPhase) {
+        if self.phases.len() >= HOST_MOCK_PHASE_LOG_CAP {
+            self.phases.pop_front();
+        }
+        self.phases.push_back(phase);
+    }
 }
 
 impl HostMockPeerArena {
@@ -710,11 +830,15 @@ impl PeerKvArena for HostMockPeerArena {
     }
 
     fn used_bytes(&self) -> usize {
-        self.inner.lock().expect("peer arena lock").used_bytes
+        // Poison-tolerant: a panicking observer must not wedge the arena.
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .used_bytes
     }
 
     fn slot_handle(&self, block_id: BlockId) -> Option<Arc<dyn PeerBufferHandle>> {
-        let inner = self.inner.lock().expect("peer arena lock");
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.get(&block_id).map(|(_, bytes)| {
             Arc::new(MockPeerBuffer {
                 ordinal: self.ordinal,
@@ -724,7 +848,7 @@ impl PeerKvArena for HostMockPeerArena {
     }
 
     fn demote(&self, block_id: BlockId, src_host_bytes: &[u8]) -> Result<PeerCopyReceipt> {
-        let mut inner = self.inner.lock().expect("peer arena lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let event = inner.next_event;
         let receipt = PeerCopyReceipt {
             block_id,
@@ -733,9 +857,15 @@ impl PeerKvArena for HostMockPeerArena {
             committed: false,
         };
         // Capacity check BEFORE the protocol starts (pinned metadata stage).
+        // Saturating arithmetic: a re-demote with a SMALLER payload must not
+        // underflow the projected usage.
         let prev = inner.slots.get(&block_id).map(|(_, b)| b.len());
         let delta = src_host_bytes.len();
-        if inner.used_bytes + delta - prev.unwrap_or(0) > self.capacity_bytes {
+        let projected = inner
+            .used_bytes
+            .saturating_sub(prev.unwrap_or(0))
+            .saturating_add(delta);
+        if projected > self.capacity_bytes {
             return Err(Error::KvCache(format!(
                 "peer arena over capacity: need {}, free {}",
                 delta,
@@ -743,26 +873,31 @@ impl PeerKvArena for HostMockPeerArena {
             )));
         }
         // Event-chained protocol, in order.
-        inner.phases.push(PeerCopyPhase::PinControlMetadata);
-        inner.phases.push(PeerCopyPhase::RecordProducerEvent);
-        inner.phases.push(PeerCopyPhase::AsyncPeerCopy);
-        inner.phases.push(PeerCopyPhase::ConsumerWaitEvent);
+        inner.log_phase(PeerCopyPhase::PinControlMetadata);
+        inner.log_phase(PeerCopyPhase::RecordProducerEvent);
+        inner.log_phase(PeerCopyPhase::AsyncPeerCopy);
+        inner.log_phase(PeerCopyPhase::ConsumerWaitEvent);
         let committed = PeerCopyReceipt {
             committed: true,
             producer_event: event,
             ..receipt
         };
-        let old = inner
+        let old_len = inner
             .slots
-            .insert(block_id, (event, src_host_bytes.to_vec()));
-        inner.used_bytes += delta - old.as_ref().map(|(_, b)| b.len()).unwrap_or(0);
+            .insert(block_id, (event, src_host_bytes.to_vec()))
+            .map(|(_, b)| b.len())
+            .unwrap_or(0);
+        inner.used_bytes = inner
+            .used_bytes
+            .saturating_sub(old_len)
+            .saturating_add(delta);
         inner.next_event += 1;
-        inner.phases.push(PeerCopyPhase::CommitSlotState);
+        inner.log_phase(PeerCopyPhase::CommitSlotState);
         Ok(committed)
     }
 
     fn retrieve(&self, block_id: BlockId, dst: &mut [u8]) -> Result<PeerCopyReceipt> {
-        let mut inner = self.inner.lock().expect("peer arena lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some((event, slot_bytes)) = inner.slots.get(&block_id) else {
             return Err(Error::KvCache(format!(
                 "peer arena: no slot for block {block_id}"
@@ -783,12 +918,12 @@ impl PeerKvArena for HostMockPeerArena {
             producer_event: event,
             committed: false,
         };
-        inner.phases.push(PeerCopyPhase::PinControlMetadata);
-        inner.phases.push(PeerCopyPhase::RecordProducerEvent);
-        inner.phases.push(PeerCopyPhase::AsyncPeerCopy);
-        inner.phases.push(PeerCopyPhase::ConsumerWaitEvent);
+        inner.log_phase(PeerCopyPhase::PinControlMetadata);
+        inner.log_phase(PeerCopyPhase::RecordProducerEvent);
+        inner.log_phase(PeerCopyPhase::AsyncPeerCopy);
+        inner.log_phase(PeerCopyPhase::ConsumerWaitEvent);
         dst.copy_from_slice(&payload);
-        inner.phases.push(PeerCopyPhase::CommitSlotState);
+        inner.log_phase(PeerCopyPhase::CommitSlotState);
         Ok(PeerCopyReceipt {
             committed: true,
             ..receipt
@@ -796,11 +931,11 @@ impl PeerKvArena for HostMockPeerArena {
     }
 
     fn release(&self, block_id: BlockId) -> Result<bool> {
-        let mut inner = self.inner.lock().expect("peer arena lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, bytes)) = inner.slots.remove(&block_id) {
-            inner.used_bytes -= bytes.len();
-            inner.phases.push(PeerCopyPhase::PinControlMetadata);
-            inner.phases.push(PeerCopyPhase::CommitSlotState);
+            inner.used_bytes = inner.used_bytes.saturating_sub(bytes.len());
+            inner.log_phase(PeerCopyPhase::PinControlMetadata);
+            inner.log_phase(PeerCopyPhase::CommitSlotState);
             Ok(true)
         } else {
             Ok(false)
@@ -808,7 +943,13 @@ impl PeerKvArena for HostMockPeerArena {
     }
 
     fn phases(&self) -> Vec<PeerCopyPhase> {
-        self.inner.lock().expect("peer arena lock").phases.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .phases
+            .iter()
+            .copied()
+            .collect()
     }
 }
 
