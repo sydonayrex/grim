@@ -2770,6 +2770,18 @@ impl RocmDevice {
         )
     }
 
+    /// Whether `IQ4_NL` `m >= 3` dispatches to `rows_hv4` (`GRIM_IQ4NL_ROWS_HV4`,
+    /// default 1; set `0|false|off|no` to disable). Read per call, never latched.
+    pub fn iq4nl_rows_hv4_enabled() -> bool {
+        match std::env::var("GRIM_IQ4NL_ROWS_HV4") {
+            Ok(v) => !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            ),
+            Err(_) => true,
+        }
+    }
+
     /// Launch the IQ4_NL x Q8_1 dot4 GEMV kernel (`grim_dot4_iq4nl_q81_gemv`).
     pub(crate) fn launch_dot4_iq4nl_q81_gemv(
         &self,
@@ -2780,6 +2792,17 @@ impl RocmDevice {
         n: usize,
         k: usize,
     ) -> Result<*mut c_void> {
+        if Self::iq4nl_rows_hv4_enabled() && m >= 3 && k % 256 == 0 {
+            return self.launch_dot4_iq4nl_q81_gemv_rows_hv_proto_for_ab(
+                4,
+                act_q81,
+                b_storage,
+                out_storage,
+                m,
+                n,
+                k,
+            );
+        }
         // Small-M policy (T2): resettable; the policy min-m wins over the env.
         if m >= crate::device::compute::small_m_policy::rows_r2_min_m("GRIM_IQ4NL_ROWS_R2") {
             return self.launch_dot4_iq4nl_q81_gemv_rows_r2_for_ab(

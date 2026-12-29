@@ -6809,20 +6809,65 @@ impl Inkling2Loop {
                 Some((i8b, scb))
             } else { None }
         } else { None };
+        let use_shared_q81 = grim_backend_rocm::RocmDevice::iq4nl_rows_hv4_enabled()
+            && q_rot_opt.is_none()
+            && seq <= 63
+            && layer.hidden % 32 == 0
+            && matches!(
+                layer.wq.weight.dtype().storage,
+                grim_tensor::dtype::Storage::KQuant(grim_tensor::dtype::KQuantScheme::IQ4NL)
+            )
+            && matches!(
+                layer.wr.weight.dtype().storage,
+                grim_tensor::dtype::Storage::KQuant(grim_tensor::dtype::KQuantScheme::IQ4NL)
+            )
+            && matches!(
+                layer.o_gate.weight.dtype().storage,
+                grim_tensor::dtype::Storage::KQuant(grim_tensor::dtype::KQuantScheme::IQ4NL)
+            );
+        let q_in_q81: Option<Tensor> = if use_shared_q81 {
+            let src_rocm = grim_backend_rocm::as_rocm(q_in_dev.storage().as_ref())
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            let q81_dt = grim_tensor::dtype::DType {
+                arith: grim_tensor::dtype::ArithType::U8,
+                storage: grim_tensor::dtype::Storage::Native,
+            };
+            let q81_bytes = (layer.hidden / 32) * 36 * seq;
+            let q81_buf = grim_backend_rocm::RocmStorage::alloc_gpu(
+                &Shape::new(vec![q81_bytes]),
+                q81_dt.clone(),
+                &rocm0.allocator_handle(),
+                rocm0.ordinal(),
+            )
+            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            rocm0
+                .launch_quantize_q8_1(src_rocm, &q81_buf, seq, layer.hidden)
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            Some(Tensor::new(
+                std::sync::Arc::new(q81_buf),
+                Shape::new(vec![seq, layer.hidden]),
+                q81_dt,
+                grim_tensor::QuantProvenance::default(),
+                q_in_dev.device().clone(),
+            ))
+        } else {
+            None
+        };
+        let q_in_lin = q_in_q81.as_ref().unwrap_or(q_in_dev);
         let q_dev = if let (Some(wq_nf), Some((i8b, scb))) = (&layer.wq_nf, &q_rot_opt) {
             nf_lin_fwd(wq_nf, q_in_dev, i8b.as_ref(), scb.as_ref(), nq * hd)?
         } else {
-            layer.wq.forward(q_in_dev)?
+            layer.wq.forward(q_in_lin)?
         };
         let wr_dev = if let (Some(wr_nf), Some((i8b, scb))) = (&layer.wr_nf, &q_rot_opt) {
             nf_lin_fwd(wr_nf, q_in_dev, i8b.as_ref(), scb.as_ref(), nq * layer.d_rel)?
         } else {
-            layer.wr.forward(q_in_dev)?
+            layer.wr.forward(q_in_lin)?
         };
         let gate_dev = if let (Some(og_nf), Some((i8b, scb))) = (&layer.o_gate_nf, &q_rot_opt) {
             nf_lin_fwd(og_nf, q_in_dev, i8b.as_ref(), scb.as_ref(), nq * hd)?
         } else {
-            layer.o_gate.forward(q_in_dev)?
+            layer.o_gate.forward(q_in_lin)?
         };
         grim_backend_rocm::trace_capture_state("attn: before sink", rocm0.active_stream());
         let sinks_dev = layer.sink.forward(q_in_dev)?;
@@ -13420,9 +13465,30 @@ impl Inkling2MtpHead {
                     let w_in = self.draft_norm_weight_tensor(&format!("in{li}"), &layer.input_norm)?;
                     let xn = rocm.inkling2_rmsnorm(x_dev.storage().as_ref(), Some(w_in.storage().as_ref()), 1, h, eps)?;
                     let xn_t = self.wrap_box(xn.0, 1, h);
-                    let q_dev = layer.q_proj.forward(&xn_t)?;
-                    let k_dev = layer.k_proj.forward(&xn_t)?;
-                    let v_dev = layer.v_proj.forward(&xn_t)?;
+                    let share_qkv = grim_backend_rocm::RocmDevice::iq4nl_rows_hv4_enabled()
+                        && h % 32 == 0
+                        && matches!(layer.q_proj.weight.dtype().storage, grim_tensor::dtype::Storage::KQuant(grim_tensor::dtype::KQuantScheme::IQ4NL))
+                        && matches!(layer.k_proj.weight.dtype().storage, grim_tensor::dtype::Storage::KQuant(grim_tensor::dtype::KQuantScheme::IQ4NL))
+                        && matches!(layer.v_proj.weight.dtype().storage, grim_tensor::dtype::Storage::KQuant(grim_tensor::dtype::KQuantScheme::IQ4NL));
+                    let xn_q81: Option<Tensor> = if share_qkv {
+                        let q81_dt = grim_tensor::dtype::DType {
+                            arith: grim_tensor::dtype::ArithType::U8,
+                            storage: grim_tensor::dtype::Storage::Native,
+                        };
+                        let buf = grim_backend_rocm::RocmStorage::alloc_gpu(
+                            &Shape::new(vec![(h / 32) * 36]),
+                            q81_dt.clone(),
+                            &rocm.allocator_handle(),
+                            rocm.ordinal(),
+                        )?;
+                        let src_r = grim_backend_rocm::as_rocm(xn_t.storage().as_ref())?;
+                        rocm.launch_quantize_q8_1(src_r, &buf, 1, h)?;
+                        Some(Tensor::new(std::sync::Arc::new(buf), Shape::new(vec![1, h]), q81_dt, grim_tensor::QuantProvenance::default(), self.device.clone()))
+                    } else { None };
+                    let xn_lin = xn_q81.as_ref().unwrap_or(&xn_t);
+                    let q_dev = layer.q_proj.forward(xn_lin)?;
+                    let k_dev = layer.k_proj.forward(xn_lin)?;
+                    let v_dev = layer.v_proj.forward(xn_lin)?;
                     let w_qn = self.draft_norm_weight_tensor(&format!("qn{li}"), &layer.q_norm)?;
                     let w_kn = self.draft_norm_weight_tensor(&format!("kn{li}"), &layer.k_norm)?;
                     let qn = rocm.inkling2_rmsnorm(q_dev.storage().as_ref(), Some(w_qn.storage().as_ref()), nh, hd, eps)?;
@@ -13523,8 +13589,28 @@ impl Inkling2MtpHead {
                     let w_pa = self.draft_norm_weight_tensor(&format!("pa{li}"), &layer.post_attn_norm)?;
                     let mn = rocm.inkling2_add_rmsnorm(x_dev.storage().as_ref(), o_dev.storage().as_ref(), Some(w_pa.storage().as_ref()), 1, h, eps)?;
                     let mn_t = self.wrap_box(mn.0, 1, h);
-                    let gate_dev = layer.gate_proj.forward(&mn_t)?;
-                    let up_dev = layer.up_proj.forward(&mn_t)?;
+                    let share_gu = grim_backend_rocm::RocmDevice::iq4nl_rows_hv4_enabled()
+                        && h % 32 == 0
+                        && matches!(layer.gate_proj.weight.dtype().storage, grim_tensor::dtype::Storage::KQuant(grim_tensor::dtype::KQuantScheme::IQ4NL))
+                        && matches!(layer.up_proj.weight.dtype().storage, grim_tensor::dtype::Storage::KQuant(grim_tensor::dtype::KQuantScheme::IQ4NL));
+                    let mn_q81: Option<Tensor> = if share_gu {
+                        let q81_dt = grim_tensor::dtype::DType {
+                            arith: grim_tensor::dtype::ArithType::U8,
+                            storage: grim_tensor::dtype::Storage::Native,
+                        };
+                        let buf = grim_backend_rocm::RocmStorage::alloc_gpu(
+                            &Shape::new(vec![(h / 32) * 36]),
+                            q81_dt.clone(),
+                            &rocm.allocator_handle(),
+                            rocm.ordinal(),
+                        )?;
+                        let src_r = grim_backend_rocm::as_rocm(mn_t.storage().as_ref())?;
+                        rocm.launch_quantize_q8_1(src_r, &buf, 1, h)?;
+                        Some(Tensor::new(std::sync::Arc::new(buf), Shape::new(vec![1, h]), q81_dt, grim_tensor::QuantProvenance::default(), self.device.clone()))
+                    } else { None };
+                    let mn_lin = mn_q81.as_ref().unwrap_or(&mn_t);
+                    let gate_dev = layer.gate_proj.forward(mn_lin)?;
+                    let up_dev = layer.up_proj.forward(mn_lin)?;
                     let sw_dev = {
                         use grim_tensor::CoreTensorOps;
                         rocm.silu_mul(gate_dev.storage().as_ref(), up_dev.storage().as_ref(), &Shape::new(vec![1, inter]))?.0
