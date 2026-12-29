@@ -1,0 +1,97 @@
+# Tiered KV measurements (Lane M)
+
+Lane M probe results for plans/tiered-kv-split-merge-plan.md. Lane H appends
+`## Correctness`; Lane P appends its own section; do not edit those here.
+
+Machine: dual-GPU ROCm box, GPU0 = gfx1200 (bench device), GPU1 = gfx1201
+(peer-copy destination ONLY in the A2 probe). RCCL collectives are broken on
+this box; peer movement is HIP peer copy only.
+
+All GPU commands serialized under `flock /tmp/grim-gpu.lock` with a timeout;
+no bench left running unattended.
+
+Environment at probe time (2026-12-29 ~13:35 CST): owner's `cargo build
+--release --bin grim-cli` (LTO rustc, no GPU use) running; both GPUs idle per
+`amd-smi list` before the probe; box has 5 recent gpucore dumps in the repo
+root from 2026-12-27/28 (three within 3 minutes on 12-28), indicating prior
+GPU instability on this machine.
+
+## Baseline (A1: dynamic-KV OOM ignoring GRIM_KV_CACHE_LEN)
+
+NOT MEASURED. Blocked by the GPU wedge incident recorded under `## Thresholds`
+below; A1 requires GPU0 decode runs, which are impossible while the KFD/amdgpu
+stack is unresponsive (`amd-smi` and `ps` hang enumerating D-state processes).
+
+Method intended (unchanged, re-run after GPU recovery): use the production
+entry point `grim-cli run models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-*.gguf
+<prompt> --raw --max-tokens N` under `flock /tmp/grim-gpu.lock`, sweep ctx
+length upward WITHOUT `GRIM_KV_CACHE_LEN` set, and record peak VRAM
+(`amd-smi`) per ctx until OOM. Expected shape: monotonic growth with no cap
+hand-off, since the dynamic-KV path never hands pressure to a spill tier.
+
+KV-byte context for the bench model (from models/Qwen4MoE/config.json
+text_config): 40 layers, only 10 full-attention layers (`layer_types` every
+4th), full-attn KV = 2 kv heads x head_dim 256; linear-attn layers do not use
+the paged KV. At f32 storage: 10 x 2 x 256 x 2 (K+V) x 4 B = 40,960 B/token
+= 640 KiB per 16-token KV block (`PagedKvCache::BLOCK_SIZE=16`).
+
+## Thresholds (A2: peer BW, page-in latency, minimum-miss threshold)
+
+NOT MEASURED — measurement FAILED mid-probe; no numbers are published. Per
+the plan's failure protocol (record the failure, do not fake numbers), the
+numbers G needs for D1 defaults are UNAVAILABLE and D1 must fall back to a
+constant until A2 is re-run.
+
+Probe: standalone HIP probe at /tmp/lane_m_probe.cpp (source kept out of the
+repo), measuring hipMemcpyPeerAsync gfx1200->gfx1201 both directions at
+16-KV-block granularity (16 blk = 10 MiB, 160 blk = 100 MiB, 1600 blk = 1 GiB,
+3200 blk = 2 GiB), direct-peer vs host-staged fallback, plus pinned/pageable
+H2D at 16 blk and an NVMe read+H2D page-in arm. It compiled clean with
+hipcc and was launched under `flock /tmp/grim-gpu.lock timeout 300`.
+
+Incident timeline (2026-12-29):
+- 13:39 probe started; produced NO output (hipMemcpyPeerAsync at the first
+  warmup or earlier never returned).
+- 13:48 the probe process (PID 3382215) was still holding /tmp/grim-gpu.lock
+  and was killed with SIGKILL; it had been stuck ~9 minutes.
+- 13:48 onward `amd-smi list` hangs (no output within 60 s), `ps`/`uptime`
+  show load average climbing 18 -> 24.5 on 16 cores, /proc enumeration
+  stalls on D-state processes — the amdgpu/KFD stack is wedged. No GPU
+  reset was attempted (owner's call).
+- Prior art: gpucore.2920405/2921205/2921629 dumps in the repo root dated
+  2026-12-28 17:44-17:47 show this box has wedged GPUs before today.
+
+Suspects in the probe to remove before re-run (do NOT re-run as-is):
+1. `hipDeviceEnablePeerAccess` then later `hipDeviceDisablePeerAccess(1)`
+   mid-process (disable while copies may be in flight is the likely wedge);
+2. 2 GiB allocations on both devices up front;
+3. output was block-buffered through flock, hiding progress — re-run with
+   stderr-unbuffered logging per stage.
+Recovery actions required before A2 re-run (owner): check `dmesg` for amdgpu
+ring/GC timeouts, kill any D-state processes holding /dev/kfd, or reset the
+cards; verify `amd-smi list` responds before anything else touches the GPUs.
+
+Computed minimum-miss threshold default: PENDING A2 (formula:
+threshold_miss_bytes = partial_partial_ms_budget x peer_or_host_BW; decision
+rule = page in early when miss_bytes / BW < expected partial-attention ms of
+the resident arm, else merge later).
+
+## Resident baseline (A3: per-step decode ms, all resident)
+
+NOT MEASURED. Same GPU wedge blocks it. Standard invocation recorded for the
+re-run (from scripts/qwen4_ablation_matrix.sh, the production bench harness):
+
+    flock /tmp/grim-gpu.lock env GRIM_MTP=off \
+      target/release/grim-cli run \
+      models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+      "def binary_search(arr, target):" \
+      --raw --max-tokens 64 --temperature 0 --repeat-penalty 1.0 --seed 42
+
+Parsing: "N tokens/sec", "Decode: N ms/token", "N ms/step", "TTFT): N ms"
+from the stderr log (same regexes as the ablation script). Target context for
+A3: a realistic mid-length ctx (2-4k tokens) with `GRIM_KV_CACHE_LEN` set so
+everything stays resident; KV cap provenance = explicit env value recorded in
+the re-run ledger line.
+
+Ledger provenance to record on re-run: commit hash, arm (GRIM_MTP=off plain
+decode), model path + sha256, ctx, KV cap env, GPU0 serial from amd-smi.
