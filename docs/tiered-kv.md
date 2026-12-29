@@ -95,3 +95,40 @@ the re-run ledger line.
 
 Ledger provenance to record on re-run: commit hash, arm (GRIM_MTP=off plain
 decode), model path + sha256, ctx, KV cap env, GPU0 serial from amd-smi.
+
+## Correctness (Lane H, C3 outcome gate)
+
+Host-only CPU gates over `grim-memory` / `grim-kvquant`; run via
+`cargo test -p grim-memory --test had_a_kv` (10 tests, all green at this
+commit). No GPU. Provenance: Lane H fix commits on top of
+`77a92ec2c` (scheduler promote actions) / `d3fa9a7bb` (this file's A1-A3).
+
+- Tail boundaries (`tail_boundaries_17_32_33_48`): n = 17, 32, 33, 48 —
+  resident + boxed token counts sum to n, no-resident-error certified step
+  matches the f64 exact oracle (<= 1e-5 rel per dim), cold tail boxes carry
+  exactly the remainder tokens and stay inside a finite certificate.
+- Determinism (`certified_step_is_byte_identical_on_repeat_calls`): repeated
+  certified steps are byte-identical (f32 LE bytes compared) and plan hashes
+  match.
+- Certificate-vs-naive-drop (`certified_step_wired_to_plan_and_beats_naive_drop`,
+  `outcome_gate_margin_on_dense_fixture`): on the dense fixture (cold tail
+  blocks carry the largest logits), zero-drop error beats naive cold-drop with
+  a >= 2x margin, and the actual error sits inside the shipped certificate
+  `min(E_lin, E_sn)` — assert fires "actual error {err} exceeds certificate
+  {bound}" / "margin gate: certified {err} vs naive {naive}" on violation.
+- Mutation proof (`mutation_breaks_enclosure_loudly` in grim-kvquant): shrinking
+  either outward scale 1000x post-pack trips the invariant checker with
+  `MomentError::BoundsViolation` ("moment box: certified enclosure violated");
+  `from_bytes` rejects zero-token records (would certify bound = 0 silently)
+  and corrupt magic/length/truncation fail loud (`DimMismatch`).
+- All-cold steps (`all_cold_step_merges_identity_and_matches_box_only_oracle`,
+  `all_cold_step_merges_empty_exact_partial_as_identity`): 0 exact tokens + N
+  boxes merges the empty resident partial as the plan §4 identity; output
+  equals the box-only oracle exactly and the certificate stays finite and
+  positive. Naive cold-drop of everything returns the zero output.
+- Non-identity page mapping
+  (`certification_survives_non_identity_logical_to_physical`): after
+  truncate + pool re-alloc the table is `[0,4,5,3,2,1]`; token counts keyed by
+  logical position certify the correct 48 boxed tokens (physical-id indexing
+  reads the wrong slot and fails the `boxed_tokens == 48` gate), and the
+  certified output still beats naive drop inside the certificate.
