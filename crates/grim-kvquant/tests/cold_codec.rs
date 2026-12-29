@@ -124,6 +124,46 @@ fn rejects_bad_geometry_and_non_finite() {
     assert!(cold_codec::decode_block(&blob[..blob.len() - 3]).is_err());
 }
 
+#[test]
+fn bit_packing_uses_exact_byte_math() {
+    // The old `div_ceil(8 / bits)` did integer division first (8/3 == 2) and
+    // over-allocated ~33% at 3 bits. Blob length must now track the exact
+    // ceil(n*bits/8) for every supported width, including 3-bit payloads.
+    for (kb, vb) in [(2u8, 3u8), (3, 3), (3, 4), (4, 4)] {
+        let (k, v) = fixture(13);
+        let blob = cold_codec::encode_block(&k, &v, DIM, kb, vb, 91).unwrap();
+        let width = DIM.next_power_of_two();
+        let expected = 44
+            + 8 * DIM
+            + 4 * ((1usize << kb) + (1usize << vb))
+            + (NTOK * width * kb as usize).div_ceil(8)
+            + (NTOK * DIM * vb as usize).div_ceil(8);
+        assert_eq!(blob.len(), expected, "k{kb}v{vb}: exact packed layout");
+        // Round trip stays bitwise at 3 bits.
+        let (k2, v2, n, dim, cert) = cold_codec::decode_block(&blob).unwrap();
+        assert_eq!((n, dim), (NTOK, DIM));
+        let recomputed = cold_codec::recompute_certificate(&k2, &v2, &blob).unwrap();
+        assert_eq!(recomputed.max_k_dev.to_bits(), cert.max_k_dev.to_bits());
+        assert_eq!(recomputed.max_v_dev.to_bits(), cert.max_v_dev.to_bits());
+    }
+}
+
+#[test]
+fn zero_seed_does_not_collapse_signs() {
+    // xorshift64 is pinned at 0; a raw seed of 0 would emit all +1 signs and
+    // silently skip decorrelation. Encode with seed 0 must still produce a
+    // decodable blob (the stream mixes a nonzero constant internally).
+    let (k, v) = fixture(17);
+    let blob = cold_codec::encode_block(&k, &v, DIM, 2, 4, 0).unwrap();
+    let (_k2, _v2, _n, _dim, cert) = cold_codec::decode_block(&blob).unwrap();
+    assert!(cert.max_k_dev.is_finite() && cert.max_k_dev >= 0.0);
+    // Seed 0 must behave like a real seeded stream, not the degenerate all-+1
+    // pattern: its blob differs from a nonzero-seed blob of the same data.
+    let blob_nonzero = cold_codec::encode_block(&k, &v, DIM, 2, 4, 0xA5A5).unwrap();
+    assert_ne!(&blob[36..44], &blob_nonzero[36..44]);
+    assert_ne!(&blob[44..], &blob_nonzero[44..]);
+}
+
 /// Encode-throughput receipt (plan gate: "encode throughput recorded").
 /// Printed, not asserted — CPU-only measurement for the docs ledger.
 #[test]

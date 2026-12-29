@@ -162,42 +162,45 @@ fn nearest_code(x: f32, codebook: &[f32]) -> usize {
     best
 }
 
-// ── bit packing (MSB-first, fixed order) ─────────────────────────────────────
+// ── bit packing (MSB-first within each code, fixed order) ────────────────────
+
+/// Exact packed byte count: `ceil(n * bits / 8)`. The historical
+/// `n.div_ceil(8 / bits)` evaluated `8 / bits` with integer division
+/// (`8 / 3 == 2`), over-allocating ~33% at 3 bits.
+fn packed_len(n: usize, bits: u8) -> usize {
+    (n * bits as usize).div_ceil(8)
+}
 
 fn pack_bits(codes: &[u8], bits: u8) -> Vec<u8> {
-    let mut out = vec![0u8; codes.len().div_ceil(8 / bits as usize)];
-    let mut bit_pos = 0usize;
-    for &c in codes {
-        for b in (0..bits).rev() {
-            let bit = (c >> b) & 1;
-            if bit == 1 {
-                let byte = bit_pos / 8;
-                let off = 7 - (bit_pos % 8);
-                out[byte] |= 1 << off;
+    let bits = bits as usize;
+    let mut out = vec![0u8; packed_len(codes.len(), bits as u8)];
+    for (i, &c) in codes.iter().enumerate() {
+        for b in 0..bits {
+            let bit_pos = i * bits + b;
+            if (c >> (bits - 1 - b)) & 1 == 1 {
+                out[bit_pos / 8] |= 1 << (7 - bit_pos % 8);
             }
-            bit_pos += 1;
         }
     }
     out
 }
 
 fn unpack_bits(buf: &[u8], n: usize, bits: u8) -> CodecResult<Vec<u8>> {
-    let need = n.div_ceil(8 / bits as usize);
+    let need = packed_len(n, bits);
     if buf.len() < need {
         return Err(ColdCodecError::LengthMismatch {
             expected: need,
             got: buf.len(),
         });
     }
+    let bits = bits as usize;
     let mut out = Vec::with_capacity(n);
-    let mut bit_pos = 0usize;
-    for _ in 0..n {
+    for i in 0..n {
         let mut v = 0u8;
-        for _ in 0..bits {
-            let byte = bit_pos / 8;
-            let off = 7 - (bit_pos % 8);
-            v = (v << 1) | ((buf[byte] >> off) & 1);
-            bit_pos += 1;
+        for b in 0..bits {
+            let bit_pos = i * bits + b;
+            let off = 7 - bit_pos % 8;
+            v = (v << 1) | ((buf[bit_pos / 8] >> off) & 1);
         }
         out.push(v);
     }
@@ -208,6 +211,17 @@ fn unpack_bits(buf: &[u8], n: usize, bits: u8) -> CodecResult<Vec<u8>> {
 
 struct SignStream(u64);
 impl SignStream {
+    fn new(seed: u64) -> Self {
+        // xorshift64 has 0 as a fixed point: seed = 0 would emit all +1 signs
+        // (no decorrelation) silently. Mix a nonzero constant instead so the
+        // blob header can still carry seed = 0.
+        Self(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
+    }
+
     fn next_sign(&mut self) -> f32 {
         // xorshift64: deterministic from the blob seed.
         let mut x = self.0;
@@ -382,7 +396,7 @@ pub fn encode_block(
 
     // Keys: center -> seeded signs -> FWHT (zero-padded rows).
     let mut k_coef = vec![0.0f32; n * width];
-    let mut signs = SignStream(seed);
+    let mut signs = SignStream::new(seed);
     for t in 0..n {
         for d in 0..dim {
             k_coef[t * width + d] = (k_flat[t * dim + d] - k_mu32[d]) * signs.next_sign();
@@ -507,8 +521,8 @@ pub fn decode_block(
     let v_cb = read_f32s(v_levels, &mut off)?;
     let k_codes_len = n * width;
     let v_codes_len = n * dim;
-    let k_packed_len = k_codes_len.div_ceil(8 / k_bits as usize);
-    let v_packed_len = v_codes_len.div_ceil(8 / v_bits as usize);
+    let k_packed_len = packed_len(k_codes_len, k_bits);
+    let v_packed_len = packed_len(v_codes_len, v_bits);
     if blob.len() < off + k_packed_len + v_packed_len {
         return Err(ColdCodecError::LengthMismatch {
             expected: off + k_packed_len + v_packed_len,
@@ -542,7 +556,7 @@ fn reconstruct(
 ) -> (Vec<f32>, Vec<f32>) {
     let n = k_codes.len() / width.max(1);
     let mut k = vec![0.0f32; n * dim];
-    let mut signs = SignStream(seed);
+    let mut signs = SignStream::new(seed);
     for t in 0..n {
         let mut row = vec![0.0f32; width];
         for j in 0..width {
