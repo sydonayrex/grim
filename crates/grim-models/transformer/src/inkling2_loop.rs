@@ -1736,6 +1736,8 @@ pub struct Inkling2Loop {
     trellis_codebook_dev: Option<Box<dyn grim_tensor::BackendStorage>>,
     /// Shared Neutrino-2 `nf_table` (`I32 [1347]`) on `rocm:0` when `GRIM_NEUTRINO_NF_NATIVE=1`.
     nf_table_dev: Option<std::sync::Arc<dyn grim_tensor::BackendStorage>>,
+    /// Reusable `(cap_rows, rot_i8 [cap_rows * 3072 B], rot_sc [cap_rows * 48 f32])` scratch for `nf_gemv_i8_dot4`.
+    nf_rot_scratch: std::sync::Mutex<Option<(usize, std::sync::Arc<dyn grim_tensor::BackendStorage>, std::sync::Arc<dyn grim_tensor::BackendStorage>)>>,
     router_bias_dev: Vec<Option<Box<dyn grim_tensor::BackendStorage>>>,
     /// Capture placement: GPU1 copies for loop-layer slots.
     router_bias_dev1: Vec<Option<Box<dyn grim_tensor::BackendStorage>>>,
@@ -3220,40 +3222,38 @@ impl Inkling2Loop {
                     let o_rot_q = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_output.nf_rot_q"))?;
                     let o_qdim = (o_rot_q.len() as f64).sqrt().round() as usize;
 
-                    let (wq_nf, wk_nf, wv_nf, o_gate_nf, wo_nf, wr_nf) = if nf_native {
-                        (
-                            Some(crate::neutrino2_loader::load_neutrino_nf_linear(ws, &format!("blk.{li}.attn_q"), nq * hd, hidden, &q_rot_sign, &q_rot_q, q_qdim, 0)?),
-                            Some(crate::neutrino2_loader::load_neutrino_nf_linear(ws, &format!("blk.{li}.attn_k"), conv_dim, hidden, &q_rot_sign, &q_rot_q, q_qdim, 0)?),
-                            Some(crate::neutrino2_loader::load_neutrino_nf_linear(ws, &format!("blk.{li}.attn_v"), conv_dim, hidden, &q_rot_sign, &q_rot_q, q_qdim, 0)?),
-                            Some(crate::neutrino2_loader::load_neutrino_nf_linear(ws, &format!("blk.{li}.attn_gate"), nq * hd, hidden, &q_rot_sign, &q_rot_q, q_qdim, 0)?),
-                            Some(crate::neutrino2_loader::load_neutrino_nf_linear(ws, &format!("blk.{li}.attn_output"), hidden, nq * hd, &o_rot_sign, &o_rot_q, o_qdim, 0)?),
-                            Some(crate::neutrino2_loader::load_neutrino_nf_linear(ws, &format!("blk.{li}.attn_rel"), nq * d_rel, hidden, &q_rot_sign, &q_rot_q, q_qdim, 0)?),
-                        )
-                    } else {
-                        (None, None, None, None, None, None)
-                    };
+                    let nf_mask: u32 = std::env::var("GRIM_NEUTRINO_NF_MASK")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(63);
+                    let use_nf = |bit: u32| nf_native && (nf_mask & (1 << bit)) != 0;
+                    let wq_nf = if use_nf(0) {
+                        Some(crate::neutrino2_loader::load_neutrino_nf_linear(ws, &format!("blk.{li}.attn_q"), nq * hd, hidden, &q_rot_sign, &q_rot_q, q_qdim, 0)?)
+                    } else { None };
+                    let wk_nf = if use_nf(1) {
+                        Some(crate::neutrino2_loader::load_neutrino_nf_linear(ws, &format!("blk.{li}.attn_k"), conv_dim, hidden, &q_rot_sign, &q_rot_q, q_qdim, 0)?)
+                    } else { None };
+                    let wv_nf = if use_nf(2) {
+                        Some(crate::neutrino2_loader::load_neutrino_nf_linear(ws, &format!("blk.{li}.attn_v"), conv_dim, hidden, &q_rot_sign, &q_rot_q, q_qdim, 0)?)
+                    } else { None };
+                    let o_gate_nf = if use_nf(3) {
+                        Some(crate::neutrino2_loader::load_neutrino_nf_linear(ws, &format!("blk.{li}.attn_gate"), nq * hd, hidden, &q_rot_sign, &q_rot_q, q_qdim, 0)?)
+                    } else { None };
+                    let wo_nf = if use_nf(4) {
+                        Some(crate::neutrino2_loader::load_neutrino_nf_linear(ws, &format!("blk.{li}.attn_output"), hidden, nq * hd, &o_rot_sign, &o_rot_q, o_qdim, 0)?)
+                    } else { None };
+                    let wr_nf = if use_nf(5) {
+                        Some(crate::neutrino2_loader::load_neutrino_nf_linear(ws, &format!("blk.{li}.attn_rel"), nq * d_rel, hidden, &q_rot_sign, &q_rot_q, q_qdim, 0)?)
+                    } else { None };
                     let dummy_lin = || -> Result<Linear> {
                         crate::neutrino2_loader::linear_from_f32(&[0.0f32], 1, 1, &Device::Cpu)
                     };
-                    let (wq, wk, wv, o_gate, wo, wr) = if nf_native {
-                        (
-                            dummy_lin()?,
-                            dummy_lin()?,
-                            dummy_lin()?,
-                            dummy_lin()?,
-                            dummy_lin()?,
-                            dummy_lin()?,
-                        )
-                    } else {
-                        (
-                            crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_q"), &nf_table, nq * hd, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)?,
-                            crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_k"), &nf_table, conv_dim, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)?,
-                            crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_v"), &nf_table, conv_dim, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)?,
-                            crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_gate"), &nf_table, nq * hd, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)?,
-                            crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_output"), &nf_table, hidden, nq * hd, &o_rot_sign, &o_rot_q, o_qdim, &device)?,
-                            crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_rel"), &nf_table, nq * d_rel, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)?,
-                        )
-                    };
+                    let wq = if use_nf(0) { dummy_lin()? } else { crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_q"), &nf_table, nq * hd, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)? };
+                    let wk = if use_nf(1) { dummy_lin()? } else { crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_k"), &nf_table, conv_dim, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)? };
+                    let wv = if use_nf(2) { dummy_lin()? } else { crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_v"), &nf_table, conv_dim, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)? };
+                    let o_gate = if use_nf(3) { dummy_lin()? } else { crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_gate"), &nf_table, nq * hd, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)? };
+                    let wo = if use_nf(4) { dummy_lin()? } else { crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_output"), &nf_table, hidden, nq * hd, &o_rot_sign, &o_rot_q, o_qdim, &device)? };
+                    let wr = if use_nf(5) { dummy_lin()? } else { crate::neutrino2_loader::decode_nf_matrix_q80(ws, &format!("blk.{li}.attn_rel"), &nf_table, nq * d_rel, hidden, &q_rot_sign, &q_rot_q, q_qdim, &device)? };
                     let sink_vals = crate::neutrino2_loader::load_neutrino_f32(ws, &format!("blk.{li}.attn_sink_proj.weight"))?;
                     let sink = crate::neutrino2_loader::linear_from_f32(&sink_vals, nq, hidden, &device)?;
 
@@ -3476,6 +3476,7 @@ impl Inkling2Loop {
                     router_bias,
                     trellis_codebook_dev,
                     nf_table_dev,
+                    nf_rot_scratch: std::sync::Mutex::new(None),
                     router_bias_dev,
                     router_bias_dev1: (0..n_layers).map(|_| None).collect(),
                     expert_w13: Vec::new(),
@@ -4886,6 +4887,7 @@ impl Inkling2Loop {
             router_bias,
             trellis_codebook_dev: None,
             nf_table_dev: None,
+            nf_rot_scratch: std::sync::Mutex::new(None),
             router_bias_dev,
             router_bias_dev1,
         })
@@ -6439,18 +6441,40 @@ impl Inkling2Loop {
             slot.v_sconv_dev = Some(rocm0.zeros(&Shape::new(vec![hist, kv_dim]), grim_tensor::DType::F32)?);
             slot.v_sconv_len = 0;
         }
+        let get_nf_rot_scratch = |need_rows: usize| -> grim_tensor::Result<(std::sync::Arc<dyn grim_tensor::BackendStorage>, std::sync::Arc<dyn grim_tensor::BackendStorage>)> {
+            let mut guard = self.nf_rot_scratch.lock().unwrap();
+            let need = need_rows.max(1);
+            if let Some((cap, ref i8b, ref scb)) = *guard {
+                if cap >= need {
+                    return Ok((std::sync::Arc::clone(i8b), std::sync::Arc::clone(scb)));
+                }
+            }
+            let cap = need.max(64);
+            let i8_words = (cap * 3072) / 4;
+            let sc_floats = cap * 48;
+            let i8_buf: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+                rocm0.zeros(&Shape::new(vec![i8_words]), grim_tensor::DType::F32)?,
+            );
+            let sc_buf: std::sync::Arc<dyn grim_tensor::BackendStorage> = std::sync::Arc::from(
+                rocm0.zeros(&Shape::new(vec![sc_floats]), grim_tensor::DType::F32)?,
+            );
+            *guard = Some((cap, std::sync::Arc::clone(&i8_buf), std::sync::Arc::clone(&sc_buf)));
+            Ok((i8_buf, sc_buf))
+        };
         let nf_lin_fwd = |nf: &crate::neutrino2_loader::NeutrinoNfLinear,
                           x_in: &Tensor,
-                          x_rot: &dyn grim_tensor::BackendStorage,
+                          x_i8: &dyn grim_tensor::BackendStorage,
+                          x_sc: &dyn grim_tensor::BackendStorage,
                           out_rows: usize|
          -> grim_tensor::Result<Tensor> {
             let tbl = self.nf_table_dev.as_deref().unwrap();
             let out_st = rocm0.zeros(&Shape::new(vec![seq, out_rows]), grim_tensor::DType::F32)?;
-            crate::neutrino2_loader::dispatch_neutrino_nf_gemv(
+            crate::neutrino2_loader::dispatch_neutrino_nf_gemv_i8(
                 rocm0,
                 nf,
                 tbl,
-                x_rot,
+                x_i8,
+                x_sc,
                 out_st.as_ref(),
                 seq as i32,
             )
@@ -6472,32 +6496,21 @@ impl Inkling2Loop {
                 Device::Rocm(rocm0.ordinal()),
             ))
         };
-        let (k_lin, v_lin) = if let (Some(wk_nf), Some(wv_nf), Some(_)) =
-            (&layer.wk_nf, &layer.wv_nf, &self.nf_table_dev)
-        {
-            let k_rot = rocm0.zeros(&Shape::new(vec![seq, layer.hidden]), grim_tensor::DType::F32)?;
-            crate::neutrino2_loader::dispatch_neutrino_nf_rot_t(
-                rocm0,
-                wk_nf,
-                k_in_dev.storage().as_ref(),
-                k_rot.as_ref(),
-                seq as i32,
-            )
-            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-            let v_rot = rocm0.zeros(&Shape::new(vec![seq, layer.hidden]), grim_tensor::DType::F32)?;
-            crate::neutrino2_loader::dispatch_neutrino_nf_rot_t(
-                rocm0,
-                wv_nf,
-                v_in_dev.storage().as_ref(),
-                v_rot.as_ref(),
-                seq as i32,
-            )
-            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-            let k_out = nf_lin_fwd(wk_nf, k_in_dev, k_rot.as_ref(), kv_dim)?;
-            let v_out = nf_lin_fwd(wv_nf, v_in_dev, v_rot.as_ref(), kv_dim)?;
-            (k_out, v_out)
+        let k_lin = if let (Some(wk_nf), Some(_)) = (&layer.wk_nf, &self.nf_table_dev) {
+            let (i8b, scb) = get_nf_rot_scratch(seq)?;
+            crate::neutrino2_loader::dispatch_neutrino_nf_rot_t_i8(rocm0, wk_nf, k_in_dev.storage().as_ref(), i8b.as_ref(), scb.as_ref(), seq as i32)
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            nf_lin_fwd(wk_nf, k_in_dev, i8b.as_ref(), scb.as_ref(), kv_dim)?
         } else {
-            (layer.wk.forward(k_in_dev)?, layer.wv.forward(v_in_dev)?)
+            layer.wk.forward(k_in_dev)?
+        };
+        let v_lin = if let (Some(wv_nf), Some(_)) = (&layer.wv_nf, &self.nf_table_dev) {
+            let (i8b, scb) = get_nf_rot_scratch(seq)?;
+            crate::neutrino2_loader::dispatch_neutrino_nf_rot_t_i8(rocm0, wv_nf, v_in_dev.storage().as_ref(), i8b.as_ref(), scb.as_ref(), seq as i32)
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            nf_lin_fwd(wv_nf, v_in_dev, i8b.as_ref(), scb.as_ref(), kv_dim)?
+        } else {
+            layer.wv.forward(v_in_dev)?
         };
         #[cfg_attr(not(test), allow(unused))]
         if let Some(dir) = sub_dump_dir(&rocm0) {
@@ -6722,30 +6735,28 @@ impl Inkling2Loop {
                 }
             }
         }
-        let (q_dev, wr_dev, gate_dev) = if let (Some(wq_nf), Some(wr_nf), Some(og_nf), Some(_)) =
-            (&layer.wq_nf, &layer.wr_nf, &layer.o_gate_nf, &self.nf_table_dev)
-        {
-            let q_rot = rocm0.zeros(&Shape::new(vec![seq, layer.hidden]), grim_tensor::DType::F32)?;
-            crate::neutrino2_loader::dispatch_neutrino_nf_rot_t(
-                rocm0,
-                wq_nf,
-                q_in_dev.storage().as_ref(),
-                q_rot.as_ref(),
-                seq as i32,
-            )
-            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-            let q_out = nf_lin_fwd(wq_nf, q_in_dev, q_rot.as_ref(), nq * hd)?;
-            let wr_out = nf_lin_fwd(wr_nf, q_in_dev, q_rot.as_ref(), nq * layer.d_rel)?;
-            let g_out = nf_lin_fwd(og_nf, q_in_dev, q_rot.as_ref(), nq * hd)?;
-            (q_out, wr_out, g_out)
+        let q_rot_opt = if self.nf_table_dev.is_some() {
+            if let Some(ref any_nf) = layer.wq_nf.as_ref().or(layer.wr_nf.as_ref()).or(layer.o_gate_nf.as_ref()) {
+                let (i8b, scb) = get_nf_rot_scratch(seq)?;
+                crate::neutrino2_loader::dispatch_neutrino_nf_rot_t_i8(rocm0, any_nf, q_in_dev.storage().as_ref(), i8b.as_ref(), scb.as_ref(), seq as i32)
+                    .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                Some((i8b, scb))
+            } else { None }
+        } else { None };
+        let q_dev = if let (Some(wq_nf), Some((i8b, scb))) = (&layer.wq_nf, &q_rot_opt) {
+            nf_lin_fwd(wq_nf, q_in_dev, i8b.as_ref(), scb.as_ref(), nq * hd)?
         } else {
-            grim_backend_rocm::trace_capture_state("attn: before wq", rocm0.active_stream());
-            let q_out = layer.wq.forward(q_in_dev)?;
-            grim_backend_rocm::trace_capture_state("attn: before wr", rocm0.active_stream());
-            let wr_out = layer.wr.forward(q_in_dev)?;
-            grim_backend_rocm::trace_capture_state("attn: before gate", rocm0.active_stream());
-            let g_out = layer.o_gate.forward(q_in_dev)?;
-            (q_out, wr_out, g_out)
+            layer.wq.forward(q_in_dev)?
+        };
+        let wr_dev = if let (Some(wr_nf), Some((i8b, scb))) = (&layer.wr_nf, &q_rot_opt) {
+            nf_lin_fwd(wr_nf, q_in_dev, i8b.as_ref(), scb.as_ref(), nq * layer.d_rel)?
+        } else {
+            layer.wr.forward(q_in_dev)?
+        };
+        let gate_dev = if let (Some(og_nf), Some((i8b, scb))) = (&layer.o_gate_nf, &q_rot_opt) {
+            nf_lin_fwd(og_nf, q_in_dev, i8b.as_ref(), scb.as_ref(), nq * hd)?
+        } else {
+            layer.o_gate.forward(q_in_dev)?
         };
         grim_backend_rocm::trace_capture_state("attn: before sink", rocm0.active_stream());
         let sinks_dev = layer.sink.forward(q_in_dev)?;
@@ -7016,16 +7027,17 @@ impl Inkling2Loop {
             Device::Rocm(base_ord),
         );
         let wo_dev = if let (Some(wo_nf), Some(_)) = (&layer.wo_nf, &self.nf_table_dev) {
-            let o_rot = rocm0.zeros(&Shape::new(vec![seq, nq * hd]), grim_tensor::DType::F32)?;
-            crate::neutrino2_loader::dispatch_neutrino_nf_rot_t(
+            let (i8b, scb) = get_nf_rot_scratch(seq)?;
+            crate::neutrino2_loader::dispatch_neutrino_nf_rot_t_i8(
                 rocm0,
                 wo_nf,
                 attn_tensor.storage().as_ref(),
-                o_rot.as_ref(),
+                i8b.as_ref(),
+                scb.as_ref(),
                 seq as i32,
             )
             .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-            nf_lin_fwd(wo_nf, &attn_tensor, o_rot.as_ref(), layer.hidden)?
+            nf_lin_fwd(wo_nf, &attn_tensor, i8b.as_ref(), scb.as_ref(), layer.hidden)?
         } else {
             layer.wo.forward(&attn_tensor)?
         };

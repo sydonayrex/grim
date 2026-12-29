@@ -1863,9 +1863,9 @@ extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_neutrino_rot_
     for (int b = 0; b < q_dim; ++b) {
         float* blk = s_buf + b * h_dim;
         for (int step = 1; step < h_dim; step <<= 1) {
-            if (tid < (h_dim >> 1)) {
-                const int pair = tid / step;
-                const int off = tid % step;
+            for (int p = tid; p < (h_dim >> 1); p += blockDim.x) {
+                const int pair = p / step;
+                const int off = p % step;
                 const int i0 = pair * (step << 1) + off;
                 const int i1 = i0 + step;
                 const float a = blk[i0];
@@ -1946,53 +1946,374 @@ extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_nf_gemv_f32(
     }
     __syncthreads();
 
-    if (out_row >= rows) return;
-
     const int n_groups = cols / group_size;
     const int groups_of_32 = group_size >> 5;
     const int words_per_block = 16 + group_size * bits;
-    const unsigned int mask = (1u << bits) - 1u;
     const float* x_row = x + (size_t)seq_idx * cols;
+    const bool valid_row = out_row < rows;
 
+    // Cache the active group's x slice in LDS across all 8 waves (zero repeated global reads).
+    __shared__ float s_x[256];
     float acc = 0.0f;
+
     for (int gb = 0; gb < n_groups; ++gb) {
-        const size_t block_idx = (size_t)rb * n_groups + gb;
-        const unsigned int* blk = w_nf + block_idx * words_per_block;
-
-        // 16 u32 words hold 32 f16 row scales (2 per word, low then high).
-        const unsigned int sc_word = blk[lane >> 1];
-        const unsigned short sc_h = (lane & 1)
-            ? (unsigned short)(sc_word >> 16)
-            : (unsigned short)(sc_word & 0xFFFFu);
-        const float sc = __half2float(__ushort_as_half(sc_h));
-
-        const unsigned int* codes = blk + 16;
         const int col_base = gb * group_size;
-        float blk_acc = 0.0f;
-
-        for (int g32 = 0; g32 < groups_of_32; ++g32) {
-            unsigned long long bit_acc = 0ull;
-            int bit_cnt = 0;
-            int w_pos = 0;
-            const int g_col = col_base + (g32 << 5);
-            const int c_off = g32 * bits * 32 + lane;
-            for (int c = 0; c < 32; ++c) {
-                while (bit_cnt < bits && w_pos < bits) {
-                    const unsigned int w = codes[c_off + w_pos * 32];
-                    bit_acc |= ((unsigned long long)w) << bit_cnt;
-                    bit_cnt += 32;
-                    w_pos += 1;
-                }
-                const unsigned int code = (unsigned int)(bit_acc & mask);
-                bit_acc >>= bits;
-                bit_cnt -= bits;
-                blk_acc = fmaf(s_cent[code], x_row[g_col + c], blk_acc);
-            }
+        for (int i = tid; i < group_size; i += 256) {
+            s_x[i] = x_row[col_base + i];
         }
-        acc = fmaf(blk_acc, sc, acc);
+        __syncthreads();
+
+        if (valid_row) {
+            const size_t block_idx = (size_t)rb * n_groups + gb;
+            const unsigned int* blk = w_nf + block_idx * words_per_block;
+
+            // 16 u32 words hold 32 f16 row scales (2 per word, low then high).
+            const unsigned int sc_word = blk[lane >> 1];
+            const unsigned short sc_h = (lane & 1)
+                ? (unsigned short)(sc_word >> 16)
+                : (unsigned short)(sc_word & 0xFFFFu);
+            const float sc = __half2float(__ushort_as_half(sc_h));
+
+            const unsigned int* codes = blk + 16;
+            float blk_acc = 0.0f;
+
+            if (bits == 4) {
+                for (int g32 = 0; g32 < groups_of_32; ++g32) {
+                    const float* xg = s_x + (g32 << 5);
+                    const unsigned int* cg = codes + g32 * 128 + lane;
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const unsigned int word = cg[w * 32];
+                        const float* xw = xg + w * 8;
+                        blk_acc = fmaf(s_cent[(word      ) & 15u], xw[0], blk_acc);
+                        blk_acc = fmaf(s_cent[(word >>  4) & 15u], xw[1], blk_acc);
+                        blk_acc = fmaf(s_cent[(word >>  8) & 15u], xw[2], blk_acc);
+                        blk_acc = fmaf(s_cent[(word >> 12) & 15u], xw[3], blk_acc);
+                        blk_acc = fmaf(s_cent[(word >> 16) & 15u], xw[4], blk_acc);
+                        blk_acc = fmaf(s_cent[(word >> 20) & 15u], xw[5], blk_acc);
+                        blk_acc = fmaf(s_cent[(word >> 24) & 15u], xw[6], blk_acc);
+                        blk_acc = fmaf(s_cent[(word >> 28) & 15u], xw[7], blk_acc);
+                    }
+                }
+            } else if (bits == 5) {
+                for (int g32 = 0; g32 < groups_of_32; ++g32) {
+                    const float* xg = s_x + (g32 << 5);
+                    const unsigned int* cg = codes + g32 * 160 + lane;
+                    const unsigned int w0 = cg[0];
+                    const unsigned int w1 = cg[32];
+                    const unsigned int w2 = cg[64];
+                    const unsigned int w3 = cg[96];
+                    const unsigned int w4 = cg[128];
+                    // Words 0..4 hold 32 × 5-bit codes = 160 bits, zero while-loop.
+                    unsigned long long b0 = (unsigned long long)w0 | ((unsigned long long)w1 << 32);
+                    unsigned long long b1 = (unsigned long long)w1 | ((unsigned long long)w2 << 32);
+                    unsigned long long b2 = (unsigned long long)w2 | ((unsigned long long)w3 << 32);
+                    unsigned long long b3 = (unsigned long long)w3 | ((unsigned long long)w4 << 32);
+                    unsigned int b4 = w4;
+                    #pragma unroll
+                    for (int c = 0; c < 32; ++c) {
+                        const int bit_off = c * 5;
+                        const unsigned int code = (bit_off < 32)
+                            ? (unsigned int)((b0 >> bit_off) & 31u)
+                            : (bit_off < 64)
+                                ? (unsigned int)((b1 >> (bit_off - 32)) & 31u)
+                                : (bit_off < 96)
+                                    ? (unsigned int)((b2 >> (bit_off - 64)) & 31u)
+                                    : (bit_off < 128)
+                                        ? (unsigned int)((b3 >> (bit_off - 96)) & 31u)
+                                        : ((b4 >> (bit_off - 128)) & 31u);
+                        blk_acc = fmaf(s_cent[code], xg[c], blk_acc);
+                    }
+                }
+            } else {
+                const unsigned int mask = (1u << bits) - 1u;
+                for (int g32 = 0; g32 < groups_of_32; ++g32) {
+                    const float* xg = s_x + (g32 << 5);
+                    unsigned long long bit_acc = 0ull;
+                    int bit_cnt = 0;
+                    int w_pos = 0;
+                    const int c_off = g32 * bits * 32 + lane;
+                    for (int c = 0; c < 32; ++c) {
+                        while (bit_cnt < bits && w_pos < bits) {
+                            const unsigned int w = codes[c_off + w_pos * 32];
+                            bit_acc |= ((unsigned long long)w) << bit_cnt;
+                            bit_cnt += 32;
+                            w_pos += 1;
+                        }
+                        const unsigned int code = (unsigned int)(bit_acc & mask);
+                        bit_acc >>= bits;
+                        bit_cnt -= bits;
+                        blk_acc = fmaf(s_cent[code], xg[c], blk_acc);
+                    }
+                }
+            }
+            acc = fmaf(blk_acc, sc, acc);
+        }
+        __syncthreads();
     }
 
-    y[(size_t)seq_idx * rows + out_row] = acc;
+    if (valid_row) {
+        y[(size_t)seq_idx * rows + out_row] = acc;
+    }
+}
+
+// On-device Neutrino-2 `R^T x` rotation + symmetric per-64 int8 quantization.
+// Outputs `dst_i8 [n_rows, cols]` (signed char) and `dst_sc [n_rows, cols / 64]` (float).
+extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_neutrino_rot_t_i8(
+    const float* __restrict__ src,
+    const float* __restrict__ rot_sign,
+    const float* __restrict__ rot_q,
+    signed char* __restrict__ dst_i8,
+    float* __restrict__ dst_sc,
+    int cols,
+    int q_dim)
+{
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int h_dim = cols / q_dim;
+    __shared__ float s_buf[4096];
+    const float* x_row = src + (size_t)row * cols;
+    for (int i = tid; i < cols; i += blockDim.x) {
+        s_buf[i] = x_row[i] * rot_sign[i];
+    }
+    __syncthreads();
+
+    const float inv_sqrt_h = rsqrtf((float)h_dim);
+    for (int b = 0; b < q_dim; ++b) {
+        float* blk = s_buf + b * h_dim;
+        for (int step = 1; step < h_dim; step <<= 1) {
+            for (int p = tid; p < (h_dim >> 1); p += blockDim.x) {
+                const int pair = p / step;
+                const int off = p % step;
+                const int i0 = pair * (step << 1) + off;
+                const int i1 = i0 + step;
+                const float a = blk[i0];
+                const float bv = blk[i1];
+                blk[i0] = a + bv;
+                blk[i1] = a - bv;
+            }
+            __syncthreads();
+        }
+        for (int i = tid; i < h_dim; i += blockDim.x) {
+            blk[i] *= inv_sqrt_h;
+        }
+        __syncthreads();
+    }
+
+    // Apply Q into a second pass via s_out (reusing s_buf is unsafe while reading across q_dim).
+    __shared__ float s_out[4096];
+    for (int j = tid; j < h_dim; j += blockDim.x) {
+        float v[16];
+        for (int c = 0; c < q_dim; ++c) {
+            v[c] = s_buf[c * h_dim + j];
+        }
+        for (int r = 0; r < q_dim; ++r) {
+            float acc = 0.0f;
+            const float* qr = rot_q + r * q_dim;
+            for (int c = 0; c < q_dim; ++c) {
+                acc = fmaf(qr[c], v[c], acc);
+            }
+            s_out[r * h_dim + j] = acc;
+        }
+    }
+    __syncthreads();
+
+    // Symmetric per-64 int8 quantization (one warp per 2 blocks or 1 thread per 64-elem block).
+    const int n_blk = cols >> 6;
+    signed char* d_i8 = dst_i8 + (size_t)row * cols;
+    float* d_sc = dst_sc + (size_t)row * n_blk;
+    for (int blk = tid; blk < n_blk; blk += blockDim.x) {
+        const float* src64 = s_out + (blk << 6);
+        float amax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) {
+            float av = fabsf(src64[i]);
+            if (av > amax) amax = av;
+        }
+        const float sc = amax * (1.0f / 127.0f);
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        d_sc[blk] = sc;
+        signed char* dst64 = d_i8 + (blk << 6);
+        #pragma unroll
+        for (int i = 0; i < 64; ++i) {
+            int q = __float2int_rn(src64[i] * inv);
+            q = max(-127, min(127, q));
+            dst64[i] = (signed char)q;
+        }
+    }
+}
+
+// GhostRaven NF3/NF4/NF5 bit-sliced GEMV with int8 activations and `grim_sdot4`.
+//
+// Each wave32 owns one 32-row block `rb`: `lane = threadIdx.x & 31` owns output row `rb * 32 + lane`.
+// `x_i8` is quantized per 64 elements with scale `x_sc [seq, cols / 64]`.
+// `grid.x = ceil(n_row_blocks / 8)`, `grid.y = seq`.
+extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_nf_gemv_i8_dot4(
+    const unsigned int* __restrict__ w_nf,
+    const unsigned int* __restrict__ nf_table,
+    const signed char* __restrict__ x_i8,
+    const float* __restrict__ x_sc,
+    float* __restrict__ y,
+    int rows,
+    int cols,
+    int bits,
+    int group_size)
+{
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int rb = blockIdx.x * 8 + warp;
+    const int out_row = rb * 32 + lane;
+    const int seq_idx = blockIdx.y;
+
+    __shared__ signed char s_cent_i8[32];
+    __shared__ float s_nf_factor;
+    if (tid < 32) {
+        int base = 0;
+        int fidx = 1344;
+        if (bits == 4) {
+            base = 64;
+            fidx = 1345;
+        } else if (bits == 5) {
+            base = 320;
+            fidx = 1346;
+        }
+        const int n_codes = 1 << bits;
+        s_cent_i8[tid] = (tid < n_codes) ? (signed char)(nf_table[base + tid] & 0xFFu) : (signed char)0;
+        if (tid == 0) s_nf_factor = __int_as_float((int)nf_table[fidx]);
+    }
+    __syncthreads();
+
+    const int n_groups = cols / group_size;
+    const int n_xblk = cols >> 6;
+    const int sub64_per_group = group_size >> 6; // 1 for gs=64, 2 for gs=128
+    const int words_per_block = 16 + group_size * bits;
+    const int* x4_row = (const int*)(x_i8 + (size_t)seq_idx * cols);
+    const float* xsc_row = x_sc + (size_t)seq_idx * n_xblk;
+    const bool valid_row = out_row < rows;
+    const float nf_factor = s_nf_factor;
+
+    __shared__ int s_x4[64]; // max group_size = 256 -> 64 int32 words
+    __shared__ float s_xsc[4];
+    float acc = 0.0f;
+
+    auto pack4 = [&](unsigned int c0, unsigned int c1, unsigned int c2, unsigned int c3) -> int {
+        unsigned int b0 = (unsigned int)(unsigned char)s_cent_i8[c0];
+        unsigned int b1 = (unsigned int)(unsigned char)s_cent_i8[c1];
+        unsigned int b2 = (unsigned int)(unsigned char)s_cent_i8[c2];
+        unsigned int b3 = (unsigned int)(unsigned char)s_cent_i8[c3];
+        return (int)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    };
+
+    for (int gb = 0; gb < n_groups; ++gb) {
+        const int col4_base = (gb * group_size) >> 2;
+        const int n_x4 = group_size >> 2;
+        for (int i = tid; i < n_x4; i += 256) {
+            s_x4[i] = x4_row[col4_base + i];
+        }
+        const int sc_base = gb * sub64_per_group;
+        if (tid < sub64_per_group) {
+            s_xsc[tid] = xsc_row[sc_base + tid];
+        }
+        __syncthreads();
+
+        if (valid_row) {
+            const size_t block_idx = (size_t)rb * n_groups + gb;
+            const unsigned int* blk = w_nf + block_idx * words_per_block;
+
+            const unsigned int sc_word = blk[lane >> 1];
+            const unsigned short sc_h = (lane & 1)
+                ? (unsigned short)(sc_word >> 16)
+                : (unsigned short)(sc_word & 0xFFFFu);
+            const float sc = __half2float(__ushort_as_half(sc_h)) * nf_factor;
+
+            const unsigned int* codes = blk + 16;
+            float blk_acc = 0.0f;
+
+            for (int sb = 0; sb < sub64_per_group; ++sb) {
+                int sumi = 0;
+                const int* x4_sb = s_x4 + (sb << 4);
+                const int g32_base = sb << 1;
+
+                if (bits == 4) {
+                    #pragma unroll
+                    for (int g = 0; g < 2; ++g) {
+                        const unsigned int* cg = codes + (g32_base + g) * 128 + lane;
+                        const int* xg = x4_sb + (g << 3);
+                        #pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            const unsigned int word = cg[w * 32];
+                            int w0 = pack4((word      ) & 15u, (word >>  4) & 15u, (word >>  8) & 15u, (word >> 12) & 15u);
+                            int w1 = pack4((word >> 16) & 15u, (word >> 20) & 15u, (word >> 24) & 15u, (word >> 28) & 15u);
+                            sumi = grim_sdot4(w0, xg[w * 2 + 0], sumi);
+                            sumi = grim_sdot4(w1, xg[w * 2 + 1], sumi);
+                        }
+                    }
+                } else if (bits == 5) {
+                    #pragma unroll
+                    for (int g = 0; g < 2; ++g) {
+                        const unsigned int* cg = codes + (g32_base + g) * 160 + lane;
+                        const int* xg = x4_sb + (g << 3);
+                        const unsigned int w0 = cg[0];
+                        const unsigned int w1 = cg[32];
+                        const unsigned int w2 = cg[64];
+                        const unsigned int w3 = cg[96];
+                        const unsigned int w4 = cg[128];
+                        unsigned long long b0 = (unsigned long long)w0 | ((unsigned long long)w1 << 32);
+                        unsigned long long b1 = (unsigned long long)w1 | ((unsigned long long)w2 << 32);
+                        unsigned long long b2 = (unsigned long long)w2 | ((unsigned long long)w3 << 32);
+                        unsigned long long b3 = (unsigned long long)w3 | ((unsigned long long)w4 << 32);
+                        #pragma unroll
+                        for (int q = 0; q < 8; ++q) {
+                            int c_idx = q * 4;
+                            unsigned int cc[4];
+                            #pragma unroll
+                            for (int k = 0; k < 4; ++k) {
+                                int bo = (c_idx + k) * 5;
+                                cc[k] = (bo < 32) ? (unsigned int)((b0 >> bo) & 31u)
+                                      : (bo < 64) ? (unsigned int)((b1 >> (bo - 32)) & 31u)
+                                      : (bo < 96) ? (unsigned int)((b2 >> (bo - 64)) & 31u)
+                                      : (bo < 128) ? (unsigned int)((b3 >> (bo - 96)) & 31u)
+                                      : ((w4 >> (bo - 128)) & 31u);
+                            }
+                            sumi = grim_sdot4(pack4(cc[0], cc[1], cc[2], cc[3]), xg[q], sumi);
+                        }
+                    }
+                } else {
+                    const unsigned int mask = (1u << bits) - 1u;
+                    for (int g = 0; g < 2; ++g) {
+                        const int* xg = x4_sb + (g << 3);
+                        unsigned long long bit_acc = 0ull;
+                        int bit_cnt = 0;
+                        int w_pos = 0;
+                        const int c_off = (g32_base + g) * bits * 32 + lane;
+                        for (int q = 0; q < 8; ++q) {
+                            unsigned int cc[4];
+                            for (int k = 0; k < 4; ++k) {
+                                while (bit_cnt < bits && w_pos < bits) {
+                                    const unsigned int w = codes[c_off + w_pos * 32];
+                                    bit_acc |= ((unsigned long long)w) << bit_cnt;
+                                    bit_cnt += 32;
+                                    w_pos += 1;
+                                }
+                                cc[k] = (unsigned int)(bit_acc & mask);
+                                bit_acc >>= bits;
+                                bit_cnt -= bits;
+                            }
+                            sumi = grim_sdot4(pack4(cc[0], cc[1], cc[2], cc[3]), xg[q], sumi);
+                        }
+                    }
+                }
+                blk_acc = fmaf((float)sumi, s_xsc[sb], blk_acc);
+            }
+            acc = fmaf(blk_acc, sc, acc);
+        }
+        __syncthreads();
+    }
+
+    if (valid_row) {
+        y[(size_t)seq_idx * rows + out_row] = acc;
+    }
 }
 
 // GhostRaven KV4 symmetric quantize+append (20 B per 32 elements:
@@ -3346,7 +3667,9 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_attn_kv4_devlen",
     "grim_ghost_raven_kv4_append_devlen",
     "grim_ghost_raven_neutrino_rot_t",
+    "grim_ghost_raven_neutrino_rot_t_i8",
     "grim_ghost_raven_nf_gemv_f32",
+    "grim_ghost_raven_nf_gemv_i8_dot4",
     // Expert-run MoE kernels (GRIM_MOE_EXPERT_RUN=1).
     "grim_ghost_raven_iq3s_q81_moe_expert_run",
     "grim_ghost_raven_iq3xxs_q81_moe_expert_run",
@@ -3497,6 +3820,119 @@ pub fn launch_ghost_raven_nf_gemv_f32_on_stream(
         Err(e) if format!("{e}").contains("not pre-resolved") => device
             .launch_compute_kernel(
                 "grim_ghost_raven_nf_gemv_f32",
+                grid,
+                block,
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_ghost_raven_neutrino_rot_t_i8` (rotation + per-64 symmetric int8 quant).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_neutrino_rot_t_i8_on_stream(
+    device: &RocmDevice,
+    src_ptr: u64,
+    rot_sign_ptr: u64,
+    rot_q_ptr: u64,
+    dst_i8_ptr: u64,
+    dst_sc_ptr: u64,
+    n_rows: i32,
+    cols: i32,
+    q_dim: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let grid = HipDim3::new(n_rows.max(1) as u32, 1, 1);
+    let block = HipDim3::new(256, 1, 1);
+    let mut sp = src_ptr;
+    let mut rsn = rot_sign_ptr;
+    let mut rq = rot_q_ptr;
+    let mut di = dst_i8_ptr;
+    let mut ds = dst_sc_ptr;
+    let mut cc = cols;
+    let mut qd = q_dim;
+    let mut params = [
+        arg(&mut sp),
+        arg(&mut rsn),
+        arg(&mut rq),
+        arg(&mut di),
+        arg(&mut ds),
+        arg(&mut cc),
+        arg(&mut qd),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_neutrino_rot_t_i8",
+        grid,
+        block,
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_neutrino_rot_t_i8",
+                grid,
+                block,
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_ghost_raven_nf_gemv_i8_dot4` (int8 `grim_sdot4` NF3/NF4/NF5 GEMV).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_nf_gemv_i8_dot4_on_stream(
+    device: &RocmDevice,
+    w_nf_ptr: u64,
+    nf_table_ptr: u64,
+    x_i8_ptr: u64,
+    x_sc_ptr: u64,
+    y_ptr: u64,
+    rows: i32,
+    cols: i32,
+    bits: i32,
+    group_size: i32,
+    seq: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let n_row_blocks = ((rows + 31) / 32).max(1) as u32;
+    let grid = HipDim3::new((n_row_blocks + 7) / 8, seq.max(1) as u32, 1);
+    let block = HipDim3::new(256, 1, 1);
+    let mut wp = w_nf_ptr;
+    let mut tp = nf_table_ptr;
+    let mut xi = x_i8_ptr;
+    let mut xs = x_sc_ptr;
+    let mut yp = y_ptr;
+    let mut r = rows;
+    let mut c = cols;
+    let mut b = bits;
+    let mut gs = group_size;
+    let mut params = [
+        arg(&mut wp),
+        arg(&mut tp),
+        arg(&mut xi),
+        arg(&mut xs),
+        arg(&mut yp),
+        arg(&mut r),
+        arg(&mut c),
+        arg(&mut b),
+        arg(&mut gs),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_nf_gemv_i8_dot4",
+        grid,
+        block,
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_nf_gemv_i8_dot4",
                 grid,
                 block,
                 &mut params,

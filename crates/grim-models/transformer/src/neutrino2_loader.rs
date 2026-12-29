@@ -221,6 +221,110 @@ pub fn rotate_input_row(
 
 /// Helper to build a GPU-resident `Q8_0` `Linear` directly from row-major `f32`
 /// (`in_features % 32 == 0`), never allocating an intermediate F32 GPU buffer.
+/// Standard GGML `IQ4_NL` non-linear 4-bit codebook (`kvalues_iq4nl`).
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Quantize a flat `f32` slice (length multiple of 32) into GGML `IQ4_NL` blocks
+/// (`18` bytes per 32 elements: `f16` scale + 16 packed nibble bytes).
+pub fn quantize_f32_slice_to_q40(data: &[f32]) -> Vec<u8> {
+    let n_blocks = data.len() / 32;
+    let mut out = vec![0u8; n_blocks * 18];
+    let nearest_iq4nl = |x: f32| -> u8 {
+        let mut best = 0u8;
+        let mut best_d = f32::INFINITY;
+        for (i, &kv) in KVALUES_IQ4NL.iter().enumerate() {
+            let d = (x - kv as f32).abs();
+            if d < best_d {
+                best_d = d;
+                best = i as u8;
+            }
+        }
+        best
+    };
+    for b in 0..n_blocks {
+        let src = &data[b * 32..(b + 1) * 32];
+        let mut amax = 0.0f32;
+        let mut max_v = 0.0f32;
+        for &v in src {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+                max_v = v;
+            }
+        }
+        let d = if amax > 0.0f32 {
+            if max_v < 0.0f32 { max_v / -127.0f32 } else { max_v / 113.0f32 }
+        } else {
+            0.0f32
+        };
+        let inv_d = if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 };
+        let dst = &mut out[b * 18..(b + 1) * 18];
+        let bits = f32_to_f16_bits(d);
+        dst[0] = (bits & 0xFF) as u8;
+        dst[1] = (bits >> 8) as u8;
+        for i in 0..16 {
+            let q0 = nearest_iq4nl(src[i] * inv_d);
+            let q1 = nearest_iq4nl(src[i + 16] * inv_d);
+            dst[2 + i] = q0 | (q1 << 4);
+        }
+    }
+    out
+}
+
+/// Convert `f32` to IEEE-754 `f16` bits.
+fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 31) & 1) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = (bits >> 13) & 0x3FF;
+    if exp <= 0 {
+        sign << 15
+    } else if exp >= 31 {
+        (sign << 15) | (0x1F << 10)
+    } else {
+        (sign << 15) | ((exp as u16) << 10) | (mant as u16)
+    }
+}
+
+/// Helper to build a GPU-resident `Q4_0` `Linear` from row-major `f32`.
+pub fn linear_q40_from_f32(
+    data: &[f32],
+    out_features: usize,
+    in_features: usize,
+    device: &Device,
+) -> Result<Linear> {
+    if in_features % 32 != 0 {
+        return linear_from_f32(data, out_features, in_features, device);
+    }
+    let q40 = quantize_f32_slice_to_q40(data);
+    let shape = Shape::new(vec![out_features, in_features]);
+    let q40_dt = DType {
+        arith: ArithType::F32,
+        storage: Storage::KQuant(KQuantScheme::IQ4NL),
+    };
+    let ord = match *device {
+        Device::Rocm(o) => o,
+        _ => 0,
+    };
+    let rocm = grim_backend_rocm::RocmDevice::shared(ord);
+    let storage: std::sync::Arc<dyn BackendStorage> = rocm
+        .from_cpu_bytes(&q40, &shape, q40_dt.clone())
+        .map_err(|e| Error::Config(format!("neutrino2: linear_q40_from_f32 failed: {e}")))?
+        .into();
+    let t = Tensor::new(
+        storage,
+        shape,
+        q40_dt,
+        QuantProvenance::default(),
+        device.clone(),
+    );
+    let mut lin = Linear::from_tensor(t, None);
+    lin.alias_transpose_to_weight();
+    Ok(lin)
+}
+
 pub fn linear_q80_from_f32(
     data: &[f32],
     out_features: usize,
@@ -428,7 +532,14 @@ pub fn decode_nf_matrix_q80(
         rot_q,
         q_dim,
     )?;
-    linear_q80_from_f32(&vals, rows, cols, device)
+    if matches!(
+        std::env::var("GRIM_NEUTRINO_ATTN_QUANT").ok().as_deref(),
+        Some("q8_0") | Some("Q8_0")
+    ) {
+        linear_q80_from_f32(&vals, rows, cols, device)
+    } else {
+        linear_q40_from_f32(&vals, rows, cols, device)
+    }
 }
 
 /// Decode all 4 vocabulary tiers of `output.*` (`nf_q4`, `nf_q3`, `nf_tail`, `rest`),
@@ -1046,4 +1157,56 @@ pub fn dispatch_neutrino_nf_gemv(
         rocm.active_stream().cast(),
     )
     .map_err(|e| Error::Config(format!("neutrino2: nf gemv launch failed: {e}")))
+}
+
+/// Dispatch on-device `R^T x` rotation + symmetric per-64 int8 quantization.
+pub fn dispatch_neutrino_nf_rot_t_i8(
+    rocm: &grim_backend_rocm::RocmDevice,
+    lin: &NeutrinoNfLinear,
+    src: &dyn BackendStorage,
+    dst_i8: &dyn BackendStorage,
+    dst_sc: &dyn BackendStorage,
+    n_rows: i32,
+) -> Result<()> {
+    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_neutrino_rot_t_i8_on_stream(
+        rocm,
+        src.device_ptr().unwrap_or(0),
+        lin.rot_sign_dev.device_ptr().unwrap_or(0),
+        lin.rot_q_dev.device_ptr().unwrap_or(0),
+        dst_i8.device_ptr().unwrap_or(0),
+        dst_sc.device_ptr().unwrap_or(0),
+        n_rows,
+        lin.cols as i32,
+        lin.q_dim as i32,
+        rocm.active_stream().cast(),
+    )
+    .map_err(|e| Error::Config(format!("neutrino2: nf rot_t_i8 launch failed: {e}")))
+}
+
+/// Dispatch `grim_ghost_raven_nf_gemv_i8_dot4` on the active stream.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_neutrino_nf_gemv_i8(
+    rocm: &grim_backend_rocm::RocmDevice,
+    lin: &NeutrinoNfLinear,
+    nf_table_dev: &dyn BackendStorage,
+    x_i8: &dyn BackendStorage,
+    x_sc: &dyn BackendStorage,
+    out: &dyn BackendStorage,
+    seq: i32,
+) -> Result<()> {
+    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_nf_gemv_i8_dot4_on_stream(
+        rocm,
+        lin.w_nf_dev.device_ptr().unwrap_or(0),
+        nf_table_dev.device_ptr().unwrap_or(0),
+        x_i8.device_ptr().unwrap_or(0),
+        x_sc.device_ptr().unwrap_or(0),
+        out.device_ptr().unwrap_or(0),
+        lin.rows as i32,
+        lin.cols as i32,
+        lin.bits as i32,
+        lin.group_size as i32,
+        seq,
+        rocm.active_stream().cast(),
+    )
+    .map_err(|e| Error::Config(format!("neutrino2: nf gemv_i8_dot4 launch failed: {e}")))
 }
