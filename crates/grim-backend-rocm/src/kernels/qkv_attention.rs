@@ -12999,6 +12999,102 @@ extern "C" __global__ void grim_inkling2_msg_gate_combine(
     out[tid] = (1.0f - tanhf(f[tid])) * h[tid] + tanhf(a[tid]) * m[tid];
 }
 
+// Fused MessageGate up-projections (`forget`, `gain`) + combine:
+// out[s, d] = (1 - tanh(dot(g[s], forget_w[d]))) * h[s, d] + tanh(dot(g[s], gain_w[d])) * m[s, d]
+// Grid: (ceil(dim / 128), seq, 1), Block: (128, 1, 1).
+extern "C" __global__ void __launch_bounds__(128) grim_inkling2_msg_gate_up_combine(
+    const float* __restrict__ h,
+    const float* __restrict__ m,
+    const float* __restrict__ g,        // [seq, rank]
+    const float* __restrict__ forget_w, // [dim, rank]
+    const float* __restrict__ gain_w,   // [dim, rank]
+    float* __restrict__ out,            // [seq, dim]
+    int seq, int dim, int rank
+) {
+    const int s = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int d = blockIdx.x * 128 + tid;
+    if (s >= seq) return;
+    __shared__ float s_g[256];
+    const float* g_row = g + (long long)s * rank;
+    if (rank <= 256) {
+        for (int r = tid; r < rank; r += 128) {
+            s_g[r] = g_row[r];
+        }
+        __syncthreads();
+    }
+    if (d >= dim) return;
+    const float* gv = (rank <= 256) ? s_g : g_row;
+    const float* fw = forget_w + (long long)d * rank;
+    const float* aw = gain_w + (long long)d * rank;
+    float f = 0.0f;
+    float a = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        const float gr = gv[r];
+        f = fmaf(gr, fw[r], f);
+        a = fmaf(gr, aw[r], a);
+    }
+    const long long idx = (long long)s * dim + d;
+    out[idx] = (1.0f - tanhf(f)) * h[idx] + tanhf(a) * m[idx];
+}
+
+// Fused paired L2 clip for `q_dev` and `wr_dev` (bitwise identical to two `grim_inkling2_l2_clip` launches).
+// Grid: (2 * seq_len * num_heads, 1, 1), Block: (128, 1, 1).
+extern "C" __global__ void __launch_bounds__(128) grim_inkling2_l2_clip_pair(
+    float* __restrict__ q_data,
+    const float* __restrict__ q_scale,
+    float q_threshold,
+    int q_dim,
+    float* __restrict__ wr_data,
+    const float* __restrict__ wr_scale,
+    float wr_threshold,
+    int wr_dim,
+    const float* __restrict__ pos_scale,
+    int seq_len,
+    int num_heads
+) {
+    const int n_rows = seq_len * num_heads;
+    const int bi = blockIdx.x;
+    if (bi >= 2 * n_rows) return;
+    const bool is_wr = (bi >= n_rows);
+    const int row = is_wr ? (bi - n_rows) : bi;
+    const int dim = is_wr ? wr_dim : q_dim;
+    float* base = is_wr ? wr_data : q_data;
+    const float* scale = is_wr ? wr_scale : q_scale;
+    const float threshold = is_wr ? wr_threshold : q_threshold;
+
+    const int s = row / num_heads;
+    const int h = row % num_heads;
+    const int tid = threadIdx.x;
+    const float ps = (pos_scale != nullptr) ? pos_scale[s] : 1.0f;
+    float* row_ptr = base + (long long)row * dim;
+
+    __shared__ float s_sum[128];
+    float local_sq = 0.0f;
+    for (int d = tid; d < dim; d += blockDim.x) {
+        float v = row_ptr[d];
+        if (scale != nullptr) {
+            v *= scale[(long long)h * dim + d];
+        }
+        v *= ps;
+        row_ptr[d] = v;
+        local_sq += v * v;
+    }
+    s_sum[tid] = local_sq;
+    __syncthreads();
+    for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+        if (tid < off) s_sum[tid] += s_sum[tid + off];
+        __syncthreads();
+    }
+    const float norm = sqrtf(s_sum[0]);
+    const float fac = fminf(threshold / (norm + 1e-6f), 1.0f);
+    if (fac < 1.0f) {
+        for (int d = tid; d < dim; d += blockDim.x) {
+            row_ptr[d] *= fac;
+        }
+    }
+}
+
 // Block-attention residual pooling on GPU:
 // states: [n_blocks, seq, dim] (nullable when n_blocks == 0)
 // cur:    [seq, dim]

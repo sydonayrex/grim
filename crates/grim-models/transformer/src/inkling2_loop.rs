@@ -975,6 +975,15 @@ impl MessageGate {
         let gain_w = self.gain_t_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("msg_gate gain_t_dev".into()))?;
         let (cat, _) = rocm.inkling2_rmsnorm_pair_concat(h, m, seq, dim, eps)?;
         let g = rocm_linear_f32(rocm, cat.as_ref(), down_w, seq, rank)?;
+        if !matches!(
+            std::env::var("GRIM_INKLING2_FUSE_GLUE").ok().as_deref(),
+            Some("0" | "false" | "off" | "no")
+        ) {
+            let (out, _) = rocm.inkling2_msg_gate_up_combine(
+                h, m, g.as_ref(), forget_w, gain_w, seq, dim, rank,
+            )?;
+            return Ok(out);
+        }
         let f = rocm_linear_f32(rocm, g.as_ref(), forget_w, seq, dim)?;
         let a = rocm_linear_f32(rocm, g.as_ref(), gain_w, seq, dim)?;
         let (out, _) = rocm.inkling2_msg_gate_combine(h, m, f.as_ref(), a.as_ref(), seq * dim)?;
@@ -7007,8 +7016,27 @@ impl Inkling2Loop {
         } else {
             None
         };
-        rocm0.inkling2_l2_clip_inplace(q_dev.storage().as_ref(), layer.q_scale_dev.as_deref(), ps_dev.as_deref(), self.cfg.qk_l2_clip_threshold, seq, nq, hd)?;
-        rocm0.inkling2_l2_clip_inplace(wr_dev.storage().as_ref(), layer.rel_scale_dev.as_deref(), ps_dev.as_deref(), self.cfg.rel_l2_clip_threshold, seq, nq, layer.d_rel)?;
+        if !matches!(
+            std::env::var("GRIM_INKLING2_FUSE_GLUE").ok().as_deref(),
+            Some("0" | "false" | "off" | "no")
+        ) {
+            rocm0.inkling2_l2_clip_pair_inplace(
+                q_dev.storage().as_ref(),
+                layer.q_scale_dev.as_deref(),
+                self.cfg.qk_l2_clip_threshold,
+                hd,
+                wr_dev.storage().as_ref(),
+                layer.rel_scale_dev.as_deref(),
+                self.cfg.rel_l2_clip_threshold,
+                layer.d_rel,
+                ps_dev.as_deref(),
+                seq,
+                nq,
+            )?;
+        } else {
+            rocm0.inkling2_l2_clip_inplace(q_dev.storage().as_ref(), layer.q_scale_dev.as_deref(), ps_dev.as_deref(), self.cfg.qk_l2_clip_threshold, seq, nq, hd)?;
+            rocm0.inkling2_l2_clip_inplace(wr_dev.storage().as_ref(), layer.rel_scale_dev.as_deref(), ps_dev.as_deref(), self.cfg.rel_l2_clip_threshold, seq, nq, layer.d_rel)?;
+        }
         let rel_proj_t_ref = layer.rel_proj_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("rel_proj_dev".into()))?;
         #[cfg_attr(not(test), allow(unused))]
         if let Some(dir) = sub_dump_dir(&rocm0) {

@@ -5532,6 +5532,118 @@ impl RocmDevice {
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
 
+    /// Fused MessageGate up-projections (`forget`, `gain`) + combine:
+    /// `out = (1 - tanh(g @ forget^T)) * h + tanh(g @ gain^T) * m`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_msg_gate_up_combine(
+        &self,
+        h: &dyn BackendStorage,
+        m: &dyn BackendStorage,
+        g: &dyn BackendStorage,
+        forget_w: &dyn BackendStorage,
+        gain_w: &dyn BackendStorage,
+        seq: usize,
+        dim: usize,
+        rank: usize,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let h_s = asr!(self, h)?;
+        let m_s = asr!(self, m)?;
+        let g_s = asr!(self, g)?;
+        let fw_s = asr!(self, forget_w)?;
+        let aw_s = asr!(self, gain_w)?;
+        let mut hptr = h_s.device_ptr.ok_or_else(|| Error::Backend("msg_gate_up: h ptr".into()))?;
+        let mut mptr = m_s.device_ptr.ok_or_else(|| Error::Backend("msg_gate_up: m ptr".into()))?;
+        let mut gptr = g_s.device_ptr.ok_or_else(|| Error::Backend("msg_gate_up: g ptr".into()))?;
+        let mut fwptr = fw_s.device_ptr.ok_or_else(|| Error::Backend("msg_gate_up: fw ptr".into()))?;
+        let mut awptr = aw_s.device_ptr.ok_or_else(|| Error::Backend("msg_gate_up: aw ptr".into()))?;
+        let storage = RocmStorage::alloc_gpu(
+            &Shape::new(vec![seq, dim]),
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut optr = storage.device_ptr.ok_or_else(|| Error::Backend("msg_gate_up: out ptr".into()))?;
+        let mut sl = seq as i32;
+        let mut dm = dim as i32;
+        let mut rk = rank as i32;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_msg_gate_up_combine",
+            crate::HipDim3::new(dim.div_ceil(128) as u32, seq as u32, 1),
+            crate::HipDim3::new(128, 1, 1),
+            &mut [
+                arg(&mut hptr),
+                arg(&mut mptr),
+                arg(&mut gptr),
+                arg(&mut fwptr),
+                arg(&mut awptr),
+                arg(&mut optr),
+                arg(&mut sl),
+                arg(&mut dm),
+                arg(&mut rk),
+            ],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
+
+    /// Fused paired `l2_clip_inplace` for `q_dev` and `wr_dev`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_l2_clip_pair_inplace(
+        &self,
+        q_data: &dyn BackendStorage,
+        q_scale: Option<&dyn BackendStorage>,
+        q_threshold: f32,
+        q_dim: usize,
+        wr_data: &dyn BackendStorage,
+        wr_scale: Option<&dyn BackendStorage>,
+        wr_threshold: f32,
+        wr_dim: usize,
+        pos_scale: Option<&dyn BackendStorage>,
+        seq_len: usize,
+        num_heads: usize,
+    ) -> Result<()> {
+        let mut qp = asr!(self, q_data)?.device_ptr.ok_or_else(|| Error::Backend("l2_clip_pair: q ptr".into()))?;
+        let mut qsp: u64 = match q_scale {
+            Some(s) => asr!(self, s)?.device_ptr.ok_or_else(|| Error::Backend("l2_clip_pair: q_scale".into()))?,
+            None => 0,
+        };
+        let mut qth = q_threshold;
+        let mut qd = q_dim as i32;
+        let mut wp = asr!(self, wr_data)?.device_ptr.ok_or_else(|| Error::Backend("l2_clip_pair: wr ptr".into()))?;
+        let mut wsp: u64 = match wr_scale {
+            Some(s) => asr!(self, s)?.device_ptr.ok_or_else(|| Error::Backend("l2_clip_pair: wr_scale".into()))?,
+            None => 0,
+        };
+        let mut wth = wr_threshold;
+        let mut wd = wr_dim as i32;
+        let mut psp: u64 = match pos_scale {
+            Some(s) => asr!(self, s)?.device_ptr.ok_or_else(|| Error::Backend("l2_clip_pair: pos_scale".into()))?,
+            None => 0,
+        };
+        let mut sl = seq_len as i32;
+        let mut nh = num_heads as i32;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let _ = self.launch_compute_kernel(
+            "grim_inkling2_l2_clip_pair",
+            crate::HipDim3::new((2 * seq_len * num_heads) as u32, 1, 1),
+            crate::HipDim3::new(128, 1, 1),
+            &mut [
+                arg(&mut qp),
+                arg(&mut qsp),
+                arg(&mut qth),
+                arg(&mut qd),
+                arg(&mut wp),
+                arg(&mut wsp),
+                arg(&mut wth),
+                arg(&mut wd),
+                arg(&mut psp),
+                arg(&mut sl),
+                arg(&mut nh),
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Block-attention residual pooling on GPU: `states [n_blocks, seq, dim]` + `cur [seq, dim]`
     /// with `queries [nq, dim]` -> `out [nq, seq, dim]`.
     #[allow(clippy::too_many_arguments)]
