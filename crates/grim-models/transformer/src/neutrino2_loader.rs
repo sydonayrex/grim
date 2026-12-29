@@ -643,11 +643,12 @@ pub fn decode_neutrino_unembed(
     let rest_rows = load_neutrino_f32(ws, "output.rest")?;
     let n_rest = rest_rows.len() / hidden;
 
-    // Scatter into `[vocab_size, hidden]` and quantize row-by-row to Q8_0 on CPU
-    // so peak GPU allocation is only ~490 MB instead of 1.84 GB.
+    // Scatter into `[vocab_size, hidden]` and quantize row-by-row to IQ4_NL (~259 MB)
+    // or Q8_0 (~490 MB when GRIM_NEUTRINO_UNEMBED_IQ4NL=0) on CPU.
+    let unembed_iq4nl = std::env::var("GRIM_NEUTRINO_UNEMBED_IQ4NL").ok().as_deref() != Some("0");
     let blocks_per_row = hidden / 32;
-    let row_q80_bytes = blocks_per_row * 34;
-    let mut q80_all = vec![0u8; vocab_size * row_q80_bytes];
+    let row_bytes = blocks_per_row * if unembed_iq4nl { 18 } else { 34 };
+    let mut q_all = vec![0u8; vocab_size * row_bytes];
 
     let off_q3 = n_q4;
     let off_tail = n_q4 + n_q3;
@@ -661,12 +662,12 @@ pub fn decode_neutrino_unembed(
 
     std::thread::scope(|s| -> Result<()> {
         let mut handles = Vec::new();
-        for (ti, dst_chunk) in q80_all[..n_toks * row_q80_bytes]
-            .chunks_mut(chunk_toks * row_q80_bytes)
+        for (ti, dst_chunk) in q_all[..n_toks * row_bytes]
+            .chunks_mut(chunk_toks * row_bytes)
             .enumerate()
         {
             let tok_start = ti * chunk_toks;
-            let tok_count = dst_chunk.len() / row_q80_bytes;
+            let tok_count = dst_chunk.len() / row_bytes;
             let nf_pos_ref = &nf_pos;
             let q4_ref = &q4_rows;
             let q3_ref = &q3_rows;
@@ -701,9 +702,13 @@ pub fn decode_neutrino_unembed(
                         unrotate_row(&mut row_buf, rot_sign_ref, rot_q_ref, q_dim)
                             .map_err(|e| Error::Config(format!("neutrino2: unembed unrotate tok {tok}: {e}")))?;
                     }
-                    let q_row = quantize_f32_slice_to_q80(&row_buf);
-                    let dst = local_i * row_q80_bytes;
-                    dst_chunk[dst..dst + row_q80_bytes].copy_from_slice(&q_row);
+                    let q_row = if unembed_iq4nl {
+                        quantize_f32_slice_to_q40(&row_buf)
+                    } else {
+                        quantize_f32_slice_to_q80(&row_buf)
+                    };
+                    let dst = local_i * row_bytes;
+                    dst_chunk[dst..dst + row_bytes].copy_from_slice(&q_row);
                 }
                 Ok(())
             }));
@@ -715,9 +720,13 @@ pub fn decode_neutrino_unembed(
     })?;
 
     let shape = Shape::new(vec![vocab_size, hidden]);
-    let q80_dt = DType {
+    let out_dt = DType {
         arith: ArithType::F32,
-        storage: Storage::KQuant(KQuantScheme::Q80),
+        storage: Storage::KQuant(if unembed_iq4nl {
+            KQuantScheme::IQ4NL
+        } else {
+            KQuantScheme::Q80
+        }),
     };
     let ord = match *device {
         Device::Rocm(o) => o,
@@ -725,13 +734,13 @@ pub fn decode_neutrino_unembed(
     };
     let rocm = grim_backend_rocm::RocmDevice::shared(ord);
     let storage: std::sync::Arc<dyn BackendStorage> = rocm
-        .from_cpu_bytes(&q80_all, &shape, q80_dt.clone())
-        .map_err(|e| Error::Config(format!("neutrino2: unembed Q8_0 upload failed: {e}")))?
+        .from_cpu_bytes(&q_all, &shape, out_dt.clone())
+        .map_err(|e| Error::Config(format!("neutrino2: unembed upload failed: {e}")))?
         .into();
     let t = Tensor::new(
         storage,
         shape,
-        q80_dt,
+        out_dt,
         QuantProvenance::default(),
         device.clone(),
     );
