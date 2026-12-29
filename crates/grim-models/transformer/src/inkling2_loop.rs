@@ -13518,6 +13518,17 @@ impl Inkling2MtpHead {
         Ok(())
     }
 
+/// Returns `true` when `GRIM_DFLASH_GPU_CTX` (Lever J: on-device `dflash`
+/// `ctx_mix` + `dflare_norm` + `k/v_proj_ctx` + `k_norm_ctx` + `slot_rope`
+/// directly into persistent `k_ctx_dev`/`v_ctx_dev`) is enabled (default ON).
+#[inline]
+fn dflash_gpu_ctx_enabled() -> bool {
+    !matches!(
+        std::env::var("GRIM_DFLASH_GPU_CTX").ok().as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
     pub fn forward_dflash_sequential(
         &self,
         target_embed: &Embedding,
@@ -13558,50 +13569,180 @@ impl Inkling2MtpHead {
             }
             kv.cached_len = base_pos;
         }
-        // Pre-normalize the 4 target tap states once for `ctx_seq` rows.
-        let normed_taps: Vec<Vec<f32>> = target_hiddens
-            .iter()
-            .take(nt)
-            .map(|th| rms_norm(&th[..ctx_seq * h], None, eps, h))
-            .collect();
+        let rocm_opt = match &self.device {
+            Device::Rocm(o) => Some(grim_backend_rocm::RocmDevice::shared(*o as usize)),
+            _ => None,
+        };
+        let use_gpu_ctx = rocm_opt.is_some()
+            && Self::dflash_gpu_ctx_enabled()
+            && nt <= 4
+            && sconv_batch_rb_enabled();
+        let mut prev_state_dev: Option<Tensor> = None;
+        let mut state = vec![0.0f32; h];
 
-        // Update context KV cache for all 3 layers.
-        for (li, layer) in self.layers.iter().enumerate() {
-            let mut ctx = vec![0.0f32; ctx_seq * h];
-            let ch_mat = &ch_all[li];
-            for (ti, tn) in normed_taps.iter().enumerate() {
-                let w_row = &ch_mat[ti * h..(ti + 1) * h];
-                for r in 0..ctx_seq {
-                    let dst = &mut ctx[r * h..(r + 1) * h];
-                    let src = &tn[r * h..(r + 1) * h];
+        if use_gpu_ctx {
+            let rocm = rocm_opt.as_ref().unwrap();
+            use grim_tensor::{CoreTensorOps, MemoryOps};
+            // Ensure persistent device KV buffers cover `base_pos + ctx_seq` and `depth`.
+            let need_dev_kv = base_pos + ctx_seq;
+            let need_realloc = kv.dev_cap < need_dev_kv
+                || kv.self_cap < depth
+                || kv.k_ctx_dev.len() != self.layers.len()
+                || kv.k_ctx_dev.iter().any(|o| o.is_none());
+            if need_realloc {
+                let new_cap = need_dev_kv.next_power_of_two().max(1024);
+                let new_self = depth.max(8);
+                let mut new_k = Vec::with_capacity(self.layers.len());
+                let mut new_v = Vec::with_capacity(self.layers.len());
+                let mut new_ks = Vec::with_capacity(self.layers.len());
+                let mut new_vs = Vec::with_capacity(self.layers.len());
+                for li in 0..self.layers.len() {
+                    let kb = rocm.zeros(&Shape::new(vec![new_cap, kv_row]), grim_tensor::DType::F32)?;
+                    let vb = rocm.zeros(&Shape::new(vec![new_cap, kv_row]), grim_tensor::DType::F32)?;
+                    let ksb = rocm.zeros(&Shape::new(vec![new_self, kv_row]), grim_tensor::DType::F32)?;
+                    let vsb = rocm.zeros(&Shape::new(vec![new_self, kv_row]), grim_tensor::DType::F32)?;
+                    let prev_rows = kv.cached_len.min(base_pos).min(kv.k_ctx_dev.get(li).and_then(|o| o.as_ref()).map(|_| kv.dev_cap).unwrap_or(0));
+                    if prev_rows > 0 {
+                        if let (Some(ok), Some(ov)) = (kv.k_ctx_dev.get(li).and_then(|o| o.as_ref()), kv.v_ctx_dev.get(li).and_then(|o| o.as_ref())) {
+                            let bytes = prev_rows * kv_row * 4;
+                            let _ = rocm.copy_bytes_into(kb.as_ref(), 0, ok.as_ref(), 0, bytes);
+                            let _ = rocm.copy_bytes_into(vb.as_ref(), 0, ov.as_ref(), 0, bytes);
+                        }
+                    } else if base_pos > 0 && kv.k_ctx[li].len() >= base_pos * kv_row {
+                        let bytes = base_pos * kv_row * 4;
+                        if let (Ok(ku), Ok(vu)) = (
+                            rocm.from_cpu(&kv.k_ctx[li][..base_pos * kv_row], &Shape::new(vec![base_pos, kv_row]), grim_tensor::DType::F32),
+                            rocm.from_cpu(&kv.v_ctx[li][..base_pos * kv_row], &Shape::new(vec![base_pos, kv_row]), grim_tensor::DType::F32),
+                        ) {
+                            let _ = rocm.copy_bytes_into(kb.as_ref(), 0, ku.as_ref(), 0, bytes);
+                            let _ = rocm.copy_bytes_into(vb.as_ref(), 0, vu.as_ref(), 0, bytes);
+                        }
+                    }
+                    new_k.push(Some(kb));
+                    new_v.push(Some(vb));
+                    new_ks.push(Some(ksb));
+                    new_vs.push(Some(vsb));
+                }
+                kv.k_ctx_dev = new_k;
+                kv.v_ctx_dev = new_v;
+                kv.k_self_dev = new_ks;
+                kv.v_self_dev = new_vs;
+                kv.dev_cap = new_cap;
+                kv.self_cap = new_self;
+            }
+            // Upload + RMSNorm the 4 target tap states on GPU.
+            let mut tap_ptrs = [0u64; 4];
+            let mut _tap_keep: Vec<Tensor> = Vec::with_capacity(nt);
+            for (ti, th) in target_hiddens.iter().take(nt).enumerate() {
+                let raw = self.draft_upload(&th[..ctx_seq * h], ctx_seq, h)?;
+                let tn = rocm.inkling2_rmsnorm(raw.storage().as_ref(), None, ctx_seq, h, eps)?;
+                let tnt = self.wrap_box(tn.0, ctx_seq, h);
+                tap_ptrs[ti] = tnt.storage().device_ptr().unwrap_or(0);
+                _tap_keep.push(tnt);
+            }
+            let pos_list: Vec<f32> = (0..ctx_seq).map(|s| f32::from_bits((base_pos + s) as u32)).collect();
+            let pos_ctx_dev = rocm.from_cpu(&pos_list, &Shape::new(vec![ctx_seq]), grim_tensor::DType::F32)?;
+            let pos_ctx_ptr = pos_ctx_dev.device_ptr().unwrap_or(0);
+            let stream = rocm.active_stream().cast();
+            let off_bytes = base_pos * kv_row * 4;
+            let ctx_bytes = ctx_seq * kv_row * 4;
+            for (li, layer) in self.layers.iter().enumerate() {
+                let ch_t = self.draft_norm_weight_tensor(&format!("ch{li}"), &ch_all[li])?;
+                let df_t = self.draft_norm_weight_tensor(&format!("df{li}"), &layer.dflare_norm)?;
+                let cn_buf = alloc_f32_fast(rocm, &Shape::new(vec![ctx_seq, h]))?;
+                grim_backend_rocm::kernels::dflash2::launch_dflash_ctx_mix_norm_on_stream(
+                    rocm,
+                    tap_ptrs[0], tap_ptrs[1], tap_ptrs[2], tap_ptrs[3],
+                    ch_t.storage().device_ptr().unwrap_or(0),
+                    df_t.storage().device_ptr().unwrap_or(0),
+                    cn_buf.device_ptr().unwrap_or(0),
+                    ctx_seq as i32, h as i32, nt as i32, eps, stream,
+                )?;
+                let cn_t = self.wrap_box(cn_buf, ctx_seq, h);
+                let kc_raw = layer.k_proj_ctx.forward(&cn_t)?;
+                let vc_raw = layer.v_proj_ctx.forward(&cn_t)?;
+                let w_knc = self.draft_norm_weight_tensor(&format!("knc{li}"), &layer.k_norm_ctx)?;
+                let kc_norm = rocm.inkling2_rmsnorm(kc_raw.storage().as_ref(), Some(w_knc.storage().as_ref()), ctx_seq * nkv, hd, eps)?;
+                let kb = kv.k_ctx_dev[li].as_ref().unwrap();
+                let vb = kv.v_ctx_dev[li].as_ref().unwrap();
+                grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream(
+                    rocm,
+                    kc_norm.0.device_ptr().unwrap_or(0),
+                    pos_ctx_ptr,
+                    kb.device_ptr().unwrap_or(0) + off_bytes as u64,
+                    ctx_seq as i32, nkv as i32, hd as i32, theta, stream,
+                )?;
+                let _ = rocm.copy_bytes_into(vb.as_ref(), off_bytes, vc_raw.storage().as_ref(), 0, ctx_bytes);
+            }
+            // Step-0 context state from `markov_ctx_mix` + `markov_ctx_norm` on GPU.
+            let last_r = ctx_seq.saturating_sub(1);
+            let last_off = (last_r * h * 4) as u64;
+            let st_buf = alloc_f32_fast(rocm, &Shape::new(vec![1, h]))?;
+            let ch3_t = self.draft_norm_weight_tensor("ch3", &ch_all[self.layers.len()])?;
+            let mcn_ptr = if let Some(ref mcn) = self.markov_ctx_norm {
+                self.draft_norm_weight_tensor("mcn", mcn)?.storage().device_ptr().unwrap_or(0)
+            } else {
+                0u64
+            };
+            grim_backend_rocm::kernels::dflash2::launch_dflash_ctx_mix_norm_on_stream(
+                rocm,
+                if tap_ptrs[0] != 0 { tap_ptrs[0] + last_off } else { 0 },
+                if tap_ptrs[1] != 0 { tap_ptrs[1] + last_off } else { 0 },
+                if tap_ptrs[2] != 0 { tap_ptrs[2] + last_off } else { 0 },
+                if tap_ptrs[3] != 0 { tap_ptrs[3] + last_off } else { 0 },
+                ch3_t.storage().device_ptr().unwrap_or(0),
+                mcn_ptr,
+                st_buf.device_ptr().unwrap_or(0),
+                1, h as i32, nt as i32, eps, stream,
+            )?;
+            prev_state_dev = Some(self.wrap_box(st_buf, 1, h));
+            kv.cached_len = base_pos + ctx_seq;
+        } else {
+            // Pre-normalize the 4 target tap states once for `ctx_seq` rows.
+            let normed_taps: Vec<Vec<f32>> = target_hiddens
+                .iter()
+                .take(nt)
+                .map(|th| rms_norm(&th[..ctx_seq * h], None, eps, h))
+                .collect();
+
+            // Update context KV cache for all 3 layers.
+            for (li, layer) in self.layers.iter().enumerate() {
+                let mut ctx = vec![0.0f32; ctx_seq * h];
+                let ch_mat = &ch_all[li];
+                for (ti, tn) in normed_taps.iter().enumerate() {
+                    let w_row = &ch_mat[ti * h..(ti + 1) * h];
+                    for r in 0..ctx_seq {
+                        let dst = &mut ctx[r * h..(r + 1) * h];
+                        let src = &tn[r * h..(r + 1) * h];
+                        for d in 0..h {
+                            dst[d] += w_row[d] * src[d];
+                        }
+                    }
+                }
+                let cn = rms_norm(&ctx, Some(&layer.dflare_norm), eps, h);
+                let k_ctx_new = linear_on_device(&self.device, &layer.k_proj_ctx, &cn, ctx_seq, h);
+                let v_ctx_new = linear_on_device(&self.device, &layer.v_proj_ctx, &cn, ctx_seq, h);
+                let mut kc_new = rms_norm(&k_ctx_new, Some(&layer.k_norm_ctx), eps, hd);
+                apply_rope_neox_f32(&mut kc_new, ctx_seq, nkv, hd, base_pos, theta);
+                kv.k_ctx[li].extend_from_slice(&kc_new);
+                kv.v_ctx[li].extend_from_slice(&v_ctx_new);
+            }
+            kv.cached_len = base_pos + ctx_seq;
+
+            // Step-0 context state from `markov_ctx_mix` (`ch_all[3]`) + `markov_ctx_norm`.
+            let last_r = ctx_seq.saturating_sub(1);
+            let mut mix0 = vec![0.0f32; h];
+            if let Some(ch3) = ch_all.get(self.layers.len()) {
+                for (ti, tn) in normed_taps.iter().enumerate() {
+                    let w_row = &ch3[ti * h..(ti + 1) * h];
+                    let src = &tn[last_r * h..(last_r + 1) * h];
                     for d in 0..h {
-                        dst[d] += w_row[d] * src[d];
+                        mix0[d] += w_row[d] * src[d];
                     }
                 }
             }
-            let cn = rms_norm(&ctx, Some(&layer.dflare_norm), eps, h);
-            let k_ctx_new = linear_on_device(&self.device, &layer.k_proj_ctx, &cn, ctx_seq, h);
-            let v_ctx_new = linear_on_device(&self.device, &layer.v_proj_ctx, &cn, ctx_seq, h);
-            let mut kc_new = rms_norm(&k_ctx_new, Some(&layer.k_norm_ctx), eps, hd);
-            apply_rope_neox_f32(&mut kc_new, ctx_seq, nkv, hd, base_pos, theta);
-            kv.k_ctx[li].extend_from_slice(&kc_new);
-            kv.v_ctx[li].extend_from_slice(&v_ctx_new);
+            state = rms_norm(&mix0, self.markov_ctx_norm.as_deref(), eps, h);
         }
-        kv.cached_len = base_pos + ctx_seq;
-
-        // Step-0 context state from `markov_ctx_mix` (`ch_all[3]`) + `markov_ctx_norm`.
-        let last_r = ctx_seq.saturating_sub(1);
-        let mut mix0 = vec![0.0f32; h];
-        if let Some(ch3) = ch_all.get(self.layers.len()) {
-            for (ti, tn) in normed_taps.iter().enumerate() {
-                let w_row = &ch3[ti * h..(ti + 1) * h];
-                let src = &tn[last_r * h..(last_r + 1) * h];
-                for d in 0..h {
-                    mix0[d] += w_row[d] * src[d];
-                }
-            }
-        }
-        let mut state = rms_norm(&mix0, self.markov_ctx_norm.as_deref(), eps, h);
 
         let draft_pos = base_pos + ctx_seq;
         let windows = [1024usize, 8192usize, 1024usize];
@@ -13610,10 +13751,6 @@ impl Inkling2MtpHead {
         let mut preds = Vec::with_capacity(depth);
         let d_vocab = d2t.len();
 
-        let rocm_opt = match &self.device {
-            Device::Rocm(o) => Some(grim_backend_rocm::RocmDevice::shared(*o as usize)),
-            _ => None,
-        };
         let use_reuse_scratch = sconv_batch_rb_enabled();
         let argmax_out_dev = if let Some(rocm) = &rocm_opt {
             use grim_tensor::CoreTensorOps;
@@ -13645,7 +13782,9 @@ impl Inkling2MtpHead {
         // Persistent `k_ctx_dev`/`v_ctx_dev` (incremental append of `ctx_seq` rows only)
         // + persistent `k_self_dev`/`v_self_dev` for split-KV wave attention on `rocm:0`.
         let need_dev_kv = base_pos + ctx_seq;
-        let use_dev_kv = if let Some(rocm) = &rocm_opt {
+        let use_dev_kv = if use_gpu_ctx {
+            true
+        } else if let Some(rocm) = &rocm_opt {
             use grim_tensor::{CoreTensorOps, MemoryOps};
             let need_realloc = kv.dev_cap < need_dev_kv
                 || kv.self_cap < depth
@@ -13720,7 +13859,6 @@ impl Inkling2MtpHead {
             false
         };
 
-        let mut prev_state_dev: Option<Tensor> = None;
         for step in 0..depth {
             let (emb_raw, t2d_hit) = if let (Some(de), Some(t2d)) = (&self.draft_embd, &self.t2d) {
                 if let Some(&d_id) = t2d.get(&cur_tok) {

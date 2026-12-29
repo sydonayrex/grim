@@ -176,6 +176,56 @@ extern "C" __global__ void grim_dflash2_select_f32(
     }
 }
 
+// On-device `dflash` context mix + RMSNorm:
+//   out[r, d] = rms_norm(sum_t ch_mat[t, d] * taps[t, r, d], norm_w, eps)
+// Grid: (ctx_seq, 1, 1), block: 256.
+extern "C" __global__ void __launch_bounds__(256) grim_dflash_ctx_mix_norm(
+    const float* __restrict__ tap0,
+    const float* __restrict__ tap1,
+    const float* __restrict__ tap2,
+    const float* __restrict__ tap3,
+    const float* __restrict__ ch_mat,
+    const float* __restrict__ norm_w,
+    float* __restrict__ out,
+    int ctx_seq,
+    int h,
+    int nt,
+    float eps)
+{
+    const int r = blockIdx.x;
+    if (r >= ctx_seq) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    float ss = 0.0f;
+    for (int d = tid; d < h; d += 256) {
+        float acc = 0.0f;
+        if (nt > 0 && tap0 != nullptr) acc = fmaf(ch_mat[0 * h + d], tap0[(size_t)r * h + d], acc);
+        if (nt > 1 && tap1 != nullptr) acc = fmaf(ch_mat[1 * h + d], tap1[(size_t)r * h + d], acc);
+        if (nt > 2 && tap2 != nullptr) acc = fmaf(ch_mat[2 * h + d], tap2[(size_t)r * h + d], acc);
+        if (nt > 3 && tap3 != nullptr) acc = fmaf(ch_mat[3 * h + d], tap3[(size_t)r * h + d], acc);
+        out[(size_t)r * h + d] = acc;
+        ss = fmaf(acc, acc, ss);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off);
+    __shared__ float s_wave[8];
+    if (lane == 0) s_wave[wave] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_wave[w];
+        s_wave[0] = rsqrtf(tot / (float)h + eps);
+    }
+    __syncthreads();
+    const float inv = s_wave[0];
+    for (int d = tid; d < h; d += 256) {
+        float v = out[(size_t)r * h + d] * inv;
+        if (norm_w != nullptr) v *= norm_w[d];
+        out[(size_t)r * h + d] = v;
+    }
+}
+
 extern "C" __global__ void grim_dflash2_slot_rope_f32(
     const float* __restrict__ keys_in,
     const int32_t* __restrict__ slot_pos,
@@ -2112,6 +2162,7 @@ extern "C" __global__ void grim_dflash2_gather_taps_f32(
 pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_conv_f32",
     "grim_dflash2_select_f32",
+    "grim_dflash_ctx_mix_norm",
     "grim_dflash2_slot_rope_f32",
     "grim_dflash2_swiglu_f32",
     "grim_dflash2_q8_gemm_f32",
@@ -2303,6 +2354,60 @@ pub fn launch_dflash2_select_on_stream(
         &mut params,
         stream,
     )
+}
+
+/// Launch `grim_dflash_ctx_mix_norm` on an explicit stream (Lever J).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash_ctx_mix_norm_on_stream(
+    device: &RocmDevice,
+    tap0_ptr: u64,
+    tap1_ptr: u64,
+    tap2_ptr: u64,
+    tap3_ptr: u64,
+    ch_mat_ptr: u64,
+    norm_w_ptr: u64,
+    out_ptr: u64,
+    ctx_seq: i32,
+    h: i32,
+    nt: i32,
+    eps: f32,
+    stream: HipStream,
+) -> Result<()> {
+    let mut t0 = tap0_ptr;
+    let mut t1 = tap1_ptr;
+    let mut t2 = tap2_ptr;
+    let mut t3 = tap3_ptr;
+    let mut cm = ch_mat_ptr;
+    let mut nw = norm_w_ptr;
+    let mut op = out_ptr;
+    let mut cs = ctx_seq;
+    let mut hi = h;
+    let mut nti = nt;
+    let mut ep = eps;
+    let mut params = [
+        arg(&mut t0), arg(&mut t1), arg(&mut t2), arg(&mut t3),
+        arg(&mut cm), arg(&mut nw), arg(&mut op),
+        arg(&mut cs), arg(&mut hi), arg(&mut nti), arg(&mut ep),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_dflash_ctx_mix_norm",
+        HipDim3::new(ctx_seq.max(1) as u32, 1, 1),
+        HipDim3::new(256, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash_ctx_mix_norm",
+                HipDim3::new(ctx_seq.max(1) as u32, 1, 1),
+                HipDim3::new(256, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Launch `grim_dflash2_slot_rope_f32` on an explicit stream (HiDraft pre-RoPE rotation).
