@@ -910,6 +910,132 @@ pub fn dispatch_neutrino_tb_moe(
     .map_err(|e| Error::Config(format!("neutrino2: tb_moe launch failed: {e}")))
 }
 
+/// Dispatch on-device deterministic expert-slot grouper for `tb_moe_grouped_i8_dot4`.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_neutrino_tb_group_slots(
+    rocm: &grim_backend_rocm::RocmDevice,
+    expert_ids: &dyn BackendStorage,
+    group_expert: &dyn BackendStorage,
+    group_count: &dyn BackendStorage,
+    group_slots: &dyn BackendStorage,
+    group_n_active: &dyn BackendStorage,
+    total_k: i32,
+    n_experts: i32,
+) -> Result<()> {
+    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_tb_group_slots_on_stream(
+        rocm,
+        expert_ids.device_ptr().unwrap_or(0),
+        group_expert.device_ptr().unwrap_or(0),
+        group_count.device_ptr().unwrap_or(0),
+        group_slots.device_ptr().unwrap_or(0),
+        group_n_active.device_ptr().unwrap_or(0),
+        total_k,
+        n_experts,
+        rocm.active_stream().cast(),
+    )
+    .map_err(|e| Error::Config(format!("neutrino2: tb_group_slots launch failed: {e}")))
+}
+
+/// Dispatch on-device Neutrino-2 `R^T x` rotation + symmetric per-576-tile `int8` quantization.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_neutrino_rot_t_tb_i8(
+    rocm: &grim_backend_rocm::RocmDevice,
+    bank: &NeutrinoTbExpertBank,
+    src: &dyn BackendStorage,
+    dst_i8: &dyn BackendStorage,
+    dst_sc: &dyn BackendStorage,
+    n_rows: i32,
+    is_down: bool,
+) -> Result<()> {
+    let (rot_sign, rot_q, cols, q_dim) = if is_down {
+        (
+            bank.dn_rot_sign_dev.as_ref(),
+            bank.dn_rot_q_dev.as_ref(),
+            bank.dn_cols as i32,
+            bank.dn_q_dim as i32,
+        )
+    } else {
+        (
+            bank.gu_rot_sign_dev.as_ref(),
+            bank.gu_rot_q_dev.as_ref(),
+            bank.gu_cols as i32,
+            bank.gu_q_dim as i32,
+        )
+    };
+    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_neutrino_rot_t_tb_i8_on_stream(
+        rocm,
+        src.device_ptr().unwrap_or(0),
+        rot_sign.device_ptr().unwrap_or(0),
+        rot_q.device_ptr().unwrap_or(0),
+        dst_i8.device_ptr().unwrap_or(0),
+        dst_sc.device_ptr().unwrap_or(0),
+        n_rows,
+        cols,
+        q_dim,
+        rocm.active_stream().cast(),
+    )
+    .map_err(|e| Error::Config(format!("neutrino2: rot_t_tb_i8 launch failed: {e}")))
+}
+
+/// Dispatch expert-grouped `int8` `grim_sdot4` trellis MoE GEMV on the active stream.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_neutrino_tb_moe_i8(
+    rocm: &grim_backend_rocm::RocmDevice,
+    bank: &NeutrinoTbExpertBank,
+    codebook: &dyn BackendStorage,
+    a_i8: &dyn BackendStorage,
+    a_sc: &dyn BackendStorage,
+    group_expert: &dyn BackendStorage,
+    group_count: &dyn BackendStorage,
+    group_slots: &dyn BackendStorage,
+    group_n_active: &dyn BackendStorage,
+    out: &dyn BackendStorage,
+    k_top: i32,
+    total_k: i32,
+    is_down: bool,
+) -> Result<()> {
+    let (tb_data, tb_index, tb_scale, rows, cols, a_per_token) = if is_down {
+        (
+            bank.dn_tb_data.as_ref(),
+            bank.dn_tb_index.as_ref(),
+            bank.dn_tb_scale.as_ref(),
+            bank.dn_rows as i32,
+            bank.dn_cols as i32,
+            0i32,
+        )
+    } else {
+        (
+            bank.gu_tb_data.as_ref(),
+            bank.gu_tb_index.as_ref(),
+            bank.gu_tb_scale.as_ref(),
+            bank.gu_rows as i32,
+            bank.gu_cols as i32,
+            1i32,
+        )
+    };
+    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_tb_moe_grouped_i8_dot4_on_stream(
+        rocm,
+        a_i8.device_ptr().unwrap_or(0),
+        a_sc.device_ptr().unwrap_or(0),
+        tb_data.device_ptr().unwrap_or(0),
+        tb_index.device_ptr().unwrap_or(0),
+        tb_scale.device_ptr().unwrap_or(0),
+        codebook.device_ptr().unwrap_or(0),
+        group_expert.device_ptr().unwrap_or(0),
+        group_count.device_ptr().unwrap_or(0),
+        group_slots.device_ptr().unwrap_or(0),
+        group_n_active.device_ptr().unwrap_or(0),
+        out.device_ptr().unwrap_or(0),
+        k_top,
+        total_k,
+        rows,
+        cols,
+        a_per_token,
+        rocm.active_stream().cast(),
+    )
+    .map_err(|e| Error::Config(format!("neutrino2: tb_moe_i8 launch failed: {e}")))
+}
+
 /// Device-resident Neutrino-2 `nf_data` matrix (NF3/NF4/NF5 bit-sliced blocks)
 /// for direct GhostRaven GEMV without host-side dequant/re-quant to Q8_0.
 pub struct NeutrinoNfLinear {

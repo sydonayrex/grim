@@ -820,6 +820,38 @@ fn load_f32(ws: &WeightSource<'_>, leaf: &str, shape: &[usize]) -> Result<Vec<f3
 /// One decoder layer. `is_full` selects the head geometry; `is_loop` adds the message
 /// gates (controllers).
 
+struct TbMoeScratch {
+    cap_seq: usize,
+    group_expert: std::sync::Arc<dyn grim_tensor::BackendStorage>,
+    group_count: std::sync::Arc<dyn grim_tensor::BackendStorage>,
+    group_slots: std::sync::Arc<dyn grim_tensor::BackendStorage>,
+    group_n_active: std::sync::Arc<dyn grim_tensor::BackendStorage>,
+    gu_i8: std::sync::Arc<dyn grim_tensor::BackendStorage>,
+    gu_sc: std::sync::Arc<dyn grim_tensor::BackendStorage>,
+    gu_dev: std::sync::Arc<dyn grim_tensor::BackendStorage>,
+    dn_i8: std::sync::Arc<dyn grim_tensor::BackendStorage>,
+    dn_sc: std::sync::Arc<dyn grim_tensor::BackendStorage>,
+    out_rows: std::sync::Arc<dyn grim_tensor::BackendStorage>,
+}
+
+impl Clone for TbMoeScratch {
+    fn clone(&self) -> Self {
+        Self {
+            cap_seq: self.cap_seq,
+            group_expert: std::sync::Arc::clone(&self.group_expert),
+            group_count: std::sync::Arc::clone(&self.group_count),
+            group_slots: std::sync::Arc::clone(&self.group_slots),
+            group_n_active: std::sync::Arc::clone(&self.group_n_active),
+            gu_i8: std::sync::Arc::clone(&self.gu_i8),
+            gu_sc: std::sync::Arc::clone(&self.gu_sc),
+            gu_dev: std::sync::Arc::clone(&self.gu_dev),
+            dn_i8: std::sync::Arc::clone(&self.dn_i8),
+            dn_sc: std::sync::Arc::clone(&self.dn_sc),
+            out_rows: std::sync::Arc::clone(&self.out_rows),
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub struct Inkling2LoopLayer {
     // attention (device-resident in ROCm VRAM when loaded on GPU)
@@ -1738,6 +1770,8 @@ pub struct Inkling2Loop {
     nf_table_dev: Option<std::sync::Arc<dyn grim_tensor::BackendStorage>>,
     /// Reusable `(cap_rows, rot_i8 [cap_rows * 3072 B], rot_sc [cap_rows * 48 f32])` scratch for `nf_gemv_i8_dot4`.
     nf_rot_scratch: std::sync::Mutex<Option<(usize, std::sync::Arc<dyn grim_tensor::BackendStorage>, std::sync::Arc<dyn grim_tensor::BackendStorage>)>>,
+    /// Reusable scratch buffers for expert-grouped `tb_moe_grouped_i8_dot4` (zero per-layer allocs).
+    tb_moe_scratch: std::sync::Mutex<Option<TbMoeScratch>>,
     router_bias_dev: Vec<Option<Box<dyn grim_tensor::BackendStorage>>>,
     /// Capture placement: GPU1 copies for loop-layer slots.
     router_bias_dev1: Vec<Option<Box<dyn grim_tensor::BackendStorage>>>,
@@ -3477,6 +3511,7 @@ impl Inkling2Loop {
                     trellis_codebook_dev,
                     nf_table_dev,
                     nf_rot_scratch: std::sync::Mutex::new(None),
+                    tb_moe_scratch: std::sync::Mutex::new(None),
                     router_bias_dev,
                     router_bias_dev1: (0..n_layers).map(|_| None).collect(),
                     expert_w13: Vec::new(),
@@ -4888,6 +4923,7 @@ impl Inkling2Loop {
             trellis_codebook_dev: None,
             nf_table_dev: None,
             nf_rot_scratch: std::sync::Mutex::new(None),
+            tb_moe_scratch: std::sync::Mutex::new(None),
             router_bias_dev,
             router_bias_dev1,
         })
@@ -7214,64 +7250,176 @@ impl Inkling2Loop {
             use grim_tensor::CoreTensorOps;
             let total_k = seq * k_top;
             let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
-            let a_rot_dev = rocm0.zeros(&Shape::new(vec![total_k, hidden]), grim_tensor::DType::F32)?;
-            let gu_dev = rocm0.zeros(&Shape::new(vec![total_k, 2 * inter]), grim_tensor::DType::F32)?;
-            let h_rot_dev = rocm0.zeros(&Shape::new(vec![total_k, inter]), grim_tensor::DType::F32)?;
-            let out_rows = rocm0.zeros(&Shape::new(vec![total_k, hidden]), grim_tensor::DType::F32)?;
-            crate::neutrino2_loader::dispatch_neutrino_rot_t(
-                &rocm0,
-                ntb,
-                x_dev,
-                a_rot_dev.as_ref(),
-                seq as i32,
-                k_top as i32,
-                false,
-            )
-            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-            crate::neutrino2_loader::dispatch_neutrino_tb_moe(
-                &rocm0,
-                ntb,
-                cb.as_ref(),
-                a_rot_dev.as_ref(),
-                ids_dev.as_ref(),
-                gu_dev.as_ref(),
-                total_k as i32,
-                false,
-            )
-            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-            let (h_dev, _) = rocm0.inkling2_moe_swiglu_softcap(
-                gu_dev.as_ref(),
-                total_k,
-                inter,
-                1.0,
-                self.cfg.mlp_gate_softcap,
-                self.cfg.mlp_up_softcap,
-                false,
-            )?;
-            crate::neutrino2_loader::dispatch_neutrino_rot_t(
-                &rocm0,
-                ntb,
-                h_dev.as_ref(),
-                h_rot_dev.as_ref(),
-                total_k as i32,
-                1,
-                true,
-            )
-            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
-            crate::neutrino2_loader::dispatch_neutrino_tb_moe(
-                &rocm0,
-                ntb,
-                cb.as_ref(),
-                h_rot_dev.as_ref(),
-                ids_dev.as_ref(),
-                out_rows.as_ref(),
-                total_k as i32,
-                true,
-            )
-            .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            let use_f32_tb = matches!(
+                std::env::var("GRIM_NEUTRINO_TB_F32").ok().as_deref(),
+                Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON")
+            );
+            let out_rows_arc: std::sync::Arc<dyn grim_tensor::BackendStorage> = if use_f32_tb {
+                let a_rot_dev = rocm0.zeros(&Shape::new(vec![total_k, hidden]), grim_tensor::DType::F32)?;
+                let gu_dev = rocm0.zeros(&Shape::new(vec![total_k, 2 * inter]), grim_tensor::DType::F32)?;
+                let h_rot_dev = rocm0.zeros(&Shape::new(vec![total_k, inter]), grim_tensor::DType::F32)?;
+                let out_rows = rocm0.zeros(&Shape::new(vec![total_k, hidden]), grim_tensor::DType::F32)?;
+                crate::neutrino2_loader::dispatch_neutrino_rot_t(
+                    &rocm0,
+                    ntb,
+                    x_dev,
+                    a_rot_dev.as_ref(),
+                    seq as i32,
+                    k_top as i32,
+                    false,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                crate::neutrino2_loader::dispatch_neutrino_tb_moe(
+                    &rocm0,
+                    ntb,
+                    cb.as_ref(),
+                    a_rot_dev.as_ref(),
+                    ids_dev.as_ref(),
+                    gu_dev.as_ref(),
+                    total_k as i32,
+                    false,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                let (h_dev, _) = rocm0.inkling2_moe_swiglu_softcap(
+                    gu_dev.as_ref(),
+                    total_k,
+                    inter,
+                    1.0,
+                    self.cfg.mlp_gate_softcap,
+                    self.cfg.mlp_up_softcap,
+                    false,
+                )?;
+                crate::neutrino2_loader::dispatch_neutrino_rot_t(
+                    &rocm0,
+                    ntb,
+                    h_dev.as_ref(),
+                    h_rot_dev.as_ref(),
+                    total_k as i32,
+                    1,
+                    true,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                crate::neutrino2_loader::dispatch_neutrino_tb_moe(
+                    &rocm0,
+                    ntb,
+                    cb.as_ref(),
+                    h_rot_dev.as_ref(),
+                    ids_dev.as_ref(),
+                    out_rows.as_ref(),
+                    total_k as i32,
+                    true,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                std::sync::Arc::from(out_rows)
+            } else {
+                // Default fast path: expert-grouped int8 `grim_sdot4` trellis MoE with reusable scratch.
+                let sc = {
+                    let mut guard = self.tb_moe_scratch.lock().unwrap();
+                    let need_realloc = match guard.as_ref() {
+                        Some(s) => s.cap_seq < seq,
+                        None => true,
+                    };
+                    if need_realloc {
+                        let cap_seq = seq.max(8);
+                        let cap_k = cap_seq * k_top;
+                        let gu_tiles = hidden / 576;
+                        let dn_tiles = inter / 576;
+                        let mk = |elems: usize| -> grim_tensor::error::Result<std::sync::Arc<dyn grim_tensor::BackendStorage>> {
+                            Ok(std::sync::Arc::from(rocm0.zeros(&Shape::new(vec![elems.max(1)]), grim_tensor::DType::F32)?))
+                        };
+                        *guard = Some(TbMoeScratch {
+                            cap_seq,
+                            group_expert: mk(cap_k)?,
+                            group_count: mk(cap_k)?,
+                            group_slots: mk(cap_k * 8)?,
+                            group_n_active: mk(1)?,
+                            gu_i8: mk((cap_seq * hidden).div_ceil(4))?,
+                            gu_sc: mk(cap_seq * gu_tiles)?,
+                            gu_dev: mk(cap_k * 2 * inter)?,
+                            dn_i8: mk((cap_k * inter).div_ceil(4))?,
+                            dn_sc: mk(cap_k * dn_tiles)?,
+                            out_rows: mk(cap_k * hidden)?,
+                        });
+                    }
+                    guard.as_ref().unwrap().clone()
+                };
+                crate::neutrino2_loader::dispatch_neutrino_tb_group_slots(
+                    &rocm0,
+                    ids_dev.as_ref(),
+                    sc.group_expert.as_ref(),
+                    sc.group_count.as_ref(),
+                    sc.group_slots.as_ref(),
+                    sc.group_n_active.as_ref(),
+                    total_k as i32,
+                    n_exp as i32,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                crate::neutrino2_loader::dispatch_neutrino_rot_t_tb_i8(
+                    &rocm0,
+                    ntb,
+                    x_dev,
+                    sc.gu_i8.as_ref(),
+                    sc.gu_sc.as_ref(),
+                    seq as i32,
+                    false,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                crate::neutrino2_loader::dispatch_neutrino_tb_moe_i8(
+                    &rocm0,
+                    ntb,
+                    cb.as_ref(),
+                    sc.gu_i8.as_ref(),
+                    sc.gu_sc.as_ref(),
+                    sc.group_expert.as_ref(),
+                    sc.group_count.as_ref(),
+                    sc.group_slots.as_ref(),
+                    sc.group_n_active.as_ref(),
+                    sc.gu_dev.as_ref(),
+                    k_top as i32,
+                    total_k as i32,
+                    false,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                let (h_dev, _) = rocm0.inkling2_moe_swiglu_softcap(
+                    sc.gu_dev.as_ref(),
+                    total_k,
+                    inter,
+                    1.0,
+                    self.cfg.mlp_gate_softcap,
+                    self.cfg.mlp_up_softcap,
+                    false,
+                )?;
+                crate::neutrino2_loader::dispatch_neutrino_rot_t_tb_i8(
+                    &rocm0,
+                    ntb,
+                    h_dev.as_ref(),
+                    sc.dn_i8.as_ref(),
+                    sc.dn_sc.as_ref(),
+                    total_k as i32,
+                    true,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                crate::neutrino2_loader::dispatch_neutrino_tb_moe_i8(
+                    &rocm0,
+                    ntb,
+                    cb.as_ref(),
+                    sc.dn_i8.as_ref(),
+                    sc.dn_sc.as_ref(),
+                    sc.group_expert.as_ref(),
+                    sc.group_count.as_ref(),
+                    sc.group_slots.as_ref(),
+                    sc.group_n_active.as_ref(),
+                    sc.out_rows.as_ref(),
+                    k_top as i32,
+                    total_k as i32,
+                    true,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                std::sync::Arc::clone(&sc.out_rows)
+            };
             if seq == 1 {
                 rocm0.launch_moe_rows_reduce_w(
-                    grim_backend_rocm::as_rocm(out_rows.as_ref())
+                    grim_backend_rocm::as_rocm(out_rows_arc.as_ref())
                         .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
                     grim_backend_rocm::as_rocm(wts_dev.as_ref())
                         .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
@@ -7282,7 +7430,7 @@ impl Inkling2Loop {
                 )?;
             } else {
                 rocm0.launch_moe_rows_reduce_w_batched(
-                    grim_backend_rocm::as_rocm(out_rows.as_ref())
+                    grim_backend_rocm::as_rocm(out_rows_arc.as_ref())
                         .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
                     grim_backend_rocm::as_rocm(wts_dev.as_ref())
                         .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?,
