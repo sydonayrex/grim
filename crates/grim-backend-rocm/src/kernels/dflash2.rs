@@ -226,6 +226,47 @@ extern "C" __global__ void __launch_bounds__(256) grim_dflash_ctx_mix_norm(
     }
 }
 
+// Fused step input norm + bias + state add for `dflash` draft step:
+//   out[d] = rms_norm(emb, step_norm, eps)[d] + step_bias[d] + state[d]
+// Grid: (1, 1, 1), block: 256.
+extern "C" __global__ void __launch_bounds__(256) grim_dflash_step_norm_bias_add(
+    const float* __restrict__ emb,
+    const float* __restrict__ step_norm,
+    const float* __restrict__ step_bias,
+    const float* __restrict__ state,
+    float* __restrict__ out,
+    int h,
+    float eps)
+{
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    float ss = 0.0f;
+    for (int d = tid; d < h; d += 256) {
+        const float v = emb[d];
+        ss = fmaf(v, v, ss);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor(ss, off);
+    __shared__ float s_wave[8];
+    if (lane == 0) s_wave[wave] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_wave[w];
+        s_wave[0] = rsqrtf(tot / (float)h + eps);
+    }
+    __syncthreads();
+    const float inv = s_wave[0];
+    for (int d = tid; d < h; d += 256) {
+        float v = emb[d] * inv;
+        if (step_norm != nullptr) v *= step_norm[d];
+        if (step_bias != nullptr) v += step_bias[d];
+        if (state != nullptr) v += state[d];
+        out[d] = v;
+    }
+}
+
 extern "C" __global__ void grim_dflash2_slot_rope_f32(
     const float* __restrict__ keys_in,
     const int32_t* __restrict__ slot_pos,
@@ -2163,6 +2204,7 @@ pub const DFLASH2_KERNELS: &[&str] = &[
     "grim_dflash2_conv_f32",
     "grim_dflash2_select_f32",
     "grim_dflash_ctx_mix_norm",
+    "grim_dflash_step_norm_bias_add",
     "grim_dflash2_slot_rope_f32",
     "grim_dflash2_swiglu_f32",
     "grim_dflash2_q8_gemm_f32",
@@ -2402,6 +2444,51 @@ pub fn launch_dflash_ctx_mix_norm_on_stream(
             .launch_compute_kernel(
                 "grim_dflash_ctx_mix_norm",
                 HipDim3::new(ctx_seq.max(1) as u32, 1, 1),
+                HipDim3::new(256, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_dflash_step_norm_bias_add` on an explicit stream (Lever K).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash_step_norm_bias_add_on_stream(
+    device: &RocmDevice,
+    emb_ptr: u64,
+    step_norm_ptr: u64,
+    step_bias_ptr: u64,
+    state_ptr: u64,
+    out_ptr: u64,
+    h: i32,
+    eps: f32,
+    stream: HipStream,
+) -> Result<()> {
+    let mut ep_b = emb_ptr;
+    let mut sn = step_norm_ptr;
+    let mut sb = step_bias_ptr;
+    let mut st = state_ptr;
+    let mut op = out_ptr;
+    let mut hi = h;
+    let mut ep = eps;
+    let mut params = [
+        arg(&mut ep_b), arg(&mut sn), arg(&mut sb), arg(&mut st),
+        arg(&mut op), arg(&mut hi), arg(&mut ep),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_dflash_step_norm_bias_add",
+        HipDim3::new(1, 1, 1),
+        HipDim3::new(256, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_dflash_step_norm_bias_add",
+                HipDim3::new(1, 1, 1),
                 HipDim3::new(256, 1, 1),
                 &mut params,
             )

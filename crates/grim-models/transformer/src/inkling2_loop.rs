@@ -13967,17 +13967,28 @@ fn dflash_gpu_ctx_enabled() -> bool {
                         let attn_out_ref: &dyn grim_tensor::BackendStorage = attn_out_owned
                             .as_deref()
                             .unwrap_or_else(|| kv.attn_out_dev.as_ref().unwrap().storage().as_ref());
+                        let self_off = step * kv_row * 4;
+                        let kv_bytes = kv_row * 4;
                         grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream(
                             rocm, qn.0.device_ptr().unwrap_or(0), pos_ptr, q_rope.device_ptr().unwrap_or(0),
                             1, nh as i32, hd as i32, theta, stream,
                         )?;
-                        grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream(
-                            rocm, kn.0.device_ptr().unwrap_or(0), pos_ptr, k_rope.device_ptr().unwrap_or(0),
-                            1, nkv as i32, hd as i32, theta, stream,
-                        )?;
-                        let self_off = step * kv_row * 4;
-                        let kv_bytes = kv_row * 4;
-                        rocm.copy_bytes_into(ksb.as_ref(), self_off, k_rope, 0, kv_bytes)?;
+                        let direct_k_self = !matches!(
+                            std::env::var("GRIM_DFLASH_GEMV_FUSE").ok().as_deref(),
+                            Some("0" | "false" | "off" | "no")
+                        );
+                        if direct_k_self {
+                            grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream(
+                                rocm, kn.0.device_ptr().unwrap_or(0), pos_ptr, ksb.device_ptr().unwrap_or(0) + self_off as u64,
+                                1, nkv as i32, hd as i32, theta, stream,
+                            )?;
+                        } else {
+                            grim_backend_rocm::kernels::dflash2::launch_dflash2_slot_rope_on_stream(
+                                rocm, kn.0.device_ptr().unwrap_or(0), pos_ptr, k_rope.device_ptr().unwrap_or(0),
+                                1, nkv as i32, hd as i32, theta, stream,
+                            )?;
+                            rocm.copy_bytes_into(ksb.as_ref(), self_off, k_rope, 0, kv_bytes)?;
+                        }
                         rocm.copy_bytes_into(vsb.as_ref(), self_off, v_dev.storage().as_ref(), 0, kv_bytes)?;
                         let base_off_bytes = (ctx_t0 * kv_row * 4) as u64;
                         grim_backend_rocm::kernels::dflash2::launch_dflash2_window_attn_splitkv_devlen_on_stream(
