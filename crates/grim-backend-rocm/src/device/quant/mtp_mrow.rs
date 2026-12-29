@@ -22,14 +22,14 @@ use crate::memory::storage::RocmStorage;
 use crate::{HipDim3, arg};
 
 /// Whether the shared-read M-row GEMV arm is enabled (`GRIM_MTP_MROW_GEMV`,
-/// default 0). Read per call, never latched.
+/// default 1; set `0|false|off|no` to disable). Read per call, never latched.
 pub fn mtp_mrow_gemv_enabled() -> bool {
     match std::env::var("GRIM_MTP_MROW_GEMV") {
         Ok(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no" | ""
+            "0" | "false" | "off" | "no"
         ),
-        Err(_) => false,
+        Err(_) => true,
     }
 }
 
