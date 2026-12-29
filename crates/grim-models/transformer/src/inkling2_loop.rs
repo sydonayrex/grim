@@ -2730,6 +2730,33 @@ struct SconvRollbackBuf {
     hist: usize,
 }
 
+/// Returns `true` when `GRIM_INKLING2_ZERO_COPY` is enabled (default ON; `0` opts out).
+#[inline]
+fn inkling2_zero_copy_enabled() -> bool {
+    std::env::var("GRIM_INKLING2_ZERO_COPY").ok().as_deref() != Some("0")
+}
+
+/// Allocate an F32 GPU buffer without `hipMemsetAsync` when `GRIM_INKLING2_ZERO_COPY != 0`
+/// (ONLY for output buffers guaranteed to be 100% overwritten before reading).
+#[inline]
+fn alloc_f32_fast(
+    rocm: &grim_backend_rocm::RocmDevice,
+    shape: &Shape,
+) -> grim_tensor::error::Result<Box<dyn grim_tensor::BackendStorage>> {
+    if inkling2_zero_copy_enabled() {
+        let st = grim_backend_rocm::RocmStorage::alloc_gpu(
+            shape,
+            grim_tensor::DType::F32,
+            &rocm.allocator_handle(),
+            rocm.ordinal(),
+        )?;
+        Ok(Box::new(st))
+    } else {
+        use grim_tensor::CoreTensorOps;
+        rocm.zeros(shape, grim_tensor::DType::F32)
+    }
+}
+
 impl SconvRollbackBuf {
     fn save_into(
         slot_rb: &mut Option<Self>,
@@ -2741,6 +2768,9 @@ impl SconvRollbackBuf {
         dim: usize,
         hist: usize,
     ) -> Result<()> {
+        if inkling2_zero_copy_enabled() && seq == 1 {
+            return Ok(());
+        }
         use grim_tensor::{CoreTensorOps, MemoryOps};
         let needs_alloc = match slot_rb.as_ref() {
             Some(rb) => rb.dim != dim || rb.hist != hist || rb.rec_seq < seq,
@@ -6896,10 +6926,7 @@ impl Inkling2Loop {
                         grim_tensor::BackendStorage::shape(arena.k_buf.as_ref()).dims().first().copied().unwrap_or(0),
                     );
                 }
-                let mut out_buf = rocm0.zeros(
-                    &Shape::new(vec![seq, nq * hd]),
-                    grim_tensor::DType::F32,
-                )?;
+                let mut out_buf = alloc_f32_fast(rocm0, &Shape::new(vec![seq, nq * hd]))?;
                 // Dispatch on the arena representation so capture runs the SAME
                 // kernel family as eager. Previously this always called the f32
                 // devlen kernel, which would reinterpret packed K8V4 bytes as
@@ -6950,10 +6977,7 @@ impl Inkling2Loop {
                 out_buf
             } else {
                 if arena.is_kv4 {
-                    let out_buf = rocm0.zeros(
-                        &Shape::new(vec![seq, nq * hd]),
-                        grim_tensor::DType::F32,
-                    )?;
+                    let out_buf = alloc_f32_fast(rocm0, &Shape::new(vec![seq, nq * hd]))?;
                     let len_dev = rocm0.from_cpu(
                         &[f32::from_bits(kv_len as u32)],
                         &Shape::new(vec![1]),
@@ -7079,7 +7103,7 @@ impl Inkling2Loop {
         };
         // Return GPU-resident storage directly (clone Arc -> copy only if needed; here clone via D2D or take storage)
         let out_bytes = seq * layer.hidden * 4;
-        let dst = rocm0.zeros(&Shape::new(vec![seq, layer.hidden]), grim_tensor::DType::F32)?;
+        let dst = alloc_f32_fast(rocm0, &Shape::new(vec![seq, layer.hidden]))?;
         {
             use grim_tensor::MemoryOps;
             rocm0.copy_bytes_into(dst.as_ref(), 0, wo_dev.storage().as_ref(), 0, out_bytes)?;
@@ -7249,7 +7273,7 @@ impl Inkling2Loop {
         if let (Some(ntb), Some(cb)) = (&self.layers[layer_idx].neutrino_tb, &self.trellis_codebook_dev) {
             use grim_tensor::CoreTensorOps;
             let total_k = seq * k_top;
-            let out0_dev = rocm0.zeros(&Shape::new(vec![seq, hidden]), grim_tensor::DType::F32)?;
+            let out0_dev = alloc_f32_fast(rocm0, &Shape::new(vec![seq, hidden]))?;
             let use_f32_tb = matches!(
                 std::env::var("GRIM_NEUTRINO_TB_F32").ok().as_deref(),
                 Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("ON")
@@ -8182,7 +8206,7 @@ impl Inkling2Loop {
             Option<Box<dyn grim_tensor::BackendStorage>>,
             Option<Box<dyn grim_tensor::BackendStorage>>,
         ) = if layer_idx == 0 {
-            let copy = rocm0.zeros(&Shape::new(vec![seq, hdim]), grim_tensor::DType::F32)?;
+            let copy = alloc_f32_fast(&rocm0, &Shape::new(vec![seq, hdim]))?;
             rocm0.copy_bytes_into(copy.as_ref(), 0, hidden_dev, 0, row_bytes)?;
             (copy, None, None)
         } else {
@@ -8199,9 +8223,9 @@ impl Inkling2Loop {
                 hidden_dev, aq, n_blocks, nq, seq, hdim, eps,
             )?;
             if layer.is_full {
-                let p0 = rocm0.zeros(&Shape::new(vec![seq, hdim]), grim_tensor::DType::F32)?;
-                let p1 = rocm0.zeros(&Shape::new(vec![seq, hdim]), grim_tensor::DType::F32)?;
-                let p2 = rocm0.zeros(&Shape::new(vec![seq, hdim]), grim_tensor::DType::F32)?;
+                let p0 = alloc_f32_fast(&rocm0, &Shape::new(vec![seq, hdim]))?;
+                let p1 = alloc_f32_fast(&rocm0, &Shape::new(vec![seq, hdim]))?;
+                let p2 = alloc_f32_fast(&rocm0, &Shape::new(vec![seq, hdim]))?;
                 rocm0.copy_bytes_into(p0.as_ref(), 0, pooled.as_ref(), 0, row_bytes)?;
                 rocm0.copy_bytes_into(p1.as_ref(), 0, pooled.as_ref(), row_bytes, row_bytes)?;
                 rocm0.copy_bytes_into(p2.as_ref(), 0, pooled.as_ref(), 2 * row_bytes, row_bytes)?;
