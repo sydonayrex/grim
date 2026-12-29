@@ -304,3 +304,36 @@ fn outcome_gate_margin_on_dense_fixture() {
         step.bound
     );
 }
+
+/// E1 wire compatibility: the cold-KV blob travels through
+/// `SharedSpillManager::demote_packed(format = COLD_KV_FORMAT_ID)` and comes
+/// back decodable with the certificate intact.
+#[test]
+fn cold_codec_blob_survives_demote_packed_round_trip() {
+    use grim_kvquant::cold_codec;
+    let _env = ENV_LOCK.lock().unwrap();
+    enable_oracle();
+    let (cache, _q) = dense_fixture(6, 64, 29);
+    let (k, v) = cache.gather_kv_f32(0, 48).unwrap();
+    // One head's slice of the first 48 tokens, dim = KVH*HD.
+    let dim = KVH * HD;
+    let mut kf = Vec::with_capacity(48 * dim);
+    let mut vf = Vec::with_capacity(48 * dim);
+    for t in 0..48 {
+        kf.extend_from_slice(&k[t * dim..(t + 1) * dim]);
+        vf.extend_from_slice(&v[t * dim..(t + 1) * dim]);
+    }
+    let blob = cold_codec::encode_block(&kf, &vf, dim, 2, 4, 0xC0DE).unwrap();
+    let spill = spill_with_cold_tail(&cache, &[]);
+    spill
+        .demote_packed(77, cold_codec::COLD_KV_FORMAT_ID, blob.clone())
+        .unwrap();
+    let (format, bytes) = spill.retrieve_packed(77).unwrap().unwrap();
+    assert_eq!(format, cold_codec::COLD_KV_FORMAT_ID);
+    assert_eq!(bytes, blob);
+    let (k2, v2, n, d, cert) = cold_codec::decode_block(&bytes).unwrap();
+    assert_eq!((n, d), (48, dim));
+    let recomputed = cold_codec::recompute_certificate(&k2, &v2, &bytes).unwrap();
+    assert_eq!(recomputed.max_k_dev.to_bits(), cert.max_k_dev.to_bits());
+    assert_eq!(recomputed.max_v_dev.to_bits(), cert.max_v_dev.to_bits());
+}

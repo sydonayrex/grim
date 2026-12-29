@@ -25,6 +25,7 @@ use std::sync::Arc;
 pub mod channel_importance;
 pub mod kv_omni;
 pub mod kvq_lloyd;
+pub mod cold_codec;
 pub mod moment_box;
 pub use kv_omni::{KvOmniConfig, KvOmniEvictor, ModalityPolicy, OmniKvCompressor};
 
