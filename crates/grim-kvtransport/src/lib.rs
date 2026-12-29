@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use grim_core::error::{Error, Result};
 
@@ -15,6 +15,10 @@ pub type BlockId = usize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheTier {
     Gpu,
+    /// KV resident on the secondary (peer) GPU card, attended via D2D partial
+    /// passes and exact-LSE merge — a resident tier, not a spill tier
+    /// (tiered-KV plan §3: tier order is peer GPU → host RAM → NVMe).
+    PeerGpu,
     HostRam,
     NvMe,
     /// An NVMe weight-streaming layer used when weight tensors exceed VRAM/DRAM.
@@ -42,6 +46,10 @@ pub struct LocalSpillManager {
     nvme_packed: HashMap<BlockId, PathBuf>,
     /// Size of each block in floats.
     block_elems: usize,
+    /// Optional peer-GPU KV arena (backend-agnostic device-memory abstraction,
+    /// see `PeerKvArena`). `None` until a backend (real HIP or host mock) is
+    /// attached via [`LocalSpillManager::set_peer_arena`].
+    peer_arena: Option<Arc<dyn PeerKvArena>>,
 }
 
 impl LocalSpillManager {
@@ -60,6 +68,7 @@ impl LocalSpillManager {
             nvme_compressed: HashMap::new(),
             nvme_packed: HashMap::new(),
             block_elems,
+            peer_arena: None,
         })
     }
 
@@ -76,6 +85,81 @@ impl LocalSpillManager {
         self.host_ram_cache.insert(block_id, (k, v));
         self.block_tiers.insert(block_id, CacheTier::HostRam);
         Ok(())
+    }
+
+    /// Attach (or replace) the peer-GPU KV arena backend. Real HIP backends
+    /// live in the GPU lanes (Lane G wires `grim-backend-rocm` buffers to
+    /// [`PeerKvArena`]); host-mocked tests use [`HostMockPeerArena`].
+    pub fn set_peer_arena(&mut self, arena: Arc<dyn PeerKvArena>) {
+        self.peer_arena = Some(arena);
+    }
+
+    /// Demotes a block from GPU memory to the peer GPU card (D2D copy into the
+    /// peer arena, event-chained on a side stream: pin control metadata →
+    /// record producer event → async peer copy → consumer wait → commit slot).
+    /// Tier becomes [`CacheTier::PeerGpu`] only after the backend commits the
+    /// slot state.
+    pub fn demote_to_peer(&mut self, block_id: BlockId, k: &[f32], v: &[f32]) -> Result<()> {
+        if k.len() != self.block_elems || v.len() != self.block_elems {
+            return Err(Error::KvCache(format!(
+                "block element length mismatch: expected {}, got k={}, v={}",
+                self.block_elems,
+                k.len(),
+                v.len()
+            )));
+        }
+        let arena = self
+            .peer_arena
+            .as_ref()
+            .ok_or_else(|| Error::KvCache("demote_to_peer: no peer arena attached".into()))?;
+
+        // Explicit little-endian layout, same convention as the NVMe tier:
+        // host-endianness independent, bit-exact for every IEEE-754 payload.
+        let mut bytes = Vec::with_capacity(self.block_elems * 8);
+        for f in k.iter().chain(v.iter()) {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        let receipt = arena.demote(block_id, &bytes)?;
+        debug_assert!(receipt.committed, "peer slot must be committed on success");
+
+        // Peer tier is exclusive per block id, mirroring the raw/compressed
+        // host maps' mutual exclusivity.
+        self.host_ram_cache.remove(&block_id);
+        self.compressed_host.remove(&block_id);
+        self.packed_host.remove(&block_id);
+        self.block_tiers.insert(block_id, CacheTier::PeerGpu);
+        Ok(())
+    }
+
+    /// Retrieves a block's contents from the peer GPU arena (D2D read-back).
+    /// Non-destructive: the block stays in [`CacheTier::PeerGpu`] — promotion
+    /// to hot is the budget ledger's decision (tiered-KV plan §3).
+    /// Returns `None` if the block is not in the peer tier.
+    pub fn retrieve_from_peer(
+        &mut self,
+        block_id: BlockId,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        if self.block_tiers.get(&block_id).copied() != Some(CacheTier::PeerGpu) {
+            return Ok(None);
+        }
+        let arena = self
+            .peer_arena
+            .as_ref()
+            .ok_or_else(|| Error::KvCache("retrieve_from_peer: no peer arena attached".into()))?;
+        let mut bytes = vec![0u8; self.block_elems * 8];
+        arena.retrieve(block_id, &mut bytes)?;
+        let split = self.block_elems * 4;
+        let k = parse_f32_slice(&bytes[..split]);
+        let v = parse_f32_slice(&bytes[split..]);
+        Ok(Some((k, v)))
+    }
+
+    /// Peer arena occupancy in bytes (0 when no arena is attached).
+    pub fn peer_used_bytes(&self) -> usize {
+        self.peer_arena
+            .as_ref()
+            .map(|a| a.used_bytes())
+            .unwrap_or(0)
     }
 
     /// Demotes a block from Host RAM to NVMe disk cache, freeing RAM space.
@@ -172,6 +256,12 @@ impl LocalSpillManager {
             CacheTier::NvMeWeightStream => {
                 // Weight streaming blocks are not managed as standard KV pairs in the local spill retrieve.
                 Ok(None)
+            }
+            CacheTier::PeerGpu => {
+                // Peer-resident KV is retrieved through the peer arena (D2D
+                // read-back); tier is unchanged — promotion to hot is owned by
+                // the budget ledger (tiered-KV plan §3).
+                self.retrieve_from_peer(block_id)
             }
         }
     }
@@ -273,7 +363,9 @@ impl LocalSpillManager {
         let Some((format, bytes)) = self.packed_host.remove(&block_id) else {
             return Ok(());
         };
-        let temp_path = self.scratch_dir.join(format!("tmp_kv_block_p_{block_id}.bin"));
+        let temp_path = self
+            .scratch_dir
+            .join(format!("tmp_kv_block_p_{block_id}.bin"));
         let file_path = self.scratch_dir.join(format!("kv_block_p_{block_id}.bin"));
         let write_res = (|| -> Result<()> {
             let mut file = File::create(&temp_path).map_err(|e| Error::KvCache(e.to_string()))?;
@@ -319,7 +411,9 @@ impl LocalSpillManager {
                 }
                 let magic = u16::from_le_bytes([data[0], data[1]]);
                 if magic != 0x4B50 {
-                    return Err(Error::KvCache(format!("packed spill magic mismatch: 0x{magic:04x}")));
+                    return Err(Error::KvCache(format!(
+                        "packed spill magic mismatch: 0x{magic:04x}"
+                    )));
                 }
                 let format = u16::from_le_bytes([data[2], data[3]]);
                 Ok((format, data[4..].to_vec()))
@@ -342,6 +436,11 @@ impl LocalSpillManager {
 
     /// Evicts / deletes a block entirely from tiered caches.
     pub fn evict(&mut self, block_id: BlockId) {
+        if self.block_tiers.get(&block_id).copied() == Some(CacheTier::PeerGpu) {
+            if let Some(arena) = self.peer_arena.as_ref() {
+                let _ = arena.release(block_id);
+            }
+        }
         self.block_tiers.remove(&block_id);
         self.host_ram_cache.remove(&block_id);
         self.compressed_host.remove(&block_id);
@@ -398,6 +497,28 @@ impl SharedSpillManager {
         self.inner.write().demote_to_nvme(block_id)
     }
 
+    /// Attach (or replace) the peer-GPU KV arena backend (see [`PeerKvArena`]).
+    pub fn set_peer_arena(&self, arena: std::sync::Arc<dyn PeerKvArena>) {
+        self.inner.write().set_peer_arena(arena);
+    }
+
+    /// Demotes a block from GPU memory to the peer GPU card (D2D, event-chained
+    /// side-stream copy). See [`LocalSpillManager::demote_to_peer`].
+    pub fn demote_to_peer(&self, block_id: BlockId, k: &[f32], v: &[f32]) -> Result<()> {
+        self.inner.write().demote_to_peer(block_id, k, v)
+    }
+
+    /// Retrieves a block's contents from the peer GPU arena (D2D read-back,
+    /// non-destructive). See [`LocalSpillManager::retrieve_from_peer`].
+    pub fn retrieve_from_peer(&self, block_id: BlockId) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        self.inner.write().retrieve_from_peer(block_id)
+    }
+
+    /// Peer arena occupancy in bytes (0 when no arena is attached).
+    pub fn peer_used_bytes(&self) -> usize {
+        self.inner.read().peer_used_bytes()
+    }
+
     pub fn retrieve(&self, block_id: BlockId) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
         self.inner.write().retrieve(block_id)
     }
@@ -432,6 +553,262 @@ impl SharedSpillManager {
 
     pub fn get_tier(&self, block_id: BlockId) -> Option<CacheTier> {
         self.inner.read().get_tier(block_id)
+    }
+}
+
+// ── Peer-GPU KV arena (backend-agnostic device-memory abstraction) ────────────
+//
+// Design contract (tiered-KV plan B1, for Lane G's real-HIP wiring):
+//
+//   * Peer KV lives in a peer-card ARENA — a fixed-capacity region of the far
+//     card's device memory carved into per-block slots. This crate never sees
+//     raw HIP types; it sees opaque [`PeerBufferHandle`]s so the code compiles
+//     and is fully testable on a host-only box (host-mocked peer device).
+//
+//   * Copies are EVENT-CHAINED on a SIDE STREAM, in this fixed order:
+//       1. Pin control metadata (block id, byte size, both device ordinals)
+//          host-side so the copy engine never chases moving state.
+//       2. Record the producer event on the side stream.
+//       3. Issue the async peer copy (`hipMemcpyPeerAsync`-style — NO RCCL
+//          collectives; RCCL is broken on this box, plan §2).
+//       4. Consumer stream waits on the producer event.
+//       5. Commit slot state (slot marked occupied, tier set to PeerGpu).
+//     Implementations report the observed phase order via [`PeerCopyPhase`]
+//     logs; host tests assert the exact ordering.
+//
+//   * DEVICE GUARD: every raw HIP call in a real backend MUST sit inside the
+//     project's `DeviceGuard::set(ordinal)` pattern (grim-backend-rocm
+//     `device/util.rs`, used e.g. in `peer_access.rs`), with
+//     `hipMemcpyPeerAsync` calls following the documented HIP_GUARD_EXEMPT
+//     convention (both devices named explicitly). No raw HIP calls exist in
+//     this crate — the arena boundary is where the guard pattern begins.
+
+/// Opaque handle to a device-memory buffer on the peer card. Backend-agnostic:
+/// a real HIP backend returns the VA/pointer + ordinal + size, a host mock
+/// returns `device_ptr() == None` and a vector-backed arena.
+pub trait PeerBufferHandle: Send + Sync {
+    /// Device ordinal the buffer lives on (gfx1201 = 1 on this box).
+    fn device_ordinal(&self) -> i32;
+    /// Capacity of the referenced region in bytes.
+    fn byte_size(&self) -> usize;
+    /// Opaque device pointer / virtual address, when the backend exposes one.
+    fn device_ptr(&self) -> Option<u64>;
+}
+
+/// One event-chained copy phase, in execution order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerCopyPhase {
+    /// Host pins control metadata (block id, size, ordinals).
+    PinControlMetadata,
+    /// Producer event recorded on the side stream.
+    RecordProducerEvent,
+    /// Async peer copy enqueued (`hipMemcpyPeerAsync`-style, no collectives).
+    AsyncPeerCopy,
+    /// Consumer stream waits on the producer event.
+    ConsumerWaitEvent,
+    /// Slot state committed (occupied / freed).
+    CommitSlotState,
+}
+
+/// Receipt for a completed event-chained peer copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCopyReceipt {
+    pub block_id: BlockId,
+    pub bytes: usize,
+    /// Side-stream producer event ordinal recorded for this copy.
+    pub producer_event: u64,
+    /// True once the slot state has been committed (phase 5).
+    pub committed: bool,
+}
+
+/// Backend-agnostic peer-card KV arena. Implementations own slot allocation,
+/// the event-chained copy protocol, and capacity accounting.
+pub trait PeerKvArena: Send + Sync {
+    /// Device ordinal of the peer card this arena lives on.
+    fn ordinal(&self) -> i32;
+    /// Total arena capacity in bytes.
+    fn capacity_bytes(&self) -> usize;
+    /// Currently committed occupancy in bytes.
+    fn used_bytes(&self) -> usize;
+    /// Free capacity in bytes.
+    fn free_bytes(&self) -> usize {
+        self.capacity_bytes().saturating_sub(self.used_bytes())
+    }
+    /// Handle for the slot backing `block_id`, if committed.
+    fn slot_handle(&self, block_id: BlockId) -> Option<Arc<dyn PeerBufferHandle>>;
+    /// Event-chained demote: host bytes → peer slot. Returns the receipt for
+    /// the committed copy. Errors if the arena lacks capacity for the block.
+    fn demote(&self, block_id: BlockId, src_host_bytes: &[u8]) -> Result<PeerCopyReceipt>;
+    /// Event-chained retrieve: peer slot → host bytes. `dst` must be exactly
+    /// the slot's byte size; contents are overwritten.
+    fn retrieve(&self, block_id: BlockId, dst: &mut [u8]) -> Result<PeerCopyReceipt>;
+    /// Release the slot for `block_id` (committing a free). Returns whether a
+    /// slot existed.
+    fn release(&self, block_id: BlockId) -> Result<bool>;
+    /// Observed phase log (execution-ordered). Real backends may keep a
+    /// bounded or empty log; host mocks keep the full log for ordering tests.
+    fn phases(&self) -> Vec<PeerCopyPhase>;
+}
+
+/// Host-mocked peer arena: vector-backed "device memory" for the far card.
+/// Implements the full event-chained phase protocol so tests can assert copy
+/// ordering without a live GPU (live D2D validation is Lane F's ablation
+/// ladder, rung F2).
+pub struct HostMockPeerArena {
+    ordinal: i32,
+    capacity_bytes: usize,
+    inner: Mutex<HostMockPeerInner>,
+}
+
+#[derive(Default)]
+struct HostMockPeerInner {
+    slots: HashMap<BlockId, (u64, Vec<u8>)>, // (producer_event, bytes)
+    used_bytes: usize,
+    next_event: u64,
+    phases: Vec<PeerCopyPhase>,
+}
+
+impl HostMockPeerArena {
+    pub fn new(ordinal: i32, capacity_bytes: usize) -> Self {
+        Self {
+            ordinal,
+            capacity_bytes,
+            inner: Mutex::new(HostMockPeerInner {
+                next_event: 1,
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+/// Mock slot handle: ordinal + size, no device pointer (host-backed).
+#[derive(Debug)]
+pub struct MockPeerBuffer {
+    ordinal: i32,
+    byte_size: usize,
+}
+
+impl PeerBufferHandle for MockPeerBuffer {
+    fn device_ordinal(&self) -> i32 {
+        self.ordinal
+    }
+    fn byte_size(&self) -> usize {
+        self.byte_size
+    }
+    fn device_ptr(&self) -> Option<u64> {
+        None
+    }
+}
+
+impl PeerKvArena for HostMockPeerArena {
+    fn ordinal(&self) -> i32 {
+        self.ordinal
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.inner.lock().expect("peer arena lock").used_bytes
+    }
+
+    fn slot_handle(&self, block_id: BlockId) -> Option<Arc<dyn PeerBufferHandle>> {
+        let inner = self.inner.lock().expect("peer arena lock");
+        inner.slots.get(&block_id).map(|(_, bytes)| {
+            Arc::new(MockPeerBuffer {
+                ordinal: self.ordinal,
+                byte_size: bytes.len(),
+            }) as Arc<dyn PeerBufferHandle>
+        })
+    }
+
+    fn demote(&self, block_id: BlockId, src_host_bytes: &[u8]) -> Result<PeerCopyReceipt> {
+        let mut inner = self.inner.lock().expect("peer arena lock");
+        let event = inner.next_event;
+        let receipt = PeerCopyReceipt {
+            block_id,
+            bytes: src_host_bytes.len(),
+            producer_event: event,
+            committed: false,
+        };
+        // Capacity check BEFORE the protocol starts (pinned metadata stage).
+        let prev = inner.slots.get(&block_id).map(|(_, b)| b.len());
+        let delta = src_host_bytes.len();
+        if inner.used_bytes + delta - prev.unwrap_or(0) > self.capacity_bytes {
+            return Err(Error::KvCache(format!(
+                "peer arena over capacity: need {}, free {}",
+                delta,
+                self.capacity_bytes.saturating_sub(inner.used_bytes)
+            )));
+        }
+        // Event-chained protocol, in order.
+        inner.phases.push(PeerCopyPhase::PinControlMetadata);
+        inner.phases.push(PeerCopyPhase::RecordProducerEvent);
+        inner.phases.push(PeerCopyPhase::AsyncPeerCopy);
+        inner.phases.push(PeerCopyPhase::ConsumerWaitEvent);
+        let committed = PeerCopyReceipt {
+            committed: true,
+            producer_event: event,
+            ..receipt
+        };
+        let old = inner
+            .slots
+            .insert(block_id, (event, src_host_bytes.to_vec()));
+        inner.used_bytes += delta - old.as_ref().map(|(_, b)| b.len()).unwrap_or(0);
+        inner.next_event += 1;
+        inner.phases.push(PeerCopyPhase::CommitSlotState);
+        Ok(committed)
+    }
+
+    fn retrieve(&self, block_id: BlockId, dst: &mut [u8]) -> Result<PeerCopyReceipt> {
+        let mut inner = self.inner.lock().expect("peer arena lock");
+        let Some((event, slot_bytes)) = inner.slots.get(&block_id) else {
+            return Err(Error::KvCache(format!(
+                "peer arena: no slot for block {block_id}"
+            )));
+        };
+        let (event, len) = (*event, slot_bytes.len());
+        let payload = slot_bytes.clone();
+        if dst.len() != len {
+            return Err(Error::KvCache(format!(
+                "peer arena retrieve: dst len {} != slot len {}",
+                dst.len(),
+                len
+            )));
+        }
+        let receipt = PeerCopyReceipt {
+            block_id,
+            bytes: len,
+            producer_event: event,
+            committed: false,
+        };
+        inner.phases.push(PeerCopyPhase::PinControlMetadata);
+        inner.phases.push(PeerCopyPhase::RecordProducerEvent);
+        inner.phases.push(PeerCopyPhase::AsyncPeerCopy);
+        inner.phases.push(PeerCopyPhase::ConsumerWaitEvent);
+        dst.copy_from_slice(&payload);
+        inner.phases.push(PeerCopyPhase::CommitSlotState);
+        Ok(PeerCopyReceipt {
+            committed: true,
+            ..receipt
+        })
+    }
+
+    fn release(&self, block_id: BlockId) -> Result<bool> {
+        let mut inner = self.inner.lock().expect("peer arena lock");
+        if let Some((_, bytes)) = inner.slots.remove(&block_id) {
+            inner.used_bytes -= bytes.len();
+            inner.phases.push(PeerCopyPhase::PinControlMetadata);
+            inner.phases.push(PeerCopyPhase::CommitSlotState);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn phases(&self) -> Vec<PeerCopyPhase> {
+        self.inner.lock().expect("peer arena lock").phases.clone()
     }
 }
 
@@ -2118,7 +2495,9 @@ mod tests {
         let format_tag = 9u16; // WhiteCrow tag
 
         // 1. Demote packed to Host RAM
-        manager.demote_packed(77, format_tag, bytes.clone()).unwrap();
+        manager
+            .demote_packed(77, format_tag, bytes.clone())
+            .unwrap();
         assert_eq!(manager.get_tier(77), Some(CacheTier::HostRam));
 
         // 2. Demote packed to NVMe (creates kv_block_p_77.bin with 4-byte header)
@@ -2135,7 +2514,6 @@ mod tests {
         manager.evict(77);
         assert_eq!(manager.get_tier(77), None);
     }
-
 
     #[test]
     fn test_network_kv_client() {
