@@ -237,12 +237,9 @@ impl MomentBox {
             });
         }
         let mut it = codes.into_iter();
-        let (Some(k_min), Some(k_max), Some(k_mu), Some(v_bar)) = (
-            it.next(),
-            it.next(),
-            it.next(),
-            it.next(),
-        ) else {
+        let (Some(k_min), Some(k_max), Some(k_mu), Some(v_bar)) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
             return Err(MomentError::DimMismatch {
                 expected: 4,
                 got: 0,

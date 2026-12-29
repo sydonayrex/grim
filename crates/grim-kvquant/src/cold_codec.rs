@@ -229,11 +229,7 @@ impl SignStream {
         x ^= x >> 7;
         x ^= x << 17;
         self.0 = x;
-        if x & 1 == 0 {
-            1.0
-        } else {
-            -1.0
-        }
+        if x & 1 == 0 { 1.0 } else { -1.0 }
     }
 }
 
@@ -249,11 +245,7 @@ fn outward(r: f64) -> f32 {
         return 0.0;
     }
     let s = r as f32;
-    if (s as f64) >= r {
-        s
-    } else {
-        s.next_up()
-    }
+    if (s as f64) >= r { s } else { s.next_up() }
 }
 
 /// `max_t ||x_t - mean||_2` over a flat `[n, dim]` token set, f64 fixed-order.

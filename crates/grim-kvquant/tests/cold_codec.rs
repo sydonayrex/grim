@@ -2,7 +2,7 @@
 //! bytes/block <= 1/3 of f32, round-trip certificate equality, encode
 //! throughput recorded. No GPU.
 
-use grim_kvquant::cold_codec::{self, ColdCodecError, COLD_KV_BLOB_MAGIC, COLD_KV_FORMAT_ID};
+use grim_kvquant::cold_codec::{self, COLD_KV_BLOB_MAGIC, COLD_KV_FORMAT_ID, ColdCodecError};
 
 const DIM: usize = 128;
 const NTOK: usize = 16;
@@ -178,11 +178,7 @@ fn encode_throughput_recorded() {
     let tokens_per_s = (reps * NTOK) as f64 / elapsed.as_secs_f64();
     println!(
         "cold_codec encode throughput: {:.0} tokens/s ({} blocks of {} tokens, dim {}, k2v4, {:?} total)",
-        tokens_per_s,
-        reps,
-        NTOK,
-        DIM,
-        elapsed
+        tokens_per_s, reps, NTOK, DIM, elapsed
     );
     assert!(tokens_per_s > 0.0);
 }
