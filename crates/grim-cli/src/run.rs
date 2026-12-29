@@ -2564,6 +2564,7 @@ pub async fn cmd_run(
             Ok(m) => {
                 eprintln!("[grim] GGUF model loaded successfully.");
                 if let Device::Rocm(o) = &device {
+                    grim_backend_rocm::RocmDevice::shared(*o).empty_cache();
                     let (free, total) = grim_backend_rocm::vram_info(*o);
                     eprintln!(
                         "[vram] after load: free {:.2} GiB / total {:.2} GiB",
