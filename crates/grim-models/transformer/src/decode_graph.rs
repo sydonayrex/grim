@@ -19610,7 +19610,7 @@ impl crate::inkling2_loop::Inkling2Loop {
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|&n| n >= 1)
                 .map(|n| n.max(seq))
-                .unwrap_or(seq);
+                .unwrap_or_else(|| (crate::native_mtp::MtpDepthProvider::mtp_depth(self) + 1).max(seq).min(8));
             let mut cap_tokens = tokens.to_vec();
             cap_tokens.resize(cap_seq, *tokens.last().unwrap_or(&0));
             let mut g = self.get_or_create_decode_graph(kv_cap, cap_seq)?;
@@ -19659,7 +19659,7 @@ impl crate::inkling2_loop::Inkling2Loop {
             }
             // Keep the inner error: collapsing both results into one "capture
             // failed" hid the actual cause at the exact moment it mattered.
-            if let Err(e) = self.inkling2_forward_capture_step_n(&mut g, tokens, false) {
+            if let Err(e) = self.inkling2_forward_capture_step_n(&mut g, &cap_tokens, false) {
                 let _ = g.abort_capture();
                 return Err(grim_core::error::Error::Backend(format!(
                     "inkling2 m=n: capture walk failed: {e}"
