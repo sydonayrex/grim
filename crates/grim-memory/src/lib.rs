@@ -7,7 +7,7 @@ use grim_backend_cpu::CpuDevice;
 use grim_core::error::{Error, Result};
 use grim_core::kv_cache::KvCache;
 use grim_kvquant::{CompressedKvBlock, KvCompressor};
-use grim_kvtransport::{BlockId as TransportBlockId, CacheTier, SharedSpillManager};
+pub use grim_kvtransport::{BlockId as TransportBlockId, CacheTier, SharedSpillManager};
 use grim_tensor::{DType, Device, Shape, Tensor};
 
 /// MoE resident-set HBM budget (`rocm_kernel_plan.md` WI-C).
@@ -88,6 +88,18 @@ pub use conversation_checkpoint::{
 
 /// Heterogeneous KV layer grouping and layout metadata.
 pub mod moment_residual;
+
+// Lane W (production tiered-KV wire): re-exports so downstream consumers
+// (grim-models-transformer) can reach the tier plan / budget ledger / f64
+// oracle without new direct workspace deps. Purely additive.
+pub use grim_kvquant::moment_box::{
+    exact_attention as kv_exact_attention, merge_attention_partials as kv_merge_attention_partials,
+    AttentionPartial as KvAttentionPartial,
+};
+pub use grim_scheduler::{
+    plan_tiered_attention_step as kv_plan_tiered_attention_step, KvBudgetLedger, KvVramBudget,
+    TierAction as KvTierAction,
+};
 
 pub mod layer_groups;
 

@@ -229,3 +229,121 @@ commit). No GPU. Provenance: Lane H fix commits on top of
   backward host compatibility (documented in the kernel source). Mutation
   probe adapted: the probe now corrupts the raw mass slot `l` directly
   (sign flip) and the bitwise gate still detects it.
+
+## Lane W (production wire)
+
+Append-only. Lane W wired the production decode path; all validation here is
+host-mocked (NO GPU work — the ladder owns the GPU).
+
+### Call site (file:line at commit time)
+
+- `crates/grim-models/transformer/src/qwen4exp_flash_next.rs`,
+  `qsa_device_gather_attention_arena` (gate inserted at the top of the
+  function, before the `k_k8`/`v_v4` let-else) and
+  `qsa_device_gather_attention` (gate after the empty-selection check).
+  These are the seq_len==1 decode attention entries for the Qwen4-35B-A3B
+  bench (`grim-cli run models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-*.gguf`):
+  QSA is default-ON (`GRIM_QWEN38_QSA`), device gather default-ON
+  (`GRIM_QSA_DEVICE_GATHER`), so decode enters through the arena variant
+  (K8V4 quantized gather via `launch_kv_gather_k8v4`).
+- Per-model variant: the Qwen38FlashNext (`qwen4exp`) decode path ONLY.
+  Prefill, the dense non-QSA decode fallback (`dev.qkv_attention` over the
+  full arena), decode_graph.rs patterns for other architectures: untouched.
+
+### On/off semantics
+
+- `GRIM_TIERED_KV` unset/`0`: the gates return immediately and the legacy
+  code runs byte-for-byte unchanged (F0 bitwise gate; the off-path functions
+  contain zero modified statements — the wire is a pure early-return arm).
+  The gate is read PER CALL (no OnceLock) in `tiered_qsa::tiered_kv_enabled`.
+- `GRIM_TIERED_KV=1` (`true`/`on`/`yes` accepted): decode routes through
+  `crates/grim-models/transformer/src/tiered_qsa.rs`:
+  `tiered_device_gather_attention` → `tiered_gather_attention`, which
+  1. runs the demote trigger (below),
+  2. builds the tier plan with grim-scheduler's `plan_tiered_attention_step`
+     over the selected 16-token blocks (converted field-for-field to the
+     backend `TieredStepPlan`),
+  3. gathers resident tokens through the SAME device kernel the off path
+     uses (`launch_kv_gather_k8v4` / `launch_kv_gather_f32`) and reads the
+     gathered rows to host,
+  4. computes per-head f64 oracle partials (`exact_attention`) for the
+     resident group and for every retrieved miss block,
+  5. folds everything through Lane G's `run_tiered_attention_step` (fixed
+     `(tier, index)` order, await-then-attend — no overlap, no codec:
+     certified cold groups are the F4 arm and pass empty).
+  Output is uploaded back as a `[1, heads*head_dim]` f32 tensor; errors
+  propagate into the caller's existing `[qsa-d2d] FAILOVER` host path.
+
+### Demote trigger
+
+Per-process `TieredKvState` (spill manager + grim-scheduler stub
+`KvBudgetLedger`; budgets from `GRIM_TIERED_KV_HOT_BLOCKS` /
+`GRIM_TIERED_KV_PEER_BLOCKS`, default `KvVramBudget::fallback()` = 4096/4096
+blocks of 16 tokens). Each tiered decode step feeds the ledger the still-hot
+blocks covered by the QSA selection and executes `TierAction::Demote` against
+the spill manager: peer first, falling back to pinned host RAM when no peer
+arena is attached (pre-F2), else NVMe escalation. The wire consumes ONLY
+Demote actions; Promote actions are deliberately ignored (a ledger
+readmission without a physical arena write-back would silently diverge from
+the hardware — demoted blocks are attended via per-step retrieve instead,
+which is exactly F1's blocking retrieve semantics). Authoritative residency
+is `spill.get_tier`.
+
+DEMOTE COPY PATH: peer demotion goes through kvtransport's `demote_to_peer`,
+whose byte path serializes on the HOST and hands the payload to the peer
+arena — the HOST-STAGED path (Lane M: 5.6 GB/s staged vs 2.0 GB/s direct).
+Deliberate choice per Lane M thresholds (60 MB peer-direct vs 167 MB
+peer-staged) until B2 re-measures with MoE traffic live.
+
+### Tests (host-mocked, `cargo test -p grim-models-transformer --lib tiered`)
+
+4 tests, all green:
+- `on_path_mixed_residency_equals_f64_oracle`: hot + HostRam + NvMe blocks
+  in one selection through `tiered_gather_attention` (the real call-site
+  seam's core, over the real merge driver) equals per-head
+  `merge_attention_partials` (f64 fold exact to 1e-9 lse; f32 upload to
+  1e-6 relative — the only lossy step is the f32 upload).
+- `demote_trigger_fires_and_demoted_blocks_are_not_regathered`: budget
+  pressure demotes ledger victims (host fallback), demoted blocks are never
+  gathered through the resident path afterwards, oracle still matches.
+- `gate_is_read_per_call`: `GRIM_TIERED_KV` consulted per call (unset/`1`/`0`).
+- `block_mapping_matches_qsa_granularity`: 16-token tier blocks = QSA's
+  indexer block size.
+
+Off-path: grim-models-transformer lib tests pass unchanged (465 passed; 2
+pre-existing `inkling2_loop` GPU-bank-upload failures are environment-
+dependent, unrelated to this lane). grim-memory lib tests: 93 passed.
+
+### Cargo surface
+
+NO new deps. grim-memory `lib.rs` gained additive re-exports (kvtransport
+`CacheTier`/`SharedSpillManager`/`BlockId`, scheduler plan/ledger types,
+kvquant moment_box oracle) so grim-models-transformer needs no new direct
+workspace dependencies.
+
+### STOPPED items / notes for the ladder
+
+- No user-dirty file was touched: attention_ops.rs and all backend files
+  were clean at wire time; the pre-existing dirty set is 7 grim-memory files
+  (conversation_checkpoint, elastic_slab, kv_arena, moe_budget, prefix_store,
+  radix, semantic_anchor), none of which this lane needed. grim-memory
+  lib.rs was CLEAN before the additive re-exports; only Lane W lines are
+  staged from it.
+- `tiered_step`'s certified residual epilogue and the peer storage view
+  (`peer_arena_bridge`) are NOT wired into this seam: F4 attaches certified
+  cold groups; F2 attaches a real peer arena (without one, `demote_to_peer`
+  errs and the wire falls back to pinned host).
+- The F3 overlap machinery (side-stream page-in) is not wired: the
+  `page_in` closure in the driver is a no-op here because retrieves are
+  await-then-attend.
+- F-rung settings: F0 = `GRIM_TIERED_KV` unset (bitwise baseline). F1 =
+  `GRIM_TIERED_KV=1` (+ optionally `GRIM_TIERED_KV_PEER_BLOCKS=0` to force
+  host/NVMe-only demotion; note the hot budget must also be lowered, e.g.
+  `GRIM_TIERED_KV_HOT_BLOCKS=<N>`, or no block ever demotes). F2 = F1 +
+  a peer arena attached to the `SharedSpillManager` (requires a small
+  attach patch — the lane left `set_peer_arena` call site absent on
+  purpose; kvtransport is not a dependency of grim-models-transformer).
+  F3 = F2 + overlap (needs the page_in closure wired to
+  `enqueue_side_stream_page_in` — currently a no-op). F4 = F3 + certified
+  codec (needs `CertifiedColdGroup`s produced from cold blocks — currently
+  empty). F5 = F1-F4 all on at target context.

@@ -2909,6 +2909,21 @@ pub fn qsa_device_gather_attention(
             "qsa_device_gather_attention: empty selection".into(),
         ));
     }
+    // Lane W tiered-KV wire: same gate as the arena variant; off path below
+    // is untouched (bitwise).
+    if crate::tiered_qsa::tiered_kv_enabled() {
+        return crate::tiered_qsa::tiered_device_gather_attention(
+            q_rope,
+            None,
+            None,
+            k_rope,
+            v,
+            sel,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        );
+    }
     let ordinal = q_rope.device().ordinal().ok_or_else(|| {
         grim_core::error::Error::Backend("qsa_device_gather_attention: non-GPU device".into())
     })?;
@@ -3003,6 +3018,23 @@ pub fn qsa_device_gather_attention_arena(
     num_kv_heads: usize,
     head_dim: usize,
 ) -> Result<Tensor> {
+    // Lane W tiered-KV wire: `GRIM_TIERED_KV=1` routes the decode gather
+    // through the tiered path (demote trigger + per-tier plan + fixed-order
+    // LSE fold). Unset/0 falls through to the legacy code below, which stays
+    // untouched (bitwise — the F0 gate).
+    if crate::tiered_qsa::tiered_kv_enabled() {
+        return crate::tiered_qsa::tiered_device_gather_attention(
+            q_rope,
+            arena.k_k8.as_ref(),
+            arena.v_v4.as_ref(),
+            &arena.k,
+            &arena.v,
+            sel,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        );
+    }
     let (Some(k_k8), Some(v_v4)) = (arena.k_k8.as_ref(), arena.v_v4.as_ref()) else {
         return qsa_device_gather_attention(
             q_rope,

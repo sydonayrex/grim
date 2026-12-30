@@ -319,6 +319,9 @@ pub mod shared_moe;
 pub mod smallthinker;
 pub mod smollm2;
 pub mod stablelm;
+/// Lane W: production tiered-KV wire for the Qwen4 decode gather seam
+/// (`GRIM_TIERED_KV`; off = bitwise-identical legacy path).
+pub mod tiered_qsa;
 pub mod starcoder;
 pub mod starcoder2;
 pub mod step35;
