@@ -73,7 +73,27 @@ impl LocalSpillManager {
     }
 
     /// Demotes a block from GPU memory to Host RAM.
+    ///
+    /// Expected source tiers: unmanaged/absent (fresh GPU-resident block),
+    /// [`CacheTier::Gpu`], [`CacheTier::HostRam`] (re-spill of a promoted
+    /// block), and [`CacheTier::PeerGpu`] (the peer-exit route — this call
+    /// releases the peer arena slot). Any other source tier
+    /// ([`CacheTier::NvMe`], [`CacheTier::NvMeWeightStream`]) is a caller
+    /// bug: the block's authoritative contents already live below host RAM,
+    /// and silently overwriting them would desync the tier map from the
+    /// physical spill files. Such a call returns a loud
+    /// [`Error::KvCache`] naming the block and its actual tier, with all
+    /// state left untouched.
     pub fn demote_to_host(&mut self, block_id: BlockId, k: Vec<f32>, v: Vec<f32>) -> Result<()> {
+        match self.block_tiers.get(&block_id) {
+            Some(t @ (CacheTier::NvMe | CacheTier::NvMeWeightStream)) => {
+                return Err(Error::KvCache(format!(
+                    "demote_to_host: block {block_id} is in tier {t:?}, not GPU/peer/host \
+                     — contents already spilled below host RAM",
+                )));
+            }
+            _ => {}
+        }
         if k.len() != self.block_elems || v.len() != self.block_elems {
             return Err(Error::KvCache(format!(
                 "block element length mismatch: expected {}, got k={}, v={}",
@@ -250,7 +270,26 @@ impl LocalSpillManager {
     }
 
     /// Demotes a block from Host RAM to NVMe disk cache, freeing RAM space.
+    ///
+    /// Expected source tier: [`CacheTier::HostRam`] with a raw host copy
+    /// present. Any other tier ([`CacheTier::Gpu`], [`CacheTier::PeerGpu`],
+    /// [`CacheTier::NvMe`], [`CacheTier::NvMeWeightStream`], or unmanaged)
+    /// returns a loud [`Error::KvCache`] naming the block and its actual
+    /// tier with all state untouched — a peer-resident block is a transient
+    /// slot hold until evict, never silently treated as spilled.
     pub fn demote_to_nvme(&mut self, block_id: BlockId) -> Result<()> {
+        if self.host_ram_cache.get(&block_id).is_none() {
+            let tier = self.block_tiers.get(&block_id);
+            return Err(Error::KvCache(match tier {
+                Some(t) => format!(
+                    "demote_to_nvme: block {block_id} is in tier {t:?}, not HostRam — \
+                     no raw host copy to spill",
+                ),
+                None => {
+                    format!("demote_to_nvme: block {block_id} is unmanaged (no tier, no host copy)",)
+                }
+            }));
+        }
         if let Some((k, v)) = self.host_ram_cache.remove(&block_id) {
             let temp_path = self
                 .scratch_dir
@@ -3662,5 +3701,93 @@ mod tests {
             res.is_err(),
             "huge layer id must error (offset overflow or too-short file), not wrap around"
         );
+    }
+
+    // ── loud foreign-tier demote errors ──────────────────────────────────────
+    // A demote whose block sits in a foreign source tier must return a loud
+    // Err naming the block and its actual tier, leaving all state untouched —
+    // never a silent Ok no-op.
+
+    #[test]
+    fn demote_to_host_from_nvme_tier_errors_and_state_unchanged() {
+        let dir = tempdir().unwrap();
+        let mut mgr = LocalSpillManager::new(dir.path().to_path_buf(), 8).unwrap();
+        let k = vec![1.0f32; 8];
+        let v = vec![2.0f32; 8];
+        mgr.demote_to_host(7, k.clone(), v.clone()).unwrap();
+        mgr.demote_to_nvme(7).unwrap();
+        let nvme_path = dir.path().join("kv_block_7.bin");
+        assert!(nvme_path.exists());
+        assert_eq!(mgr.get_tier(7), Some(CacheTier::NvMe));
+
+        let err = mgr
+            .demote_to_host(7, vec![0.0; 8], vec![0.0; 8])
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains('7') && msg.contains("NvMe"),
+            "error must name the block and its actual tier, got: {msg}"
+        );
+
+        // State untouched: still NvMe, file intact, no host copy injected.
+        assert_eq!(mgr.get_tier(7), Some(CacheTier::NvMe));
+        assert!(nvme_path.exists(), "NVMe spill file must survive");
+        assert!(
+            mgr.host_ram_cache.get(&7).is_none(),
+            "failed demote must not inject a host copy"
+        );
+        let (rk, rv) = mgr.retrieve(7).unwrap().unwrap();
+        assert_eq!(rk, k);
+        assert_eq!(rv, v);
+    }
+
+    #[test]
+    fn demote_to_nvme_from_foreign_tiers_errors_and_state_unchanged() {
+        let dir = tempdir().unwrap();
+        let mut mgr = LocalSpillManager::new(dir.path().to_path_buf(), 8).unwrap();
+        mgr.set_peer_arena(Arc::new(HostMockPeerArena::new(0, 1 << 20)));
+        let k = vec![1.5f32; 8];
+        let v = vec![2.5f32; 8];
+
+        // PeerGpu-resident block: a transient slot hold until evict — loud Err,
+        // tier and peer slot untouched.
+        mgr.demote_to_peer(3, &k, &v).unwrap();
+        let used_before = mgr.peer_used_bytes();
+        let err = mgr.demote_to_nvme(3).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains('3') && msg.contains("PeerGpu"),
+            "error must name the block and its actual tier, got: {msg}"
+        );
+        assert_eq!(mgr.get_tier(3), Some(CacheTier::PeerGpu));
+        assert_eq!(
+            mgr.peer_used_bytes(),
+            used_before,
+            "failed demote must not release the peer slot"
+        );
+
+        // Unmanaged (absent) block: loud Err too — never a silent Ok.
+        let err = mgr.demote_to_nvme(99).unwrap_err();
+        assert!(
+            err.to_string().contains("99"),
+            "error must name the block, got: {err}"
+        );
+        assert_eq!(mgr.get_tier(99), None);
+    }
+
+    #[test]
+    fn expected_tier_demotes_still_work() {
+        let dir = tempdir().unwrap();
+        let mut mgr = LocalSpillManager::new(dir.path().to_path_buf(), 8).unwrap();
+        let k = vec![1.0f32; 8];
+        let v = vec![2.0f32; 8];
+
+        // Unmanaged (fresh GPU-resident) block demotes to host.
+        mgr.demote_to_host(1, k.clone(), v.clone()).unwrap();
+        assert_eq!(mgr.get_tier(1), Some(CacheTier::HostRam));
+        // HostRam-present block demotes to NVMe.
+        mgr.demote_to_nvme(1).unwrap();
+        assert_eq!(mgr.get_tier(1), Some(CacheTier::NvMe));
+        assert!(dir.path().join("kv_block_1.bin").exists());
     }
 }
