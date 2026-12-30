@@ -975,8 +975,34 @@ impl MessageGate {
         let gain_w = self.gain_t_dev.as_deref().ok_or_else(|| grim_tensor::error::Error::Backend("msg_gate gain_t_dev".into()))?;
         let (cat, _) = rocm.inkling2_rmsnorm_pair_concat(h, m, seq, dim, eps)?;
         let g = rocm_linear_f32(rocm, cat.as_ref(), down_w, seq, rank)?;
-        let f = rocm_linear_f32(rocm, g.as_ref(), forget_w, seq, dim)?;
-        let a = rocm_linear_f32(rocm, g.as_ref(), gain_w, seq, dim)?;
+        let fuse_fg = (2..=8).contains(&seq)
+            && rank % 4 == 0
+            && !matches!(
+                std::env::var("GRIM_MSG_GATE_FG_FUSE").ok().as_deref(),
+                Some("0" | "false" | "off" | "no")
+            );
+        let (f, a) = if fuse_fg {
+            let f_buf = grim_backend_rocm::RocmStorage::alloc_gpu(
+                &Shape::new(vec![seq, dim]),
+                grim_tensor::DType::F32,
+                &rocm.allocator_handle(),
+                rocm.ordinal(),
+            )?;
+            let a_buf = grim_backend_rocm::RocmStorage::alloc_gpu(
+                &Shape::new(vec![seq, dim]),
+                grim_tensor::DType::F32,
+                &rocm.allocator_handle(),
+                rocm.ordinal(),
+            )?;
+            rocm.launch_fp32_gemv_4wave_rows_r4_pair(
+                g.as_ref(), forget_w, gain_w, &f_buf, &a_buf, seq, dim, rank,
+            )?;
+            (Box::new(f_buf) as Box<dyn grim_tensor::BackendStorage>, Box::new(a_buf) as Box<dyn grim_tensor::BackendStorage>)
+        } else {
+            let f = rocm_linear_f32(rocm, g.as_ref(), forget_w, seq, dim)?;
+            let a = rocm_linear_f32(rocm, g.as_ref(), gain_w, seq, dim)?;
+            (f, a)
+        };
         let (out, _) = rocm.inkling2_msg_gate_combine(h, m, f.as_ref(), a.as_ref(), seq * dim)?;
         Ok(out)
     }

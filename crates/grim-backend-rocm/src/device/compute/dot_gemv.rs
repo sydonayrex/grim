@@ -8011,6 +8011,54 @@ impl RocmDevice {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_fp32_gemv_4wave_rows_r4_pair(
+        &self,
+        act: &dyn BackendStorage,
+        weight0: &dyn BackendStorage,
+        weight1: &dyn BackendStorage,
+        out0: &RocmStorage,
+        out1: &RocmStorage,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<*mut c_void> {
+        let a_ptr = act
+            .device_ptr()
+            .ok_or_else(|| Error::Backend("grim_fp32_gemv_4wave_rows_r4_pair: act has no ptr".into()))?;
+        let w0_ptr = weight0
+            .device_ptr()
+            .ok_or_else(|| Error::Backend("grim_fp32_gemv_4wave_rows_r4_pair: w0 has no ptr".into()))?;
+        let w1_ptr = weight1
+            .device_ptr()
+            .ok_or_else(|| Error::Backend("grim_fp32_gemv_4wave_rows_r4_pair: w1 has no ptr".into()))?;
+        let o0_ptr = out0
+            .device_ptr
+            .ok_or_else(|| Error::Backend("grim_fp32_gemv_4wave_rows_r4_pair: out0 has no ptr".into()))?;
+        let o1_ptr = out1
+            .device_ptr
+            .ok_or_else(|| Error::Backend("grim_fp32_gemv_4wave_rows_r4_pair: out1 has no ptr".into()))?;
+        let grid_dim = HipDim3::new(n as u32, (m as u32).div_ceil(4), 2);
+        let block_dim = HipDim3::new(128, 1, 1);
+        let (mut ap, mut w0p, mut w1p, mut o0p, mut o1p) = (a_ptr, w0_ptr, w1_ptr, o0_ptr, o1_ptr);
+        let (mut mm, mut nn, mut kk) = (m as i32, n as i32, k as i32);
+        self.launch_compute_kernel(
+            "grim_fp32_gemv_4wave_rows_r4_pair",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut ap),
+                arg(&mut w0p),
+                arg(&mut w1p),
+                arg(&mut o0p),
+                arg(&mut o1p),
+                arg(&mut mm),
+                arg(&mut nn),
+                arg(&mut kk),
+            ],
+        )
+    }
+
     pub fn launch_fp32_gemv_proto_for_ab(
         &self,
         kernel_name: &str,
