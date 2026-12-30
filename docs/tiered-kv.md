@@ -527,3 +527,21 @@ Findings:
 - Graph: decode graph now off only when gate on AND pressure predicted from
   GRIM_KV_CACHE_LEN/GRIM_CONTEXT vs hot budget (a step-1 capture would
   otherwise capture the non-tiered path and hide the wire).
+
+### Levers 6-7 (commit 89a275dec)
+
+| arm | env | ms/step | out vs F0 |
+|---|---|---|---|
+| F1 pressure | HOT=24 | 31.75 | SAME |
+| F1 pressure + overlap | HOT=24 OVERLAP=1 | 31.82 | SAME |
+
+- Lever 6: overlap now threshold-gated (backend `overlap_worthwhile`, env
+  GRIM_TIERED_KV_OVERLAP_MIN_MISS_BLOCKS default 4 blocks) — with the
+  combined miss group the threshold decides per step; no measurable change
+  at this ctx (miss volume small).
+- Lever 7: driver does one `get_tier` pass per selected block (hot map +
+  reused binary-search lookup for resident tokens); the scheduler
+  `kv_plan_tiered_attention_step` plan + FNV hash is no longer called on the
+  hot path. No measurable delta (host work was already sub-ms here).
+- Net: levers 1-5 gave 39.56 -> 31.79 (+7.5% over F0); 6-7 are neutral at
+  this geometry.
