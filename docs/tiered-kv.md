@@ -18,83 +18,135 @@ GPU instability on this machine.
 
 ## Baseline (A1: dynamic-KV OOM ignoring GRIM_KV_CACHE_LEN)
 
-NOT MEASURED. Blocked by the GPU wedge incident recorded under `## Thresholds`
-below; A1 requires GPU0 decode runs, which are impossible while the KFD/amdgpu
-stack is unresponsive (`amd-smi` and `ps` hang enumerating D-state processes).
+MEASURED 2026-12-29 ~18:40-19:00 CST. `GRIM_KV_CACHE_LEN` unset, production
+entry point `grim-cli run models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-
+00001-of-00002.gguf --prompt-file <ctx>.txt --raw --max-tokens 8 --seed 42`,
+each run individually under `flock /tmp/grim-gpu.lock timeout 240`, amd-smi
+verified healthy between runs. NOTE: the production path splits the model
+across BOTH cards (32+32 layers) and stores KV quantized (GRIM_KV_ARENA=k8v4,
+dtype K8V4) — so the run touches GPU1 as part of the normal prod path, and
+KV bytes are ~1.5 B/elem, not f32.
 
-Method intended (unchanged, re-run after GPU recovery): use the production
-entry point `grim-cli run models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-*.gguf
-<prompt> --raw --max-tokens N` under `flock /tmp/grim-gpu.lock`, sweep ctx
-length upward WITHOUT `GRIM_KV_CACHE_LEN` set, and record peak VRAM
-(`amd-smi`) per ctx until OOM. Expected shape: monotonic growth with no cap
-hand-off, since the dynamic-KV path never hands pressure to a spill tier.
+Growth curve (banner `kv.capacity` / `dev{0,1}_bytes_mb`, per card; both
+cards identical):
 
-KV-byte context for the bench model (from models/Qwen4MoE/config.json
-text_config): 40 layers, only 10 full-attention layers (`layer_types` every
-4th), full-attn KV = 2 kv heads x head_dim 256; linear-attn layers do not use
-the paged KV. At f32 storage: 10 x 2 x 256 x 2 (K+V) x 4 B = 40,960 B/token
-= 640 KiB per 16-token KV block (`PagedKvCache::BLOCK_SIZE=16`).
+| prompt tokens | resolved cap | KV MB/card | KiB/token/card |
+|---|---|---|---|
+| 1915 | 4096 | 56.0 | 13.67 |
+| ~8000 | 9714 | 132.8 | 13.67 |
+| ~31000 | 32684 | 446.9 | 13.67 |
+| ~61000 | 63314 | 865.6 | 13.67 |
+
+Perfectly linear, NO cap hand-off: with `GRIM_KV_CACHE_LEN` unset the
+dynamic path resolves its own capacity = prompt-length-derived budget from
+free VRAM (`Target budget N tokens`, floor 512 MB), allocates it up front,
+and its "max fit" line admits 996513-1001472 tokens (~27 GB/card — more
+than the 15.9 GB VRAM). There is no spill hand-off at any point.
+
+Observed failure modes, in order of increasing ctx:
+1. ctx 8k (EXIT 1): `Error: Backend("qsa device select: device pool at 7661
+   + 2 but KV arena has 7661 rows (non-contiguous history; host selection
+   required)")` — the arena filled exactly to the resolved cap and the QSA
+   top-k device pool needs +2 rows beyond it. Same error at ctx 32k (pool at
+   30632 + 3 of 30632 rows). This guard converts what would be the VRAM OOM
+   into a hard backend error at any ctx beyond ~4k+margin.
+2. ctx 64k: prefill (61k tokens, chunk clamped 4096->2048 at 2834 MiB free)
+   did not complete within 240 s — killed by the stage timeout, GPU healthy
+   after (recorded as the prefill-time wall, not a hang).
+
+Conclusion for the plan: the OOM is real but currently MASKED by the QSA
+guard — the cache grows allocations linearly with ctx (13.67
+KiB/token/card, K8V4) with a safety-floor check (512 MB) but never hands
+pressure to a tier; a model/path without the QSA guard, or a forced-large
+arena, OOMs at the floor. Peak VRAM observed ~12.5/15.9 GB on the loaded
+card (model + growing KV), consistent with the 3.5 GiB free line.
 
 ## Thresholds (A2: peer BW, page-in latency, minimum-miss threshold)
 
-NOT MEASURED — measurement FAILED mid-probe; no numbers are published. Per
-the plan's failure protocol (record the failure, do not fake numbers), the
-numbers G needs for D1 defaults are UNAVAILABLE and D1 must fall back to a
-constant until A2 is re-run.
+MEASURED 2026-12-29 ~18:35 CST (probe v2, `/tmp/lane_m_probe2.cpp`, run under
+`flock /tmp/grim-gpu.lock timeout 240`; the run exited cleanly and amd-smi
+verified healthy on both cards before and after). Probe v1 wedge notes
+retained at the bottom of this section. Devices: GPU0 = RX 9070 XT (gfx1200),
+GPU1 = RX 9060 XT (gfx1201); peer access bidirectional OK.
 
-Probe: standalone HIP probe at /tmp/lane_m_probe.cpp (source kept out of the
-repo), measuring hipMemcpyPeerAsync gfx1200->gfx1201 both directions at
-16-KV-block granularity (16 blk = 10 MiB, 160 blk = 100 MiB, 1600 blk = 1 GiB,
-3200 blk = 2 GiB), direct-peer vs host-staged fallback, plus pinned/pageable
-H2D at 16 blk and an NVMe read+H2D page-in arm. It compiled clean with
-hipcc and was launched under `flock /tmp/grim-gpu.lock timeout 300`.
+Direct D2D peer copy (`hipMemcpyPeerAsync`, sync per iteration):
 
-Incident timeline (2026-12-29):
-- 13:39 probe started; produced NO output (hipMemcpyPeerAsync at the first
-  warmup or earlier never returned).
-- 13:48 the probe process (PID 3382215) was still holding /tmp/grim-gpu.lock
-  and was killed with SIGKILL; it had been stuck ~9 minutes.
-- 13:48 onward `amd-smi list` hangs (no output within 60 s), `ps`/`uptime`
-  show load average climbing 18 -> 24.5 on 16 cores, /proc enumeration
-  stalls on D-state processes — the amdgpu/KFD stack is wedged. No GPU
-  reset was attempted (owner's call).
-- Prior art: gpucore.2920405/2921205/2921629 dumps in the repo root dated
-  2026-12-28 17:44-17:47 show this box has wedged GPUs before today.
+| transfer | 0->1 (gfx1200->gfx1201) | 1->0 |
+|---|---|---|
+| 16 blk = 10 MiB | 5.20 ms = 2.0 GB/s | 7.55 ms = 1.4 GB/s |
+| 160 blk = 100 MiB | 51.7 ms = 2.0 GB/s | 76.1 ms = 1.4 GB/s |
+| 1600 blk = 1 GiB | 528 ms = 2.0 GB/s | 782 ms = 1.4 GB/s |
 
-Suspects in the probe to remove before re-run (do NOT re-run as-is):
-1. `hipDeviceEnablePeerAccess` then later `hipDeviceDisablePeerAccess(1)`
-   mid-process (disable while copies may be in flight is the likely wedge);
-2. 2 GiB allocations on both devices up front;
-3. output was block-buffered through flock, hiding progress — re-run with
-   stderr-unbuffered logging per stage.
-Recovery actions required before A2 re-run (owner): check `dmesg` for amdgpu
-ring/GC timeouts, kill any D-state processes holding /dev/kfd, or reset the
-cards; verify `amd-smi list` responds before anything else touches the GPUs.
+Host-staged cross-card copy (100 MiB, pinned D2H + pinned H2D):
+18.8 ms = 5.6 GB/s — ~2.8x FASTER than direct peer on this box. The peer
+link is the bottleneck, not the PCIe path; if this holds in the ladder
+(F2), the peer tier should move blocks via pinned-host staging rather than
+`hipMemcpyPeerAsync` (the (dim+2) partials stay tiny either way).
 
-Computed minimum-miss threshold default: PENDING A2 (formula:
-threshold_miss_bytes = partial_partial_ms_budget x peer_or_host_BW; decision
-rule = page in early when miss_bytes / BW < expected partial-attention ms of
-the resident arm, else merge later).
+H2D page-in (host-RAM tier -> GPU0), 16 blk = 10 MiB:
+- pinned: 0.38 ms (27.4 GB/s)
+- pageable: 0.38 ms (27.3 GB/s) — no pinned penalty observed at this size
+
+NVMe-tier page-in (file read + H2D, 16 blk): 0.64 ms total (16.4 GB/s).
+CAVEAT: the blob was just written, so this is a page-cache-hot number, not
+a true cold-NVMe read; treat as an upper bound on NVMe page-in latency.
+
+Minimum-miss threshold default (formula: overlap early iff
+`miss_bytes / pagein_BW < resident-partial ms`, i.e. threshold_miss_bytes =
+pagein_BW x partial_ms): with peer BW 1.4-2.0 GB/s, awaiting even one
+16-block miss (10 MiB) costs 5.2-7.6 ms serialized, so the default OPPOSES
+blocking waits on the peer tier (merge peer partials after the resident
+partial, next step), while host-RAM misses at 27 GB/s (0.38 ms per 16
+blocks) are cheap enough to await inline up to
+`threshold_miss_bytes ~= 27 GB/s x partial_ms`. With A3's resident step
+time (29.76 ms) the exact defaults are: threshold_miss_bytes = 815 MB
+(host-RAM arm), 60 MB (peer direct), 167 MB (peer staged). Note this box's
+KV is K8V4-quantized in the production path: one 16-token block is ~437 KiB
+(27.3 KiB/token), so the peer threshold is ~137 K8V4 16-blocks per step and
+the host threshold is never hit in practice (a fully-cold 4096-token arena
+is ~107 MB, well under 815 MB).
+
+Historical: v1 probe incident 2026-12-29 13:39-14:11 (full timeline and
+recovery actions in git history of this file — hipMemcpyPeerAsync never
+returned, box wedged ~30 min, owner reset). v2 removed the mid-process
+`hipDeviceDisablePeerAccess`, uses per-stage lazy alloc/free, unbuffered
+per-stage stderr logging, alarm(60) per stage. v2's first attempt hit an
+unrelated bug (hipMemset on a malloc'd host buffer, exit 2, no wedge);
+fixed and re-run once, per the one-retry protocol.
 
 ## Resident baseline (A3: per-step decode ms, all resident)
 
-NOT MEASURED. Same GPU wedge blocks it. Standard invocation recorded for the
-re-run (from scripts/qwen4_ablation_matrix.sh, the production bench harness):
+MEASURED 2026-12-29 ~19:05 CST. Everything resident (KV cap 4096 >= ctx
+1915 + 64 generated; no demotion possible), production entry point, one
+flock'd run, amd-smi healthy before and after:
 
-    flock /tmp/grim-gpu.lock env GRIM_MTP=off \
-      target/release/grim-cli run \
+    GRIM_MTP=off GRIM_KV_CACHE_LEN=4096 grim-cli run \
       models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
-      "def binary_search(arr, target):" \
+      --prompt-file /tmp/lane_m_ctx/ctx_2000.txt \
       --raw --max-tokens 64 --temperature 0 --repeat-penalty 1.0 --seed 42
 
-Parsing: "N tokens/sec", "Decode: N ms/token", "N ms/step", "TTFT): N ms"
-from the stderr log (same regexes as the ablation script). Target context for
-A3: a realistic mid-length ctx (2-4k tokens) with `GRIM_KV_CACHE_LEN` set so
-everything stays resident; KV cap provenance = explicit env value recorded in
-the re-run ledger line.
+Result: **29.76 ms/step** (Decode: 29.76 ms/token avg, 63 tokens / 63 steps,
+1.00 tok/step — pure eager decode, no speculative), 33.6 tokens/sec,
+522.1 GB/s achieved GEMV bandwidth, TTFT 7028 ms (prefill 1915 tokens).
+Raw log: /tmp/lane_m_a3.err.
 
-Ledger provenance to record on re-run: commit hash, arm (GRIM_MTP=off plain
-decode), model path + sha256, ctx, KV cap env, GPU0 serial from amd-smi.
+Provenance: commit 69426ef78 (HEAD, "fix(attention): align residual epilogue
+to raw-mass wire convention"); arm GRIM_MTP=off (plain decode, MTP disabled);
+model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (part 1 sha256
+6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033); ctx 1915
+prompt tokens; KV cap GRIM_KV_CACHE_LEN=4096 (explicit env, K8V4 arena,
+56 MB/card as banner-confirmed); GPU0 (gfx1200) UUID
+c7007550-0000-1000-8035-b78dad778a9e + GPU1 (gfx1201, model split 32/32) —
+production path uses both cards.
+
+Caveats for F0 comparison: model split 32+32 across both cards (not
+GPU0-only); MTP-off forces 1.00 tok/step — the MTP-on default arm was
+measured in the same session during the A1 smoke (2.25 tok/step, 47.4
+ms/token, 21.1 tok/s at ctx 7) but is NOT the A3 baseline; A3 is the
+resident-only reference the ladder's F0/F1 rungs compare against.
+
+This 29.76 ms/step feeds the A2 threshold defaults above (815 MB host-arm,
+60 MB peer-direct, 167 MB peer-staged miss thresholds).
 
 ## Correctness (Lane H, C3 outcome gate)
 
