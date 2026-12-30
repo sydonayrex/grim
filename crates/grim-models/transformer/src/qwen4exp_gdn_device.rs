@@ -595,25 +595,56 @@ pub fn gdn_sequence_on_device(
     let ab_row_bytes = n_v_heads * std::mem::size_of::<f32>();
     let acc_row_bytes = val_dim * std::mem::size_of::<f32>();
 
+    let gdn_zerocopy = !matches!(
+        std::env::var("GRIM_QWEN4_GDN_ZEROCOPY").as_deref(),
+        Ok("0" | "false" | "off")
+    );
     for t in 0..seq_len {
-        dev.launch_memcpy_d2d_offset(&gsc.row_qkv, 0, qkv_r, t * qkv_row_bytes, qkv_row_bytes)?;
-        dev.launch_memcpy_d2d_offset(&gsc.row_alpha, 0, alpha_r, t * ab_row_bytes, ab_row_bytes)?;
-        dev.launch_memcpy_d2d_offset(&gsc.row_beta, 0, beta_r, t * ab_row_bytes, ab_row_bytes)?;
-        dev.short_conv1d_causal_step_into(&gsc.row_qkv, conv_w_r, None, conv_state_r, conv_out_r)?;
-        dev.launch_kda_delta_rule_raw_into(
-            conv_out_r,
-            &gsc.row_alpha,
-            &gsc.row_beta,
-            dt_r,
-            a_r,
-            ssm_state_r,
-            acc_r,
-            n_v_heads,
-            n_k_heads,
-            head_dim,
-            eps * head_dim as f32,
-        )?;
-        dev.launch_memcpy_d2d(&all_acc_st, acc_r, t * acc_row_bytes, acc_row_bytes)?;
+        if gdn_zerocopy {
+            dev.short_conv1d_causal_step_into_offset(
+                qkv_r,
+                t * qkv_row_bytes,
+                conv_w_r,
+                None,
+                conv_state_r,
+                conv_out_r,
+            )?;
+            dev.launch_kda_delta_rule_raw_into_offsets(
+                conv_out_r,
+                alpha_r,
+                t * ab_row_bytes,
+                beta_r,
+                t * ab_row_bytes,
+                dt_r,
+                a_r,
+                ssm_state_r,
+                &all_acc_st,
+                t * acc_row_bytes,
+                n_v_heads,
+                n_k_heads,
+                head_dim,
+                eps * head_dim as f32,
+            )?;
+        } else {
+            dev.launch_memcpy_d2d_offset(&gsc.row_qkv, 0, qkv_r, t * qkv_row_bytes, qkv_row_bytes)?;
+            dev.launch_memcpy_d2d_offset(&gsc.row_alpha, 0, alpha_r, t * ab_row_bytes, ab_row_bytes)?;
+            dev.launch_memcpy_d2d_offset(&gsc.row_beta, 0, beta_r, t * ab_row_bytes, ab_row_bytes)?;
+            dev.short_conv1d_causal_step_into(&gsc.row_qkv, conv_w_r, None, conv_state_r, conv_out_r)?;
+            dev.launch_kda_delta_rule_raw_into(
+                conv_out_r,
+                &gsc.row_alpha,
+                &gsc.row_beta,
+                dt_r,
+                a_r,
+                ssm_state_r,
+                acc_r,
+                n_v_heads,
+                n_k_heads,
+                head_dim,
+                eps * head_dim as f32,
+            )?;
+            dev.launch_memcpy_d2d(&all_acc_st, acc_r, t * acc_row_bytes, acc_row_bytes)?;
+        }
         if (2..=8).contains(&seq_len) && t + 1 < seq_len {
             // MTP verify window: save recurrent state after each row `0..seq_len-1`
             // so partial accepts commit in ~1 ms without rebuilding the trunk.

@@ -144,7 +144,7 @@ fn run_case(seq: usize) -> Result<(), String> {
                 k_st.as_ref(),
                 v_st.as_ref(),
                 nkv,
-                kv,
+                co as usize + r + 1,
                 co + r as u32,
                 None,
                 &out1,
@@ -165,15 +165,49 @@ fn run_case(seq: usize) -> Result<(), String> {
         nz > 0,
         "M={seq} output is all zero - the gate would be vacuous"
     );
-    // This is an f16-KV accumulation-order gate, not a bitwise gate: the
-    // split-K kernel sums in a different order than the M=1 kernel, and f16 KV
-    // storage rounds. Measured floor: M=2 1.9e-2, M=3 3.1e-2. 5e-2 catches a
-    // real defect (wrong rows, wrong scale) while allowing the f16 floor.
-    const TOL: f32 = 5e-2;
+    // Tight f16-KV gate: with causal kv_len = co + r + 1 on the M=1 reference,
+    // real split-K vs M=1 error is ~4e-7..6e-7 across M=2..4. (The previous
+    // 5e-2 tolerance hid a test bug that passed full `kv` to the M=1 reference,
+    // letting row 0 attend to future KV rows.)
+    const TOL: f32 = 1e-5;
     println!("attn M={seq} vs {seq}x M=1: worst rel {worst:.3e} (tol {TOL:.1e})");
     assert!(
         worst <= TOL,
         "M={seq} attention differs from {seq}x M=1 by {worst:.3e} (> {TOL:.1e})"
+    );
+
+    // Negative-control mutant: perturb row 0's causal kv_len by +1 (attending
+    // to one future KV row) and prove the gate catches it.
+    let q0: Vec<f32> = q[..nh * hd].to_vec();
+    let q0_st = h2d(&dev, &q0, &Shape::new(vec![1, nh * hd]))?;
+    let out1 = Shape::new(vec![1, nh * hd]);
+    let (o_mut, h_mut) = dev
+        .qkv_attention(
+            q0_st.as_ref(),
+            k_st.as_ref(),
+            v_st.as_ref(),
+            nkv,
+            co as usize + 2,
+            co + 1,
+            None,
+            &out1,
+            None,
+            None,
+        )
+        .map_err(|e| format!("mutant m=1 row 0 launch: {e}"))?;
+    h_mut.synchronize().map_err(|e| format!("sync mut: {e}"))?;
+    let mut_ref = o_mut.to_cpu_vec_f32().map_err(|e| format!("d2h mut: {e}"))?;
+    let mut mut_worst = 0.0f32;
+    for i in 0..nh * hd {
+        let d = (got[i] - mut_ref[i]).abs() / mut_ref[i].abs().max(1e-3);
+        mut_worst = mut_worst.max(d);
+    }
+    println!(
+        "attn M={seq} mutant (row0 kv_len+1): worst rel {mut_worst:.3e} (must > {TOL:.1e} and > {worst:.3e})"
+    );
+    assert!(
+        mut_worst > TOL && mut_worst > worst * 2.0,
+        "negative-control mutant (row0 kv_len+1) was not caught: mut={mut_worst:.3e} ref={worst:.3e} tol={TOL:.1e}"
     );
     Ok(())
 }

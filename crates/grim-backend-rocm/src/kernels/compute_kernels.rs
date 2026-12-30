@@ -2775,6 +2775,128 @@ extern "C" __global__ void grim_kda_gated_delta_rule_batched(
         idx, num_v, num_k, head_dim, eps, nullptr, nk_out, v_out, decay_out, beta_out
     );
 }
+
+// Bitwise LDS-cached variant: grid.x = num_v, block.x = head_dim (<= 256).
+// Each thread computes silu(k[j]) and silu(q[j]) once into shared memory (2 KB),
+// thread 0 accumulates kss/qss in the exact 4-wide serial order, each thread
+// normalizes its own slot once with exact `/`, then all threads read s_k/s_q
+// from LDS for pred, state update, and output (320x fewer expf calls at D=128).
+extern "C" __global__ void grim_kda_gated_delta_rule_batched_lds(
+    const float* conv_out, const float* alpha, const float* beta,
+    const float* dt_bias, const float* ssm_a,
+    float* S, float* acc,
+    int num_v, int num_k, int head_dim, float eps,
+    float* nk_out, float* v_out, float* decay_out, float* beta_out
+) {
+    int h = blockIdx.x;
+    int j = threadIdx.x;
+    if (h >= num_v || j >= head_dim || head_dim > 256) return;
+
+    __shared__ float s_k[256];
+    __shared__ float s_q[256];
+    __shared__ float s_kden;
+    __shared__ float s_qden;
+
+    int key_dim = num_k * head_dim;
+    const float* q_raw = conv_out + (h % num_k) * head_dim;
+    const float* k_raw = conv_out + key_dim + (h % num_k) * head_dim;
+    const float* v_raw = conv_out + 2 * key_dim + h * head_dim;
+
+    s_k[j] = kda_silu_dev(k_raw[j]);
+    s_q[j] = kda_silu_dev(q_raw[j]);
+    __syncthreads();
+
+    if (j == 0) {
+        float kss = 0.0f, qss = 0.0f;
+        int i = 0;
+        for (; i + 3 < head_dim; i += 4) {
+            const float k0 = s_k[i];
+            const float k1 = s_k[i + 1];
+            const float k2 = s_k[i + 2];
+            const float k3 = s_k[i + 3];
+            const float q0 = s_q[i];
+            const float q1 = s_q[i + 1];
+            const float q2 = s_q[i + 2];
+            const float q3 = s_q[i + 3];
+            kss += k0 * k0;
+            kss += k1 * k1;
+            kss += k2 * k2;
+            kss += k3 * k3;
+            qss += q0 * q0;
+            qss += q1 * q1;
+            qss += q2 * q2;
+            qss += q3 * q3;
+        }
+        for (; i < head_dim; ++i) {
+            float kk = s_k[i];
+            float qq = s_q[i];
+            kss += kk * kk;
+            qss += qq * qq;
+        }
+        s_kden = grim_portable_sqrtf(kss + eps);
+        s_qden = grim_portable_sqrtf(qss + eps);
+    }
+    __syncthreads();
+
+    const float kd = s_kden;
+    const float qd = s_qden;
+    s_k[j] = (kd > 0.0f) ? (s_k[j] / kd) : s_k[j];
+    s_q[j] = (qd > 0.0f) ? (s_q[j] / qd) : s_q[j];
+    if (nk_out && h < num_k) {
+        nk_out[h * head_dim + j] = s_k[j];
+    }
+    __syncthreads();
+
+    float gate = kda_softplus_dev(alpha[h] + dt_bias[h]) * ssm_a[h];
+    float beta_val = 1.0f / (1.0f + grim_portable_expf(-beta[h]));
+    float decay = grim_portable_expf(gate);
+    if (decay_out && j == 0) decay_out[h] = decay;
+    if (beta_out && j == 0) beta_out[h] = beta_val;
+    float v_silu = kda_silu_dev(v_raw[j]);
+    if (v_out) v_out[h * head_dim + j] = v_silu;
+
+    float* s_row = S + ((long long)h * head_dim + j) * head_dim;
+
+    float pred = 0.0f;
+    int i = 0;
+    for (; i + 3 < head_dim; i += 4) {
+        const float s0 = decay * s_row[i];
+        const float s1 = decay * s_row[i + 1];
+        const float s2 = decay * s_row[i + 2];
+        const float s3 = decay * s_row[i + 3];
+        pred += s_k[i]     * s0;
+        pred += s_k[i + 1] * s1;
+        pred += s_k[i + 2] * s2;
+        pred += s_k[i + 3] * s3;
+    }
+    for (; i < head_dim; ++i) {
+        pred += s_k[i] * (decay * s_row[i]);
+    }
+    float delta = beta_val * (v_silu - pred);
+
+    float a = 0.0f;
+    i = 0;
+    for (; i + 3 < head_dim; i += 4) {
+        const float s0 = decay * s_row[i]     + s_k[i]     * delta;
+        const float s1 = decay * s_row[i + 1] + s_k[i + 1] * delta;
+        const float s2 = decay * s_row[i + 2] + s_k[i + 2] * delta;
+        const float s3 = decay * s_row[i + 3] + s_k[i + 3] * delta;
+        s_row[i]     = s0;
+        s_row[i + 1] = s1;
+        s_row[i + 2] = s2;
+        s_row[i + 3] = s3;
+        a += s_q[i]     * s0;
+        a += s_q[i + 1] * s1;
+        a += s_q[i + 2] * s2;
+        a += s_q[i + 3] * s3;
+    }
+    for (; i < head_dim; ++i) {
+        float s = decay * s_row[i] + s_k[i] * delta;
+        s_row[i] = s;
+        a += s_q[i] * s;
+    }
+    acc[h * head_dim + j] = a * (1.0f / sqrtf((float)head_dim));
+}
 #pragma clang fp contract(on)
 
 // Second half of the batched KDA step: one thread per value head reduces its

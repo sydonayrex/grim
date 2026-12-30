@@ -11820,6 +11820,157 @@ extern "C" __global__ void __launch_bounds__(32) grim_dot4_q6k_f32act_gemv(
     }
 }
 
+// Bitwise shared-read multi-row Q6_K f32-activation GEMV (tile of up to 4 rows/CTA).
+// Reads each Q6_K superblock once across all rows in the tile while preserving the
+// exact per-row accumulation and __shfl_xor reduction order of grim_dot4_q6k_f32act_gemv.
+extern "C" __global__ void __launch_bounds__(32) grim_dot4_q6k_f32act_gemv_mrow(
+    const float* __restrict__ act_f32,
+    const unsigned char* __restrict__ B_q6k,
+    float* __restrict__ C,
+    int M,
+    int N,
+    int K)
+{
+    const int lane = threadIdx.x; // 0..31
+    const int col_base = blockIdx.x * 4;
+    const int row_base = blockIdx.y * 4;
+    if (row_base >= M || col_base >= N) return;
+    const int tile_m = (row_base + 4 <= M) ? 4 : (M - row_base);
+
+    const int sub      = lane & 7;
+    const int slot     = lane >> 3;
+    const int nh       = sub >> 2;
+    const int quarter  = sub & 3;
+    const int q_odd    = quarter & 1;
+    const bool hi_nib  = (quarter & 2) != 0;
+    const int ql_off   = nh * 64 + (q_odd ? 32 : 0) + (hi_nib ? 16 : 0);
+    const int qh_off   = 128 + nh * 32 + (q_odd ? 16 : 0);
+    const int qh_shift = 2 * quarter;
+    const int sc0      = nh * 8 + 2 * quarter;
+
+    const int n_sb = K / GRIM_Q6K_SUPERBLOCK_SIZE;
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * GRIM_Q6K_BYTES;
+    const unsigned char* b0 = B_q6k + (long long)col_base * col_stride;
+
+    float facc[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        #pragma unroll
+        for (int j = 0; j < 4; j++) facc[r][j] = 0.0f;
+    }
+
+    for (int sb_base = 0; sb_base < n_sb; sb_base += 4) {
+        const int sb = sb_base + slot;
+        const bool sb_valid = (sb < n_sb);
+
+        unsigned short d_v[4];
+        unsigned short sc_v[4];
+        unsigned ql_own_v[4][4];
+        unsigned qh_own_v[4][4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (sb_valid && j < active_cols) {
+                const unsigned char* b_sb = b0 + j * col_stride + (long long)sb * GRIM_Q6K_BYTES;
+                d_v[j]  = *(const unsigned short*)(b_sb + 208);
+                sc_v[j] = *(const unsigned short*)(b_sb + 192 + sc0);
+                const grim_u32_a2* qlw = (const grim_u32_a2*)(b_sb + ql_off);
+                const grim_u32_a2* qhw = (const grim_u32_a2*)(b_sb + qh_off);
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    ql_own_v[j][u] = qlw[u];
+                    qh_own_v[j][u] = qhw[u];
+                }
+            } else {
+                d_v[j]  = 0u;
+                sc_v[j] = 0u;
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    ql_own_v[j][u] = 0u;
+                    qh_own_v[j][u] = 0u;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (j >= active_cols) break;
+            const float d  = fp16_to_float_device(d_v[j]);
+            const float s0 = (float)(signed char)(sc_v[j] & 0xFFu);
+            const float s1 = (float)(signed char)(sc_v[j] >> 8);
+
+            unsigned ql_part[4], qh_part[4];
+            #pragma unroll
+            for (int u = 0; u < 4; u++) {
+                ql_part[u] = (unsigned)__shfl_xor((int)ql_own_v[j][u], 2);
+                qh_part[u] = (unsigned)__shfl_xor((int)qh_own_v[j][u], 1);
+            }
+            const unsigned* ql0 = hi_nib ? ql_part : ql_own_v[j];
+            const unsigned* ql1 = hi_nib ? ql_own_v[j] : ql_part;
+            const unsigned* qh0 = q_odd ? qh_part : qh_own_v[j];
+            const unsigned* qh1 = q_odd ? qh_own_v[j] : qh_part;
+            const unsigned ql_all[8] = {ql0[0], ql0[1], ql0[2], ql0[3], ql1[0], ql1[1], ql1[2], ql1[3]};
+            const unsigned qh_all[8] = {qh0[0], qh0[1], qh0[2], qh0[3], qh1[0], qh1[1], qh1[2], qh1[3]};
+
+            float pos0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float pos1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int w = 0; w < 8; w++) {
+                const unsigned ql = ql_all[w];
+                const unsigned qh = qh_all[w];
+                const unsigned nib = hi_nib ? ((ql >> 4) & 0x0F0F0F0Fu) : (ql & 0x0F0F0F0Fu);
+                const unsigned hb = (qh >> qh_shift) & 0x03030303u;
+                const int q4 = (int)(nib | (hb << 4));
+
+                const float f0 = (float)(((q4 >> 0) & 0xFF) - 32);
+                const float f1 = (float)(((q4 >> 8) & 0xFF) - 32);
+                const float f2 = (float)(((q4 >> 16) & 0xFF) - 32);
+                const float f3 = (float)(((q4 >> 24) & 0xFF) - 32);
+
+                if (sb_valid) {
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++) {
+                        if (r < tile_m) {
+                            const float* a_ptr = act_f32 + (long long)(row_base + r) * K + sb * 256 + sub * 32 + w * 4;
+                            const float dot_w = a_ptr[0] * f0
+                                              + a_ptr[1] * f1
+                                              + a_ptr[2] * f2
+                                              + a_ptr[3] * f3;
+                            if (w < 4) pos0[r] += dot_w;
+                            else       pos1[r] += dot_w;
+                        }
+                    }
+                }
+            }
+            if (sb_valid) {
+                #pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    if (r < tile_m) {
+                        facc[r][j] += d * (s0 * pos0[r] + s1 * pos1[r]);
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        if (r >= tile_m) break;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                facc[r][j] += __shfl_xor(facc[r][j], off);
+        }
+        if (lane == 0) {
+            #pragma unroll
+            for (int j = 0; j < active_cols; j++) {
+                C[(long long)(row_base + r) * N + col_base + j] = facc[r][j];
+            }
+        }
+    }
+}
+
 // v2 (2026-12-08): identical math to grim_dot4_q6k_f32act_gemv, but ONE output
 // column is staged at a time (#pragma unroll 1 on the column loop, weight
 // words loaded inside it) instead of preloading all four into [4][4] arrays.

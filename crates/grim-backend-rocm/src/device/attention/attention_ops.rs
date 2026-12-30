@@ -3381,12 +3381,15 @@ impl RocmDevice {
         let mut drel_i = d_rel as i32;
         let mut rext = rel_extent as i32;
         let mut isd = 1.0f32 / (head_dim as f32).sqrt();
-        let use_wave = head_dim == 128
-            && std::env::var("GRIM_INKLING2_ATTN_WAVE").as_deref() != Ok("0");
+        let use_wave =
+            head_dim == 128 && std::env::var("GRIM_INKLING2_ATTN_WAVE").as_deref() != Ok("0");
         let (sym, shared_mem_bytes) = if use_wave {
             ("grim_inkling2_attn_f32_devlen_wave", 0usize)
         } else {
-            ("grim_inkling2_attn_f32_devlen", max_kv_len * std::mem::size_of::<f32>())
+            (
+                "grim_inkling2_attn_f32_devlen",
+                max_kv_len * std::mem::size_of::<f32>(),
+            )
         };
         let stream = self.launch_compute_kernel_with_solution(
             sym,
@@ -5003,7 +5006,16 @@ impl RocmDevice {
         scalars_ptr: u64,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         self.inkling2_sconv_static_devseq_snap(
-            x, w_static, state, seq, dim, k, prev_len, scalars_ptr, 0, 0,
+            x,
+            w_static,
+            state,
+            seq,
+            dim,
+            k,
+            prev_len,
+            scalars_ptr,
+            0,
+            0,
         )
     }
 
@@ -5198,7 +5210,18 @@ impl RocmDevice {
         scalars_ptr: u64,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         self.inkling2_sconv_static_l2_clip_devseq_snap(
-            x, w_static, state, seq, num_heads, head_dim, k, prev_len, threshold, scalars_ptr, 0, 0,
+            x,
+            w_static,
+            state,
+            seq,
+            num_heads,
+            head_dim,
+            k,
+            prev_len,
+            threshold,
+            scalars_ptr,
+            0,
+            0,
         )
     }
 
@@ -5309,7 +5332,18 @@ impl RocmDevice {
         scalars_ptr: u64,
     ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
         self.inkling2_sconv_dynamic_devseq_snap(
-            x, taps, w_static, state, seq, heads, head_dim, k, prev_len, scalars_ptr, 0, 0,
+            x,
+            taps,
+            w_static,
+            state,
+            seq,
+            heads,
+            head_dim,
+            k,
+            prev_len,
+            scalars_ptr,
+            0,
+            0,
         )
     }
 
@@ -5398,10 +5432,7 @@ impl RocmDevice {
             return Ok(());
         }
         let raw_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(
-                descs.as_ptr() as *const u8,
-                std::mem::size_of_val(descs),
-            )
+            std::slice::from_raw_parts(descs.as_ptr() as *const u8, std::mem::size_of_val(descs))
         };
         let dt = grim_tensor::dtype::DType {
             arith: grim_tensor::dtype::ArithType::U8,
@@ -5738,7 +5769,8 @@ impl RocmDevice {
     }
 
     /// Compute `(argmax_id, top1_softmax_prob)` for a single 1-D `f32` logit row of length `vocab`
-    /// on the GPU and copy only 8 bytes back to the host.
+    /// on the GPU and copy only 8 bytes back to the host. Uses per-ordinal persistent scratch
+    /// buffers to avoid 4× `alloc_gpu` calls on every draft step.
     pub fn argmax_top1_prob_f32(
         &self,
         logits: &dyn BackendStorage,
@@ -5754,49 +5786,71 @@ impl RocmDevice {
         let mut l_ptr = l_r
             .device_ptr
             .ok_or_else(|| Error::Backend("argmax_top1_prob_f32: null logits ptr".into()))?;
-        let n_parts: usize = 256;
-        let part_max = RocmStorage::alloc_gpu(
-            &Shape::new(vec![n_parts]),
-            grim_tensor::DType::F32,
-            &self.allocator,
-            self.ordinal,
-        )?;
-        let part_sum = RocmStorage::alloc_gpu(
-            &Shape::new(vec![n_parts]),
-            grim_tensor::DType::F32,
-            &self.allocator,
-            self.ordinal,
-        )?;
-        let part_idx = RocmStorage::alloc_gpu(
-            &Shape::new(vec![n_parts]),
-            grim_tensor::DType::U32,
-            &self.allocator,
-            self.ordinal,
-        )?;
-        let out_pair = RocmStorage::alloc_gpu(
-            &Shape::new(vec![2]),
-            grim_tensor::DType::U32,
-            &self.allocator,
-            self.ordinal,
-        )?;
-        let mut pm_ptr = part_max
+        const N_PARTS: usize = 256;
+        struct ArgmaxTop1Scratch {
+            part_max: RocmStorage,
+            part_sum: RocmStorage,
+            part_idx: RocmStorage,
+            out_pair: RocmStorage,
+        }
+        static SCRATCH: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<usize, ArgmaxTop1Scratch>>,
+        > = std::sync::OnceLock::new();
+        let mut map = SCRATCH
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sc = match map.entry(self.ordinal) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(ArgmaxTop1Scratch {
+                part_max: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![N_PARTS]),
+                    grim_tensor::DType::F32,
+                    &self.allocator,
+                    self.ordinal,
+                )?,
+                part_sum: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![N_PARTS]),
+                    grim_tensor::DType::F32,
+                    &self.allocator,
+                    self.ordinal,
+                )?,
+                part_idx: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![N_PARTS]),
+                    grim_tensor::DType::U32,
+                    &self.allocator,
+                    self.ordinal,
+                )?,
+                out_pair: RocmStorage::alloc_gpu(
+                    &Shape::new(vec![2]),
+                    grim_tensor::DType::U32,
+                    &self.allocator,
+                    self.ordinal,
+                )?,
+            }),
+        };
+        let mut pm_ptr = sc
+            .part_max
             .device_ptr
             .ok_or_else(|| Error::Backend("attention_ops: part_max has no device ptr".into()))?;
-        let mut ps_ptr = part_sum
+        let mut ps_ptr = sc
+            .part_sum
             .device_ptr
             .ok_or_else(|| Error::Backend("attention_ops: part_sum has no device ptr".into()))?;
-        let mut pi_ptr = part_idx
+        let mut pi_ptr = sc
+            .part_idx
             .device_ptr
             .ok_or_else(|| Error::Backend("attention_ops: part_idx has no device ptr".into()))?;
-        let mut op_ptr = out_pair
+        let mut op_ptr = sc
+            .out_pair
             .device_ptr
             .ok_or_else(|| Error::Backend("attention_ops: out_pair has no device ptr".into()))?;
         let mut vocab_i = vocab as i32;
-        let mut n_parts_i = n_parts as i32;
+        let mut n_parts_i = N_PARTS as i32;
         let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let _s1 = self.launch_compute_kernel(
             "grim_logits_argmax_top1_stage1_f32",
-            crate::HipDim3::new(n_parts as u32, 1, 1),
+            crate::HipDim3::new(N_PARTS as u32, 1, 1),
             crate::HipDim3::new(256, 1, 1),
             &mut [
                 arg(&mut l_ptr),
@@ -6290,10 +6344,7 @@ pub const QSA_DEVICE_SELECT_MAX_SEQ_LEN: usize = 8;
 /// launcher. The returned device pointer stays valid for the process life,
 /// which is required for HIP graph capture/replay. Allocations are fail-closed
 /// inside capture.
-fn qsa_gather_devidx_out_cell(
-    owner: &RocmDevice,
-    elems: usize,
-) -> Result<RocmStorage> {
+fn qsa_gather_devidx_out_cell(owner: &RocmDevice, elems: usize) -> Result<RocmStorage> {
     // Keep every allocated cell alive: a captured graph may still reference an
     // earlier pointer, so growth appends a new cell instead of replacing one.
     static CELLS: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, Vec<RocmStorage>>>> =
@@ -6386,32 +6437,44 @@ impl RocmDevice {
             return Ok(std::ptr::null_mut());
         };
         let out = self.qsa_gather_devidx_out_storage(out_shape)?;
-        let mut qp = q_s.device_ptr.ok_or_else(|| {
-            Error::Backend("qsa gather devidx: q has no device ptr".into())
-        })?;
-        let mut kp = k_s.device_ptr.ok_or_else(|| {
-            Error::Backend("qsa gather devidx: arena_k has no device ptr".into())
-        })?;
-        let mut vp = v_s.device_ptr.ok_or_else(|| {
-            Error::Backend("qsa gather devidx: arena_v has no device ptr".into())
-        })?;
-        let mut ip = idx_s.device_ptr.ok_or_else(|| {
-            Error::Backend("qsa gather devidx: idx_dev has no device ptr".into())
-        })?;
-        let mut op = out.device_ptr.ok_or_else(|| {
-            Error::Backend("qsa gather devidx: out has no device ptr".into())
-        })?;
+        let mut qp = q_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("qsa gather devidx: q has no device ptr".into()))?;
+        let mut kp = k_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("qsa gather devidx: arena_k has no device ptr".into()))?;
+        let mut vp = v_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("qsa gather devidx: arena_v has no device ptr".into()))?;
+        let mut ip = idx_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("qsa gather devidx: idx_dev has no device ptr".into()))?;
+        let mut op = out
+            .device_ptr
+            .ok_or_else(|| Error::Backend("qsa gather devidx: out has no device ptr".into()))?;
         let mut ni = i32::try_from(n_idx)
             .map_err(|_| Error::Shape(format!("qsa gather devidx: n_idx {n_idx} exceeds i32")))?;
-        let mut nh = i32::try_from(num_heads)
-            .map_err(|_| Error::Shape(format!("qsa gather devidx: num_heads {num_heads} exceeds i32")))?;
-        let mut nkv = i32::try_from(num_kv_heads)
-            .map_err(|_| Error::Shape(format!("qsa gather devidx: num_kv_heads {num_kv_heads} exceeds i32")))?;
-        let mut hd = i32::try_from(head_dim)
-            .map_err(|_| Error::Shape(format!("qsa gather devidx: head_dim {head_dim} exceeds i32")))?;
+        let mut nh = i32::try_from(num_heads).map_err(|_| {
+            Error::Shape(format!(
+                "qsa gather devidx: num_heads {num_heads} exceeds i32"
+            ))
+        })?;
+        let mut nkv = i32::try_from(num_kv_heads).map_err(|_| {
+            Error::Shape(format!(
+                "qsa gather devidx: num_kv_heads {num_kv_heads} exceeds i32"
+            ))
+        })?;
+        let mut hd = i32::try_from(head_dim).map_err(|_| {
+            Error::Shape(format!(
+                "qsa gather devidx: head_dim {head_dim} exceeds i32"
+            ))
+        })?;
         let mut scale = 1.0f32 / (head_dim as f32).sqrt();
-        let mut ids = i32::try_from(id_stride)
-            .map_err(|_| Error::Shape(format!("qsa gather devidx: id_stride {id_stride} exceeds i32")))?;
+        let mut ids = i32::try_from(id_stride).map_err(|_| {
+            Error::Shape(format!(
+                "qsa gather devidx: id_stride {id_stride} exceeds i32"
+            ))
+        })?;
         let mut params = [
             arg(&mut qp),
             arg(&mut kp),
@@ -6500,10 +6563,11 @@ pub fn launch_ghost_raven_qsa_append_pool_devlen(
         None => 0,
     };
     let mut lp = ptr(len_dev, "len_dev")?;
-    let mut sl = i32::try_from(seq_len)
-        .map_err(|_| Error::Shape("qsa append pool: seq_len".into()))?;
+    let mut sl =
+        i32::try_from(seq_len).map_err(|_| Error::Shape("qsa append pool: seq_len".into()))?;
     let mut ri = i32::try_from(r).map_err(|_| Error::Shape("qsa append pool: r".into()))?;
-    let mut di = i32::try_from(idx_dim).map_err(|_| Error::Shape("qsa append pool: idx_dim".into()))?;
+    let mut di =
+        i32::try_from(idx_dim).map_err(|_| Error::Shape("qsa append pool: idx_dim".into()))?;
     let mut rot = i32::try_from(rotary_dim)
         .map_err(|_| Error::Shape("qsa append pool: rotary_dim".into()))?;
     let mut e = eps;
@@ -6567,8 +6631,10 @@ pub fn launch_ghost_raven_qsa_norm_rope_q(
     let mut lp = ptr(len_dev, "len_dev")?;
     let mut op = ptr(q_normed, "q_normed")?;
     let mut sr = i32::try_from(rows).map_err(|_| Error::Shape("qsa norm rope q: rows".into()))?;
-    let mut nh = i32::try_from(n_idx_h).map_err(|_| Error::Shape("qsa norm rope q: n_idx_h".into()))?;
-    let mut di = i32::try_from(idx_dim).map_err(|_| Error::Shape("qsa norm rope q: idx_dim".into()))?;
+    let mut nh =
+        i32::try_from(n_idx_h).map_err(|_| Error::Shape("qsa norm rope q: n_idx_h".into()))?;
+    let mut di =
+        i32::try_from(idx_dim).map_err(|_| Error::Shape("qsa norm rope q: idx_dim".into()))?;
     let mut rot = i32::try_from(rotary_dim)
         .map_err(|_| Error::Shape("qsa norm rope q: rotary_dim".into()))?;
     let mut e = eps;
@@ -6611,8 +6677,13 @@ pub fn launch_ghost_raven_qsa_index_score_devlen(
     idx_dim: usize,
     n_idx_h: usize,
 ) -> Result<*mut std::ffi::c_void> {
-    if seq_len == 0 || max_blocks == 0 || score_stride < max_blocks || r == 0
-        || idx_dim == 0 || idx_dim > 256 || n_idx_h == 0
+    if seq_len == 0
+        || max_blocks == 0
+        || score_stride < max_blocks
+        || r == 0
+        || idx_dim == 0
+        || idx_dim > 256
+        || n_idx_h == 0
     {
         return Err(Error::Shape(format!(
             "qsa index score devlen: bad geometry seq_len={seq_len} max_blocks={max_blocks} \
@@ -6667,8 +6738,15 @@ pub fn launch_ghost_raven_qsa_index_score_devlen(
         HipDim3::new(grid_x, grid_y, 1),
         HipDim3::new(32, 1, 1),
         &mut [
-            arg(&mut kp), arg(&mut qp), arg(&mut sp), arg(&mut lp),
-            arg(&mut sl), arg(&mut ss), arg(&mut ri), arg(&mut di), arg(&mut nh),
+            arg(&mut kp),
+            arg(&mut qp),
+            arg(&mut sp),
+            arg(&mut lp),
+            arg(&mut sl),
+            arg(&mut ss),
+            arg(&mut ri),
+            arg(&mut di),
+            arg(&mut nh),
         ],
     )
 }
@@ -6754,8 +6832,15 @@ pub fn launch_ghost_raven_qsa_block_topk_devlen(
         HipDim3::new(1, grid_y, 1),
         HipDim3::new(256, 1, 1),
         &mut [
-            arg(&mut sp), arg(&mut lp), arg(&mut ip), arg(&mut cp),
-            arg(&mut sl), arg(&mut ss), arg(&mut w), arg(&mut tk), arg(&mut ri),
+            arg(&mut sp),
+            arg(&mut lp),
+            arg(&mut ip),
+            arg(&mut cp),
+            arg(&mut sl),
+            arg(&mut ss),
+            arg(&mut w),
+            arg(&mut tk),
+            arg(&mut ri),
         ],
     )
 }
@@ -6764,7 +6849,13 @@ pub fn launch_ghost_raven_qsa_block_topk_devlen(
 mod qsa_gather_devidx_geometry_tests {
     use super::*;
 
-    fn geom(rows: usize, n_idx: usize, heads: usize, kv_heads: usize, hd: usize) -> Result<Option<((u32, u32, u32), (u32, u32, u32))>> {
+    fn geom(
+        rows: usize,
+        n_idx: usize,
+        heads: usize,
+        kv_heads: usize,
+        hd: usize,
+    ) -> Result<Option<((u32, u32, u32), (u32, u32, u32))>> {
         let q = rows * heads * hd * 4;
         let k8 = kv_heads * (hd / 32) * 36;
         let v4 = kv_heads * (hd / 32) * 20;
@@ -6786,8 +6877,14 @@ mod qsa_gather_devidx_geometry_tests {
     fn qwen4_decode_geometry_is_one_block_per_query_head() {
         // One 256-thread block per (row, head): sequential dot/softmax aligned
         // with the host oracle, one output channel per thread.
-        assert_eq!(geom(1, 2051, 24, 2, 256).unwrap(), Some(((1, 24, 1), (256, 1, 1))));
-        assert_eq!(geom(2, 2051, 16, 2, 256).unwrap(), Some(((2, 16, 1), (256, 1, 1))));
+        assert_eq!(
+            geom(1, 2051, 24, 2, 256).unwrap(),
+            Some(((1, 24, 1), (256, 1, 1)))
+        );
+        assert_eq!(
+            geom(2, 2051, 16, 2, 256).unwrap(),
+            Some(((2, 16, 1), (256, 1, 1)))
+        );
     }
 
     #[test]
@@ -6804,9 +6901,19 @@ mod qsa_gather_devidx_geometry_tests {
         assert!(geom(9, 64, 16, 2, 256).is_err());
         assert!(geom(1, 64, 24, 2, 17).is_err());
         let err = qsa_gather_devidx_geometry(
-            &Shape::new(vec![2, 16 * 256]), 64, 32, 16, 2, 256,
-            2 * 16 * 256 * 4, 2 * 8 * 36, 2 * 8 * 20, 2 * 32 * 4,
-        ).unwrap_err().to_string();
+            &Shape::new(vec![2, 16 * 256]),
+            64,
+            32,
+            16,
+            2,
+            256,
+            2 * 16 * 256 * 4,
+            2 * 8 * 36,
+            2 * 8 * 20,
+            2 * 32 * 4,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("id_stride"), "{err}");
     }
 

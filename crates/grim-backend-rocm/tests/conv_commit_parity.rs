@@ -100,4 +100,26 @@ fn conv_commit_two_rows_reproduces_two_conv_steps() {
         max_d, 0.0,
         "conv commit is not bitwise the sequential steps"
     );
+
+    // Negative-control mutant: commit n-1 rows instead of n on a freshly seeded
+    // ring and prove the gate catches the off-by-one row count.
+    let s_mut = dev
+        .alloc_storage(&Shape::new(vec![channels * km1]), DType::F32)
+        .expect("alloc mut");
+    dev.copy_slice_range(&*s_mut, 0, &*src, 0, channels * km1)
+        .expect("seed mut");
+    dev.gdn_commit_conv_n(&*s_mut, qkv.as_ref(), channels, km1, n - 1)
+        .expect("conv commit mutant");
+    dev.synchronize();
+    let mutated = read(&*s_mut);
+    let mut_d = reference
+        .iter()
+        .zip(&mutated)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("[conv-commit-parity] mutant(n-1) max|steps-mutant|={mut_d:.3e}");
+    assert!(
+        mut_d > 0.0,
+        "negative-control mutant (n-1) was not caught: max_d == 0.0"
+    );
 }

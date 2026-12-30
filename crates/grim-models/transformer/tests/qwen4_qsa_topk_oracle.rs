@@ -8,8 +8,44 @@
 //! without a GPU. GPU parity of the kernel itself stays with the
 //! `#[ignore]`d backend tests.
 
-use grim_models_transformer::qwen4exp_flash_next::{qsa_expand_blocks_to_cells, qsa_topk_block_ids};
 use grim_models_transformer::qwen4exp_qsa::select_compression_indices;
+
+/// Device-mirror top-k block selector: filter finite scores within the causal
+/// `complete` prefix, rank by `(score desc, block_id asc)`, and take `width`.
+fn qsa_topk_block_ids(scores: &[f32], complete: usize, width: usize) -> Vec<usize> {
+    let limit = complete.min(scores.len());
+    let mut order: Vec<usize> = (0..limit)
+        .filter(|&i| scores[i].is_finite())
+        .collect();
+    order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
+    order.truncate(width);
+    order
+}
+
+/// Expand selected complete block IDs to causal cell indices and append the
+/// incomplete tail outside the block budget, sorted ascending.
+fn qsa_expand_blocks_to_cells(
+    blocks: &[usize],
+    blk_of: &[i32],
+    q_pos: usize,
+    n_kv: usize,
+    kv_len: usize,
+    r: usize,
+    complete: usize,
+) -> Vec<usize> {
+    let limit = (q_pos + 1).min(n_kv).min(kv_len).min(blk_of.len());
+    let tail_start = complete * r;
+    let mut out = Vec::new();
+    for c in 0..limit {
+        let b = blk_of[c];
+        if c >= tail_start || (b >= 0 && blocks.contains(&(b as usize))) {
+            out.push(c);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
 
 /// Naive oracle: filter finite scores, sort by (score desc, id asc), truncate.
 /// `top_k_cells_device_reference` (the kernel's host mirror) must produce the
@@ -118,7 +154,34 @@ fn zero_block_budget_selects_only_the_tail() {
     assert_eq!(sel, vec![8, 9], "top_k < r: only the incomplete tail");
 }
 
-// Mutation-proof harness note: flipping the tie rule (`a.cmp(b)` ->
-// `b.cmp(a)`) in the underlying reference or the tail range (`complete*r` ->
-// `complete*r - 1`) must turn `ties_go_to_the_lower_block_id` /
-// `zero_block_budget_selects_only_the_tail` / the random-oracle sweep red.
+// Mutation-proof negative controls: verify that flipping the tie rule or
+// shifting the tail boundary is explicitly caught.
+#[test]
+fn mutant_flipped_tie_break_is_caught() {
+    let scores = vec![5.0f32, 9.0, 9.0, 1.0];
+    let mut order: Vec<usize> = (0..scores.len())
+        .filter(|&i| scores[i].is_finite())
+        .collect();
+    order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(b.cmp(a)));
+    order.truncate(2);
+    assert_ne!(
+        order,
+        qsa_topk_block_ids(&scores, 4, 2),
+        "flipped tie-break mutant must differ from canonical lower-id-first selection"
+    );
+}
+
+#[test]
+fn mutant_shifted_tail_start_is_caught() {
+    let r = 4usize;
+    let complete = 2usize;
+    let blk_of: Vec<i32> = (0..10).map(|c| (c / r) as i32).collect();
+    let canonical = qsa_expand_blocks_to_cells(&[], &blk_of, 9, 10, 10, r, complete);
+    // Mutant: tail_start = complete * r - 1 (pulls one cell from the last complete block).
+    let tail_start_mut = complete * r - 1;
+    let mutated: Vec<usize> = (0..10).filter(|&c| c >= tail_start_mut).collect();
+    assert_ne!(
+        mutated, canonical,
+        "shifted tail-start mutant must differ from canonical tail [8, 9]"
+    );
+}

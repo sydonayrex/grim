@@ -75,16 +75,53 @@ impl Qwen4MtpHead {
         }
         let w_e_t = cpu_tensor(w_e, Shape::new(vec![h, h]));
         let w_h_t = cpu_tensor(w_h, Shape::new(vec![h, h]));
-        let (w_e_dev, w_h_dev) = if ws.device().is_cpu() {
-            (w_e_t, w_h_t)
+        let eh_q8 = matches!(
+            std::env::var("GRIM_QWEN4_MTP_EH_Q8").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        let (fc_embedding, fc_hidden) = if eh_q8 && h % 32 == 0 && !ws.device().is_cpu() {
+            let build_q80_linear = |src: &Tensor, name: &str| -> Result<Linear> {
+                use grim_tensor::{ArithType, BackendStorage, DType, MemoryOps, QuantProvenance, Storage};
+                let vals = src.to_vec_f32()?;
+                let q80_bytes = grim_quant::quant_q80(&vals)
+                    .map_err(|e| Error::Config(format!("qwen4-mtp {name} Q8_0 quant: {e}")))?;
+                let shape = Shape::new(vec![h, h]);
+                let q80_dt = DType {
+                    arith: ArithType::F32,
+                    storage: Storage::KQuant(grim_tensor::dtype::KQuantScheme::Q80),
+                };
+                let ord = ws.device().ordinal().unwrap_or(0);
+                let rocm = grim_backend_rocm::RocmDevice::shared(ord);
+                let storage: std::sync::Arc<dyn BackendStorage> = rocm
+                    .from_cpu_bytes(&q80_bytes, &shape, q80_dt.clone())
+                    .map_err(|e| Error::Config(format!("qwen4-mtp {name} Q8_0 upload: {e}")))?
+                    .into();
+                let t = Tensor::new(
+                    storage,
+                    shape,
+                    q80_dt,
+                    QuantProvenance::default(),
+                    ws.device().clone(),
+                );
+                let mut lin = Linear::from_tensor(t, None);
+                lin.alias_transpose_to_weight();
+                Ok(lin)
+            };
+            let fe = build_q80_linear(&w_e_t, "fc_embedding")?;
+            let fh = build_q80_linear(&w_h_t, "fc_hidden")?;
+            eprintln!("[qwen4-mtp] GRIM_QWEN4_MTP_EH_Q8=1: quantized eh_proj halves to Q8_0");
+            (fe, fh)
         } else {
-            (
-                grim_nn::modules::move_to_device(&w_e_t, &ws.device())?,
-                grim_nn::modules::move_to_device(&w_h_t, &ws.device())?,
-            )
+            let (w_e_dev, w_h_dev) = if ws.device().is_cpu() {
+                (w_e_t, w_h_t)
+            } else {
+                (
+                    grim_nn::modules::move_to_device(&w_e_t, &ws.device())?,
+                    grim_nn::modules::move_to_device(&w_h_t, &ws.device())?,
+                )
+            };
+            (Linear::from_tensor(w_e_dev, None), Linear::from_tensor(w_h_dev, None))
         };
-        let fc_embedding = Linear::from_tensor(w_e_dev, None);
-        let fc_hidden = Linear::from_tensor(w_h_dev, None);
 
         let mixer = Qwen38HyperConnection {
             hc_norm: GroupedRmsNorm::load(
@@ -2513,6 +2550,49 @@ mod tests {
         assert_eq!(
             state.qsa_keys[slot][..2].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             vec![1.0f32.to_bits(), 2.0f32.to_bits()]
+        );
+    }
+
+    #[test]
+    fn eh_proj_q80_roundtrip_and_mutant_check() {
+        let h = 64usize;
+        let w: Vec<f32> = (0..h * h)
+            .map(|i| (((i * 37) % 97) as f32 - 48.0) / 100.0)
+            .collect();
+        let x: Vec<f32> = (0..h)
+            .map(|i| (((i * 19) % 53) as f32 - 26.0) / 50.0)
+            .collect();
+        let q8 = grim_quant::quant_q80(&w).expect("quant_q80");
+        let w_deq = grim_quant::dequant_q80(&q8, h * h).expect("dequant_q80");
+
+        let matvec = |mat: &[f32]| -> Vec<f32> {
+            (0..h)
+                .map(|r| (0..h).map(|c| mat[r * h + c] * x[c]).sum())
+                .collect()
+        };
+        let y_f32 = matvec(&w);
+        let y_q8 = matvec(&w_deq);
+        let max_err = y_f32
+            .iter()
+            .zip(&y_q8)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let sq_err: f32 = y_f32.iter().zip(&y_q8).map(|(a, b)| (a - b) * (a - b)).sum();
+        let sq_ref: f32 = y_f32.iter().map(|a| a * a).sum();
+        let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
+        assert!(
+            max_err < 1e-2 && rel_l2 < 1e-2,
+            "Q8_0 eh_proj error too high: max_err={max_err} rel_l2={rel_l2}"
+        );
+
+        // Negative-control mutant: zero one row of w_deq and prove error jumps.
+        let mut w_mut = w_deq.clone();
+        w_mut[..h].fill(0.0);
+        let y_mut = matvec(&w_mut);
+        let mut_err = (y_f32[0] - y_mut[0]).abs();
+        assert!(
+            mut_err > max_err * 5.0,
+            "mutant not caught: mut_err={mut_err} max_err={max_err}"
         );
     }
 }

@@ -1397,6 +1397,18 @@ impl RocmDevice {
         conv_state: &dyn BackendStorage,
         out: &RocmStorage,
     ) -> Result<()> {
+        self.short_conv1d_causal_step_into_offset(x, 0, weight, bias, conv_state, out)
+    }
+
+    pub fn short_conv1d_causal_step_into_offset(
+        &self,
+        x: &dyn BackendStorage,
+        x_byte_offset: usize,
+        weight: &dyn BackendStorage,
+        bias: Option<&dyn BackendStorage>,
+        conv_state: &dyn BackendStorage,
+        out: &RocmStorage,
+    ) -> Result<()> {
         let x_s = as_rocm(x)?;
         let w_s = as_rocm(weight)?;
         let st_s = as_rocm(conv_state)?;
@@ -1456,7 +1468,14 @@ impl RocmDevice {
         }
 
         let mut out_ptr = dev_ptr(out)?;
-        let mut x_ptr = dev_ptr(x_s)?;
+        let need_x_bytes = (batch.max(1) as usize).saturating_mul(row_bytes);
+        if x_byte_offset.saturating_add(need_x_bytes) > x_s.bytes {
+            return Err(Error::Backend(format!(
+                "short_conv1d_into_offset: offset {x_byte_offset} + {need_x_bytes} > x.bytes {}",
+                x_s.bytes
+            )));
+        }
+        let mut x_ptr = dev_ptr(x_s)?.wrapping_add(x_byte_offset as u64);
         let mut w_ptr = dev_ptr(w_s)?;
         let mut b_ptr = match bias {
             Some(b) => dev_ptr(as_rocm(b)?)?,
@@ -1471,7 +1490,7 @@ impl RocmDevice {
         // dispatch: multi-token goes to the scan kernel, single-token to the
         // step kernel.
         if batch > 1 {
-            let mut x_ptr = dev_ptr(x_s)?;
+            let mut x_ptr = dev_ptr(x_s)?.wrapping_add(x_byte_offset as u64);
             let mut w_ptr = dev_ptr(w_s)?;
             let mut b_ptr = match bias {
                 Some(b) => dev_ptr(as_rocm(b)?)?,

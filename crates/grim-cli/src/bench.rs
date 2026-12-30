@@ -146,6 +146,11 @@ fn wrap_speculative(model: Box<dyn CausalLm>) -> Box<dyn CausalLm> {
         .downcast_ref::<grim_models_transformer::Qwen35>()
         .map(|q| q.mtp_depth() > 0)
         .unwrap_or(false);
+    let qwen4_mtp_depth = model
+        .as_any()
+        .downcast_ref::<grim_models_transformer::qwen4_mtp::Qwen4MtpProvider>()
+        .map(|m| grim_models_transformer::MtpDepthProvider::mtp_depth(m))
+        .unwrap_or(0);
     let inkling_has_mtp = model
         .as_any()
         .downcast_ref::<grim_models_transformer::Inkling2Loop>()
@@ -285,6 +290,29 @@ fn wrap_speculative(model: Box<dyn CausalLm>) -> Box<dyn CausalLm> {
                 }
             }
         }
+        Box::new(wrapped)
+    } else if wants_mtp && qwen4_mtp_depth > 0 {
+        use std::sync::Arc;
+        eprintln!(
+            "[bench] Native MTP: enabling Qwen4 MTP draft (GRIM_MTP={mtp_mode}, depth={qwen4_mtp_depth})"
+        );
+        // SAFETY: concrete type verified by `as_any().downcast_ref` above.
+        if model
+            .as_any()
+            .downcast_ref::<grim_models_transformer::qwen4_mtp::Qwen4MtpProvider>()
+            .is_none()
+        {
+            return model;
+        }
+        let raw = Box::into_raw(model)
+            as *mut grim_models_transformer::qwen4_mtp::Qwen4MtpProvider;
+        let arc_draft = Arc::new(*unsafe { Box::from_raw(raw) });
+        let adapter = Arc::new(grim_speculative::MtpProviderAdapter::new(arc_draft.clone()));
+        let mut wrapped = grim_speculative::SpeculativeCausalLm::with_native_mtp(
+            Box::new(grim_speculative::MtpProviderAdapter::new(arc_draft)),
+            adapter,
+        );
+        wrapped.set_gpu_verifier(Arc::new(grim_engine::RocmSpeculativeVerifier));
         Box::new(wrapped)
     } else if wants_mtp && inkling_has_mtp {
         use std::sync::Arc;

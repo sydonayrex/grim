@@ -7554,7 +7554,13 @@ impl RocmDevice {
             std::env::var("GRIM_Q6K_F32ACT_V2").as_deref(),
             Ok("1" | "true" | "on")
         );
-        let (kernel_name, grid_y) = if m <= 8 && !window_multi {
+        let q6k_mrow = matches!(
+            std::env::var("GRIM_Q6K_F32ACT_MROW").as_deref(),
+            Ok("1" | "true" | "on")
+        );
+        let (kernel_name, grid_y) = if m >= 2 && m <= 8 && q6k_mrow && k % 256 == 0 {
+            ("grim_dot4_q6k_f32act_gemv_mrow", (m as u32).div_ceil(4))
+        } else if m <= 8 && !window_multi {
             // BITWISE window: the base kernel is row-independent
             // (row = blockIdx.y), so grid.y = m reproduces each row exactly as
             // a standalone M=1 call. The _r2/_r4 variants round differently.

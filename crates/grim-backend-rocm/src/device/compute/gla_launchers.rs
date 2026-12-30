@@ -204,28 +204,81 @@ impl RocmDevice {
         head_dim: usize,
         eps: f32,
     ) -> Result<()> {
+        self.launch_kda_delta_rule_raw_into_offsets(
+            conv_out, alpha, 0, beta, 0, dt_bias, ssm_a, state, acc_out, 0, num_v, num_k, head_dim,
+            eps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_kda_delta_rule_raw_into_offsets(
+        &self,
+        conv_out: &RocmStorage,
+        alpha: &RocmStorage,
+        alpha_byte_offset: usize,
+        beta: &RocmStorage,
+        beta_byte_offset: usize,
+        dt_bias: &RocmStorage,
+        ssm_a: &RocmStorage,
+        state: &RocmStorage,
+        acc_out: &RocmStorage,
+        acc_out_byte_offset: usize,
+        num_v: usize,
+        num_k: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
         let _dev_guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
         let total = num_v * head_dim;
         if total == 0 {
             return Ok(());
         }
+        let ab_bytes = num_v.saturating_mul(std::mem::size_of::<f32>());
+        let acc_bytes = total.saturating_mul(std::mem::size_of::<f32>());
+        if alpha_byte_offset.saturating_add(ab_bytes) > alpha.bytes {
+            return Err(Error::Backend(format!(
+                "kda_delta_rule_offsets: alpha {alpha_byte_offset}+{ab_bytes} > {}",
+                alpha.bytes
+            )));
+        }
+        if beta_byte_offset.saturating_add(ab_bytes) > beta.bytes {
+            return Err(Error::Backend(format!(
+                "kda_delta_rule_offsets: beta {beta_byte_offset}+{ab_bytes} > {}",
+                beta.bytes
+            )));
+        }
+        if acc_out_byte_offset.saturating_add(acc_bytes) > acc_out.bytes {
+            return Err(Error::Backend(format!(
+                "kda_delta_rule_offsets: acc_out {acc_out_byte_offset}+{acc_bytes} > {}",
+                acc_out.bytes
+            )));
+        }
         let mut conv_ptr = dev_ptr(conv_out)?;
-        let mut alpha_ptr = dev_ptr(alpha)?;
-        let mut beta_ptr = dev_ptr(beta)?;
+        let mut alpha_ptr = dev_ptr(alpha)?.wrapping_add(alpha_byte_offset as u64);
+        let mut beta_ptr = dev_ptr(beta)?.wrapping_add(beta_byte_offset as u64);
         let mut dt_ptr = dev_ptr(dt_bias)?;
         let mut a_ptr = dev_ptr(ssm_a)?;
         let mut state_ptr = dev_ptr(state)?;
-        let mut acc_ptr = dev_ptr(acc_out)?;
+        let mut acc_ptr = dev_ptr(acc_out)?.wrapping_add(acc_out_byte_offset as u64);
         let mut nv = num_v as i32;
         let mut nk = num_k as i32;
         let mut hd = head_dim as i32;
         let mut eps_v = eps;
         let (mut null_p1, mut null_p2, mut null_p3, mut null_p4) = (0u64, 0u64, 0u64, 0u64);
 
-        let block_x = 256u32;
-        let grid_x = ((total as u32) + block_x - 1) / block_x;
+        let use_lds = !matches!(
+            std::env::var("GRIM_KDA_LDS").as_deref(),
+            Ok("0" | "false" | "off")
+        ) && head_dim > 0
+            && head_dim <= 256;
+        let (kname, grid_x, block_x) = if use_lds {
+            ("grim_kda_gated_delta_rule_batched_lds", num_v as u32, head_dim as u32)
+        } else {
+            let bx = 256u32;
+            ("grim_kda_gated_delta_rule_batched", ((total as u32) + bx - 1) / bx, bx)
+        };
         self.launch_compute_kernel(
-            "grim_kda_gated_delta_rule_batched",
+            kname,
             HipDim3 {
                 x: grid_x,
                 y: 1,
