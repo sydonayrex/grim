@@ -520,12 +520,16 @@ fn linear(x: &[f32], w: &[f32], out_dim: usize) -> Vec<f32> {
 /// given a flat `[seq, in_dim]` f32 activation slice, returning flat `[seq, out_dim]` f32.
 fn linear_on_device(device: &Device, lin: &Linear, x: &[f32], seq: usize, in_dim: usize) -> Vec<f32> {
     let cpu = grim_backend_cpu::cpu_tensor(x.to_vec(), Shape::new(vec![seq, in_dim]));
-    let dev = grim_nn::modules::move_to_device(&cpu, device).unwrap_or(cpu);
-    let out = lin.forward(&dev);
+    let dev = grim_nn::modules::move_to_device(&cpu, device)
+        .expect("inkling2 linear_on_device: move_to_device failed");
+    let out = lin
+        .forward(&dev)
+        .expect("inkling2 linear_on_device: forward failed");
     if let Device::Rocm(ord) = device {
         grim_backend_rocm::RocmDevice::shared(*ord as usize).synchronize();
     }
-    out.and_then(|t| t.to_vec_f32()).unwrap_or_default()
+    out.to_vec_f32()
+        .expect("inkling2 linear_on_device: to_vec_f32 failed")
 }
 
 /// Batched `F.linear` for `[seq, in_dim]` x `[out_dim, in_dim]^T -> [seq, out_dim]`
@@ -655,9 +659,37 @@ fn f32_to_f16_le(v: f32) -> [u8; 2] {
         if new_exp >= 31 {
             sign | 0x7BFF
         } else if new_exp <= 0 {
-            sign
+            // Subnormal f16 with round-to-nearest-even.
+            if new_exp < -10 {
+                sign
+            } else {
+                let mant = frac | 0x800000;
+                let shift = (14 - new_exp) as u32;
+                let round_bit = 1u32 << (shift - 1);
+                let sticky_mask = round_bit - 1;
+                let mut sub = mant >> shift;
+                let rem = mant & (round_bit | sticky_mask);
+                if rem > round_bit || (rem == round_bit && (sub & 1) != 0) {
+                    sub += 1;
+                }
+                sign | (sub as u16)
+            }
         } else {
-            sign | ((new_exp as u16) << 10) | ((frac >> 13) as u16)
+            // Normal f16 with round-to-nearest-even.
+            let mut m = frac >> 13;
+            let rem = frac & 0x1FFF;
+            let mut e = new_exp as u16;
+            if rem > 0x1000 || (rem == 0x1000 && (m & 1) != 0) {
+                m += 1;
+                if m == 0x400 {
+                    m = 0;
+                    e += 1;
+                    if e >= 31 {
+                        return (sign | 0x7BFF).to_le_bytes();
+                    }
+                }
+            }
+            sign | (e << 10) | (m as u16)
         }
     };
     h.to_le_bytes()
@@ -5635,21 +5667,30 @@ impl Inkling2Loop {
             .into_iter()
             .map(|(e, toks, _, lin13, lin2)| (e, toks, lin13, lin2))
             .collect();
+        let has_gpu0 = !gpu0_jobs.is_empty();
+        let has_gpu1 = gpu1_dev_opt.is_some();
         let (out0, out1) = std::thread::scope(|s| {
             let h1 = gpu1_dev_opt.as_ref().map(|d1| {
                 let jobs1 = &gpu1_slim;
                 s.spawn(move || run_gpu_bank(d1, jobs1))
             });
             let r0 = run_gpu_bank(&self.device, &gpu0_jobs);
-            let r1 = h1.and_then(|h| h.join().ok().flatten());
+            let r1 = h1.map(|h| {
+                h.join()
+                    .expect("inkling2 moe_batch: gpu1 expert thread panicked")
+            });
             (r0, r1)
         });
-        if let Some(v0) = out0 {
+        if has_gpu0 {
+            let v0 = out0.expect("inkling2 moe_batch: gpu0 run_gpu_bank failed");
             for (a, &b) in out.iter_mut().zip(&v0) {
                 *a += b;
             }
         }
-        if let Some(v1) = out1 {
+        if has_gpu1 {
+            let v1 = out1
+                .flatten()
+                .expect("inkling2 moe_batch: gpu1 run_gpu_bank failed");
             for (a, &b) in out.iter_mut().zip(&v1) {
                 *a += b;
             }
