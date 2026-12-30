@@ -5159,6 +5159,7 @@ extern "C" __global__ void grim_ghost_raven_logits_argmax_top1_stage1_f32(
     unsigned int t_idx = 0;
     for (int i = bid * blockDim.x + tid; i < vocab; i += stride) {
         float x = logits[i];
+        if (isnan(x)) continue;
         if (x > t_max) {
             t_sum = (t_sum > 0.0f) ? (t_sum * expf(t_max - x) + 1.0f) : 1.0f;
             t_max = x;
@@ -5555,6 +5556,11 @@ pub fn launch_ghost_raven_nf_gemv_f32_on_stream(
     seq: i32,
     stream: HipStream,
 ) -> Result<()> {
+    if group_size > 256 || group_size <= 0 {
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "nf_gemv_i8_dot4: group_size={group_size} out of supported range 1..=256"
+        )));
+    }
     let n_row_blocks = ((rows + 31) / 32).max(1) as u32;
     let grid = HipDim3::new((n_row_blocks + 7) / 8, seq.max(1) as u32, 1);
     let block = HipDim3::new(256, 1, 1);
@@ -5666,6 +5672,11 @@ pub fn launch_ghost_raven_nf_gemv_i8_dot4_on_stream(
     seq: i32,
     stream: HipStream,
 ) -> Result<()> {
+    if group_size > 256 || group_size <= 0 {
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "nf_gemv_i8_dot4: group_size={group_size} out of supported range 1..=256"
+        )));
+    }
     let n_row_blocks = ((rows + 31) / 32).max(1) as u32;
     let grid = HipDim3::new((n_row_blocks + 7) / 8, seq.max(1) as u32, 1);
     let block = HipDim3::new(256, 1, 1);
@@ -5926,6 +5937,11 @@ pub fn launch_ghost_raven_tb_group_slots_on_stream(
     n_experts: i32,
     stream: HipStream,
 ) -> Result<()> {
+    if n_experts > 128 || n_experts < 0 {
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "tb_group_slots: n_experts={n_experts} exceeds shared scan limit 128"
+        )));
+    }
     let mut eid = expert_ids_ptr;
     let mut ge = group_expert_ptr;
     let mut gc = group_count_ptr;
@@ -6292,6 +6308,11 @@ pub fn launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_splittile_dn_fused_on_str
     stream: HipStream,
 ) -> Result<()> {
     let tiles_per_row = (cols / 576).max(1);
+    if total_k > 64 || rows > 2304 || tiles_per_row > 4 {
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "tb_moe_splittile_dn_fused: shape (total_k={total_k}, rows={rows}, tiles={tiles_per_row}) exceeds partial buffer (64, 2304, 4)"
+        )));
+    }
     let partial_ptr = get_or_alloc_tb_splittile_partial(device)?;
     let grid_x = ((rows + 255) / 256).max(1) as u32;
     let grid_y = total_k.max(1) as u32;
