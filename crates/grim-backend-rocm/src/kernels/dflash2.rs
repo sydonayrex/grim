@@ -935,7 +935,8 @@ __device__ __forceinline__ float dflash2_fp8_e4m3_to_f32(uint8_t b)
     uint32_t exp  = (uint32_t)((b >> 3) & 0x0F);
     uint32_t mant = (uint32_t)(b & 0x07);
     if (exp == 0) {
-        return __int_as_float(sign) * ((float)mant * 0.001953125f);
+        const float mag = (float)mant * 0.001953125f;
+        return sign ? -mag : mag;
     }
     uint32_t f32_bits = sign | ((exp + 120u) << 23) | (mant << 20);
     return __uint_as_float(f32_bits);
@@ -2431,25 +2432,14 @@ pub fn launch_dflash_ctx_mix_norm_on_stream(
         arg(&mut cm), arg(&mut nw), arg(&mut op),
         arg(&mut cs), arg(&mut hi), arg(&mut nti), arg(&mut ep),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash_ctx_mix_norm",
         HipDim3::new(ctx_seq.max(1) as u32, 1, 1),
         HipDim3::new(256, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash_ctx_mix_norm",
-                HipDim3::new(ctx_seq.max(1) as u32, 1, 1),
-                HipDim3::new(256, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// Launch `grim_dflash_step_norm_bias_add` on an explicit stream (Lever K).
@@ -2476,25 +2466,14 @@ pub fn launch_dflash_step_norm_bias_add_on_stream(
         arg(&mut ep_b), arg(&mut sn), arg(&mut sb), arg(&mut st),
         arg(&mut op), arg(&mut hi), arg(&mut ep),
     ];
-    match device.launch_compute_kernel_on_stream(
+    launch_on_stream_or_resolve(
+        device,
         "grim_dflash_step_norm_bias_add",
         HipDim3::new(1, 1, 1),
         HipDim3::new(256, 1, 1),
         &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                "grim_dflash_step_norm_bias_add",
-                HipDim3::new(1, 1, 1),
-                HipDim3::new(256, 1, 1),
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+        stream,
+    )
 }
 
 /// Launch `grim_dflash2_slot_rope_f32` on an explicit stream (HiDraft pre-RoPE rotation).
@@ -3519,8 +3498,14 @@ pub fn launch_dflash2_window_attn_splitkv_devlen_on_stream(
     stream: HipStream,
 ) -> Result<()> {
 
-    let use_wave = head_dim == 128
-        && std::env::var("GRIM_DFLASH2_ATTN_WAVE").as_deref() != Ok("0");
+    if win_cap <= 0 || head_dim <= 0 || head_dim % 4 != 0 {
+        return Err(grim_tensor::error::Error::Backend(format!(
+            "dflash2_window_attn_splitkv_devlen: invalid win_cap={win_cap} or head_dim={head_dim} (need win_cap>0, head_dim%4==0)"
+        )));
+    }
+    static ATTN_WAVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let attn_wave_env = *ATTN_WAVE.get_or_init(|| std::env::var("GRIM_DFLASH2_ATTN_WAVE").as_deref() != Ok("0"));
+    let use_wave = head_dim == 128 && attn_wave_env;
     let (sym, grid_dim, block_dim) = if use_wave {
         (
             "grim_dflash2_window_attn_splitkv_devlen_wave_f32",
@@ -3554,25 +3539,7 @@ pub fn launch_dflash2_window_attn_splitkv_devlen_on_stream(
         arg(&mut qp), arg(&mut kl), arg(&mut vl), arg(&mut kb), arg(&mut vb), arg(&mut op),
         arg(&mut sq), arg(&mut wc), arg(&mut clp), arg(&mut rhp), arg(&mut nh), arg(&mut nkvh), arg(&mut hd),
     ];
-    match device.launch_compute_kernel_on_stream(
-        sym,
-        grid_dim,
-        block_dim,
-        &mut params,
-        stream.cast::<c_void>(),
-        0,
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) if format!("{e}").contains("not pre-resolved") => device
-            .launch_compute_kernel(
-                sym,
-                grid_dim,
-                block_dim,
-                &mut params,
-            )
-            .map(|_| ()),
-        Err(e) => Err(e),
-    }
+    launch_on_stream_or_resolve(device, sym, grid_dim, block_dim, &mut params, stream)
 }
 
 /// Launch `grim_dflash2_gather_taps_f32` on an explicit stream: packs `t0..t3 [rows, hidden]` -> `[rows, 4 * hidden]`.
