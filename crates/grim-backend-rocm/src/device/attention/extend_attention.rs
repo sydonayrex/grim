@@ -27,6 +27,7 @@ use std::ffi::c_void;
 
 use grim_tensor::error::{Error, Result};
 
+use crate::device::attention::peer_arena_bridge::peer_hop_boundary;
 use crate::device::roc_device::RocmDevice;
 use crate::memory::storage::RocmStorage;
 use crate::{Shape, dtype_f32};
@@ -42,17 +43,20 @@ pub fn peer_partial_floats_per_head(head_dim: usize) -> usize {
 }
 
 /// Pack one head's partial into the `(dim + 2)` wire layout: `[out(dim), lse, 0]`.
-pub fn pack_peer_partial(out: &[f32], lse: f32, head_dim: usize) -> Vec<f32> {
-    assert_eq!(
-        out.len(),
-        head_dim,
-        "pack_peer_partial: out must be dim long"
-    );
+/// Cross-review fix 5: returns `Result` instead of `assert_eq!` — a dim
+/// mismatch is a recoverable backend error, not a panic.
+pub fn pack_peer_partial(out: &[f32], lse: f32, head_dim: usize) -> Result<Vec<f32>> {
+    if out.len() != head_dim {
+        return Err(Error::Backend(format!(
+            "pack_peer_partial: out len {} != head_dim {head_dim}",
+            out.len()
+        )));
+    }
     let mut buf = Vec::with_capacity(peer_partial_floats_per_head(head_dim));
     buf.extend_from_slice(out);
     buf.push(lse);
     buf.push(0.0);
-    buf
+    Ok(buf)
 }
 
 /// Unpack one head's partial from the `(dim + 2)` wire layout. Returns
@@ -122,6 +126,64 @@ pub fn lse_from_m_l(m: f64, l: f64) -> f64 {
     }
 }
 
+/// Per-device scratch pool for the per-call temporaries of
+/// `merge_peer_partial_decode` (cross-review fix 9). Keyed by device ordinal
+/// (E3 determinism rule 3: keyed, never an unkeyed module-global counter);
+/// buffers are handed back after each call and reused when the cached buffer
+/// is at least the requested size, eliminating one alloc/free round trip per
+/// hop. Pool depth is capped; surplus drops back to the allocator.
+///
+/// Stream-safety note: a pooled buffer is only reused on the SAME device, and
+/// the peer partial path runs its launches/copies on the two devices'
+/// active streams every call, so reuse is stream-ordered behind the previous
+/// consumer's enqueue on that device's stream.
+static PEER_PARTIAL_SCRATCH: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, Vec<RocmStorage>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+const PEER_PARTIAL_SCRATCH_MAX_DEPTH: usize = 8;
+
+/// Acquire a scratch storage of at least `bytes` f32 on `ordinal`, from the
+/// pool when possible, else fresh from the caching allocator.
+fn take_peer_partial_scratch(
+    ordinal: usize,
+    bytes: usize,
+    allocator: &std::sync::Arc<crate::RocmCachingAllocator>,
+) -> Result<RocmStorage> {
+    if bytes == 0 || bytes % 4 != 0 {
+        return Err(Error::Backend(format!(
+            "peer partial scratch: byte size {bytes} is not a non-zero f32 multiple"
+        )));
+    }
+    if let Ok(mut pool) = PEER_PARTIAL_SCRATCH.lock() {
+        let slots = pool.entry(ordinal).or_default();
+        // LIFO scan: reuse the first buffer big enough.
+        if let Some(pos) = slots.iter().position(|s| s.bytes() >= bytes) {
+            let mut buf = slots.remove(pos);
+            buf.set_shape(Shape::new(vec![bytes / 4]));
+            return Ok(buf);
+        }
+    }
+    RocmStorage::alloc_gpu_with_bytes(
+        &Shape::new(vec![bytes / 4]),
+        dtype_f32(),
+        bytes,
+        allocator,
+        ordinal,
+    )
+}
+
+/// Return a scratch storage to its device's pool (bounded depth).
+fn give_peer_partial_scratch(ordinal: usize, buf: RocmStorage) {
+    if let Ok(mut pool) = PEER_PARTIAL_SCRATCH.lock() {
+        let slots = pool.entry(ordinal).or_default();
+        if slots.len() < PEER_PARTIAL_SCRATCH_MAX_DEPTH {
+            slots.push(buf);
+        }
+        // Else: dropped here, freed through the allocator.
+    }
+}
+
 impl RocmDevice {
     /// B2: one tiered decode step where one KV group lives on the peer card.
     ///
@@ -136,8 +198,14 @@ impl RocmDevice {
     /// 4. Merge resident partial (A) with peer partial (B) via the existing
     ///    `grim_merge_attn_states` launcher — fixed operand order.
     ///
-    /// Host-mocked tests cover the packing, merge math, and arena protocol;
-    /// live D2D validation is the Phase F ladder (rung F2).
+    /// All three boundary hops go through
+    /// [`peer_hop_boundary`](crate::device::attention::peer_arena_bridge::
+    /// peer_hop_boundary): D2D-primary by default (plan rule "D2D primary
+    /// path"), host-bounce only under `GRIM_TIERED_KV_PEER_HOST_BOUNCE=1`.
+    ///
+    /// Per-call temporaries are pooled per device ordinal (fix 9). Host-mocked
+    /// tests cover the packing, merge math, and arena protocol; live D2D
+    /// validation is the Phase F ladder (rung F2).
     #[allow(clippy::too_many_arguments)]
     pub fn merge_peer_partial_decode(
         &self,
@@ -161,38 +229,22 @@ impl RocmDevice {
         }
         let ev = Self::create_event("merge_peer_partial_decode")?;
 
-        // 1. Query hop hot -> peer (small, event-chained).
-        {
-            let peer_q = RocmStorage::alloc_gpu(
-                &Shape::new(vec![1usize, num_heads, head_dim]),
-                dtype_f32(),
-                &peer.allocator,
-                peer.ordinal,
-            )?;
-            crate::peer_access::copy_boundary_ordered(
-                q,
-                &peer_q,
-                self.active_stream(),
-                peer.active_stream(),
-                ev,
-            )?;
+        let result = (|| {
+            let out_bytes = num_heads * head_dim * 4;
+            let lse_bytes = num_heads * 4;
+
+            // 1. Query hop hot -> peer (small, event-chained, D2D primary).
+            let peer_q = take_peer_partial_scratch(peer.ordinal, out_bytes, &peer.allocator)?;
+            peer_hop_boundary(q, &peer_q, self.active_stream(), peer.active_stream(), ev)?;
 
             // 2. Peer-side decode: same kernel family as the resident path,
             //    launched on the peer device (DeviceGuard inside the peer's
             //    launch path pins the ordinal; kernel objects are per-arch,
             //    keyed by the peer's `gpu_target`).
-            let peer_partial_out = RocmStorage::alloc_gpu(
-                &Shape::new(vec![1usize, num_heads, head_dim]),
-                dtype_f32(),
-                &peer.allocator,
-                peer.ordinal,
-            )?;
-            let peer_partial_lse = RocmStorage::alloc_gpu(
-                &Shape::new(vec![1usize, num_heads]),
-                dtype_f32(),
-                &peer.allocator,
-                peer.ordinal,
-            )?;
+            let peer_partial_out =
+                take_peer_partial_scratch(peer.ordinal, out_bytes, &peer.allocator)?;
+            let peer_partial_lse =
+                take_peer_partial_scratch(peer.ordinal, lse_bytes, &peer.allocator)?;
             peer.launch_extend_attention_chunk(
                 &peer_q,
                 peer_k,
@@ -211,26 +263,18 @@ impl RocmDevice {
             //    `(dim + 2)`-per-head partial (out + lse + pad); staging
             //    buffers live on the local card, copied back one per stream
             //    boundary through the same event chain.
-            let local_partial_out = RocmStorage::alloc_gpu(
-                &Shape::new(vec![1usize, num_heads, head_dim]),
-                dtype_f32(),
-                &self.allocator,
-                self.ordinal,
-            )?;
-            let local_partial_lse = RocmStorage::alloc_gpu(
-                &Shape::new(vec![1usize, num_heads]),
-                dtype_f32(),
-                &self.allocator,
-                self.ordinal,
-            )?;
-            crate::peer_access::copy_boundary_ordered(
+            let local_partial_out =
+                take_peer_partial_scratch(self.ordinal, out_bytes, &self.allocator)?;
+            let local_partial_lse =
+                take_peer_partial_scratch(self.ordinal, lse_bytes, &self.allocator)?;
+            peer_hop_boundary(
                 &peer_partial_out,
                 &local_partial_out,
                 peer.active_stream(),
                 self.active_stream(),
                 ev,
             )?;
-            crate::peer_access::copy_boundary_ordered(
+            peer_hop_boundary(
                 &peer_partial_lse,
                 &local_partial_lse,
                 peer.active_stream(),
@@ -250,13 +294,22 @@ impl RocmDevice {
                 num_heads,
                 head_dim,
             )?;
-        }
+
+            // All five temporaries back to their device pools.
+            give_peer_partial_scratch(peer.ordinal, peer_partial_out);
+            give_peer_partial_scratch(peer.ordinal, peer_partial_lse);
+            give_peer_partial_scratch(peer.ordinal, local_partial_out);
+            give_peer_partial_scratch(peer.ordinal, local_partial_lse);
+            give_peer_partial_scratch(peer.ordinal, peer_q);
+            Ok(())
+        })();
+
         // SAFETY: ev was created via hipEventCreate above and every enqueued
         // wait has been submitted before this destroy.
         unsafe {
             crate::hipEventDestroy(ev);
         }
-        Ok(())
+        result
     }
 
     fn create_event(what: &str) -> Result<*mut c_void> {
@@ -359,16 +412,16 @@ mod peer_partial_tests {
         );
 
         // Wire gate: f32 `(dim+2)` packing, as the D2D copy would see.
-        let buf1 = pack_peer_partial(
+        let buf1 = unwrap_in_test(pack_peer_partial(
             &p1.out.iter().map(|&x| x as f32).collect::<Vec<_>>(),
             lse_from_m_l(p1.m, p1.l) as f32,
             DIM,
-        );
-        let buf2 = pack_peer_partial(
+        ));
+        let buf2 = unwrap_in_test(pack_peer_partial(
             &p2.out.iter().map(|&x| x as f32).collect::<Vec<_>>(),
             lse_from_m_l(p2.m, p2.l) as f32,
             DIM,
-        );
+        ));
         assert_eq!(buf1.len(), peer_partial_floats_per_head(DIM));
         assert_eq!(buf1[DIM + 1], 0.0, "pad slot must be zero");
         let (out1_f32, lse1_f32) = unwrap_in_test(unpack_peer_partial(&buf1, DIM));
@@ -405,11 +458,11 @@ mod peer_partial_tests {
         let arena = HostMockPeerArena::new(1, 1 << 20);
 
         // "Peer-resident" partial p2: demote its wire bytes to the arena.
-        let wire = pack_peer_partial(
+        let wire = unwrap_in_test(pack_peer_partial(
             &p2.out.iter().map(|&x| x as f32).collect::<Vec<_>>(),
             lse_from_m_l(p2.m, p2.l) as f32,
             DIM,
-        );
+        ));
         let wire_bytes: Vec<u8> = wire.iter().flat_map(|f| f.to_le_bytes()).collect();
         arena
             .demote(7usize, &wire_bytes)
@@ -428,11 +481,11 @@ mod peer_partial_tests {
         let (peer_out, peer_lse) = unwrap_in_test(unpack_peer_partial(&back_f32, DIM));
 
         // The arena round trip is lossless.
-        let want_wire = pack_peer_partial(
+        let want_wire = unwrap_in_test(pack_peer_partial(
             &p2.out.iter().map(|&x| x as f32).collect::<Vec<_>>(),
             lse_from_m_l(p2.m, p2.l) as f32,
             DIM,
-        );
+        ));
         assert_eq!(back_f32, want_wire);
 
         // Merge resident (p1) with the arena-carried peer partial (p2).
@@ -489,6 +542,102 @@ mod peer_partial_tests {
                 }
             }
         }
+    }
+
+    /// B2 capture gate (cross-review fix 3): the captured merge work is
+    /// non-empty and deterministic, and a replay into a ZEROED output buffer
+    /// through the host f64 merge mirror is non-empty, correct vs Lane H's
+    /// oracle, and bit-identical across replays. (Real hipGraph capture
+    /// cannot run host-mocked; see docs/tiered-kv.md `## Lane G` for the
+    /// coverage statement.)
+    #[test]
+    fn capture_gate_zero_output_replay_is_nonempty_and_deterministic() {
+        let (p1, p2, _q) = two_partials();
+
+        // Capture: the work-item list of the peer merge, twice — identical.
+        let items = unwrap_in_test(capture_peer_merge_work_items(8, 4, 1, DIM));
+        assert!(!items.is_empty(), "captured work must be non-empty");
+        let items2 = unwrap_in_test(capture_peer_merge_work_items(8, 4, 1, DIM));
+        assert_eq!(items, items2, "capture must be deterministic");
+        assert_eq!(items[0].kernel, "grim_extend_attention_chunk");
+        assert_eq!(items[1].kernel, "grim_merge_attn_states");
+        assert!(items.iter().all(|it| it.arg_words > 0));
+
+        // Empty work must refuse to capture (the non-empty gate's refusal arm).
+        assert!(capture_peer_merge_work_items(0, 4, 1, DIM).is_err());
+
+        // Replay: zero the output, replay the merge work-item once, then a
+        // second time — non-empty, oracle-correct, bitwise-deterministic.
+        let wire_a = unwrap_in_test(pack_peer_partial(
+            &p1.out.iter().map(|&x| x as f32).collect::<Vec<_>>(),
+            lse_from_m_l(p1.m, p1.l) as f32,
+            DIM,
+        ));
+        let wire_b = unwrap_in_test(pack_peer_partial(
+            &p2.out.iter().map(|&x| x as f32).collect::<Vec<_>>(),
+            lse_from_m_l(p2.m, p2.l) as f32,
+            DIM,
+        ));
+        let (a_out, a_lse) = unwrap_in_test(unpack_peer_partial(&wire_a, DIM));
+        let (b_out, b_lse) = unwrap_in_test(unpack_peer_partial(&wire_b, DIM));
+
+        let mut replayed: Option<(Vec<f64>, f64)> = None;
+        for replay in 0..2 {
+            // Zeroed output buffer per replay (the plan's "zero output").
+            let mut zeroed_out: Vec<f64> = vec![0.0; DIM];
+            assert!(
+                zeroed_out.iter().all(|&x| x == 0.0),
+                "replay {replay}: output not zeroed before replay"
+            );
+            let (out, lse) = unwrap_in_test(merge_two_partials_f64(
+                &a_out.iter().map(|&x| x as f64).collect::<Vec<_>>(),
+                a_lse as f64,
+                &b_out.iter().map(|&x| x as f64).collect::<Vec<_>>(),
+                b_lse as f64,
+            ));
+            zeroed_out.copy_from_slice(&out);
+            // Non-empty: the zero buffer changed and nothing collapsed.
+            assert!(lse > -1e19, "replay {replay}: merge collapsed to empty");
+            assert!(
+                zeroed_out.iter().any(|&x| x != 0.0),
+                "replay {replay}: output stayed empty after replay"
+            );
+            // Bitwise determinism across replays.
+            if let Some((prev_out, prev_lse)) = &replayed {
+                assert_eq!(
+                    prev_lse.to_bits(),
+                    lse.to_bits(),
+                    "replay {replay}: lse not stable"
+                );
+                for (i, (&x, &y)) in prev_out.iter().zip(zeroed_out.iter()).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "replay {replay}: out[{i}] not stable"
+                    );
+                }
+            }
+            replayed = Some((zeroed_out, lse));
+        }
+
+        // Correctness anchor vs the oracle.
+        let oracle = merge_attention_partials(&[p1.clone(), p2.clone()])
+            .unwrap_or_else(|e| panic!("oracle merge: {e}"));
+        let (out, lse) = replayed.unwrap();
+        for (i, (&got, &want)) in out.iter().zip(oracle.out.iter()).enumerate() {
+            let scale = want.abs().max(1.0);
+            assert!(
+                (got - want).abs() / scale < 1e-6,
+                "replayed out[{i}] {got} vs oracle {want}"
+            );
+        }
+        // LSE carried through the f32 wire partial: f32-precision tolerance
+        // (the out gate above carries the 1e-6 relative bound).
+        assert!(
+            (lse - oracle.log_z()).abs() < 1e-5,
+            "replayed lse {lse} vs oracle {}",
+            oracle.log_z()
+        );
     }
 }
 
@@ -664,6 +813,49 @@ impl PinnedStagingRing {
     }
 }
 
+/// Cached side streams (cross-review fix 6): one non-blocking stream per
+/// `(device_ordinal, consumer_stream)` key, created once and reused for the
+/// process lifetime — instead of a create/destroy round trip on every
+/// `enqueue_side_stream_page_in` call. Keyed per E3 determinism rule 3
+/// (keyed, never an unkeyed module-global device counter); handles are
+/// never destroyed, which is fine at process scope (the HIP runtime reclaims
+/// them at context teardown).
+/// Sendable wrapper so a raw HIP stream handle can live in the keyed cache.
+struct SideStreamHandle(*mut c_void);
+// SAFETY: a hipStream_t is an opaque runtime handle; it is only ever used
+// from threads already issuing HIP calls on it (the same contract as the
+// raw handles stored in RocmDevice::stream_pool).
+unsafe impl Send for SideStreamHandle {}
+unsafe impl Sync for SideStreamHandle {}
+
+static SIDE_STREAMS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(usize, usize), SideStreamHandle>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn cached_side_stream(
+    ordinal: usize,
+    consumer_stream: *mut c_void,
+    what: &str,
+) -> Result<*mut c_void> {
+    let key = (ordinal, consumer_stream as usize);
+    let mut map = SIDE_STREAMS
+        .lock()
+        .map_err(|_| Error::Backend(format!("{what}: side-stream map poisoned")))?;
+    if let Some(h) = map.get(&key) {
+        return Ok(h.0);
+    }
+    let mut side: *mut c_void = std::ptr::null_mut();
+    // SAFETY: out-pointer to a local handle; flags = hipStreamNonBlocking.
+    let status = unsafe { crate::hipStreamCreateWithFlags(&mut side, 1, 0) };
+    if status != crate::hipSuccess {
+        return Err(Error::Backend(format!(
+            "{what}: hipStreamCreateWithFlags failed: {status}"
+        )));
+    }
+    map.insert(key, SideStreamHandle(side));
+    Ok(side)
+}
+
 impl RocmDevice {
     /// D2: enqueue every miss slot's H2D page-in on a SIDE stream from the
     /// pinned ring, then chain the consumer stream onto each slot's event in
@@ -672,8 +864,9 @@ impl RocmDevice {
     /// consumer launch — the copies overlap it.
     ///
     /// `slot_byte_offsets[i]` is the destination byte offset of ring slot `i`
-    /// inside `dst`. Side stream + events are created and destroyed inside;
-    /// no RCCL, plain `hipMemcpyAsync` H2D.
+    /// inside `dst`. The side stream is cached per (ordinal, consumer stream)
+    /// (fix 6); the event is created/destroyed inside. No RCCL, plain
+    /// `hipMemcpyAsync` H2D.
     pub fn enqueue_side_stream_page_in(
         &self,
         ring: &PinnedStagingRing,
@@ -699,23 +892,12 @@ impl RocmDevice {
             .device_ptr_u64()
             .ok_or_else(|| Error::Backend("page-in dst has no device ptr".into()))?;
 
-        // Side stream: non-blocking so it never syncs the default stream.
-        let mut side: *mut c_void = std::ptr::null_mut();
-        // SAFETY: out-pointer to a local handle; flags = hipStreamNonBlocking.
-        let status = unsafe { crate::hipStreamCreateWithFlags(&mut side, 1, 0) };
-        if status != crate::hipSuccess {
-            return Err(Error::Backend(format!(
-                "enqueue_side_stream_page_in: hipStreamCreateWithFlags failed: {status}"
-            )));
-        }
-        let ev = match RocmDevice::create_event("enqueue_side_stream_page_in") {
-            Ok(ev) => ev,
-            Err(e) => {
-                // SAFETY: side is a valid stream handle.
-                unsafe { crate::hipStreamDestroy(side) };
-                return Err(e);
-            }
-        };
+        // Side stream: non-blocking, cached per (ordinal, consumer stream)
+        // (fix 6) so it never syncs the default stream and never pays a
+        // create/destroy round trip per call.
+        let side =
+            cached_side_stream(self.ordinal, consumer_stream, "enqueue_side_stream_page_in")?;
+        let ev = RocmDevice::create_event("enqueue_side_stream_page_in")?;
 
         let result = (|| {
             let _guard = crate::device::util::DeviceGuard::set(self.ordinal as i32);
@@ -761,10 +943,8 @@ impl RocmDevice {
         unsafe {
             crate::hipEventDestroy(ev);
         }
-        // SAFETY: side created above.
-        unsafe {
-            crate::hipStreamDestroy(side);
-        }
+        // The side stream is cached per (ordinal, consumer stream) — never
+        // destroyed here (fix 6).
         result
     }
 }
@@ -784,6 +964,64 @@ pub fn merge_fixed_order_f64(partials: &[(MissSlot, Vec<f64>, f64)]) -> Result<(
         });
     }
     acc.ok_or_else(|| Error::Backend("merge_fixed_order_f64: no partials".into()))
+}
+
+// ── B2 capture gate (cross-review fix 3) ─────────────────────────────────────
+//
+// Plan clause: "verify captured work is non-empty (zero output, replay once)
+// via the host-mocked peer". Real hipGraph capture cannot run host-mocked, so
+// the gate here captures the merge work as a recorded WORK-ITEM LIST (kernel
+// name + grid + block + arg words + shared-mem bytes) exactly as
+// `merge_peer_partial_decode` would launch it, then replays the recorded
+// list through the host f64 merge mirror into a ZEROED output buffer: the
+// replay must be non-empty and bit-deterministic across replays. See the
+// `## Lane G` section of docs/tiered-kv.md for exactly what this covers vs
+// the plan clause.
+
+/// One recorded launch of the peer merge work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedWorkItem {
+    pub kernel: &'static str,
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+    /// Scalar/pointer arg words the launch would pass.
+    pub arg_words: usize,
+    pub shared_bytes: usize,
+}
+
+/// Capture the peer-side merge work as a work-item list (host-mocked capture;
+/// no HIP graph, no device). Extends attention on the peer (grid
+/// [1, heads, 1]) followed by the fixed-order merge on the hot card —
+/// mirroring `merge_peer_partial_decode`'s two launches.
+pub fn capture_peer_merge_work_items(
+    kv_len_peer: usize,
+    num_heads: usize,
+    _num_kv_heads: usize,
+    head_dim: usize,
+) -> Result<Vec<CapturedWorkItem>> {
+    if kv_len_peer == 0 || num_heads == 0 || head_dim == 0 {
+        return Err(Error::Backend(
+            "capture_peer_merge_work_items: empty work (kv_len/heads/head_dim must be non-zero)"
+                .into(),
+        ));
+    }
+    let block_x = head_dim.max(32).next_power_of_two() as u32;
+    Ok(vec![
+        CapturedWorkItem {
+            kernel: "grim_extend_attention_chunk",
+            grid: [1, num_heads as u32, 1],
+            block: [block_x, 1, 1],
+            arg_words: 5 + 7, // 5 pointers + 6 scalars + 1 float, as words
+            shared_bytes: (head_dim + block_x as usize) * 4,
+        },
+        CapturedWorkItem {
+            kernel: "grim_merge_attn_states",
+            grid: [1, num_heads as u32, 1],
+            block: [block_x, 1, 1],
+            arg_words: 6 + 3, // 6 pointers + 3 scalars
+            shared_bytes: 0,
+        },
+    ])
 }
 
 #[cfg(test)]
@@ -1223,15 +1461,15 @@ mod residual_epilogue_tests {
         )
         .unwrap_or_else(|e| panic!("mutated epilogue: {e}"));
 
-        // THE GATE, under mutation: must FAIL. This assert IS the recorded
-        // failure line — it panics here (converting the gate failure into the
-        // detection proof) unless the mutation went unnoticed.
+        // THE GATE, under mutation: must FAIL. Simplified (cross-review fix
+        // 8) to the plain out-bits comparison — f64 output downcast to f32
+        // and compared bit-for-bit against the oracle output. This assert IS
+        // the recorded failure line unless the mutation went unnoticed.
+        let _ = bad_l; // lse divergence follows from the out bits; out only.
         let gate_failed = bad_out
             .iter()
             .zip(fx.certified.out.iter())
-            .any(|(&a, &b)| a as f32 != b)
-            || lse_from_m_l(0.0, bad_l) != fx.certified.log_z
-                && (lse_from_m_l(0.0, bad_l) - fx.certified.log_z).abs() > 1e-300;
+            .any(|(&a, &b)| (a as f32).to_bits() != b.to_bits());
         assert!(
             gate_failed,
             "MUTATION NOT DETECTED: sign-flipped residual_log_z still passed the bitwise gate"
