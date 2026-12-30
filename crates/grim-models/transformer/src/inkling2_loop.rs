@@ -14272,7 +14272,7 @@ fn dflash_gpu_taps_enabled() -> bool {
                                 1, nkv as i32, hd as i32, theta, stream.cast(),
                             )?;
                             rocm.copy_bytes_into(vsb.as_ref(), self_off, v_dev.storage().as_ref(), 0, kv_bytes)?;
-                            grim_backend_rocm::kernels::dflash2::launch_dflash2_window_attn_splitkv_devlen_on_stream(
+                            grim_backend_rocm::kernels::dflash2::launch_dflash2_window_attn_splitkv_devlen_self_on_stream(
                                 rocm,
                                 q_rope_ptr,
                                 kb.device_ptr().unwrap_or(0),
@@ -14281,6 +14281,7 @@ fn dflash_gpu_taps_enabled() -> bool {
                                 vsb.device_ptr().unwrap_or(0),
                                 attn_out_ptr,
                                 1,
+                                (s + 1) as i32,
                                 win.max(1) as i32,
                                 ctx_len_ptr,
                                 ring_head_ptr,
@@ -14585,7 +14586,7 @@ fn dflash_gpu_taps_enabled() -> bool {
                         }
                         rocm.copy_bytes_into(vsb.as_ref(), self_off, v_dev.storage().as_ref(), 0, kv_bytes)?;
                         let base_off_bytes = (ctx_t0 * kv_row * 4) as u64;
-                        grim_backend_rocm::kernels::dflash2::launch_dflash2_window_attn_splitkv_devlen_on_stream(
+                        grim_backend_rocm::kernels::dflash2::launch_dflash2_window_attn_splitkv_devlen_self_on_stream(
                             rocm,
                             q_rope.device_ptr().unwrap_or(0),
                             kb.device_ptr().unwrap_or(0) + base_off_bytes,
@@ -14594,6 +14595,7 @@ fn dflash_gpu_taps_enabled() -> bool {
                             vsb.device_ptr().unwrap_or(0),
                             attn_out_ref.device_ptr().unwrap_or(0),
                             1,
+                            (step + 1) as i32,
                             win.max(1) as i32,
                             ctx_len_dev.device_ptr().unwrap_or(0),
                             ring_head_ptr,

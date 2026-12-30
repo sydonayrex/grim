@@ -1567,7 +1567,8 @@ extern "C" __global__ void grim_dflash2_window_attn_f32(
     int seq_kv,
     int num_heads,
     int num_kv_heads,
-    int head_dim)
+    int head_dim,
+    int seq_self)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = seq_q * num_heads;
@@ -1640,7 +1641,8 @@ extern "C" __global__ void grim_dflash2_window_attn_splitkv_devlen_f32(
     const int* __restrict__ ring_head_dev,
     int num_heads,
     int num_kv_heads,
-    int head_dim)
+    int head_dim,
+    int seq_self)
 {
     typedef float grim_f32_v4 __attribute__((ext_vector_type(4)));
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1689,7 +1691,7 @@ extern "C" __global__ void grim_dflash2_window_attn_splitkv_devlen_f32(
         float sc = dot4(kl + (size_t)s * k_stride4) * scale;
         if (sc > max_s) max_s = sc;
     }
-    for (int s = 0; s < seq_q; ++s) {
+    for (int s = 0; s < seq_self; ++s) {
         float sc = dot4(kb + (size_t)s * k_stride4) * scale;
         if (sc > max_s) max_s = sc;
     }
@@ -1718,7 +1720,7 @@ extern "C" __global__ void grim_dflash2_window_attn_splitkv_devlen_f32(
         size_t off = (size_t)s * k_stride4;
         accum4(kl + off, vl + off);
     }
-    for (int s = 0; s < seq_q; ++s) {
+    for (int s = 0; s < seq_self; ++s) {
         size_t off = (size_t)s * k_stride4;
         accum4(kb + off, vb + off);
     }
@@ -1748,7 +1750,8 @@ extern "C" __global__ void grim_dflash2_window_attn_splitkv_devlen_wave_f32(
     const int* __restrict__ ring_head_dev,
     int num_heads,
     int num_kv_heads,
-    int head_dim)
+    int head_dim,
+    int seq_self)
 {
     typedef float grim_f32_v4 __attribute__((ext_vector_type(4)));
     const int t = blockIdx.x;
@@ -1776,7 +1779,7 @@ extern "C" __global__ void grim_dflash2_window_attn_splitkv_devlen_wave_f32(
 
     int len1 = win_cap - rh;
     if (len1 > ctx_len) len1 = ctx_len;
-    const int total_kv = ctx_len + seq_q;
+    const int total_kv = ctx_len + seq_self;
 
     float m_w = -1e30f;
     float l_w = 0.0f;
@@ -1861,7 +1864,8 @@ extern "C" __global__ void grim_dflash2_window_attn_devlen_f32(
     const int* __restrict__ seq_kv_dev,
     int num_heads,
     int num_kv_heads,
-    int head_dim)
+    int head_dim,
+    int seq_self)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = seq_q * num_heads;
@@ -3497,6 +3501,32 @@ pub fn launch_dflash2_window_attn_splitkv_devlen_on_stream(
     head_dim: i32,
     stream: HipStream,
 ) -> Result<()> {
+    launch_dflash2_window_attn_splitkv_devlen_self_on_stream(
+        device, q_ptr, k_live_ptr, v_live_ptr, k_blk_ptr, v_blk_ptr, out_ptr,
+        seq_q, seq_q, win_cap, ctx_len_dev_ptr, ring_head_dev_ptr,
+        num_heads, num_kv_heads, head_dim, stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_window_attn_splitkv_devlen_self_on_stream(
+    device: &RocmDevice,
+    q_ptr: u64,
+    k_live_ptr: u64,
+    v_live_ptr: u64,
+    k_blk_ptr: u64,
+    v_blk_ptr: u64,
+    out_ptr: u64,
+    seq_q: i32,
+    seq_self: i32,
+    win_cap: i32,
+    ctx_len_dev_ptr: u64,
+    ring_head_dev_ptr: u64,
+    num_heads: i32,
+    num_kv_heads: i32,
+    head_dim: i32,
+    stream: HipStream,
+) -> Result<()> {
 
     if win_cap <= 0 || head_dim <= 0 || head_dim % 4 != 0 {
         return Err(grim_tensor::error::Error::Backend(format!(
@@ -3535,9 +3565,11 @@ pub fn launch_dflash2_window_attn_splitkv_devlen_on_stream(
     let mut nh = num_heads;
     let mut nkvh = num_kv_heads;
     let mut hd = head_dim;
+    let mut ss = seq_self;
     let mut params = [
         arg(&mut qp), arg(&mut kl), arg(&mut vl), arg(&mut kb), arg(&mut vb), arg(&mut op),
         arg(&mut sq), arg(&mut wc), arg(&mut clp), arg(&mut rhp), arg(&mut nh), arg(&mut nkvh), arg(&mut hd),
+        arg(&mut ss),
     ];
     launch_on_stream_or_resolve(device, sym, grid_dim, block_dim, &mut params, stream)
 }
