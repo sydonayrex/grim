@@ -487,3 +487,24 @@ Findings:
   -> eager only. With that, output correct and no capture failures.
 - Demote trigger: fires at HOT=24 (scratch dir created); await-then-attend
   cost is the +10 ms/step. F2-F4 (peer arena / overlap / codec) unwired.
+
+### F2-F4 rungs (commits 8840c2018, 0fa22b711, 438cea0e8, 47af3785c)
+
+| rung | env | ms/step | out vs F0 |
+|---|---|---|---|
+| F0 | `GRIM_TIERED_KV=0` | 29.61 | baseline |
+| F1 | `=1` HOT=24 PEER=0 | 39.56 | SAME |
+| F2 | `=1` HOT=24 PEER=24 | 39.53 | SAME |
+| F3 | `=1` HOT=24 PEER=24 OVERLAP=1 | 41.34 | SAME |
+| F3 (uncached ring, first run) | same | 72.64 | SAME |
+
+- F2: real ROCm peer arena attached (tiered_state, peer ordinal 1); demote
+  routes to peer VRAM. Output byte-identical.
+- F3: side-stream page-in via cached PinnedStagingRing + enqueue_side_stream_page_in.
+  First run allocated a pinned ring per miss -> 72.64 ms/step; caching by
+  (ordinal, stream, slot_bytes) -> 41.34 ms/step. Overlap does NOT beat F2
+  await-then-attend at this scale (miss volume small); the gate is
+  `GRIM_TIERED_KV_OVERLAP=1`, default off.
+- F4: Cold target -> cold_codec encode -> demote_packed + demote_packed_to_nvme
+  (`GRIM_TIERED_KV_CODEC=1`); retrieve decodes packed blobs. Host-tested only;
+  GPU cold path not exercised (needs peer+cool saturation).
