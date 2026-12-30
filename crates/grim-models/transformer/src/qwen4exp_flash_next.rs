@@ -62,7 +62,10 @@ pub fn qwen4_block_graph_replays() -> u64 {
 /// Returns `true` unless `GRIM_QWEN4_DECODE_GRAPH` is explicitly disabled (`0`/`false`/`off`/`no`),
 /// capturing contiguous GDN+QSA+MoE spans and the LM-head tail into HIP decode graphs.
 pub fn qwen4_decode_graph_enabled() -> bool {
-    env_default_on("GRIM_QWEN4_DECODE_GRAPH")
+    // Tiered-KV wire (GRIM_TIERED_KV=1) routes decode attention through the
+    // host-selection path, which does a blocking D2H readback and is illegal
+    // inside HIP graph capture. Eager only while the tiered gate is on.
+    env_default_on("GRIM_QWEN4_DECODE_GRAPH") && !crate::tiered_qsa::tiered_kv_enabled()
 }
 
 /// Opt-in (`0` by default) single-launch `grim_ghost_raven_rmsnorm_q8_1`
