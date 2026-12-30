@@ -278,10 +278,7 @@ impl ElasticSlabPool {
         if !p.handle.is_finished() {
             return StageState::Pending;
         }
-        let p = self
-            .pending
-            .remove(&ticket.slab_id)
-            .expect("checked above");
+        let p = self.pending.remove(&ticket.slab_id).expect("checked above");
         match p.handle.join() {
             Ok(Ok(())) => {
                 if let Some(s) = self.slabs.get_mut(&ticket.slab_id) {
@@ -405,7 +402,10 @@ mod tests {
             pool.try_reclaim_one(id, Instant::now() + Duration::from_secs(5)),
             ReclaimOutcome::SkippedNotIdle
         );
-        assert!(pool.ensure_resident_with_backend(id, backend.as_ref()).is_err());
+        assert!(
+            pool.ensure_resident_with_backend(id, backend.as_ref())
+                .is_err()
+        );
         // A second stage on the same slab is refused.
         assert!(pool.begin_stage_reattach(id, backend.clone()).is_err());
 

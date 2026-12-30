@@ -2333,6 +2333,260 @@ static __device__ __forceinline__ void gr_tb_decode_tile_allrates(
     }
 }
 
+// S1 (GRIM_TB_MOE_LUT64K=1): Expand the 1024-entry trellis codebook into the
+// full 65536 x u32 (256 KB) L2-resident table once per device/codebook.
+extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_tb_expand_lut64k(
+    const unsigned int* __restrict__ lut1024,
+    unsigned int* __restrict__ lut64k)
+{
+    __shared__ unsigned int lut_lds[1024];
+    const int tid = threadIdx.x;
+    #pragma unroll
+    for (int i = tid; i < 1024; i += 256) {
+        lut_lds[i] = lut1024[i];
+    }
+    __syncthreads();
+    const unsigned int state = blockIdx.x * 256u + (unsigned int)tid;
+    lut64k[state] = gr_tb_decode_w4_swar((unsigned short)state, lut_lds);
+}
+
+template <int COUNT>
+static __device__ __forceinline__ void gr_tb_decode_tile_allrates_lut64k(
+    const unsigned int* __restrict__ t_base,
+    int rate,
+    int wpt,
+    const unsigned int* __restrict__ lut64k,
+    const int (&s_a4)[8][144],
+    int count,
+    int (&sumi)[COUNT])
+{
+    if (rate == 4) {
+        unsigned int w_prev = t_base[17 * 32];
+        int step = 0;
+        for (int kw = 0; kw < 18; ++kw) {
+            const unsigned int w_cur = t_base[kw * 32];
+            const unsigned long long win =
+                ((unsigned long long)w_prev << 32) | (unsigned long long)w_cur;
+            #pragma unroll
+            for (int sub = 0; sub < 8; ++sub) {
+                const unsigned short state =
+                    (unsigned short)((win >> (28 - sub * 4)) & 0xFFFFu);
+                gr_tb_accum_step<COUNT>(lut64k[state], step++, s_a4, count, sumi);
+            }
+            w_prev = w_cur;
+        }
+    } else if (rate == 8) {
+        unsigned int w_prev = t_base[35 * 32];
+        int step = 0;
+        for (int kw = 0; kw < 36; ++kw) {
+            const unsigned int w_cur = t_base[kw * 32];
+            const unsigned long long win =
+                ((unsigned long long)w_prev << 32) | (unsigned long long)w_cur;
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const unsigned short state =
+                    (unsigned short)((win >> (24 - sub * 8)) & 0xFFFFu);
+                gr_tb_accum_step<COUNT>(lut64k[state], step++, s_a4, count, sumi);
+            }
+            w_prev = w_cur;
+        }
+    } else if (rate == 6) {
+        unsigned int w_prev = t_base[26 * 32];
+        int step = 0;
+        for (int mb = 0; mb < 9; ++mb) {
+            const int b = mb * 3;
+            const unsigned int w1 = t_base[(b + 0) * 32];
+            const unsigned int w2 = t_base[(b + 1) * 32];
+            const unsigned int w3 = t_base[(b + 2) * 32];
+            const unsigned long long win01 =
+                ((unsigned long long)w_prev << 32) | (unsigned long long)w1;
+            const unsigned long long win12 =
+                ((unsigned long long)w1 << 32) | (unsigned long long)w2;
+            const unsigned long long win23 =
+                ((unsigned long long)w2 << 32) | (unsigned long long)w3;
+            #pragma unroll
+            for (int s = 0; s < 5; ++s) {
+                const unsigned short state = (unsigned short)((win01 >> (26 - s * 6)) & 0xFFFFu);
+                gr_tb_accum_step<COUNT>(lut64k[state], step++, s_a4, count, sumi);
+            }
+            #pragma unroll
+            for (int s = 0; s < 5; ++s) {
+                const unsigned short state = (unsigned short)((win12 >> (28 - s * 6)) & 0xFFFFu);
+                gr_tb_accum_step<COUNT>(lut64k[state], step++, s_a4, count, sumi);
+            }
+            #pragma unroll
+            for (int s = 0; s < 6; ++s) {
+                const unsigned short state = (unsigned short)((win23 >> (30 - s * 6)) & 0xFFFFu);
+                gr_tb_accum_step<COUNT>(lut64k[state], step++, s_a4, count, sumi);
+            }
+            w_prev = w3;
+        }
+    } else if (rate == 5) {
+        unsigned int w_prev = t_base[0];
+        int cur_w = 1;
+        unsigned int w_cur = t_base[32];
+        int bit_pos = 16;
+        for (int step = 0; step < 144; ++step) {
+            int end_off = bit_pos + 5;
+            if (end_off > 64) {
+                end_off -= 32;
+                w_prev = w_cur;
+                cur_w = (cur_w + 1 < 23) ? (cur_w + 1) : 0;
+                w_cur = t_base[cur_w * 32];
+            }
+            const unsigned long long win =
+                ((unsigned long long)w_prev << 32) | (unsigned long long)w_cur;
+            const unsigned short state =
+                (unsigned short)((win >> (64 - end_off)) & 0xFFFFu);
+            bit_pos = end_off;
+            if (bit_pos >= 64) {
+                bit_pos -= 32;
+                w_prev = w_cur;
+                cur_w = (cur_w + 1 < 23) ? (cur_w + 1) : 0;
+                w_cur = t_base[cur_w * 32];
+            }
+            gr_tb_accum_step<COUNT>(lut64k[state], step, s_a4, count, sumi);
+        }
+    } else {
+        // rate == 7 (odd, wpt == 32)
+        unsigned int w_prev = t_base[0];
+        int cur_w = 1;
+        unsigned int w_cur = t_base[32];
+        int bit_pos = 16;
+        for (int step = 0; step < 144; ++step) {
+            int end_off = bit_pos + 7;
+            if (end_off > 64) {
+                end_off -= 32;
+                w_prev = w_cur;
+                cur_w = (cur_w + 1 < wpt) ? (cur_w + 1) : 0;
+                w_cur = t_base[cur_w * 32];
+            }
+            const unsigned long long win =
+                ((unsigned long long)w_prev << 32) | (unsigned long long)w_cur;
+            const unsigned short state =
+                (unsigned short)((win >> (64 - end_off)) & 0xFFFFu);
+            bit_pos = end_off;
+            if (bit_pos >= 64) {
+                bit_pos -= 32;
+                w_prev = w_cur;
+                cur_w = (cur_w + 1 < wpt) ? (cur_w + 1) : 0;
+                w_cur = t_base[cur_w * 32];
+            }
+            gr_tb_accum_step<COUNT>(lut64k[state], step, s_a4, count, sumi);
+        }
+    }
+}
+
+// S1: 256-thread WG all-rate trellis MoE GEMV using 256 KB L2-resident lut64k.
+extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256_lut64k(
+    const signed char* __restrict__ A_i8,
+    const float* __restrict__ A_sc,
+    const unsigned int* __restrict__ tb_data,
+    const int* __restrict__ tb_index,
+    const float* __restrict__ tb_scale,
+    const unsigned int* __restrict__ lut64k,
+    const unsigned int* __restrict__ group_expert,
+    const unsigned int* __restrict__ group_count,
+    const unsigned int* __restrict__ group_slots,
+    const unsigned int* __restrict__ group_n_active,
+    float* __restrict__ C,
+    int k_top,
+    int rows,
+    int cols,
+    int a_per_token)
+{
+    const int g = blockIdx.y;
+    if (g >= (int)group_n_active[0]) return;
+
+    const int tid = threadIdx.x;
+    const int r = blockIdx.x * 256 + tid;
+    const bool valid_r = (r < rows);
+
+    const unsigned int e = group_expert[g];
+    const int count = (int)group_count[g];
+    const int word_off = tb_index[e * 2 + 0];
+    const int rate     = tb_index[e * 2 + 1];
+    const int wpt = gr_tb_words_per_tile(rate);
+    if (wpt == 0 || count <= 0) return;
+
+    __shared__ unsigned int s_slots[8];
+    __shared__ int s_a_rows[8];
+    if (tid < count) {
+        const unsigned int slot = group_slots[(size_t)g * 8u + tid];
+        s_slots[tid] = slot;
+        s_a_rows[tid] = a_per_token ? ((int)slot / k_top) : (int)slot;
+    }
+    __syncthreads();
+
+    const int tiles_per_row = cols / 576;
+    const int row_group = r >> 5;
+    const int row_in_group = r & 31;
+    const int group_stride = 32 * tiles_per_row * wpt;
+    const int tile_group_base = word_off + row_group * group_stride;
+    const float sc = valid_r ? tb_scale[(size_t)e * rows + r] : 0.0f;
+
+    __shared__ int s_a4[8][144];
+    __shared__ float s_asc[8];
+
+    float acc[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+
+    for (int t = 0; t < tiles_per_row; ++t) {
+        const int total_words = count * 144;
+        for (int idx = tid; idx < total_words; idx += 256) {
+            const int j = idx / 144;
+            const int w = idx - j * 144;
+            const int* a4_row = (const int*)(A_i8 + (size_t)s_a_rows[j] * cols + t * 576);
+            s_a4[j][w] = a4_row[w];
+        }
+        if (tid < count) {
+            s_asc[tid] = A_sc[(size_t)s_a_rows[tid] * tiles_per_row + t];
+        }
+        __syncthreads();
+
+        if (valid_r) {
+            const unsigned int* t_base = tb_data + tile_group_base + t * wpt * 32 + row_in_group;
+            if (count == 1) {
+                int sumi[1] = {0};
+                gr_tb_decode_tile_allrates_lut64k<1>(t_base, rate, wpt, lut64k, s_a4, 1, sumi);
+                acc[0] = fmaf((float)sumi[0], s_asc[0], acc[0]);
+            } else if (count == 2) {
+                int sumi[2] = {0, 0};
+                gr_tb_decode_tile_allrates_lut64k<2>(t_base, rate, wpt, lut64k, s_a4, 2, sumi);
+                acc[0] = fmaf((float)sumi[0], s_asc[0], acc[0]);
+                acc[1] = fmaf((float)sumi[1], s_asc[1], acc[1]);
+            } else if (count == 3) {
+                int sumi[3] = {0, 0, 0};
+                gr_tb_decode_tile_allrates_lut64k<3>(t_base, rate, wpt, lut64k, s_a4, 3, sumi);
+                acc[0] = fmaf((float)sumi[0], s_asc[0], acc[0]);
+                acc[1] = fmaf((float)sumi[1], s_asc[1], acc[1]);
+                acc[2] = fmaf((float)sumi[2], s_asc[2], acc[2]);
+            } else if (count == 4) {
+                int sumi[4] = {0, 0, 0, 0};
+                gr_tb_decode_tile_allrates_lut64k<4>(t_base, rate, wpt, lut64k, s_a4, 4, sumi);
+                acc[0] = fmaf((float)sumi[0], s_asc[0], acc[0]);
+                acc[1] = fmaf((float)sumi[1], s_asc[1], acc[1]);
+                acc[2] = fmaf((float)sumi[2], s_asc[2], acc[2]);
+                acc[3] = fmaf((float)sumi[3], s_asc[3], acc[3]);
+            } else {
+                int sumi[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                gr_tb_decode_tile_allrates_lut64k<8>(t_base, rate, wpt, lut64k, s_a4, count, sumi);
+                for (int j = 0; j < count; ++j) {
+                    acc[j] = fmaf((float)sumi[j], s_asc[j], acc[j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid_r) {
+        for (int j = 0; j < count; ++j) {
+            C[(size_t)s_slots[j] * rows + r] = acc[j] * sc;
+        }
+    }
+}
+
 // 256-thread WG all-rate (r=4..8) SWAR-negated expert-grouped trellis MoE GEMV.
 // Same 8.6 KB LDS as `allrates`, half the `lut_lds`/`s_a4` cooperative reloads per row.
 extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256(
@@ -5715,6 +5969,101 @@ pub fn launch_ghost_raven_neutrino_swiglu_rot_t_tb_i8_on_stream(
 
 /// Launch `grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256` (256-thread WG, SWAR r=4..8).
 #[allow(clippy::too_many_arguments)]
+/// Expand `trellis_codebook` (1024 x u32) into a cached 256 KB `lut64k` (65536 x u32)
+/// table on `device`, returning its device pointer.
+pub fn get_or_expand_tb_lut64k(
+    device: &RocmDevice,
+    codebook_ptr: u64,
+    stream: HipStream,
+) -> Result<u64> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    // Intentionally leaked `'static` GPU buffer (256 KB per `(ord, codebook_ptr)`).
+    static CACHE: OnceLock<Mutex<HashMap<(usize, u64), u64>>> = OnceLock::new();
+    let key = (device.ordinal(), codebook_ptr);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&ptr) = cache.lock().unwrap().get(&key) {
+        return Ok(ptr);
+    }
+    let buf = crate::RocmStorage::alloc_gpu(
+        &grim_tensor::Shape::new(vec![65536]),
+        grim_tensor::DType::U32,
+        &device.allocator_handle(),
+        device.ordinal(),
+    )?;
+    let lut64k_ptr = buf
+        .device_ptr
+        .ok_or_else(|| grim_tensor::error::Error::Backend("tb lut64k: missing device ptr".into()))?;
+    let mut cb = codebook_ptr;
+    let mut dst = lut64k_ptr;
+    device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_tb_expand_lut64k",
+        HipDim3::new(256, 1, 1),
+        HipDim3::new(256, 1, 1),
+        &mut [arg(&mut cb), arg(&mut dst)],
+        stream.cast(),
+        0,
+    ).map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+    std::mem::forget(buf);
+    cache.lock().unwrap().insert(key, lut64k_ptr);
+    Ok(lut64k_ptr)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_lut64k_on_stream(
+    device: &RocmDevice,
+    a_i8_ptr: u64,
+    a_sc_ptr: u64,
+    tb_data_ptr: u64,
+    tb_index_ptr: u64,
+    tb_scale_ptr: u64,
+    codebook_ptr: u64,
+    group_expert_ptr: u64,
+    group_count_ptr: u64,
+    group_slots_ptr: u64,
+    group_n_active_ptr: u64,
+    out_ptr: u64,
+    k_top: i32,
+    total_k: i32,
+    rows: i32,
+    cols: i32,
+    a_per_token: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let lut64k_ptr = get_or_expand_tb_lut64k(device, codebook_ptr, stream)?;
+    let grid_x = ((rows + 255) / 256).max(1) as u32;
+    let grid_y = total_k.max(1) as u32;
+    let mut ai = a_i8_ptr;
+    let mut asc = a_sc_ptr;
+    let mut dp = tb_data_ptr;
+    let mut ip = tb_index_ptr;
+    let mut sp = tb_scale_ptr;
+    let mut cp = lut64k_ptr;
+    let mut ge = group_expert_ptr;
+    let mut gc = group_count_ptr;
+    let mut gs = group_slots_ptr;
+    let mut gn = group_n_active_ptr;
+    let mut op = out_ptr;
+    let mut kt = k_top;
+    let mut rr = rows;
+    let mut cc = cols;
+    let mut apt = a_per_token;
+    let mut params = [
+        arg(&mut ai), arg(&mut asc), arg(&mut dp), arg(&mut ip), arg(&mut sp),
+        arg(&mut cp), arg(&mut ge), arg(&mut gc), arg(&mut gs), arg(&mut gn),
+        arg(&mut op), arg(&mut kt), arg(&mut rr), arg(&mut cc), arg(&mut apt),
+    ];
+    device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256_lut64k",
+        HipDim3::new(grid_x, grid_y, 1),
+        HipDim3::new(256, 1, 1),
+        &mut params,
+        stream.cast(),
+        0,
+    )?;
+    Ok(())
+}
+
 pub fn launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_on_stream(
     device: &RocmDevice,
     a_i8_ptr: u64,

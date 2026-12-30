@@ -805,25 +805,7 @@ impl RocmDevice {
             )));
         }
 
-        let mut handle_cache = None;
-        // Attempt to create rocblas handle lazily on first op if needed.
-        unsafe {
-            let mut h: RocblasHandle = RocblasHandle(std::ptr::null_mut());
-            let status = rocblas_create_handle(&mut h);
-            if status == rocblas_status_success {
-                if std::env::var_os("GRIM_ROCBLAS_DETERMINISTIC").is_some() {
-                    let atomics_mode = crate::rocblas_atomics_not_allowed;
-                    let a_status = crate::rocblas_set_atomics_mode(h, atomics_mode);
-                    if a_status != crate::rocblas_status_success {
-                        eprintln!(
-                            "[grim-backend-rocm] warning: rocblas_set_atomics_mode returned {}",
-                            a_status
-                        );
-                    }
-                }
-                handle_cache = Some(h);
-            }
-        }
+        let handle_cache = None;
 
         // Query device attributes for Wavefront size correctness gate.
         let mut warp_size = 32; // Default to W32 (RDNA) fallback
@@ -1781,7 +1763,7 @@ impl RocmDevice {
         }
         let stream = cs.unwrap();
         // Canonical rocBLAS graph-capture pattern: bind the handle to the capture
-        if let Ok(h) = self.get_rocblas_handle() {
+        if let Some(h) = self.existing_rocblas_handle() {
             unsafe {
                 let _ = rocblas_set_stream(h, stream);
             }
@@ -1892,7 +1874,7 @@ impl RocmDevice {
         match cache.get(key) {
             Some(g) => {
                 // Bind rocblas to the replay stream so its captured GEMM node executes there.
-                if let Ok(h) = self.get_rocblas_handle() {
+                if let Some(h) = self.existing_rocblas_handle() {
                     unsafe {
                         let _ = rocblas_set_stream(h, stream);
                     }
@@ -2898,6 +2880,15 @@ impl RocmDevice {
             devices.push(RocmDevice::new(i as usize));
         }
         Ok(devices)
+    }
+
+    /// Return the rocBLAS handle if it has already been lazily created,
+    /// without forcing `rocblas_create_handle` (and its workspace allocation).
+    pub fn existing_rocblas_handle(&self) -> Option<RocblasHandle> {
+        *self
+            .handle_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn get_rocblas_handle(&self) -> Result<RocblasHandle> {

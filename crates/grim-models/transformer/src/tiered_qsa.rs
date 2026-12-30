@@ -57,7 +57,7 @@ use std::sync::{Mutex, OnceLock};
 use grim_backend_rocm::RocmDevice;
 use grim_core::error::{Error, Result};
 use grim_memory::{
-    CacheTier, KvBudgetLedger, KvTierAction, KvVramBudget, SharedSpillManager,
+    CacheTier, KvBudgetLedger, KvDemoteTarget, KvTierAction, KvVramBudget, SharedSpillManager,
     kv_plan_tiered_attention_step,
 };
 use grim_tensor::{CoreTensorOps, DType, Shape, Tensor};
@@ -203,18 +203,25 @@ fn tier_is_hot(tier: Option<CacheTier>) -> bool {
     }
 }
 
-fn retrieve_block(spill: &mut SharedSpillManager, block: usize) -> Result<(Vec<f32>, Vec<f32>)> {
-    spill.retrieve(block).and_then(|o| {
-        o.ok_or_else(|| {
-            Error::KvCache("tiered retrieve: cool/cold block missing from the spill manager".into())
-        })
-    })
+/// `GRIM_TIERED_KV_CODEC` gate for the certified cold codec (F4), per call.
+fn tiered_codec_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_TIERED_KV_CODEC").as_deref(),
+        Ok("1" | "true" | "on" | "yes")
+    )
 }
 
 /// Spill one block's K/V per its ledger target. Peer first; without an
 /// attached peer arena (`demote_to_peer` errors) fall back to pinned host
-/// RAM.
-fn spill_block(state: &mut TieredKvState, victim: usize, k: &[f32], v: &[f32]) -> Result<()> {
+/// RAM. `Cold` uses the certified codec when `GRIM_TIERED_KV_CODEC=1`,
+/// otherwise a raw NVMe demote.
+fn spill_block(
+    state: &mut TieredKvState,
+    victim: usize,
+    k: &[f32],
+    v: &[f32],
+    target: KvDemoteTarget,
+) -> Result<()> {
     if k.len() != state.block_elems || v.len() != state.block_elems {
         // Partial tail block: pad to the fixed spill geometry so the spill
         // manager's element contract holds. Padding is never attended: the
@@ -224,9 +231,9 @@ fn spill_block(state: &mut TieredKvState, victim: usize, k: &[f32], v: &[f32]) -
         let mut vp = v.to_vec();
         kp.resize(state.block_elems, 0.0);
         vp.resize(state.block_elems, 0.0);
-        return spill_block_padded(state, victim, &kp, &vp);
+        return spill_block_padded(state, victim, &kp, &vp, target);
     }
-    spill_block_padded(state, victim, k, v)
+    spill_block_padded(state, victim, k, v, target)
 }
 
 fn spill_block_padded(
@@ -234,15 +241,76 @@ fn spill_block_padded(
     victim: usize,
     k: &[f32],
     v: &[f32],
+    target: KvDemoteTarget,
 ) -> Result<()> {
-    if state.spill.demote_to_peer(victim, k, v).is_ok() {
-        return Ok(());
+    match target {
+        KvDemoteTarget::Peer => {
+            if state.spill.demote_to_peer(victim, k, v).is_ok() {
+                return Ok(());
+            }
+            // No peer arena attached: pinned-host fallback.
+            state
+                .spill
+                .demote_to_host(victim, k.to_vec(), v.to_vec())
+                .map_err(|e| Error::KvCache(format!("tiered demote block {victim}: {e}")))
+        }
+        KvDemoteTarget::Cool => state
+            .spill
+            .demote_to_host(victim, k.to_vec(), v.to_vec())
+            .map_err(|e| Error::KvCache(format!("tiered demote block {victim}: {e}"))),
+        KvDemoteTarget::Cold => {
+            if tiered_codec_enabled() {
+                let dim = state.block_elems / TIER_BLOCK_TOKENS;
+                let seed = 0x9E37_79B9_7F4A_7C15u64 ^ (victim as u64).wrapping_mul(0x1000_0000_01B3);
+                let blob = grim_kvquant::cold_codec::encode_block(k, v, dim, 4, 4, seed)
+                    .map_err(|e| Error::KvCache(format!("tiered cold codec encode: {e}")))?;
+                state
+                    .spill
+                    .demote_packed(victim, grim_kvquant::cold_codec::COLD_KV_FORMAT_ID, blob)
+                    .map_err(|e| Error::KvCache(format!("tiered demote packed {victim}: {e}")))?;
+                return state
+                    .spill
+                    .demote_packed_to_nvme(victim)
+                    .map_err(|e| Error::KvCache(format!("tiered packed nvme {victim}: {e}")));
+            }
+            state
+                .spill
+                .demote_to_host(victim, k.to_vec(), v.to_vec())
+                .map_err(|e| Error::KvCache(format!("tiered demote block {victim}: {e}")))?;
+            state
+                .spill
+                .demote_to_nvme(victim)
+                .map_err(|e| Error::KvCache(format!("tiered nvme {victim}: {e}")))
+        }
     }
-    // No peer arena attached (pre-F2): pinned-host fallback.
-    state
-        .spill
-        .demote_to_host(victim, k.to_vec(), v.to_vec())
-        .map_err(|e| Error::KvCache(format!("tiered demote block {victim}: {e}")))
+}
+
+/// Retrieve a block's K/V: raw host/NVMe via `retrieve`, or a packed
+/// certified-cold blob via `retrieve_packed` + codec decode (F4).
+fn retrieve_block(spill: &mut SharedSpillManager, block: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+    match spill.retrieve(block) {
+        Ok(Some(kv)) => return Ok(kv),
+        Ok(None) => {}
+        Err(e) => {
+            // A cold tier NVMe block may be a packed blob (no raw file).
+            if spill.get_tier(block) != Some(CacheTier::NvMe) {
+                return Err(e);
+            }
+        }
+    }
+    if let Some((fmt, bytes)) = spill.retrieve_packed(block)? {
+        if fmt != grim_kvquant::cold_codec::COLD_KV_FORMAT_ID {
+            return Err(Error::KvCache(format!(
+                "tiered retrieve: unknown packed format {fmt:#06x}"
+            )));
+        }
+        let (k, v, _dim, _n, _cert) = grim_kvquant::cold_codec::decode_block(&bytes)
+            .map_err(|e| Error::KvCache(format!("tiered retrieve: cold codec decode: {e}")))?;
+        return Ok((k, v));
+    }
+    Err(Error::KvCache(
+        "tiered retrieve: cool/cold block missing from the spill manager".into(),
+    ))
 }
 
 /// The tiered decode step driver. ALL attention math happens through
@@ -283,7 +351,7 @@ pub fn tiered_gather_attention<E: TieredEngine>(
         .collect();
     let actions = state.ledger.step(&hot_accessed, &[]);
     for action in &actions {
-        if let KvTierAction::Demote(victim, _target) = action {
+        if let KvTierAction::Demote(victim, target) = action {
             let lo = victim * TIER_BLOCK_TOKENS;
             let hi = ((victim + 1) * TIER_BLOCK_TOKENS).min(kv_len);
             if lo >= hi {
@@ -291,7 +359,7 @@ pub fn tiered_gather_attention<E: TieredEngine>(
             }
             let victim_tokens: Vec<usize> = (lo..hi).collect();
             let (k, v) = engine.gather_rows_host(&victim_tokens)?;
-            spill_block(state, *victim, &k, &v)?;
+            spill_block(state, *victim, &k, &v, *target)?;
         }
     }
 

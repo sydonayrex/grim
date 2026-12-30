@@ -3655,6 +3655,9 @@ impl Inkling2Loop {
                         rocm0.from_cpu(v, &Shape::new(vec![4, hidden]), grim_tensor::DType::F32).ok()
                     })
                     .collect();
+                if let Device::Rocm(ord) = device {
+                    grim_backend_rocm::RocmDevice::shared(ord as usize).empty_cache();
+                }
                 return Ok(Self {
                     cfg,
                     device: device.clone(),

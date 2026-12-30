@@ -272,11 +272,7 @@ impl DiskPrefixStore {
     }
 
     /// Atomically write checkpoint (`tmp -> fsync -> rename`) and enforce LRU disk budget.
-    pub fn save(
-        &self,
-        token_hash: u64,
-        ckpt: &PrefixCheckpoint,
-    ) -> std::io::Result<PathBuf> {
+    pub fn save(&self, token_hash: u64, ckpt: &PrefixCheckpoint) -> std::io::Result<PathBuf> {
         let final_path = self.checkpoint_path(ckpt.meta.model_fingerprint, token_hash);
         let tmp_path = final_path.with_extension("grimkv.tmp");
         let crc = crc32_ieee(&ckpt.kv_bytes, &ckpt.recurrent_bytes);
@@ -526,7 +522,10 @@ impl PrefixCheckpointV3 {
         if base + 2 * elems > self.kv.len() {
             return None;
         }
-        Some((&self.kv[base..base + elems], &self.kv[base + elems..base + 2 * elems]))
+        Some((
+            &self.kv[base..base + elems],
+            &self.kv[base + elems..base + 2 * elems],
+        ))
     }
 
     /// Assemble a full-prefix checkpoint from content-addressed blocks
@@ -718,11 +717,8 @@ impl DiskPrefixStore {
                 "prefix checkpoint v3: metadata/geometry/payload disagree (dtype must describe the payload)",
             ));
         }
-        let final_path = self.checkpoint_path_v3(
-            ckpt.meta.model_fingerprint,
-            ckpt.meta.env_hash,
-            token_hash,
-        );
+        let final_path =
+            self.checkpoint_path_v3(ckpt.meta.model_fingerprint, ckpt.meta.env_hash, token_hash);
         let tmp_path = final_path.with_extension("grimkv.tmp");
         // The payload is streamed, never materialized as one more full-size
         // byte copy: a saved prompt is already megabytes held by the caller.
@@ -768,9 +764,7 @@ impl DiskPrefixStore {
             w.write_all(&stage[..n])?;
             w.write_all(&ckpt.recurrent_bytes)?;
             w.flush()?;
-            w.into_inner()
-                .map_err(|e| e.into_error())?
-                .sync_all()?;
+            w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         }
         fs::rename(&tmp_path, &final_path)?;
         self.enforce_budget(&final_path)?;
@@ -1008,7 +1002,10 @@ impl PrefixBlockRecord {
         if base + 2 * elems > self.kv.len() {
             return None;
         }
-        Some((&self.kv[base..base + elems], &self.kv[base + elems..base + 2 * elems]))
+        Some((
+            &self.kv[base..base + elems],
+            &self.kv[base + elems..base + 2 * elems],
+        ))
     }
 
     pub fn validate(&self) -> bool {
@@ -1088,7 +1085,10 @@ pub struct ExactFromChain {
 }
 
 enum BackgroundSaveJob {
-    Save { token_hash: u64, ckpt: PrefixCheckpointV3 },
+    Save {
+        token_hash: u64,
+        ckpt: PrefixCheckpointV3,
+    },
     Chain {
         model_fp: u64,
         env_hash: u64,
@@ -1258,17 +1258,15 @@ impl BackgroundPrefixWriter {
         let bytes = job.bytes();
         // Reserve resident bytes first; a rejected reservation is a drop, not
         // a wait.
-        let reserved = self.queued_bytes.try_update(
-            Ordering::AcqRel,
-            Ordering::Acquire,
-            |cur| {
+        let reserved = self
+            .queued_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 if cur.saturating_add(bytes) <= self.byte_budget {
                     Some(cur + bytes)
                 } else {
                     None
                 }
-            },
-        );
+            });
         if reserved.is_err() {
             return SubmitOutcome::OverBudget;
         }
@@ -1449,19 +1447,15 @@ impl DiskPrefixStore {
         }
     }
 
-    pub fn block_path(
-        &self,
-        model_fp: u64,
-        env_hash: u64,
-        cumulative_hash: u64,
-    ) -> PathBuf {
+    pub fn block_path(&self, model_fp: u64, env_hash: u64, cumulative_hash: u64) -> PathBuf {
         self.dir.join(format!(
             "{model_fp:016x}_{env_hash:016x}_{cumulative_hash:016x}.grimblk"
         ))
     }
 
     pub fn has_block(&self, model_fp: u64, env_hash: u64, cumulative_hash: u64) -> bool {
-        self.block_path(model_fp, env_hash, cumulative_hash).exists()
+        self.block_path(model_fp, env_hash, cumulative_hash)
+            .exists()
     }
 
     /// Serialize one block file: (final path, full file bytes).
@@ -1564,8 +1558,7 @@ impl DiskPrefixStore {
         let kv_len = u64_at(56..64) as usize;
         let stored_crc = u32_at(64..68);
         let expected_kv_len = geometry.payload_f32_len().and_then(|n| n.checked_mul(4));
-        let expected_file_len = expected_kv_len
-            .and_then(|kv| kv.checked_add(BLOCK_HEADER_BYTES));
+        let expected_file_len = expected_kv_len.and_then(|kv| kv.checked_add(BLOCK_HEADER_BYTES));
         if expected_kv_len != Some(kv_len) || expected_file_len != Some(file_len) {
             let _ = fs::remove_file(&path);
             return Ok(None);
@@ -1691,10 +1684,11 @@ pub fn install_block_chain(
     if blocks == 0 {
         return Ok(0);
     }
-    if chain[..blocks]
-        .iter()
-        .any(|b| b.geometry.num_layers != g.num_layers || b.geometry.page_size != g.page_size || b.geometry.stride != g.stride)
-    {
+    if chain[..blocks].iter().any(|b| {
+        b.geometry.num_layers != g.num_layers
+            || b.geometry.page_size != g.page_size
+            || b.geometry.stride != g.stride
+    }) {
         return Err(Error::KvCache(
             "block chain mixes geometries; refusing to install".into(),
         ));
@@ -1764,7 +1758,8 @@ mod tests {
 
     #[test]
     fn roundtrip_and_negative_gates() {
-        let dir = std::env::temp_dir().join(format!("grim_prefix_store_test_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("grim_prefix_store_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = DiskPrefixStore::new(&dir, 4096).unwrap();
         let th = hash_tokens_u64(&[1, 2, 3, 4]);
@@ -1772,21 +1767,39 @@ mod tests {
 
         // 1. Atomic save + exact load
         let path = store.save(th, &ckpt).unwrap();
-        let loaded = store.load(0x1111, PrefixKvDtype::Q8_1, th).unwrap().unwrap();
+        let loaded = store
+            .load(0x1111, PrefixKvDtype::Q8_1, th)
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded, ckpt);
 
         // 2. Negative gate: model fingerprint mismatch -> fail-closed None
-        assert!(store.load(0x2222, PrefixKvDtype::Q8_1, th).unwrap().is_none());
+        assert!(
+            store
+                .load(0x2222, PrefixKvDtype::Q8_1, th)
+                .unwrap()
+                .is_none()
+        );
 
         // 3. Negative gate: KV dtype mismatch -> fail-closed None
-        assert!(store.load(0x1111, PrefixKvDtype::F16, th).unwrap().is_none());
+        assert!(
+            store
+                .load(0x1111, PrefixKvDtype::F16, th)
+                .unwrap()
+                .is_none()
+        );
 
         // 4. Negative gate: CRC32 corruption -> unlinks & returns None
         let mut raw = fs::read(&path).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 0xFF;
         fs::write(&path, &raw).unwrap();
-        assert!(store.load(0x1111, PrefixKvDtype::Q8_1, th).unwrap().is_none());
+        assert!(
+            store
+                .load(0x1111, PrefixKvDtype::Q8_1, th)
+                .unwrap()
+                .is_none()
+        );
         assert!(!path.exists(), "corrupted checkpoint must be unlinked");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1794,14 +1807,28 @@ mod tests {
 
     #[test]
     fn lru_budget_evicts_oldest_file() {
-        let dir = std::env::temp_dir().join(format!("grim_prefix_store_lru_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("grim_prefix_store_lru_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         // Budget fits 1 checkpoint (~444 B) but not 2 (~888 B)
         let store = DiskPrefixStore::new(&dir, 600).unwrap();
-        let p1 = store.save(hash_tokens_u64(&[1]), &sample_ckpt(0x1, PrefixKvDtype::Q8_1)).unwrap();
+        let p1 = store
+            .save(
+                hash_tokens_u64(&[1]),
+                &sample_ckpt(0x1, PrefixKvDtype::Q8_1),
+            )
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let p2 = store.save(hash_tokens_u64(&[2]), &sample_ckpt(0x1, PrefixKvDtype::Q8_1)).unwrap();
-        assert!(!p1.exists(), "oldest checkpoint should be evicted under disk budget");
+        let p2 = store
+            .save(
+                hash_tokens_u64(&[2]),
+                &sample_ckpt(0x1, PrefixKvDtype::Q8_1),
+            )
+            .unwrap();
+        assert!(
+            !p1.exists(),
+            "oldest checkpoint should be evicted under disk budget"
+        );
         assert!(p2.exists(), "newest checkpoint must be retained");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1877,10 +1904,8 @@ mod tests {
     /// chain it just wrote (no second copy on the prefill thread).
     #[test]
     fn writer_assembles_exact_checkpoint_from_chain() {
-        let dir = std::env::temp_dir().join(format!(
-            "grim_prefix_writer_exact_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("grim_prefix_writer_exact_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = DiskPrefixStore::new(&dir, 1 << 20).unwrap();
         let writer = BackgroundPrefixWriter::spawn(dir.clone(), 1 << 20, 4, 1 << 20).unwrap();
@@ -1923,7 +1948,10 @@ mod tests {
         assert_eq!(loaded.kv[0], 0.25);
         assert_eq!(loaded.kv[16 * 16 * 2], 0.75);
         for (h, _) in &chain {
-            assert!(store.block_path(0xAA, 0xBB, *h).exists(), "chain block landed");
+            assert!(
+                store.block_path(0xAA, 0xBB, *h).exists(),
+                "chain block landed"
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1946,7 +1974,10 @@ mod tests {
         let chain: Vec<(u64, PrefixBlockRecord)> =
             (0..4).map(|i| (i as u64, test_record(i as f32))).collect();
         // Half-budget fits all 4 blocks -> one job.
-        assert_eq!(split_chain_for_budget(chain.clone(), 8192).unwrap().len(), 1);
+        assert_eq!(
+            split_chain_for_budget(chain.clone(), 8192).unwrap().len(),
+            1
+        );
         // Fits 2 per job -> 2 jobs, order preserved.
         let chunks = split_chain_for_budget(chain.clone(), 4096).unwrap();
         assert_eq!(chunks.len(), 2);
@@ -1962,10 +1993,8 @@ mod tests {
 
     #[test]
     fn dead_writer_slot_is_respawned() {
-        let dir = std::env::temp_dir().join(format!(
-            "grim_prefix_writer_respawn_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("grim_prefix_writer_respawn_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = DiskPrefixStore::new(&dir, 1 << 20).unwrap();
         let (tx, _rx) = std::sync::mpsc::sync_channel::<BackgroundSaveJob>(1);
@@ -1983,10 +2012,8 @@ mod tests {
 
     #[test]
     fn budget_hard_bound_never_deletes_the_chain_root() {
-        let dir = std::env::temp_dir().join(format!(
-            "grim_prefix_budget_root_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("grim_prefix_budget_root_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         // Two 2048-byte blocks (4096 B); even ONE block exceeds the budget.
         let store = DiskPrefixStore::new(&dir, 1000).unwrap();

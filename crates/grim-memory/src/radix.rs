@@ -308,8 +308,8 @@ impl RadixTree {
                 child_node.ref_count += 1;
                 match decoded {
                     Some(decoded) => {
-                        let same_text = child_node.decoded_block.as_deref()
-                            == Some(decoded.as_slice());
+                        let same_text =
+                            child_node.decoded_block.as_deref() == Some(decoded.as_slice());
                         if child_node.decoded_block.is_none() {
                             child_node.decoded_block = Some(decoded);
                             child_node.token_ids = tokens
@@ -432,10 +432,7 @@ impl RadixTree {
     /// load-bearing: a match that ends mid-token makes the rewritten prompt
     /// duplicate the straddling token's bytes.
     #[doc(hidden)]
-    pub fn match_prefix_decoded_unbounded(
-        &self,
-        incoming_pieces: &[&[u8]],
-    ) -> DecodedPrefixMatch {
+    pub fn match_prefix_decoded_unbounded(&self, incoming_pieces: &[&[u8]]) -> DecodedPrefixMatch {
         self.walk_decoded(incoming_pieces, usize::MAX, false)
     }
 
@@ -475,8 +472,7 @@ impl RadixTree {
                 // The caller may only splice at a boundary of BOTH sequences.
                 let boundary = boundaries.partition_point(|&b| b < end);
                 if require_boundary
-                    && (boundaries.get(boundary) != Some(&end)
-                        || boundary > max_incoming_tokens)
+                    && (boundaries.get(boundary) != Some(&end) || boundary > max_incoming_tokens)
                 {
                     continue;
                 }
@@ -916,11 +912,7 @@ mod tests {
         let cached_tokens: Vec<u32> = (0..32).collect();
         let block0 = b"the quick brown".to_vec();
         let block1 = b" fox jumps over".to_vec();
-        tree.insert_decoded(
-            &cached_tokens,
-            &[block0.clone(), block1.clone()],
-            &[10, 11],
-        );
+        tree.insert_decoded(&cached_tokens, &[block0.clone(), block1.clone()], &[10, 11]);
         // Token-id matching on a re-tokenized prompt misses (different ids)...
         let retokenized: Vec<u32> = (1000..1032).collect();
         assert_eq!(tree.match_prefix(&retokenized), (vec![], 0));
@@ -931,8 +923,10 @@ mod tests {
         assert_eq!(hit.incoming_tokens, 2);
         assert_eq!(hit.matched_bytes, 30, "text identity at the match end");
         // A different text diverges at the first block.
-        let partial =
-            tree.match_prefix_decoded(&[b"the quick brown".as_slice(), b" cat".as_slice()], usize::MAX);
+        let partial = tree.match_prefix_decoded(
+            &[b"the quick brown".as_slice(), b" cat".as_slice()],
+            usize::MAX,
+        );
         assert_eq!(partial.blocks, vec![10]);
         assert_eq!(partial.cached_token_ids, (0..16).collect::<Vec<u32>>());
         assert_eq!(partial.incoming_tokens, 1);
@@ -974,11 +968,7 @@ mod tests {
     fn decoded_match_respects_the_max_incoming_tokens_cap() {
         let mut tree = RadixTree::new(16);
         let tokens: Vec<u32> = (0..32).collect();
-        tree.insert_decoded(
-            &tokens,
-            &[b"aaaa".to_vec(), b"bbbb".to_vec()],
-            &[1, 2],
-        );
+        tree.insert_decoded(&tokens, &[b"aaaa".to_vec(), b"bbbb".to_vec()], &[1, 2]);
         let pieces: [&[u8]; 4] = [b"aa", b"aa", b"bb", b"bb"];
         let hit = tree.match_prefix_decoded(&pieces, 2);
         assert_eq!(hit.blocks, vec![1], "only the first block fits the cap");
@@ -995,7 +985,11 @@ mod tests {
         tree.insert_decoded(&(100..116).collect::<Vec<u32>>(), &[b"same".to_vec()], &[3]);
         for _ in 0..32 {
             let hit = tree.match_prefix_decoded(&[b"same".as_slice()], usize::MAX);
-            assert_eq!(hit.blocks, vec![3], "lowest block id must win deterministically");
+            assert_eq!(
+                hit.blocks,
+                vec![3],
+                "lowest block id must win deterministically"
+            );
             assert_eq!(hit.cached_token_ids, (100..116).collect::<Vec<u32>>());
         }
     }

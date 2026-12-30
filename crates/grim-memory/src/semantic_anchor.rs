@@ -153,7 +153,11 @@ impl RecurrentCheckpointPool {
     /// session snapshot is model-defined and cannot be sized here, so the
     /// count cap remains its bound.
     pub fn set_byte_budget(&mut self, byte_budget: usize) {
-        self.byte_budget = if byte_budget == 0 { None } else { Some(byte_budget) };
+        self.byte_budget = if byte_budget == 0 {
+            None
+        } else {
+            Some(byte_budget)
+        };
         self.enforce_byte_budget();
     }
 
@@ -240,8 +244,9 @@ impl RecurrentCheckpointPool {
         // If this node already had a checkpoint, remove it first
         if let Some(old_id) = self.node_to_checkpoint.remove(&radix_node_id) {
             if let Some(old) = self.checkpoints.remove(&old_id) {
-                self.resident_bytes =
-                    self.resident_bytes.saturating_sub(Self::checkpoint_bytes(&old));
+                self.resident_bytes = self
+                    .resident_bytes
+                    .saturating_sub(Self::checkpoint_bytes(&old));
             }
         }
 
@@ -287,8 +292,9 @@ impl RecurrentCheckpointPool {
         // If this node already had a checkpoint, remove it first
         if let Some(old_id) = self.node_to_checkpoint.remove(&radix_node_id) {
             if let Some(old) = self.checkpoints.remove(&old_id) {
-                self.resident_bytes =
-                    self.resident_bytes.saturating_sub(Self::checkpoint_bytes(&old));
+                self.resident_bytes = self
+                    .resident_bytes
+                    .saturating_sub(Self::checkpoint_bytes(&old));
             }
         }
 
@@ -337,8 +343,9 @@ impl RecurrentCheckpointPool {
     pub fn invalidate_node(&mut self, radix_node_id: usize) -> Option<CheckpointId> {
         if let Some(cp_id) = self.node_to_checkpoint.remove(&radix_node_id) {
             if let Some(cp) = self.checkpoints.remove(&cp_id) {
-                self.resident_bytes =
-                    self.resident_bytes.saturating_sub(Self::checkpoint_bytes(&cp));
+                self.resident_bytes = self
+                    .resident_bytes
+                    .saturating_sub(Self::checkpoint_bytes(&cp));
             }
             Some(cp_id)
         } else {
@@ -361,8 +368,9 @@ impl RecurrentCheckpointPool {
         if let Some((cold_id, _)) = coldest {
             if let Some(cp) = self.checkpoints.remove(&cold_id) {
                 self.node_to_checkpoint.remove(&cp.radix_node_id);
-                self.resident_bytes =
-                    self.resident_bytes.saturating_sub(Self::checkpoint_bytes(&cp));
+                self.resident_bytes = self
+                    .resident_bytes
+                    .saturating_sub(Self::checkpoint_bytes(&cp));
                 return Some(cold_id);
             }
         }
@@ -491,7 +499,11 @@ impl DualRecurrentSlot {
 
     /// Seed the committed state and synchronize the draft copy.
     pub fn seed_committed(&mut self, data: &[f32]) {
-        assert_eq!(data.len(), self.committed.len(), "seed_committed length mismatch");
+        assert_eq!(
+            data.len(),
+            self.committed.len(),
+            "seed_committed length mismatch"
+        );
         self.committed.copy_from_slice(data);
         self.draft.copy_from_slice(data);
     }

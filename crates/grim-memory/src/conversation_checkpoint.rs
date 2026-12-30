@@ -120,7 +120,11 @@ impl ConversationCheckpointCache {
 
     /// Install (or clear, with `0`) the resident-byte budget and enforce it.
     pub fn set_byte_budget(&mut self, byte_budget: usize) {
-        self.byte_budget = if byte_budget == 0 { None } else { Some(byte_budget) };
+        self.byte_budget = if byte_budget == 0 {
+            None
+        } else {
+            Some(byte_budget)
+        };
         self.enforce_byte_budget();
     }
 
@@ -159,7 +163,9 @@ impl ConversationCheckpointCache {
                 .map(|(i, _)| i)
                 .unwrap_or(0);
             let removed = self.entries.remove(idx);
-            self.resident_bytes = self.resident_bytes.saturating_sub(Self::entry_bytes(&removed));
+            self.resident_bytes = self
+                .resident_bytes
+                .saturating_sub(Self::entry_bytes(&removed));
         }
     }
 
@@ -217,13 +223,15 @@ impl ConversationCheckpointCache {
                         return;
                     }
                     let removed = self.entries.remove(min_idx);
-                    self.resident_bytes =
-                        self.resident_bytes.saturating_sub(Self::entry_bytes(&removed));
+                    self.resident_bytes = self
+                        .resident_bytes
+                        .saturating_sub(Self::entry_bytes(&removed));
                 }
             } else {
                 let removed = self.entries.remove(0);
-                self.resident_bytes =
-                    self.resident_bytes.saturating_sub(Self::entry_bytes(&removed));
+                self.resident_bytes = self
+                    .resident_bytes
+                    .saturating_sub(Self::entry_bytes(&removed));
             }
         }
         let entry = ConversationCheckpoint {
@@ -298,7 +306,11 @@ impl DivergenceSignatureRing {
     /// Compare `prev` and `curr` prompts; if they diverge inside `prev` with at least
     /// `sig_len` remaining tokens, record `prev[div_pos..div_pos + sig_len]`.
     pub fn observe_prompt_pair(&mut self, prev: &[u32], curr: &[u32]) {
-        let common = prev.iter().zip(curr.iter()).take_while(|(a, b)| a == b).count();
+        let common = prev
+            .iter()
+            .zip(curr.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
         if common > 0 && common + self.sig_len <= prev.len() {
             let sig = prev[common..common + self.sig_len].to_vec();
             self.sigs.retain(|s| s != &sig);

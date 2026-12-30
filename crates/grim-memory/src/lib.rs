@@ -97,6 +97,7 @@ pub use grim_kvquant::moment_box::{
     AttentionPartial as KvAttentionPartial,
 };
 pub use grim_scheduler::{
+    DemoteTarget as KvDemoteTarget,
     plan_tiered_attention_step as kv_plan_tiered_attention_step, KvBudgetLedger, KvVramBudget,
     TierAction as KvTierAction,
 };

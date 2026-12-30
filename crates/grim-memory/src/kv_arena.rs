@@ -233,7 +233,11 @@ pub fn f16_to_f32(bits: u16) -> f32 {
 pub fn pack_k8_block(vals: &[f32]) -> [u8; K8_BLOCK_BYTES] {
     assert_eq!(vals.len(), KVQ_HEAD_BLOCK, "K8 block is 32 values");
     let amax = vals.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    let d = if amax / 127.0 > 1e-30 { amax / 127.0 } else { 1e-30 };
+    let d = if amax / 127.0 > 1e-30 {
+        amax / 127.0
+    } else {
+        1e-30
+    };
     let mut out = [0u8; K8_BLOCK_BYTES];
     out[..2].copy_from_slice(&f32_to_f16_rne(d).to_le_bytes());
     // Bytes 2..4 stay zero: the kernel stores a zero f16 sum ("pad").
@@ -493,8 +497,14 @@ mod tests {
                     KvArenaFormat::K8V4 | KvArenaFormat::Kv4 => {
                         let kb = pack_k8_row(kr).unwrap();
                         let vb = pack_v4_row(vr).unwrap();
-                        assert_eq!(kb.len(), QWEN4_N_KV * (QWEN4_HEAD_DIM / 32) * K8_BLOCK_BYTES);
-                        assert_eq!(vb.len(), QWEN4_N_KV * (QWEN4_HEAD_DIM / 32) * V4_BLOCK_BYTES);
+                        assert_eq!(
+                            kb.len(),
+                            QWEN4_N_KV * (QWEN4_HEAD_DIM / 32) * K8_BLOCK_BYTES
+                        );
+                        assert_eq!(
+                            vb.len(),
+                            QWEN4_N_KV * (QWEN4_HEAD_DIM / 32) * V4_BLOCK_BYTES
+                        );
                         let kd = unpack_k8_row(&kb).unwrap();
                         let vd = unpack_v4_row(&vb).unwrap();
                         // Rounding costs half a step; the f16 scale costs up
@@ -566,7 +576,10 @@ mod tests {
         assert_eq!(permuted.gather(&arena_perm, row_bytes, rows).unwrap(), base);
 
         // The rows really moved: the two arenas differ.
-        assert_ne!(arena, arena_perm, "fixture is vacuous: permutation changed nothing");
+        assert_ne!(
+            arena, arena_perm,
+            "fixture is vacuous: permutation changed nothing"
+        );
     }
 
     /// Page-size independence: whatever page size the table uses, gathering
@@ -599,7 +612,10 @@ mod tests {
             arenas.push(arena);
             outputs.push(page_size);
         }
-        assert!(outputs.len() >= 2, "at least two page sizes must be expressible");
+        assert!(
+            outputs.len() >= 2,
+            "at least two page sizes must be expressible"
+        );
         // Non-vacuous: the physical placement really differs by page size.
         assert_ne!(&arenas[0], arenas.last().unwrap());
     }
@@ -612,15 +628,26 @@ mod tests {
         let (nkv, hd, cap) = (QWEN4_N_KV, QWEN4_HEAD_DIM, 4096usize);
         let k8 = KvArenaFormat::K8V4;
         assert_eq!(k8.bytes_per_token(nkv, hd), nkv * (hd / 32) * (36 + 20));
-        assert_eq!(k8.bytes_per_token(nkv, hd), 896, "Qwen4 K8V4 is 896 B/token");
+        assert_eq!(
+            k8.bytes_per_token(nkv, hd),
+            896,
+            "Qwen4 K8V4 is 896 B/token"
+        );
 
         let f32fmt = KvArenaFormat::DenseF32;
         assert_eq!(f32fmt.bytes_per_token(nkv, hd), 2 * nkv * hd * 4);
-        assert_eq!(f32fmt.bytes_per_token(nkv, hd), 4096, "Qwen4 dense is 4 KiB/token");
+        assert_eq!(
+            f32fmt.bytes_per_token(nkv, hd),
+            4096,
+            "Qwen4 dense is 4 KiB/token"
+        );
 
         // O6: KV bytes/token <= 0.6x the dense baseline.
         let ratio = k8.bytes_per_token(nkv, hd) as f64 / f32fmt.bytes_per_token(nkv, hd) as f64;
-        assert!(ratio <= 0.6, "K8V4/dense = {ratio} exceeds the O6 0.6x ceiling");
+        assert!(
+            ratio <= 0.6,
+            "K8V4/dense = {ratio} exceeds the O6 0.6x ceiling"
+        );
 
         // With the mirror kept, the dense pair dominates the allocation.
         let packed = plan_arena(k8, cap, nkv, hd, false);
@@ -642,7 +669,10 @@ mod tests {
     #[test]
     fn format_selection_is_geometry_driven() {
         assert_eq!(KvArenaFormat::for_head_dim(256, false), KvArenaFormat::K8V4);
-        assert_eq!(KvArenaFormat::for_head_dim(256, true), KvArenaFormat::DenseF32);
+        assert_eq!(
+            KvArenaFormat::for_head_dim(256, true),
+            KvArenaFormat::DenseF32
+        );
         for hd in [64usize, 128, 192, 512] {
             assert_eq!(
                 KvArenaFormat::for_head_dim(hd, false),
@@ -666,13 +696,22 @@ mod tests {
             assert_eq!(f32_to_f16_rne(v), bits, "encode {v}");
         }
         // Every pattern above is exactly representable, so decode is exact.
-        for (v, bits) in [(0.0f32, 0x0000u16), (1.0, 0x3C00), (-2.0, 0xC000), (0.5, 0x3800), (65504.0, 0x7BFF)] {
+        for (v, bits) in [
+            (0.0f32, 0x0000u16),
+            (1.0, 0x3C00),
+            (-2.0, 0xC000),
+            (0.5, 0x3800),
+            (65504.0, 0x7BFF),
+        ] {
             assert_eq!(f16_to_f32(bits), v, "decode {v}");
         }
         // Round trip through f16 stays within one f16 ulp.
         for v in [0.1f32, 1.0 / 127.0, 1e-5, 1234.5] {
             let back = f16_to_f32(f32_to_f16_rne(v));
-            assert!((back - v).abs() <= v.abs() * 2f32.powi(-10) + 1e-7, "{v} -> {back}");
+            assert!(
+                (back - v).abs() <= v.abs() * 2f32.powi(-10) + 1e-7,
+                "{v} -> {back}"
+            );
         }
     }
 }

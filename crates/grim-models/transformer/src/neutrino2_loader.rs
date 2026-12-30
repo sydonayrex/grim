@@ -1096,7 +1096,32 @@ pub fn dispatch_neutrino_tb_moe_i8(
         std::env::var("GRIM_TB_MOE_WG256").ok().as_deref(),
         Some("0" | "false" | "off" | "no")
     );
-    let res = if use_wg256 {
+    let use_lut64k = !matches!(
+        std::env::var("GRIM_TB_MOE_LUT64K").ok().as_deref(),
+        Some("0" | "false" | "off" | "no")
+    );
+    let res = if use_wg256 && use_lut64k {
+        grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_lut64k_on_stream(
+            rocm,
+            a_i8.device_ptr().unwrap_or(0),
+            a_sc.device_ptr().unwrap_or(0),
+            tb_data.device_ptr().unwrap_or(0),
+            tb_index.device_ptr().unwrap_or(0),
+            tb_scale.device_ptr().unwrap_or(0),
+            codebook.device_ptr().unwrap_or(0),
+            group_expert.device_ptr().unwrap_or(0),
+            group_count.device_ptr().unwrap_or(0),
+            group_slots.device_ptr().unwrap_or(0),
+            group_n_active.device_ptr().unwrap_or(0),
+            out.device_ptr().unwrap_or(0),
+            k_top,
+            total_k,
+            rows,
+            cols,
+            a_per_token,
+            rocm.active_stream().cast(),
+        )
+    } else if use_wg256 {
         grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_on_stream(
             rocm,
             a_i8.device_ptr().unwrap_or(0),

@@ -420,15 +420,13 @@ impl UseCappedResidentPolicy {
     pub fn keep_hottest(&self, keep: &[usize]) -> Vec<usize> {
         let mut v = keep.to_vec();
         v.sort_unstable_by(|a, b| {
-            self.look(*b)
-                .cmp(&self.look(*a))
-                .then_with(|| {
-                    self.last_seen
-                        .get(*b)
-                        .copied()
-                        .unwrap_or(0)
-                        .cmp(&self.last_seen.get(*a).copied().unwrap_or(0))
-                })
+            self.look(*b).cmp(&self.look(*a)).then_with(|| {
+                self.last_seen
+                    .get(*b)
+                    .copied()
+                    .unwrap_or(0)
+                    .cmp(&self.last_seen.get(*a).copied().unwrap_or(0))
+            })
         });
         v
     }
@@ -597,9 +595,7 @@ impl ResidentProfileFreq {
     }
 
     pub fn is_resident(&self, layer: usize, expert: usize) -> bool {
-        self.ranked
-            .get(layer)
-            .is_some_and(|v| v.contains(&expert))
+        self.ranked.get(layer).is_some_and(|v| v.contains(&expert))
     }
 
     /// Bounded selection-only bonus: rank 0 highest, decreasing; non-resident 0.
@@ -784,17 +780,14 @@ impl HeatProfile {
             return 0.0;
         }
         let row = self.counts(layer);
-        let hits: u64 = experts
-            .iter()
-            .filter_map(|&e| row.get(e))
-            .copied()
-            .sum();
+        let hits: u64 = experts.iter().filter_map(|&e| row.get(e)).copied().sum();
         hits as f64 / total as f64
     }
 
     /// Serialize to the versioned JSON artifact.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(128 + self.counts.iter().map(|r| r.len() * 6).sum::<usize>());
+        let mut out =
+            String::with_capacity(128 + self.counts.iter().map(|r| r.len() * 6).sum::<usize>());
         out.push_str("{\"version\":");
         out.push_str(&self.version.to_string());
         out.push_str(",\"provenance\":{\"source\":\"");
@@ -847,15 +840,18 @@ impl HeatProfile {
         let bad = |why: String| Error::Config(format!("heat profile: {why}"));
         let root = parse_json(text).map_err(bad)?;
         let fields = as_object(&root).ok_or_else(|| bad("top level is not an object".into()))?;
-        let version = as_int(obj_get(fields, "version").ok_or_else(|| bad("missing 'version'".into()))?)
-            .ok_or_else(|| bad("'version' is not an integer".into()))?;
+        let version =
+            as_int(obj_get(fields, "version").ok_or_else(|| bad("missing 'version'".into()))?)
+                .ok_or_else(|| bad("'version' is not an integer".into()))?;
         if version != HEAT_PROFILE_VERSION as i64 {
             return Err(Error::Config(format!(
                 "heat profile: unsupported version {version} (this build reads {HEAT_PROFILE_VERSION})"
             )));
         }
-        let prov_json = obj_get(fields, "provenance").ok_or_else(|| bad("missing 'provenance'".into()))?;
-        let prov_fields = as_object(prov_json).ok_or_else(|| bad("'provenance' is not an object".into()))?;
+        let prov_json =
+            obj_get(fields, "provenance").ok_or_else(|| bad("missing 'provenance'".into()))?;
+        let prov_fields =
+            as_object(prov_json).ok_or_else(|| bad("'provenance' is not an object".into()))?;
         let str_field = |key: &str| -> Result<String> {
             match obj_get(prov_fields, key) {
                 Some(JsonValue::Str(s)) => Ok(s.clone()),
@@ -865,7 +861,9 @@ impl HeatProfile {
         let num_field = |key: &str| -> Result<u64> {
             match obj_get(prov_fields, key).and_then(as_int) {
                 Some(v) if v >= 0 => Ok(v as u64),
-                _ => Err(bad(format!("provenance '{key}' missing or not a non-negative integer"))),
+                _ => Err(bad(format!(
+                    "provenance '{key}' missing or not a non-negative integer"
+                ))),
             }
         };
         let provenance = HeatProvenance {
@@ -892,7 +890,7 @@ impl HeatProfile {
                         return Err(bad(format!(
                             "'{key}' rows differ in length ({w} vs {})",
                             vals.len()
-                        )))
+                        )));
                     }
                     None => width = Some(vals.len()),
                     _ => {}
@@ -916,7 +914,9 @@ impl HeatProfile {
             .collect();
         let profile = Self::from_counts(counts, provenance)?;
         if stored_order != profile.order {
-            return Err(bad("'order' is not the most-used-first order of 'counts'".into()));
+            return Err(bad(
+                "'order' is not the most-used-first order of 'counts'".into()
+            ));
         }
         Ok(profile)
     }
@@ -924,7 +924,10 @@ impl HeatProfile {
     /// Write the artifact to `path`.
     pub fn save(&self, path: &std::path::Path) -> Result<()> {
         std::fs::write(path, self.to_json()).map_err(|e| {
-            Error::Config(format!("heat profile: cannot write {}: {e}", path.display()))
+            Error::Config(format!(
+                "heat profile: cannot write {}: {e}",
+                path.display()
+            ))
         })
     }
 
@@ -999,7 +1002,12 @@ impl DecayingHeat {
 
     /// Blended score for `(layer, expert)`: `prior_share * prior + (1 - prior_share) * live`.
     pub fn score(&self, layer: usize, expert: usize) -> f64 {
-        let live = self.live.get(layer).and_then(|r| r.get(expert)).copied().unwrap_or(0.0);
+        let live = self
+            .live
+            .get(layer)
+            .and_then(|r| r.get(expert))
+            .copied()
+            .unwrap_or(0.0);
         let prior = self
             .prior
             .as_ref()
@@ -1191,7 +1199,11 @@ impl JsonReader<'_> {
                 Ok(JsonValue::Null)
             }
             Some(b'-' | b'0'..=b'9') => self.int(),
-            other => Err(format!("unexpected {:?} at offset {}", other.map(|b| b as char), self.pos)),
+            other => Err(format!(
+                "unexpected {:?} at offset {}",
+                other.map(|b| b as char),
+                self.pos
+            )),
         }
     }
 
@@ -1227,7 +1239,7 @@ impl JsonReader<'_> {
                         "expected ',' or '}}' at offset {}, got {:?}",
                         self.pos,
                         other.map(|b| b as char)
-                    ))
+                    ));
                 }
             }
         }
@@ -1260,7 +1272,7 @@ impl JsonReader<'_> {
                         "expected ',' or ']' at offset {}, got {:?}",
                         self.pos,
                         other.map(|b| b as char)
-                    ))
+                    ));
                 }
             }
         }
@@ -1308,7 +1320,8 @@ impl JsonReader<'_> {
                                 .get(self.pos..self.pos + 4)
                                 .ok_or("short \\u escape")?;
                             let hex = std::str::from_utf8(hex).map_err(|_| "bad \\u escape")?;
-                            let code = u32::from_str_radix(hex, 16).map_err(|_| "bad \\u escape")?;
+                            let code =
+                                u32::from_str_radix(hex, 16).map_err(|_| "bad \\u escape")?;
                             self.pos += 4;
                             out.push(char::from_u32(code).ok_or("invalid \\u code point")?);
                         }
@@ -1330,8 +1343,7 @@ impl JsonReader<'_> {
         while matches!(self.peek(), Some(b'0'..=b'9')) {
             self.pos += 1;
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "bad integer")?;
+        let text = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad integer")?;
         let n: i64 = text.parse().map_err(|_| format!("bad integer '{text}'"))?;
         Ok(JsonValue::Int(n))
     }
@@ -1680,7 +1692,11 @@ pub fn plan_expert_tiers_with(
         take = vec![experts; layers];
     } else if !cfg.weighted {
         let per: u64 = (0..layers).map(cost).sum();
-        let k = if per == 0 { experts } else { (cfg.card_bytes / per) as usize };
+        let k = if per == 0 {
+            experts
+        } else {
+            (cfg.card_bytes / per) as usize
+        };
         take = vec![k.min(experts); layers];
     } else {
         let mut left = cfg.card_bytes - need;
@@ -2608,7 +2624,10 @@ mod tests {
         // A version this reader does not know is refused, naming the version.
         let bumped = json.replace("\"version\":1", "\"version\":99");
         let err = HeatProfile::from_json(&bumped).unwrap_err();
-        assert!(err.to_string().contains("99"), "err must name the version: {err}");
+        assert!(
+            err.to_string().contains("99"),
+            "err must name the version: {err}"
+        );
         // Malformed JSON and inconsistent order are refused.
         assert!(HeatProfile::from_json("{").is_err());
         let bad_order = json.replace("\"order\":[[2,4,0,1,3]", "\"order\":[[2,4,0,1,0]");
@@ -2705,9 +2724,7 @@ mod tests {
                     .sum::<u64>()
             })
             .sum();
-        assert!(
-            (weighted.expected_served_share() - card_picks as f64 / 110.0).abs() < 1e-9
-        );
+        assert!((weighted.expected_served_share() - card_picks as f64 / 110.0).abs() < 1e-9);
     }
 
     /// T3.2: slot assignment is size-aware - a slot in a layer with 4x the
@@ -2718,7 +2735,11 @@ mod tests {
         let h = heat(&[&[5, 5, 5], &[5, 5, 5]], "m", 1);
         // min-card = 100 + 400 = 500; 250 spare buys two cheap slots, no big one.
         let plan = plan_expert_tiers(&bm, &h, &ExpertTierPlanConfig::new(750, 1)).unwrap();
-        assert_eq!(plan.card_count(0), 3, "the 100-byte layer takes the spare bytes");
+        assert_eq!(
+            plan.card_count(0),
+            3,
+            "the 100-byte layer takes the spare bytes"
+        );
         assert_eq!(plan.card_count(1), 1, "a 400-byte slot does not fit");
         assert!(plan.card_bytes_used() <= 750);
     }
@@ -2753,7 +2774,11 @@ mod tests {
                     .collect()
             })
             .collect();
-        let h = heat(&counts.iter().map(Vec::as_slice).collect::<Vec<_>>(), "inkling2-mini", 8);
+        let h = heat(
+            &counts.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            "inkling2-mini",
+            8,
+        );
         let bm = byte_model(&vec![4 * 1024 * 1024; LAYERS]);
         let cfg = ExpertTierPlanConfig {
             card_bytes: 8 * 1024 * 1024 * 1024,
@@ -2768,10 +2793,21 @@ mod tests {
             ..Default::default()
         };
         let plan = plan_expert_tiers_with(&bm, &h, &cfg, &opts).expect("plan");
-        assert!(plan.expected_served_share() > 0.89, "served share: {}", plan.expected_served_share());
-        assert_eq!(plan.primary_count() + plan.secondary_count() + plan.pinned_count(), LAYERS * EXPERTS);
-        assert!(plan.primary_count() > 0 && plan.secondary_count() > 0,
-            "primary={} secondary={}", plan.primary_count(), plan.secondary_count());
+        assert!(
+            plan.expected_served_share() > 0.89,
+            "served share: {}",
+            plan.expected_served_share()
+        );
+        assert_eq!(
+            plan.primary_count() + plan.secondary_count() + plan.pinned_count(),
+            LAYERS * EXPERTS
+        );
+        assert!(
+            plan.primary_count() > 0 && plan.secondary_count() > 0,
+            "primary={} secondary={}",
+            plan.primary_count(),
+            plan.secondary_count()
+        );
         for l in 0..LAYERS {
             let min_primary = (0..EXPERTS)
                 .filter(|&e| plan.tier(l, e) == ExpertPlacementTier::PrimaryGpu)
@@ -2783,8 +2819,10 @@ mod tests {
                 .map(|e| h.counts(l)[e])
                 .max()
                 .unwrap_or(0);
-            assert!(min_primary >= max_offcard,
-                "layer {l}: cold primary {min_primary} below hot off-card {max_offcard}");
+            assert!(
+                min_primary >= max_offcard,
+                "layer {l}: cold primary {min_primary} below hot off-card {max_offcard}"
+            );
         }
     }
 
@@ -2941,7 +2979,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(pinned.min_card_per_layer(), 2, "pinned set raises the floor");
+        assert_eq!(
+            pinned.min_card_per_layer(),
+            2,
+            "pinned set raises the floor"
+        );
         assert_eq!(pinned.card_count(0), 2);
         assert_eq!(pinned.card_count(1), 2);
         // The pinned two are each layer's hottest experts, not arbitrary ones.
@@ -2993,8 +3035,8 @@ mod tests {
         let cfg = ExpertTierPlanConfig::new(500, 1); // floor 200 + 3 spare slots
 
         // Default: layer 0's second expert, then layer 1 twice.
-        let base = plan_expert_tiers_with(&bm, &h, &cfg, &ExpertTierPlanOptions::default())
-            .unwrap();
+        let base =
+            plan_expert_tiers_with(&bm, &h, &cfg, &ExpertTierPlanOptions::default()).unwrap();
         assert_eq!((base.card_count(0), base.card_count(1)), (2, 3));
 
         // min_gain above every remaining gain leaves the spare slots unspent.
@@ -3067,7 +3109,11 @@ mod tests {
         assert_eq!(plan.tier(0, 3), ExpertPlacementTier::PinnedRam);
         assert_eq!(plan.tier(0, 4), ExpertPlacementTier::NvmeSpill);
         assert_eq!(plan.tier(0, 5), ExpertPlacementTier::NvmeSpill);
-        assert_eq!(plan.host_bytes_used(), 300, "peer + pinned bytes are charged");
+        assert_eq!(
+            plan.host_bytes_used(),
+            300,
+            "peer + pinned bytes are charged"
+        );
         // Legacy default (no explicit tier budgets): host_bytes caps the peer
         // tier and no expert reaches pinned RAM - unchanged by this option.
         let legacy = plan_expert_tiers(&bm, &h, &cfg).unwrap();
@@ -3131,7 +3177,10 @@ mod tests {
             let _ = placement.record_hit_and_maybe_promote(0, 0);
         }
         let usage = placement.usage_counts();
-        assert_eq!(usage[0][0], 3, "usage is a pure routed-pick count: {usage:?}");
+        assert_eq!(
+            usage[0][0], 3,
+            "usage is a pure routed-pick count: {usage:?}"
+        );
         // A cold expert that promotes resets its hysteresis counter, but its
         // observed picks keep accumulating.
         let cold = (0..4)
@@ -3175,7 +3224,11 @@ mod tests {
             msg.contains("2 layers x 3 experts") && msg.contains("2 layers x 4 experts"),
             "refusal must name both shapes: {msg}"
         );
-        assert_eq!(before, snapshot(&placement), "refused plan must not move tiers");
+        assert_eq!(
+            before,
+            snapshot(&placement),
+            "refused plan must not move tiers"
+        );
         // apply_plan is the logging form of the same refusal: also a no-op,
         // never an NVMeSpill padding of the missing column.
         placement.apply_plan(&narrow);
@@ -3545,6 +3598,10 @@ impl TieredExpertPlacement {
                 }
             }
         }
-        if den == 0 { 0.0 } else { num as f64 / den as f64 }
+        if den == 0 {
+            0.0
+        } else {
+            num as f64 / den as f64
+        }
     }
 }
