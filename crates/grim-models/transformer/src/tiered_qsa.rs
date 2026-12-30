@@ -323,11 +323,28 @@ pub fn tiered_gather_attention<E: TieredEngine>(
         anchor = Some(engine.attend(GroupSource::Resident(&resident_sel), resident_sel.len())?);
     }
     for &(block, n) in &miss_blocks {
-        let (mut k, mut v) = retrieve_block(&mut state.spill, block)?;
-        // Trim tail-block padding: attend only the written tokens.
-        k.truncate(n * stride);
-        v.truncate(n * stride);
-        let b = engine.attend(GroupSource::Retrieved(k, v, n), n)?;
+        let (k, v) = retrieve_block(&mut state.spill, block)?;
+        // Attend ONLY the selected tokens of this block (same token set the
+        // off path attends); the retrieved block is a storage unit, not the
+        // attention set. Tail padding beyond `n` is ignored by the bounds.
+        let base = block * TIER_BLOCK_TOKENS;
+        let mut kk: Vec<f32> = Vec::new();
+        let mut vv: Vec<f32> = Vec::new();
+        for &t in &sorted_sel {
+            if t >= base && t < base + n {
+                let lo = (t - base) * stride;
+                let hi = lo + stride;
+                if hi <= k.len() && hi <= v.len() {
+                    kk.extend_from_slice(&k[lo..hi]);
+                    vv.extend_from_slice(&v[lo..hi]);
+                }
+            }
+        }
+        if kk.is_empty() {
+            continue;
+        }
+        let cnt = kk.len() / stride;
+        let b = engine.attend(GroupSource::Retrieved(kk, vv, cnt), cnt)?;
         anchor = Some(match anchor {
             Some(a) => {
                 engine.merge_into(a, b)?;

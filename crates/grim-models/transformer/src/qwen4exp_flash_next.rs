@@ -4894,9 +4894,11 @@ impl Qwen38FlashNextBlock {
                 // indexer_top_k` and every short context with `kv_len < r` or
                 // zero poolable blocks), skip indexer scoring/selection entirely
                 // and run `qkv_attention` directly on `arena.k`/`arena.v`.
+                let tiered_kv_on = crate::tiered_qsa::tiered_kv_enabled();
                 let qsa_direct_dense = seq_len <= 8
                     && dev_arena_ok
                     && !force_host_fallback
+                    && !tiered_kv_on
                     && qsa_geom
                         .as_ref()
                         .map(|g| {
@@ -4908,6 +4910,7 @@ impl Qwen38FlashNextBlock {
                     x.device().ordinal().and_then(grim_backend_rocm::RocmDevice::shared_if_alive);
                 let qsa_device_select_path = seq_len <= 8
                     && !qsa_direct_dense
+                    && !tiered_kv_on
                     && dev_arena_ok
                     && !force_host_fallback
                     && device_gather
