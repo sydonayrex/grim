@@ -440,7 +440,9 @@ impl<'a> RocmChunkEngine<'a> {
         n_tokens: usize,
         slot: u32,
     ) -> Result<()> {
-        let s = self.slots[slot as usize].as_ref().expect("live slot");
+        let s = self.slots[slot as usize].as_ref().ok_or_else(|| {
+            Error::Backend(format!("tiered attend: partial slot {slot} already consumed"))
+        })?;
         let q = rocm_storage_of(self.q_rope, "q_rope")?;
         let out = rocm_storage_of(&s.out, "slot out")?;
         let lse = rocm_storage_of(&s.lse, "slot lse")?;
@@ -583,8 +585,12 @@ impl TieredEngine for RocmChunkEngine<'_> {
             .zeros(&Shape::new(vec![1, self.num_heads]), DType::F32)
             .map_err(|e| Error::Backend(format!("tiered merge alloc: {e}")))?;
         {
-            let a_s = self.slots[a as usize].as_ref().expect("live slot a");
-            let b_s = self.slots[b as usize].as_ref().expect("live slot b");
+            let a_s = self.slots[a as usize].as_ref().ok_or_else(|| {
+                Error::Backend(format!("tiered merge: slot {a} already consumed"))
+            })?;
+            let b_s = self.slots[b as usize].as_ref().ok_or_else(|| {
+                Error::Backend(format!("tiered merge: slot {b} already consumed"))
+            })?;
             self.rocm
                 .launch_merge_attn_states(
                     rocm_storage_of(&a_s.out, "merge a out")?,
@@ -643,14 +649,24 @@ pub fn tiered_device_gather_attention(
         .device()
         .ordinal()
         .ok_or_else(|| Error::Backend("tiered gather: non-GPU device".into()))?;
+    let rocm = RocmDevice::shared_if_alive(ordinal)
+        .ok_or_else(|| Error::Backend("tiered gather: no live ROCm device".into()))?;
+    // The chunk kernel (grim_extend_attention_chunk) honors neither logit softcap
+    // nor ALiBi; with the gate on, a model that sets softcap would silently
+    // diverge from the off path. Fail loud instead.
+    if rocm.attn_logit_softcap() != 0.0 {
+        return Err(Error::Backend(format!(
+            "tiered gather: attn_logit_softcap={} unsupported by tiered chunk kernel",
+            rocm.attn_logit_softcap()
+        )));
+    }
     let mutex = tiered_state(num_kv_heads, head_dim)?;
     let step = {
         let mut guard = mutex
             .lock()
             .map_err(|_| Error::KvCache("tiered state mutex poisoned".into()))?;
         let engine = RocmChunkEngine {
-            rocm: RocmDevice::shared_if_alive(ordinal)
-                .ok_or_else(|| Error::Backend("tiered gather: no live ROCm device".into()))?,
+            rocm,
             q_rope,
             k_k8,
             v_v4,

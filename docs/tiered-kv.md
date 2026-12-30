@@ -235,6 +235,11 @@ commit). No GPU. Provenance: Lane H fix commits on top of
 Append-only. Lane W wired the production decode path; all validation here is
 host-mocked (NO GPU work — the ladder owns the GPU).
 
+> HISTORICAL: the revision-1 description below (host f64 resident partial,
+> `run_tiered_attention_step` / `TieredStepPlan`) is SUPERSEDED by
+> `### Lane W revision 2` further down — the on-path now runs all attention
+> math on card (chunk kernel + GPU merge). Read revision 2 as current.
+
 ### Call site (file:line at commit time)
 
 - `crates/grim-models/transformer/src/qwen4exp_flash_next.rs`,
@@ -386,3 +391,14 @@ in tiered wire`): ALL attention math is back on card.
 - Tests: 4 tiered tests green (device-path launch-counter proof added);
   transformer lib suite: 465 passed + the same 2 pre-existing
   `inkling2_loop` GPU-bank env failures; grim-backend-rocm compiles clean.
+
+### Lane W revision 3 (pre-ladder review fixes)
+
+- Ban compliance: the 3 `expect("live slot")` in `RocmChunkEngine` (`attend_rows`,
+  `merge_into`) are now `Err(Error::Backend(...))`.
+- Softcap guard: `tiered_device_gather_attention` returns `Err` when
+  `rocm.attn_logit_softcap() != 0.0` — chunk kernel honors no softcap (or
+  ALiBi); silent divergence guard if a future model sets it.
+- Known acceptable drift: scheduler `KvBudgetLedger` budget-promotion loop
+  mutates its internal sets even though the wire consumes only `Demote`.
+  Perf-only; `spill.get_tier` is authoritative for residency.
