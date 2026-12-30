@@ -508,3 +508,22 @@ Findings:
 - F4: Cold target -> cold_codec encode -> demote_packed + demote_packed_to_nvme
   (`GRIM_TIERED_KV_CODEC=1`); retrieve decodes packed blobs. Host-tested only;
   GPU cold path not exercised (needs peer+cool saturation).
+
+### Levers 1-5 (commit e1a3053f0, fd7dde636)
+
+| arm | env | ms/step | out vs F0 |
+|---|---|---|---|
+| F0 | tiered off | 29.56 | baseline |
+| F1 pressure | `=1` HOT=24 PEER=0 | 31.79 | SAME |
+| F1 no-pressure | `=1` HOT=4096 PEER=0 | 29.51 | SAME |
+
+- Before levers: F1 pressure 39.56 (+34%). After: 31.79 (+7.5%).
+- Lever 1+2: gate routed only when pressure (hot budget exceeded or block
+  non-hot); dense/device-select fast paths run untouched otherwise.
+- Lever 3: per-step launches collapsed to resident chunk + one combined miss
+  chunk + one merge.
+- Lever 4: partial-slot buffers pooled across steps keyed (ordinal, dim, heads).
+- Lever 5: demotion D2H batched into one gather for all victims.
+- Graph: decode graph now off only when gate on AND pressure predicted from
+  GRIM_KV_CACHE_LEN/GRIM_CONTEXT vs hot budget (a step-1 capture would
+  otherwise capture the non-tiered path and hide the wire).
