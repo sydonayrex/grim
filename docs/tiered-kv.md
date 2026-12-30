@@ -402,3 +402,64 @@ in tiered wire`): ALL attention math is back on card.
 - Known acceptable drift: scheduler `KvBudgetLedger` budget-promotion loop
   mutates its internal sets even though the wire consumes only `Demote`.
   Perf-only; `spill.get_tier` is authoritative for residency.
+
+## Lane F (ablation ladder: F0, F1 only)
+
+Append-only. Rungs F0 + F1 run; F2-F4 hooks confirmed absent (no
+`set_peer_arena` call site in the transformer/attention seam, no overlap /
+`page_in` closure, no `CertifiedColdGroup` production — all F2+ = 0 lines in
+`tiered_qsa.rs`).
+
+MEASURED 2026-12-29 ~19:48-20:10 CST. Provenance for EVERY row: commit
+`ed3cf5a8e20d6708e4d2dcf55a9ea9aa1ca81454` (HEAD, "fix(models): tiered wire
+ban + softcap guards"); binary `target/release/grim-cli` rebuilt from HEAD
+(`cargo build --release --bin grim-cli`, exit 0); model
+`models/Qwen4MoE/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (sha256
+`6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033`); GRIM_MTP=off;
+K8V4 arena, split 32/32 (both cards); `--raw --max-tokens 64 --temperature 0
+--repeat-penalty 1.0 --seed 42`; each run a single
+`flock /tmp/grim-gpu.lock timeout 300 ...`, amd-smi verified healthy before
+and after; 1.00 tok/step eager decode everywhere. Banner `kv.capacity` 4096
+(56 MB/card) at ctx 1915, 8192 (112 MB/card) at ctx 7658.
+
+| rung | ctx (tok) | env | ms/step | tok/s | TTFT ms | out vs F0 |
+|---|---|---|---|---|---|---|
+| A3 (reference, prior) | 1915 | MTP=off KV=4096 | 29.76 | 33.6 | 7028 | — |
+| F0 | 1915 | `GRIM_TIERED_KV=off` KV=4096 | 30.55 | 32.7 | 7275.07 | baseline (== A3 text) |
+| F1 | 1915 | `=1` HOT=24 PEER=0 KV=4096 | 29.95 | 33.4 | 6995.63 | IDENTICAL |
+| F0 @8k | 7658 | tiered off, KV=8192 | 966.30 | 1.0 | 25148.14 | control |
+| F1 @8k | 7658 | `=1` HOT=32 PEER=0, KV=8192 | 964.50 | 1.0 | 25177.59 | IDENTICAL |
+| F0 host-sel | 7658 | tiered off + `GRIM_QSA_DEVICE_SELECT=0` | 53.07 | 18.8 | 25136.66 | control |
+| F1 host-sel | 7658 | `=1` HOT=32 PEER=0 + DEVICE_SELECT=0 | 299.16 | 3.3 | 25214.26 | DIFFERS |
+| F1 host-sel nodemote | 7658 | `=1` HOT=4096 PEER=0 + DEVICE_SELECT=0 | 75.37 | 13.3 | 25102.76 | DIFFERS |
+
+Findings:
+- F0 inert: response text byte-identical to the A3 log (`/tmp/lane_m_a3.out` ==
+  `/tmp/lane_f_f0.out`); 30.55 vs 29.76 ms/step = +2.65% (single-run noise).
+- F1 at the A3 invocation never reaches the tiered wire. QSA `qsa_direct_dense`
+  fast path (`kv_len/4 <= indexer_top_k/4 = 512`, ctx 1915 -> 478) skips
+  indexer/selection entirely -> dense `qkv_attention`; no tiered scratch dir
+  (`/tmp/grim_tiered_kv_<pid>_8192`) appeared, so TieredKvState::new never ran.
+  Output identical to F0 by construction. Demote evidence: NO.
+- ctx 7658, default flags (GRIM_QSA_DEVICE_SELECT ON): same result — the
+  device-select path calls `launch_ghost_raven_qsa_gather_attend_k8v4_devidx`
+  directly and BYPASSES the gated `qsa_device_gather_attention_arena`. Gate
+  unreachable on default flags at any ctx. Demote evidence: NO.
+- Wire only reachable with `GRIM_QSA_DEVICE_SELECT=0` (host selection path):
+  spill scratch dir created, step cost 299.16 vs 53.07 ms/step (+246.1 ms,
+  x5.64). Demote cost isolated: HOT=32 299.16 vs HOT=4096 75.37 ms/step
+  (+223.8 ms/step) -> demote trigger FIRED on the pressure arm. Demote
+  evidence: YES (host-select arm only).
+- QUALITY GATE: FAIL on the only reachable arm. F1 host-sel response diverges
+  from F0 host-sel from the first generated line (F0-host: "## Summary: The
+  code is a Python function..."; F1-host: "## File:
+  src/main/java/.../OrderRepository.java"). Divergence also present with
+  demotion disabled (HOT=4096 vs F0-host) -> cause is the tiered wire itself
+  (block-granular selection/attention, not the retrieve path). Briefed arms
+  (ctx 1915) are byte-identical -> gate passes vacuously (wire inert).
+- Raw logs: /tmp/lane_f_f0.err, /tmp/lane_f_f1.err, /tmp/lane_f_f0_8k.err,
+  /tmp/lane_f_f1_8k.err, /tmp/lane_f_f0_host.err, /tmp/lane_f_f1_host.err,
+  /tmp/lane_f_f1_host_nodemote.err.
+- For the ladder owner: F1 as briefed is a no-op rung; the wire needs
+  `GRIM_QSA_DEVICE_SELECT=0` (or a gate wired into the device-select path) to
+  be exercised at all.
