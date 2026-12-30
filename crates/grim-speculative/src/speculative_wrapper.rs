@@ -144,8 +144,10 @@ fn greedy_accept_penalized(
             )
         })?;
         let pick = penalized_argmax_row(row, rp, &h);
-        if pick != penalized_argmax_row(row, 1.0, &h) {
-            engaged += 1;
+        if rp > 1.0 && std::env::var_os("GRIM_MTP_DEBUG").is_some() {
+            if pick != penalized_argmax_row(row, 1.0, &h) {
+                engaged += 1;
+            }
         }
         if pick == drafts[i] as usize {
             accepted += 1;
@@ -2558,32 +2560,38 @@ impl SpeculativeCausalLm {
                     // Fast path: when `v_out` lives on ROCm, run row-wise argmax on-device
                     // and copy back only `m * u32` (e.g. 20 bytes) instead of `m * vocab * 4` bytes.
                     let mut emitted = Vec::with_capacity(m);
-                    let dev_argmax: Option<Vec<u32>> = if let (
-                        grim_tensor::Device::Rocm(ord),
-                        Some(logits_ptr),
-                        Some(&vocab),
-                    ) = (v_out.device(), v_out.storage().device_ptr(), v_out.shape().dims().last())
-                    {
-                        if vocab == 0 {
-                            return Err(grim_core::Error::Config(
-                                "DFlash2 verify: zero vocab in device logits".into(),
-                            ));
+                    let rp = session.repeat_penalty();
+                    let need_penalty = rp > 1.0 && session.sampling_greedy();
+                    let dev_argmax: Option<Vec<u32>> = if !need_penalty {
+                        if let (
+                            grim_tensor::Device::Rocm(ord),
+                            Some(logits_ptr),
+                            Some(&vocab),
+                        ) = (v_out.device(), v_out.storage().device_ptr(), v_out.shape().dims().last())
+                        {
+                            if vocab == 0 {
+                                return Err(grim_core::Error::Config(
+                                    "DFlash2 verify: zero vocab in device logits".into(),
+                                ));
+                            }
+                            let rocm = grim_backend_rocm::RocmDevice::shared(*ord as usize);
+                            let producer_stream = rocm.active_stream();
+                            if producer_stream.is_null() {
+                                return Err(grim_core::Error::Config(
+                                    "DFlash2 verify: null active stream".into(),
+                                ));
+                            }
+                            let ids = self
+                                .verify_decision_bank
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .read(&rocm, logits_ptr, m, vocab, producer_stream)?;
+                            self.host_decision_reads
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            Some(ids)
+                        } else {
+                            None
                         }
-                        let rocm = grim_backend_rocm::RocmDevice::shared(*ord as usize);
-                        let producer_stream = rocm.active_stream();
-                        if producer_stream.is_null() {
-                            return Err(grim_core::Error::Config(
-                                "DFlash2 verify: null active stream".into(),
-                            ));
-                        }
-                        let ids = self
-                            .verify_decision_bank
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .read(&rocm, logits_ptr, m, vocab, producer_stream)?;
-                        self.host_decision_reads
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        Some(ids)
                     } else {
                         None
                     };
@@ -2601,43 +2609,56 @@ impl SpeculativeCausalLm {
                         if accepted == draft_tokens.len() {
                             emitted.push(argmax_ids[draft_tokens.len()]);
                         }
-                    } else if let Ok(logits) = v_out.to_vec_f32() {
+                    } else {
+                        let logits = v_out.to_vec_f32()?;
                         let dims = v_out.shape().dims();
-                        if let Some(&vocab) = dims.last() {
-                            if vocab > 0 && logits.len() >= m * vocab {
-                                let argmax_row = |r: usize| -> u32 {
-                                    let row = &logits[r * vocab..(r + 1) * vocab];
-                                    row.iter()
-                                        .enumerate()
-                                        .max_by(|a, b| a.1.total_cmp(b.1))
-                                        .map(|(i, _)| i as u32)
-                                        .unwrap_or(0)
-                                };
-                                for (i, &dt) in draft_tokens.iter().enumerate() {
-                                    let target_tok = argmax_row(i);
-                                    if target_tok == dt {
-                                        emitted.push(dt);
-                                        accepted += 1;
-                                    } else {
-                                        emitted.push(target_tok);
-                                        break;
+                        let vocab = *dims.last().ok_or_else(|| {
+                            grim_core::Error::Backend(format!(
+                                "DFlash2 verify: empty logits dims={dims:?}"
+                            ))
+                        })?;
+                        if vocab == 0 || logits.len() < m * vocab {
+                            return Err(grim_core::Error::Backend(format!(
+                                "DFlash2 verify: short logits len={} expected={} vocab={vocab} m={m}",
+                                logits.len(),
+                                m * vocab
+                            )));
+                        }
+                        let argmax_row = |r: usize| -> u32 {
+                            let row = &logits[r * vocab..(r + 1) * vocab];
+                            if need_penalty {
+                                let h = verify_row_history(
+                                    session.generated_history(),
+                                    anchor,
+                                    &draft_tokens,
+                                    r,
+                                );
+                                penalized_argmax_row(row, rp, &h) as u32
+                            } else {
+                                let mut bi = 0u32;
+                                let mut bv = f32::NEG_INFINITY;
+                                for (j, &x) in row.iter().enumerate() {
+                                    if x > bv {
+                                        bv = x;
+                                        bi = j as u32;
                                     }
                                 }
-                                if accepted == draft_tokens.len() {
-                                    emitted.push(argmax_row(draft_tokens.len()));
-                                }
-                            } else if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
-                                eprintln!(
-                                    "[dflash2-zero] stage=verify_logits_short len={} expected={} vocab={vocab} m={m}",
-                                    logits.len(),
-                                    m * vocab
-                                );
+                                bi
                             }
-                        } else if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
-                            eprintln!("[dflash2-zero] stage=verify_dims_empty dims={dims:?}");
+                        };
+                        for (i, &dt) in draft_tokens.iter().enumerate() {
+                            let target_tok = argmax_row(i);
+                            if target_tok == dt {
+                                emitted.push(dt);
+                                accepted += 1;
+                            } else {
+                                emitted.push(target_tok);
+                                break;
+                            }
                         }
-                    } else if std::env::var_os("GRIM_DFLASH2_TRACE").is_some() {
-                        eprintln!("[dflash2-zero] stage=verify_to_vec_f32_err m={m}");
+                        if accepted == draft_tokens.len() {
+                            emitted.push(argmax_row(draft_tokens.len()));
+                        }
                     }
                     verify_ms = t_verify0.elapsed().as_secs_f64() * 1000.0;
                     let t_accept0 = std::time::Instant::now();
@@ -2663,24 +2684,26 @@ impl SpeculativeCausalLm {
                         used_graph_verify = true;
                         if let Some(mtp) = &self.mtp_target {
                             let mut g = self.graph_dflash2.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = mtp.publish_m2_graph_hidden_row(&mut g.1, session, accepted);
+                            mtp.publish_m2_graph_hidden_row(&mut g.1, session, accepted)?;
                             // Always roll back to `1 + accepted` live rows: when
                             // `captured_batch > live_rows` (e.g. M=3 verifying 2
                             // live tokens), full accept still advances sconv/KV
                             // through the padded row(s) unless we restore here.
-                            let _ = mtp.rollback_m2_graph_to_accepted(&mut g.1, base_pos as u32, 1 + accepted);
+                            mtp.rollback_m2_graph_to_accepted(&mut g.1, base_pos as u32, 1 + accepted)?;
                         }
                         if let Some(kv) = session.kv_mut() {
                             if accepted > 0 {
-                                let _ = kv.commit(accepted);
+                                kv.commit(accepted)?;
                             }
                         }
                         session.set_pos(target_pos);
-                    } else if accepted < draft_tokens.len() {
-                        let _ = session.rollback_kv_to(target_pos);
-                        if let (Some(h), Some(snap)) = (session.recurrent_hooks(), rec_snap) {
-                            if let Some(st) = session.model_state_mut() {
-                                let _ = h.restore_recurrent(st, snap.as_ref());
+                    } else {
+                        if accepted < draft_tokens.len() {
+                            session.rollback_kv_to(target_pos)?;
+                            if let (Some(h), Some(snap)) = (session.recurrent_hooks(), rec_snap) {
+                                if let Some(st) = session.model_state_mut() {
+                                    h.restore_recurrent(st, snap.as_ref())?;
+                                }
                             }
                         }
                         session.set_pos(target_pos);
@@ -2707,8 +2730,7 @@ impl SpeculativeCausalLm {
                                     let rows = want_rows.min(ctx_seq);
                                     if rows > 0 {
                                         if adapter
-                                            .ingest_context_from_device_taps(tap_ptrs, rows, 0)
-                                            .unwrap_or(false)
+                                            .ingest_context_from_device_taps(tap_ptrs, rows, 0)?
                                         {
                                             ingested_gpu = true;
                                         }
@@ -2742,11 +2764,11 @@ impl SpeculativeCausalLm {
                                         grim_tensor::Device::Cpu,
                                     );
                                     let taps = crate::block_drafter::DeviceTaps::new(tap_t, rows);
-                                    let _ = adapter.ingest_context(
+                                    adapter.ingest_context(
                                         session,
                                         &taps,
                                         t_base..t_base + rows,
-                                    );
+                                    )?;
                                 }
                             }
                         }
