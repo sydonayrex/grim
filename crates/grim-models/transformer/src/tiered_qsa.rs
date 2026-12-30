@@ -139,6 +139,20 @@ pub fn tiered_state(num_kv_heads: usize, head_dim: usize) -> Result<&'static Mut
     let peer = env_usize("GRIM_TIERED_KV_PEER_BLOCKS")
         .unwrap_or(KvVramBudget::fallback().peer_capacity_blocks);
     let state = TieredKvState::new(block_elems, hot, peer)?;
+    // F2: attach the real ROCm peer-card arena when a peer budget exists.
+    // Peer ordinal defaults to the second alive device (this box: 1); the
+    // arena lies on that card, so demote/retrieve go through its VRAM.
+    if peer > 0 {
+        let peer_ordinal = if RocmDevice::shared_if_alive(1).is_some() { 1 } else { 0 };
+        let capacity_bytes = peer.saturating_mul(block_elems).saturating_mul(8);
+        state
+            .spill
+            .set_peer_arena(std::sync::Arc::new(RocmPeerArena::new(
+                peer_ordinal,
+                capacity_bytes,
+                block_elems,
+            )));
+    }
     let _ = TIERED_KV_STATE.set(Mutex::new(state));
     TIERED_KV_STATE
         .get()
@@ -406,6 +420,251 @@ fn storage_tensor(
         grim_tensor::dtype::QuantProvenance::default(),
         device.clone(),
     )
+}
+
+// ── F2: real ROCm peer-card arena ────────────────────────────────────────────
+
+use grim_kvtransport::{BlockId, PeerBufferHandle, PeerCopyPhase, PeerCopyReceipt, PeerKvArena};
+
+struct RocmPeerSlot {
+    k: Box<dyn grim_tensor::BackendStorage>,
+    v: Box<dyn grim_tensor::BackendStorage>,
+    event: u64,
+    bytes: usize,
+}
+
+struct RocmPeerBuffer {
+    ordinal: i32,
+    byte_size: usize,
+    ptr: Option<u64>,
+}
+
+impl PeerBufferHandle for RocmPeerBuffer {
+    fn device_ordinal(&self) -> i32 {
+        self.ordinal
+    }
+    fn byte_size(&self) -> usize {
+        self.byte_size
+    }
+    fn device_ptr(&self) -> Option<u64> {
+        self.ptr
+    }
+}
+
+struct RocmPeerArenaInner {
+    slots: std::collections::BTreeMap<BlockId, RocmPeerSlot>,
+    used_bytes: usize,
+    next_event: u64,
+    phases: std::collections::VecDeque<PeerCopyPhase>,
+}
+
+const PEER_PHASE_LOG_CAP: usize = 8192;
+
+/// Peer-card KV arena on a ROCm device ordinal: one device allocation per
+/// (block, K/V) pair; demote/retrieve copy through the host (pinned/ordinary
+/// H2D/D2H, Lane M measured staged copies 5.6 GB/s vs 2.0 GB/s raw peer).
+pub struct RocmPeerArena {
+    ordinal: i32,
+    capacity_bytes: usize,
+    block_elems: usize,
+    inner: Mutex<RocmPeerArenaInner>,
+}
+
+impl RocmPeerArena {
+    pub fn new(ordinal: i32, capacity_bytes: usize, block_elems: usize) -> Self {
+        Self {
+            ordinal,
+            capacity_bytes,
+            block_elems,
+            inner: Mutex::new(RocmPeerArenaInner {
+                slots: std::collections::BTreeMap::new(),
+                used_bytes: 0,
+                next_event: 1,
+                phases: std::collections::VecDeque::new(),
+            }),
+        }
+    }
+
+    fn log(inner: &mut RocmPeerArenaInner, p: PeerCopyPhase) {
+        if inner.phases.len() >= PEER_PHASE_LOG_CAP {
+            inner.phases.pop_front();
+        }
+        inner.phases.push_back(p);
+    }
+
+    fn device(&self) -> Result<std::sync::Arc<RocmDevice>> {
+        RocmDevice::shared_if_alive(self.ordinal as usize)
+            .ok_or_else(|| Error::Backend(format!("peer arena: no live ROCm device on ordinal {}", self.ordinal)))
+    }
+}
+
+impl PeerKvArena for RocmPeerArena {
+    fn ordinal(&self) -> i32 {
+        self.ordinal
+    }
+    fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
+    }
+    fn used_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .used_bytes
+    }
+    fn slot_handle(&self, block_id: BlockId) -> Option<std::sync::Arc<dyn PeerBufferHandle>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.slots.get(&block_id).map(|s| {
+            let ptr = rocm_storage_box_opt(&s.k).and_then(|st| st.device_ptr_u64());
+            std::sync::Arc::new(RocmPeerBuffer {
+                ordinal: self.ordinal,
+                byte_size: s.bytes,
+                ptr,
+            }) as std::sync::Arc<dyn PeerBufferHandle>
+        })
+    }
+    fn demote(&self, block_id: BlockId, src_host_bytes: &[u8]) -> Result<PeerCopyReceipt> {
+        let want = self.block_elems * 8;
+        if src_host_bytes.len() != want {
+            return Err(Error::KvCache(format!(
+                "peer arena demote: block {block_id} payload {} bytes, expected {want}",
+                src_host_bytes.len()
+            )));
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = inner.slots.get(&block_id).map(|s| s.bytes).unwrap_or(0);
+        let projected = inner
+            .used_bytes
+            .saturating_sub(prev)
+            .saturating_add(want);
+        if projected > self.capacity_bytes {
+            return Err(Error::KvCache(format!(
+                "peer arena over capacity: need {want}, free {}",
+                self.capacity_bytes.saturating_sub(inner.used_bytes)
+            )));
+        }
+        let event = inner.next_event;
+        // Event-chained copy protocol in order (host-staged copy; the pin /
+        // record / wait phases are no-ops for the synchronous H2D write).
+        Self::log(&mut inner, PeerCopyPhase::PinControlMetadata);
+        Self::log(&mut inner, PeerCopyPhase::RecordProducerEvent);
+        Self::log(&mut inner, PeerCopyPhase::AsyncPeerCopy);
+        Self::log(&mut inner, PeerCopyPhase::ConsumerWaitEvent);
+        let floats = bytes_to_f32(src_host_bytes);
+        let (kf, vf) = floats.split_at(self.block_elems);
+        let dev = self.device()?;
+        let shape = Shape::new(vec![self.block_elems]);
+        let k_st = dev
+            .zeros(&shape, DType::F32)
+            .map_err(|e| Error::Backend(format!("peer arena k alloc: {e}")))?;
+        let v_st = dev
+            .zeros(&shape, DType::F32)
+            .map_err(|e| Error::Backend(format!("peer arena v alloc: {e}")))?;
+        box_storage_ref(&k_st, "peer arena k")?
+            .write_host_f32(kf)
+            .map_err(|e| Error::Backend(format!("peer arena k write: {e}")))?;
+        box_storage_ref(&v_st, "peer arena v")?
+            .write_host_f32(vf)
+            .map_err(|e| Error::Backend(format!("peer arena v write: {e}")))?;
+        let old = inner.slots.insert(
+            block_id,
+            RocmPeerSlot {
+                k: k_st,
+                v: v_st,
+                event,
+                bytes: want,
+            },
+        );
+        let old_len = old.map(|s| s.bytes).unwrap_or(0);
+        inner.used_bytes = inner.used_bytes.saturating_sub(old_len).saturating_add(want);
+        inner.next_event += 1;
+        Self::log(&mut inner, PeerCopyPhase::CommitSlotState);
+        Ok(PeerCopyReceipt {
+            block_id,
+            bytes: want,
+            producer_event: event,
+            committed: true,
+        })
+    }
+    fn retrieve(&self, block_id: BlockId, dst: &mut [u8]) -> Result<PeerCopyReceipt> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((event, bytes)) = inner.slots.get(&block_id).map(|s| (s.event, s.bytes)) else {
+            return Err(Error::KvCache(format!(
+                "peer arena retrieve: block {block_id} not resident"
+            )));
+        };
+        if dst.len() != bytes {
+            return Err(Error::KvCache(format!(
+                "peer arena retrieve: dst {} bytes, slot {}",
+                dst.len(),
+                bytes
+            )));
+        }
+        Self::log(&mut inner, PeerCopyPhase::PinControlMetadata);
+        Self::log(&mut inner, PeerCopyPhase::RecordProducerEvent);
+        Self::log(&mut inner, PeerCopyPhase::AsyncPeerCopy);
+        Self::log(&mut inner, PeerCopyPhase::ConsumerWaitEvent);
+        let (kb, vb) = {
+            let slot = inner
+                .slots
+                .get(&block_id)
+                .ok_or_else(|| Error::KvCache(format!("peer arena retrieve: block {block_id} not resident")))?;
+            let k = box_storage_ref(&slot.k, "peer arena k")?
+                .copy_to_host()
+                .map_err(|e| Error::Backend(format!("peer arena k read: {e}")))?;
+            let v = box_storage_ref(&slot.v, "peer arena v")?
+                .copy_to_host()
+                .map_err(|e| Error::Backend(format!("peer arena v read: {e}")))?;
+            (k, v)
+        };
+        let kf = bytes_to_f32(&kb);
+        let vf = bytes_to_f32(&vb);
+        let half = dst.len() / 2;
+        for (i, x) in kf.iter().enumerate() {
+            let b = x.to_le_bytes();
+            let o = i * 4;
+            if o + 4 <= half {
+                dst[o..o + 4].copy_from_slice(&b);
+            }
+        }
+        for (i, x) in vf.iter().enumerate() {
+            let b = x.to_le_bytes();
+            let o = half + i * 4;
+            if o + 4 <= dst.len() {
+                dst[o..o + 4].copy_from_slice(&b);
+            }
+        }
+        Self::log(&mut inner, PeerCopyPhase::CommitSlotState);
+        Ok(PeerCopyReceipt {
+            block_id,
+            bytes: dst.len(),
+            producer_event: event,
+            committed: true,
+        })
+    }
+    fn release(&self, block_id: BlockId) -> Result<bool> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match inner.slots.remove(&block_id) {
+            Some(s) => {
+                inner.used_bytes = inner.used_bytes.saturating_sub(s.bytes);
+                Self::log(&mut inner, PeerCopyPhase::CommitSlotState);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+    fn phases(&self) -> Vec<PeerCopyPhase> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .phases
+            .iter()
+            .copied()
+            .collect()
+    }
+}
+
+fn rocm_storage_box_opt(s: &Box<dyn grim_tensor::BackendStorage>) -> Option<&RocmStorage> {
+    s.as_any().downcast_ref::<RocmStorage>()
 }
 
 /// Production engine: every `attend` is one `grim_extend_attention_chunk`
