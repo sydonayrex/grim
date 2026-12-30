@@ -751,9 +751,6 @@ struct RocmChunkEngine<'a> {
     num_kv_heads: usize,
     head_dim: usize,
     slots: Vec<Option<PartialSlot>>,
-    /// F3: pinned staging rings kept alive until the engine is dropped
-    /// (the consumer stream must not outlive its H2D source).
-    rings: Vec<grim_backend_rocm::device::attention::extend_attention::PinnedStagingRing>,
 }
 
 impl<'a> RocmChunkEngine<'a> {
@@ -898,7 +895,7 @@ impl<'a> RocmChunkEngine<'a> {
     /// staging ring, and enqueues H2D on the cached side stream with an event
     /// the consumer stream waits on. The copy overlaps the resident partial's
     /// chunk kernel, which was already queued ahead of the wait on the
-    /// consumer stream. Rings are kept in `self.rings` so the pinned source
+    /// consumer stream. Rings live in the process-wide cache so the pinned source
     /// outlives the copy.
     fn stage_rows_overlap(&mut self, k: &[f32], v: &[f32], n_tokens: usize) -> Result<(Tensor, Tensor)> {
         use grim_backend_rocm::device::attention::extend_attention::PinnedStagingRing;
@@ -915,26 +912,42 @@ impl<'a> RocmChunkEngine<'a> {
             .map_err(|e| Error::Backend(format!("tiered overlap alloc: {e}")))?;
         let consumer = self.rocm.active_stream();
         let ordinal = self.rocm.ordinal();
-        let mut rk = PinnedStagingRing::new(ordinal, consumer, 1, slot_bytes)
-            .map_err(|e| Error::Backend(format!("tiered overlap ring: {e}")))?;
-        rk.fill_slot(0, &f32s_to_le_bytes(k))
-            .map_err(|e| Error::Backend(format!("tiered overlap ring fill: {e}")))?;
-        self.rocm
-            .enqueue_side_stream_page_in(&rk, box_storage_ref(&k_dev, "overlap k")?, &[0], consumer)
-            .map_err(|e| Error::Backend(format!("tiered overlap k page-in: {e}")))?;
-        let mut rv = PinnedStagingRing::new(ordinal, consumer, 1, slot_bytes)
-            .map_err(|e| Error::Backend(format!("tiered overlap ring: {e}")))?;
-        rv.fill_slot(0, &f32s_to_le_bytes(v))
-            .map_err(|e| Error::Backend(format!("tiered overlap ring fill: {e}")))?;
-        self.rocm
-            .enqueue_side_stream_page_in(&rv, box_storage_ref(&v_dev, "overlap v")?, &[0], consumer)
-            .map_err(|e| Error::Backend(format!("tiered overlap v page-in: {e}")))?;
-        self.rings.push(rk);
-        self.rings.push(rv);
+        let kb = f32s_to_le_bytes(k);
+        let vb = f32s_to_le_bytes(v);
+        let cache = OVERLAP_RINGS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
+        let mut guard = cache
+            .lock()
+            .map_err(|_| Error::Backend("tiered overlap ring cache poisoned".into()))?;
+        for (which, dst, bytes, what) in [
+            (0u8, &k_dev, &kb, "k"),
+            (1u8, &v_dev, &vb, "v"),
+        ] {
+            let key = (ordinal, consumer as usize, slot_bytes, which);
+            if !guard.contains_key(&key) {
+                let ring = PinnedStagingRing::new(ordinal, consumer, 1, slot_bytes)
+                    .map_err(|e| Error::Backend(format!("tiered overlap ring: {e}")))?;
+                guard.insert(key, ring);
+            }
+            let ring = guard
+                .get_mut(&key)
+                .ok_or_else(|| Error::Backend("tiered overlap ring cache: missing entry".into()))?;
+            ring.fill_slot(0, bytes)
+                .map_err(|e| Error::Backend(format!("tiered overlap ring fill: {e}")))?;
+            self.rocm
+                .enqueue_side_stream_page_in(ring, box_storage_ref(dst, when_staging(what))?, &[0], consumer)
+                .map_err(|e| Error::Backend(format!("tiered overlap {what} page-in: {e}")))?;
+        }
         Ok((
             storage_tensor(k_dev, shape.clone(), self.q_rope.device()),
             storage_tensor(v_dev, shape, self.q_rope.device()),
         ))
+    }
+}
+
+fn when_staging(what: &str) -> &'static str {
+    match what {
+        "k" => "overlap k",
+        _ => "overlap v",
     }
 }
 
@@ -945,6 +958,14 @@ fn f32s_to_le_bytes(x: &[f32]) -> Vec<u8> {
     }
     out
 }
+
+/// Cached pinned staging rings keyed by `(ordinal, consumer_stream,
+/// slot_bytes, which)` — `which` 0 = K ring slot, 1 = V ring slot. Reusing
+/// the pinned allocation avoids a `hipHostMalloc` per miss block per step
+/// (the first F3 rung measured 72.6 -> 39.5 ms/step after caching).
+static OVERLAP_RINGS: OnceLock<
+    Mutex<std::collections::BTreeMap<(usize, usize, usize, u8), grim_backend_rocm::device::attention::extend_attention::PinnedStagingRing>>,
+> = OnceLock::new();
 
 /// `GRIM_TIERED_KV_OVERLAP` gate for the F3 side-stream overlap, per call.
 fn tiered_overlap_enabled() -> bool {
@@ -1088,7 +1109,6 @@ pub fn tiered_device_gather_attention(
             num_kv_heads,
             head_dim,
             slots: Vec::new(),
-            rings: Vec::new(),
         };
         tiered_gather_attention(&mut guard, engine, sel, num_kv_heads, head_dim)?
     };
