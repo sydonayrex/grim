@@ -3352,6 +3352,105 @@ impl RocmDevice {
         )
     }
 
+    /// Whether 3-output fused `IQ4_NL` `rows_hv4` launch is enabled
+    /// (`GRIM_IQ4NL_MULTI_OUT`, default ON).
+    pub fn iq4nl_multi_out_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            !matches!(
+                std::env::var("GRIM_IQ4NL_MULTI_OUT")
+                    .ok()
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some("0" | "false" | "off" | "no")
+            )
+        })
+    }
+
+    /// Launch `grim_dot4_iq4nl_q81_gemv_rows_hv4_multi3`: computes three
+    /// `IQ4_NL x Q8_1` GEMVs sharing the same quantized `act_q81` buffer in
+    /// one launch (`blockIdx.z in {0, 1, 2}`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dot4_iq4nl_q81_gemv_rows_hv4_multi3(
+        &self,
+        act_q81: &RocmStorage,
+        b0: &RocmStorage,
+        n0: usize,
+        out0: &RocmStorage,
+        b1: &RocmStorage,
+        n1: usize,
+        out1: &RocmStorage,
+        b2: &RocmStorage,
+        n2: usize,
+        out2: &RocmStorage,
+        m: usize,
+        k: usize,
+    ) -> Result<()> {
+        if m == 0 || k == 0 {
+            return Ok(());
+        }
+        let max_n = n0.max(n1).max(n2);
+        if max_n == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(Error::Backend(format!(
+                "iq4nl_rows_hv4_multi3 requires K % 256 == 0, got K={k}"
+            )));
+        }
+        let mut a_ptr = act_q81
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq4nl multi3: act_q81 has no device ptr".into()))?;
+        let mut b0_ptr = b0
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq4nl multi3: b0 has no device ptr".into()))?;
+        let mut n0_i = n0 as i32;
+        let mut c0_ptr = out0
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq4nl multi3: out0 has no device ptr".into()))?;
+        let mut b1_ptr = b1
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq4nl multi3: b1 has no device ptr".into()))?;
+        let mut n1_i = n1 as i32;
+        let mut c1_ptr = out1
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq4nl multi3: out1 has no device ptr".into()))?;
+        let mut b2_ptr = b2
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq4nl multi3: b2 has no device ptr".into()))?;
+        let mut n2_i = n2 as i32;
+        let mut c2_ptr = out2
+            .device_ptr
+            .ok_or_else(|| Error::Backend("iq4nl multi3: out2 has no device ptr".into()))?;
+        let mut m_i = m as i32;
+        let mut k_i = k as i32;
+        let grid_x = col_wave_grid_x(max_n);
+        let grid_y = row_group_grid_y(m, 4);
+        let grid_dim = HipDim3::new(grid_x, grid_y, 3);
+        let block_dim = HipDim3::new(128, 1, 1);
+        self.launch_compute_kernel(
+            "grim_dot4_iq4nl_q81_gemv_rows_hv4_multi3",
+            grid_dim,
+            block_dim,
+            &mut [
+                arg(&mut a_ptr),
+                arg(&mut b0_ptr),
+                arg(&mut n0_i),
+                arg(&mut c0_ptr),
+                arg(&mut b1_ptr),
+                arg(&mut n1_i),
+                arg(&mut c1_ptr),
+                arg(&mut b2_ptr),
+                arg(&mut n2_i),
+                arg(&mut c2_ptr),
+                arg(&mut m_i),
+                arg(&mut k_i),
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Prototype hv row-sharing launcher for IQ4_NL (quest Q11): `rows` in
     /// {2,4,8} selects `grim_dot4_iq4nl_q81_gemv_rows_hv{rows}`. Same grid and
     /// block as the IQ4_XS hv wrappers (16 columns x `rows` per CTA, 128 thr).

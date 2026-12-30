@@ -16755,6 +16755,102 @@ GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv4_dpp, 4, grim_wave_su
 GRIM_ROWS_HV_IQ4NL_KERNEL(grim_dot4_iq4nl_q81_gemv_rows_hv8_dpp, 8, grim_wave_sum_dpp)
 #undef GRIM_ROWS_HV_IQ4NL_KERNEL
 
+// Lever P (GRIM_IQ4NL_MULTI_OUT=1): 3-output IQ4_NL x Q8_1 rows_hv4 GEMV
+// sharing a single launch over the same Q8_1 activation buffer. blockIdx.z
+// in {0, 1, 2} selects (B, N, C). Exact rows_hv4 dot order -> bitwise parity.
+extern "C" __global__ void __launch_bounds__(128)
+grim_dot4_iq4nl_q81_gemv_rows_hv4_multi3(
+    const unsigned char* __restrict__ A_q81,
+    const unsigned char* __restrict__ B0, int N0, float* __restrict__ C0,
+    const unsigned char* __restrict__ B1, int N1, float* __restrict__ C1,
+    const unsigned char* __restrict__ B2, int N2, float* __restrict__ C2,
+    int M, int K)
+{
+    const unsigned char* B_iq4nl = (blockIdx.z == 0) ? B0 : ((blockIdx.z == 1) ? B1 : B2);
+    const int N = (blockIdx.z == 0) ? N0 : ((blockIdx.z == 1) ? N1 : N2);
+    float* C = (blockIdx.z == 0) ? C0 : ((blockIdx.z == 1) ? C1 : C2);
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col_base = blockIdx.x * 16 + wave * 4;
+    const int row_base = blockIdx.y * 4;
+    if (col_base >= N || row_base >= M) return;
+    const int sub  = lane & 7;
+    const int slot = lane >> 3;
+    const int n_sb = K / 256;
+    const int active_cols = (col_base + 4 <= N) ? 4 : (N - col_base);
+    const long long col_stride = (long long)n_sb * 144;
+    const unsigned char* b0 = B_iq4nl + (long long)col_base * col_stride;
+    float facc[4][4];
+    _Pragma("unroll")
+    for (int r = 0; r < 4; r++)
+        _Pragma("unroll")
+        for (int j = 0; j < 4; j++) facc[r][j] = 0.0f;
+    for (int sb = slot; sb < n_sb; sb += 4) {
+        float dl_col[4];
+        int kv_lo[4][4];
+        int kv_hi[4][4];
+        _Pragma("unroll")
+        for (int j = 0; j < 4; j++) {
+            if (j < active_cols) {
+                const unsigned char* b_blk = b0 + j * col_stride
+                    + (long long)sb * 144 + sub * 18;
+                dl_col[j] = fp16_to_float_device(
+                    *(const unsigned short*)b_blk);
+                const grim_u128_a2 qv = *(const grim_u128_a2*)(b_blk + 2);
+                const unsigned qw[4] = {qv.x, qv.y, qv.z, qv.w};
+                _Pragma("unroll")
+                for (int w = 0; w < 4; w++) {
+                    kv_lo[j][w] = grim_kv4_iq4xs_valu_fast(qw[w]);
+                    kv_hi[j][w] = grim_kv4_iq4xs_valu_fast(qw[w] >> 4);
+                }
+            } else {
+                dl_col[j] = 0.0f;
+                _Pragma("unroll")
+                for (int w = 0; w < 4; w++) { kv_lo[j][w] = 0; kv_hi[j][w] = 0; }
+            }
+        }
+        _Pragma("unroll")
+        for (int r = 0; r < 4; r++) {
+            const int row = row_base + r;
+            if (row < M) {
+                const unsigned char* a_row = A_q81
+                    + (long long)row * (K / GRIM_Q8_1_BLOCK_SIZE) * GRIM_Q8_1_BYTES;
+                const unsigned char* a_blk = a_row
+                    + (sb * 8 + sub) * GRIM_Q8_1_BYTES;
+                const float d_a = fp16_to_float_device(
+                    ((const unsigned short*)a_blk)[0]);
+                int a4[8];
+                __builtin_memcpy(a4, a_blk + 4, 32);
+                _Pragma("unroll")
+                for (int j = 0; j < 4; j++) {
+                    int pos = 0;
+                    _Pragma("unroll")
+                    for (int w = 0; w < 4; w++) {
+                        pos = grim_sdot4(a4[w], kv_lo[j][w], pos);
+                        pos = grim_sdot4(a4[w + 4], kv_hi[j][w], pos);
+                    }
+                    facc[r][j] += dl_col[j] * d_a * (float)pos;
+                }
+            }
+        }
+    }
+    _Pragma("unroll")
+    for (int r = 0; r < 4; r++) {
+        _Pragma("unroll")
+        for (int j = 0; j < 4; j++) facc[r][j] = grim_wave_sum_shfl(facc[r][j]);
+    }
+    if (lane == 0) {
+        _Pragma("unroll")
+        for (int r = 0; r < 4; r++) {
+            const int row = row_base + r;
+            _Pragma("unroll")
+            for (int j = 0; j < 4; j++)
+                if (j < active_cols && row < M)
+                    C[(long long)row * N + col_base + j] = facc[r][j];
+        }
+    }
+}
+
 // Quest Q11 (2026-12-13): the hv row-sharing structure for Q4_K. Lane `sub`
 // owns one 32-weight sub-block (16 B of qs, low nibble for even sub, high for
 // odd), and each sub-block has its own 6-bit scale and min, so the epilogue is

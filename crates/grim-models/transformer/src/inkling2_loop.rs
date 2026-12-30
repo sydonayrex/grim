@@ -7002,20 +7002,69 @@ impl Inkling2Loop {
             None
         };
         let q_in_lin = q_in_q81.as_ref().unwrap_or(q_in_dev);
-        let q_dev = if let (Some(wq_nf), Some((i8b, scb))) = (&layer.wq_nf, &q_rot_opt) {
-            nf_lin_fwd(wq_nf, q_in_dev, i8b.as_ref(), scb.as_ref(), nq * hd)?
+        let use_multi3 = use_shared_q81
+            && q_in_q81.is_some()
+            && seq >= 3
+            && layer.hidden % 256 == 0
+            && grim_backend_rocm::RocmDevice::iq4nl_multi_out_enabled()
+            && layer.wq_nf.is_none()
+            && layer.wr_nf.is_none()
+            && layer.o_gate_nf.is_none();
+        let (q_dev, wr_dev, gate_dev) = if use_multi3 {
+            let f32_dt = grim_tensor::dtype::DType {
+                arith: grim_tensor::dtype::ArithType::F32,
+                storage: grim_tensor::dtype::Storage::Native,
+            };
+            let q_out = rocm0
+                .alloc_f32_uninit(&Shape::new(vec![seq, nq * hd]))
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            let wr_out = rocm0
+                .alloc_f32_uninit(&Shape::new(vec![seq, nq * layer.d_rel]))
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            let g_out = rocm0
+                .alloc_f32_uninit(&Shape::new(vec![seq, nq * hd]))
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            let q81_rocm = grim_backend_rocm::as_rocm(q_in_q81.as_ref().unwrap().storage().as_ref())
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            let wq_rocm = grim_backend_rocm::as_rocm(layer.wq.weight.storage().as_ref())
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            let wr_rocm = grim_backend_rocm::as_rocm(layer.wr.weight.storage().as_ref())
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            let og_rocm = grim_backend_rocm::as_rocm(layer.o_gate.weight.storage().as_ref())
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            rocm0
+                .launch_dot4_iq4nl_q81_gemv_rows_hv4_multi3(
+                    q81_rocm,
+                    wq_rocm, nq * hd, &q_out,
+                    wr_rocm, nq * layer.d_rel, &wr_out,
+                    og_rocm, nq * hd, &g_out,
+                    seq,
+                    layer.hidden,
+                )
+                .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+            let dev = q_in_dev.device().clone();
+            (
+                Tensor::new(std::sync::Arc::new(q_out), Shape::new(vec![seq, nq * hd]), f32_dt.clone(), grim_tensor::QuantProvenance::default(), dev.clone()),
+                Tensor::new(std::sync::Arc::new(wr_out), Shape::new(vec![seq, nq * layer.d_rel]), f32_dt.clone(), grim_tensor::QuantProvenance::default(), dev.clone()),
+                Tensor::new(std::sync::Arc::new(g_out), Shape::new(vec![seq, nq * hd]), f32_dt, grim_tensor::QuantProvenance::default(), dev),
+            )
         } else {
-            layer.wq.forward(q_in_lin)?
-        };
-        let wr_dev = if let (Some(wr_nf), Some((i8b, scb))) = (&layer.wr_nf, &q_rot_opt) {
-            nf_lin_fwd(wr_nf, q_in_dev, i8b.as_ref(), scb.as_ref(), nq * layer.d_rel)?
-        } else {
-            layer.wr.forward(q_in_lin)?
-        };
-        let gate_dev = if let (Some(og_nf), Some((i8b, scb))) = (&layer.o_gate_nf, &q_rot_opt) {
-            nf_lin_fwd(og_nf, q_in_dev, i8b.as_ref(), scb.as_ref(), nq * hd)?
-        } else {
-            layer.o_gate.forward(q_in_lin)?
+            let q_dev = if let (Some(wq_nf), Some((i8b, scb))) = (&layer.wq_nf, &q_rot_opt) {
+                nf_lin_fwd(wq_nf, q_in_dev, i8b.as_ref(), scb.as_ref(), nq * hd)?
+            } else {
+                layer.wq.forward(q_in_lin)?
+            };
+            let wr_dev = if let (Some(wr_nf), Some((i8b, scb))) = (&layer.wr_nf, &q_rot_opt) {
+                nf_lin_fwd(wr_nf, q_in_dev, i8b.as_ref(), scb.as_ref(), nq * layer.d_rel)?
+            } else {
+                layer.wr.forward(q_in_lin)?
+            };
+            let gate_dev = if let (Some(og_nf), Some((i8b, scb))) = (&layer.o_gate_nf, &q_rot_opt) {
+                nf_lin_fwd(og_nf, q_in_dev, i8b.as_ref(), scb.as_ref(), nq * hd)?
+            } else {
+                layer.o_gate.forward(q_in_lin)?
+            };
+            (q_dev, wr_dev, gate_dev)
         };
         grim_backend_rocm::trace_capture_state("attn: before sink", rocm0.active_stream());
         let sinks_dev = layer.sink.forward(q_in_dev)?;
