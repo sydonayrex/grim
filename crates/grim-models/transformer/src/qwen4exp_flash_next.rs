@@ -4897,7 +4897,11 @@ impl Qwen38FlashNextBlock {
                 // indexer_top_k` and every short context with `kv_len < r` or
                 // zero poolable blocks), skip indexer scoring/selection entirely
                 // and run `qkv_attention` directly on `arena.k`/`arena.v`.
-                let tiered_kv_on = crate::tiered_qsa::tiered_kv_enabled();
+                // Lever 1+2: only force the host-selection path when the tiered
+                // store actually has pressure (hot budget exceeded or a block
+                // already off the hot card). With no pressure the original
+                // dense/device-select dispatch runs untouched (zero tax).
+                let tiered_kv_on = crate::tiered_qsa::tiered_pressure_for_len(kv_len);
                 let qsa_direct_dense = seq_len <= 8
                     && dev_arena_ok
                     && !force_host_fallback

@@ -77,6 +77,58 @@ pub fn tiered_kv_enabled() -> bool {
     )
 }
 
+/// Lever 2 (zero-tax when nothing is demoted): the gate routes through the
+/// tiered path ONLY when there is real pressure — a selected block already
+/// lives off the hot card, or the selected block count exceeds the hot
+/// budget so the ledger would demote. Otherwise the caller keeps its
+/// original fast path (dense / device-select) untouched.
+pub fn tiered_gate_pressure(sel: &[usize]) -> bool {
+    if !tiered_kv_enabled() {
+        return false;
+    }
+    let mut blocks: Vec<usize> = sel.iter().map(|&t| block_of_token(t)).collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    if let Some(m) = TIERED_KV_STATE.get() {
+        if let Ok(st) = m.lock() {
+            let any_non_hot = blocks
+                .iter()
+                .any(|&b| !tier_is_hot(st.spill.get_tier(b)));
+            if any_non_hot {
+                return true;
+            }
+            let hot_budget = env_usize("GRIM_TIERED_KV_HOT_BLOCKS")
+                .unwrap_or(KvVramBudget::fallback().hot_capacity_blocks);
+            return blocks.len() > hot_budget;
+        }
+    }
+    let hot_budget = env_usize("GRIM_TIERED_KV_HOT_BLOCKS")
+        .unwrap_or(KvVramBudget::fallback().hot_capacity_blocks);
+    blocks.len() > hot_budget
+}
+
+/// Lever 1: pressure check from a context length alone (the dispatch-time
+/// decision needs it before a selection exists). Same rule as
+/// `tiered_gate_pressure`: hot budget exceeded or a block already off the hot
+/// card.
+pub fn tiered_pressure_for_len(kv_len: usize) -> bool {
+    if !tiered_kv_enabled() {
+        return false;
+    }
+    let blocks = kv_len.div_ceil(TIER_BLOCK_TOKENS);
+    let hot_budget = env_usize("GRIM_TIERED_KV_HOT_BLOCKS")
+        .unwrap_or(KvVramBudget::fallback().hot_capacity_blocks);
+    if blocks > hot_budget {
+        return true;
+    }
+    if let Some(m) = TIERED_KV_STATE.get() {
+        if let Ok(st) = m.lock() {
+            return (0..blocks).any(|b| !tier_is_hot(st.spill.get_tier(b)));
+        }
+    }
+    false
+}
+
 fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name)
         .ok()
@@ -350,16 +402,36 @@ pub fn tiered_gather_attention<E: TieredEngine>(
         .filter(|&b| tier_is_hot(state.spill.get_tier(b)))
         .collect();
     let actions = state.ledger.step(&hot_accessed, &[]);
-    for action in &actions {
-        if let KvTierAction::Demote(victim, target) = action {
-            let lo = victim * TIER_BLOCK_TOKENS;
-            let hi = ((victim + 1) * TIER_BLOCK_TOKENS).min(kv_len);
-            if lo >= hi {
-                continue; // block beyond the written tokens: nothing to spill
+    // Lever 5: batch the demotion D2H — one host gather for ALL victims
+    // (one device gather + one copy) instead of one per victim.
+    let victims: Vec<(usize, KvDemoteTarget, usize, usize)> = actions
+        .iter()
+        .filter_map(|a| match a {
+            KvTierAction::Demote(victim, target) => {
+                let lo = victim * TIER_BLOCK_TOKENS;
+                let hi = ((victim + 1) * TIER_BLOCK_TOKENS).min(kv_len);
+                if lo < hi {
+                    Some((*victim, *target, lo, hi))
+                } else {
+                    None
+                }
             }
-            let victim_tokens: Vec<usize> = (lo..hi).collect();
-            let (k, v) = engine.gather_rows_host(&victim_tokens)?;
-            spill_block(state, *victim, &k, &v, *target)?;
+            _ => None,
+        })
+        .collect();
+    if !victims.is_empty() {
+        let mut all_tokens: Vec<usize> = Vec::new();
+        for &(_, _, lo, hi) in &victims {
+            all_tokens.extend(lo..hi);
+        }
+        let (k_all, v_all) = engine.gather_rows_host(&all_tokens)?;
+        let mut off = 0usize;
+        for &(victim, target, lo, hi) in &victims {
+            let n = hi - lo;
+            let k = &k_all[off * stride..(off + n) * stride];
+            let v = &v_all[off * stride..(off + n) * stride];
+            off += n;
+            spill_block(state, victim, k, v, target)?;
         }
     }
 
@@ -397,36 +469,34 @@ pub fn tiered_gather_attention<E: TieredEngine>(
         v
     };
 
-    // 5. Fixed-order fold: the resident group is the anchor (tier rank 0);
-    //    an all-miss step anchors on the first miss group. Each subsequent
-    //    group is `grim_merge_attn_states`-folded in (tier, index) order.
+    // 5. Fixed-order fold: ONE resident chunk kernel + ONE combined miss group
+    //    + ONE merge per step (lever 3 — collapse launches). Miss blocks are
+    //    retrieved in the fixed (tier, index) order and their selected tokens
+    //    concatenated into a single staging group; token order is ascending
+    //    block order, same set the off path attends.
     let mut anchor: Option<u32> = None;
     if !resident_sel.is_empty() {
         anchor = Some(engine.attend(GroupSource::Resident(&resident_sel), resident_sel.len())?);
     }
+    let mut miss_k: Vec<f32> = Vec::new();
+    let mut miss_v: Vec<f32> = Vec::new();
     for &(block, n) in &miss_blocks {
         let (k, v) = retrieve_block(&mut state.spill, block)?;
-        // Attend ONLY the selected tokens of this block (same token set the
-        // off path attends); the retrieved block is a storage unit, not the
-        // attention set. Tail padding beyond `n` is ignored by the bounds.
         let base = block * TIER_BLOCK_TOKENS;
-        let mut kk: Vec<f32> = Vec::new();
-        let mut vv: Vec<f32> = Vec::new();
         for &t in &sorted_sel {
             if t >= base && t < base + n {
                 let lo = (t - base) * stride;
                 let hi = lo + stride;
                 if hi <= k.len() && hi <= v.len() {
-                    kk.extend_from_slice(&k[lo..hi]);
-                    vv.extend_from_slice(&v[lo..hi]);
+                    miss_k.extend_from_slice(&k[lo..hi]);
+                    miss_v.extend_from_slice(&v[lo..hi]);
                 }
             }
         }
-        if kk.is_empty() {
-            continue;
-        }
-        let cnt = kk.len() / stride;
-        let b = engine.attend(GroupSource::Retrieved(kk, vv, cnt), cnt)?;
+    }
+    if !miss_k.is_empty() {
+        let cnt = miss_k.len() / stride;
+        let b = engine.attend(GroupSource::Retrieved(miss_k, miss_v, cnt), cnt)?;
         anchor = Some(match anchor {
             Some(a) => {
                 engine.merge_into(a, b)?;
@@ -753,25 +823,62 @@ struct RocmChunkEngine<'a> {
     slots: Vec<Option<PartialSlot>>,
 }
 
+/// Lever 4: process-wide pool of partial-slot buffers keyed by
+/// `(ordinal, out_dim, heads)`. Buffers are stream-ordered on the same
+/// device stream, so a buffer freed at step N can be reused at step N+1.
+static SLOT_POOL: OnceLock<
+    Mutex<std::collections::BTreeMap<(usize, usize, usize), Vec<(Tensor, Tensor)>>>,
+> = OnceLock::new();
+
+fn take_slot_buffers(
+    rocm: &RocmDevice,
+    ordinal: usize,
+    out_dim: usize,
+    heads: usize,
+    device: &grim_tensor::Device,
+) -> Result<(Tensor, Tensor)> {
+    let pool = SLOT_POOL.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
+    if let Ok(mut g) = pool.lock() {
+        if let Some(v) = g.get_mut(&(ordinal, out_dim, heads)) {
+            if let Some((o, l)) = v.pop() {
+                return Ok((o, l));
+            }
+        }
+    }
+    let out = rocm
+        .zeros(&Shape::new(vec![1, out_dim]), DType::F32)
+        .map_err(|e| Error::Backend(format!("tiered slot out alloc: {e}")))?;
+    let lse = rocm
+        .zeros(&Shape::new(vec![1, heads]), DType::F32)
+        .map_err(|e| Error::Backend(format!("tiered slot lse alloc: {e}")))?;
+    Ok((
+        storage_tensor(out, Shape::new(vec![1, out_dim]), device),
+        storage_tensor(lse, Shape::new(vec![1, heads]), device),
+    ))
+}
+
+fn put_slot_buffers(ordinal: usize, out_dim: usize, heads: usize, out: Tensor, lse: Tensor) {
+    let pool = SLOT_POOL.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
+    if let Ok(mut g) = pool.lock() {
+        let v = g.entry((ordinal, out_dim, heads)).or_default();
+        if v.len() < 8 {
+            v.push((out, lse));
+        }
+    }
+}
+
 impl<'a> RocmChunkEngine<'a> {
     fn new_slot(&mut self) -> Result<u32> {
         let dim = self.num_heads * self.head_dim;
-        let out = self
-            .rocm
-            .zeros(&Shape::new(vec![1, dim]), DType::F32)
-            .map_err(|e| Error::Backend(format!("tiered slot out alloc: {e}")))?;
-        let lse = self
-            .rocm
-            .zeros(&Shape::new(vec![1, self.num_heads]), DType::F32)
-            .map_err(|e| Error::Backend(format!("tiered slot lse alloc: {e}")))?;
-        self.slots.push(Some(PartialSlot {
-            out: storage_tensor(out, Shape::new(vec![1, dim]), self.q_rope.device()),
-            lse: storage_tensor(
-                lse,
-                Shape::new(vec![1, self.num_heads]),
-                self.q_rope.device(),
-            ),
-        }));
+        let ordinal = self.rocm.ordinal();
+        let (out, lse) = take_slot_buffers(
+            &self.rocm,
+            ordinal,
+            dim,
+            self.num_heads,
+            self.q_rope.device(),
+        )?;
+        self.slots.push(Some(PartialSlot { out, lse }));
         Ok((self.slots.len() - 1) as u32)
     }
 
@@ -1009,14 +1116,9 @@ impl TieredEngine for RocmChunkEngine<'_> {
             return Err(Error::Backend("tiered merge: identical slots".into()));
         }
         let dim = self.num_heads * self.head_dim;
-        let out = self
-            .rocm
-            .zeros(&Shape::new(vec![1, dim]), DType::F32)
-            .map_err(|e| Error::Backend(format!("tiered merge alloc: {e}")))?;
-        let lse = self
-            .rocm
-            .zeros(&Shape::new(vec![1, self.num_heads]), DType::F32)
-            .map_err(|e| Error::Backend(format!("tiered merge alloc: {e}")))?;
+        let ordinal = self.rocm.ordinal();
+        let (merged_out, merged_lse) =
+            take_slot_buffers(&self.rocm, ordinal, dim, self.num_heads, self.q_rope.device())?;
         {
             let a_s = self.slots[a as usize].as_ref().ok_or_else(|| {
                 Error::Backend(format!("tiered merge: slot {a} already consumed"))
@@ -1030,23 +1132,27 @@ impl TieredEngine for RocmChunkEngine<'_> {
                     rocm_storage_of(&a_s.lse, "merge a lse")?,
                     rocm_storage_of(&b_s.out, "merge b out")?,
                     rocm_storage_of(&b_s.lse, "merge b lse")?,
-                    box_storage_ref(&out, "merge out")?,
-                    box_storage_ref(&lse, "merge lse")?,
+                    rocm_storage_of(&merged_out, "merge out")?,
+                    rocm_storage_of(&merged_lse, "merge lse")?,
                     1,
                     self.num_heads,
                     self.head_dim,
                 )
                 .map_err(|e| Error::Backend(format!("tiered merge states: {e}")))?;
         }
-        // a := merged; the superseded b slot is dropped (frees its device
-        // buffers back to the caching allocator).
+        // a := merged; the superseded a/b buffers return to the pool
+        // (stream-ordered on the same device stream).
+        let old_a = self.slots[a as usize].take();
+        let old_b = self.slots[b as usize].take();
+        if let Some(s) = old_a {
+            put_slot_buffers(ordinal, dim, self.num_heads, s.out, s.lse);
+        }
+        if let Some(s) = old_b {
+            put_slot_buffers(ordinal, dim, self.num_heads, s.out, s.lse);
+        }
         self.slots[a as usize] = Some(PartialSlot {
-            out: storage_tensor(out, Shape::new(vec![1, dim]), self.q_rope.device()),
-            lse: storage_tensor(
-                lse,
-                Shape::new(vec![1, self.num_heads]),
-                self.q_rope.device(),
-            ),
+            out: merged_out,
+            lse: merged_lse,
         });
         self.slots[b as usize] = None;
         Ok(())
@@ -1367,12 +1473,12 @@ mod tiered_wire_tests {
         {
             let c = counters.borrow();
             assert_eq!(
-                c.chunk_kernel_launches, 4,
-                "1 resident + 3 miss chunk launches"
+                c.chunk_kernel_launches, 2,
+                "1 resident + 1 combined miss chunk launch (lever 3)"
             );
             assert_eq!(
-                c.merge_kernel_launches, 3,
-                "fixed-order fold over 3 miss groups"
+                c.merge_kernel_launches, 1,
+                "one fold: resident anchor + combined miss group"
             );
             assert_eq!(c.demote_gathers, 0, "no budget pressure: no demotion D2H");
         }
@@ -1440,7 +1546,7 @@ mod tiered_wire_tests {
             };
             tiered_gather_attention(&mut state, engine, &small_sel, KV_HEADS, DIM)
                 .expect("trigger step");
-            assert_eq!(counters.borrow().demote_gathers, 2, "two victim spills");
+            assert_eq!(counters.borrow().demote_gathers, 1, "one batched victim gather (lever 5)");
         }
         assert_eq!(
             state.spill.get_tier(2),
@@ -1471,10 +1577,10 @@ mod tiered_wire_tests {
         {
             let c = counters.borrow();
             assert_eq!(
-                c.chunk_kernel_launches, 3,
-                "1 resident + 2 miss chunk launches"
+                c.chunk_kernel_launches, 2,
+                "1 resident + 1 combined miss chunk launch (lever 3)"
             );
-            assert_eq!(c.merge_kernel_launches, 2);
+            assert_eq!(c.merge_kernel_launches, 1);
             assert_eq!(c.demote_gathers, 0, "demotions already happened in step 2");
         }
         let new_gathers = &arena.gathered.borrow()[gathered_before..];
