@@ -751,6 +751,9 @@ struct RocmChunkEngine<'a> {
     num_kv_heads: usize,
     head_dim: usize,
     slots: Vec<Option<PartialSlot>>,
+    /// F3: pinned staging rings kept alive until the engine is dropped
+    /// (the consumer stream must not outlive its H2D source).
+    rings: Vec<grim_backend_rocm::device::attention::extend_attention::PinnedStagingRing>,
 }
 
 impl<'a> RocmChunkEngine<'a> {
@@ -890,6 +893,65 @@ impl<'a> RocmChunkEngine<'a> {
             storage_tensor(v_dev, shape, self.q_rope.device()),
         ))
     }
+
+    /// F3: side-stream page-in. Allocates dst device buffers, fills a pinned
+    /// staging ring, and enqueues H2D on the cached side stream with an event
+    /// the consumer stream waits on. The copy overlaps the resident partial's
+    /// chunk kernel, which was already queued ahead of the wait on the
+    /// consumer stream. Rings are kept in `self.rings` so the pinned source
+    /// outlives the copy.
+    fn stage_rows_overlap(&mut self, k: &[f32], v: &[f32], n_tokens: usize) -> Result<(Tensor, Tensor)> {
+        use grim_backend_rocm::device::attention::extend_attention::PinnedStagingRing;
+        let stride = self.num_kv_heads * self.head_dim;
+        let shape = Shape::new(vec![n_tokens, stride]);
+        let slot_bytes = n_tokens * stride * 4;
+        let k_dev = self
+            .rocm
+            .zeros(&shape, DType::F32)
+            .map_err(|e| Error::Backend(format!("tiered overlap alloc: {e}")))?;
+        let v_dev = self
+            .rocm
+            .zeros(&shape, DType::F32)
+            .map_err(|e| Error::Backend(format!("tiered overlap alloc: {e}")))?;
+        let consumer = self.rocm.active_stream();
+        let ordinal = self.rocm.ordinal();
+        let mut rk = PinnedStagingRing::new(ordinal, consumer, 1, slot_bytes)
+            .map_err(|e| Error::Backend(format!("tiered overlap ring: {e}")))?;
+        rk.fill_slot(0, &f32s_to_le_bytes(k))
+            .map_err(|e| Error::Backend(format!("tiered overlap ring fill: {e}")))?;
+        self.rocm
+            .enqueue_side_stream_page_in(&rk, box_storage_ref(&k_dev, "overlap k")?, &[0], consumer)
+            .map_err(|e| Error::Backend(format!("tiered overlap k page-in: {e}")))?;
+        let mut rv = PinnedStagingRing::new(ordinal, consumer, 1, slot_bytes)
+            .map_err(|e| Error::Backend(format!("tiered overlap ring: {e}")))?;
+        rv.fill_slot(0, &f32s_to_le_bytes(v))
+            .map_err(|e| Error::Backend(format!("tiered overlap ring fill: {e}")))?;
+        self.rocm
+            .enqueue_side_stream_page_in(&rv, box_storage_ref(&v_dev, "overlap v")?, &[0], consumer)
+            .map_err(|e| Error::Backend(format!("tiered overlap v page-in: {e}")))?;
+        self.rings.push(rk);
+        self.rings.push(rv);
+        Ok((
+            storage_tensor(k_dev, shape.clone(), self.q_rope.device()),
+            storage_tensor(v_dev, shape, self.q_rope.device()),
+        ))
+    }
+}
+
+fn f32s_to_le_bytes(x: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(x.len() * 4);
+    for v in x {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// `GRIM_TIERED_KV_OVERLAP` gate for the F3 side-stream overlap, per call.
+fn tiered_overlap_enabled() -> bool {
+    matches!(
+        std::env::var("GRIM_TIERED_KV_OVERLAP").as_deref(),
+        Ok("1" | "true" | "on" | "yes")
+    )
 }
 
 impl TieredEngine for RocmChunkEngine<'_> {
@@ -909,7 +971,13 @@ impl TieredEngine for RocmChunkEngine<'_> {
         let slot = self.new_slot()?;
         let (k_dev, v_dev) = match src {
             GroupSource::Resident(sel) => self.gather_rows_device(sel)?,
-            GroupSource::Retrieved(k, v, _) => self.stage_rows(k, v, n_tokens)?,
+            GroupSource::Retrieved(k, v, _) => {
+                if tiered_overlap_enabled() {
+                    self.stage_rows_overlap(&k, &v, n_tokens)?
+                } else {
+                    self.stage_rows(k, v, n_tokens)?
+                }
+            }
         };
         self.attend_rows(&k_dev, &v_dev, n_tokens, slot)?;
         Ok(slot)
@@ -1020,6 +1088,7 @@ pub fn tiered_device_gather_attention(
             num_kv_heads,
             head_dim,
             slots: Vec::new(),
+            rings: Vec::new(),
         };
         tiered_gather_attention(&mut guard, engine, sel, num_kv_heads, head_dim)?
     };
