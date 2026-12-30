@@ -2333,6 +2333,10 @@ impl Inkling2GpuKvArena {
         if self.len <= keep_rows {
             return true;
         }
+        if self.is_k8v4 || self.is_kv4 {
+            // Packed K8V4/KV4 arenas have different row byte strides than f16/f32.
+            return false;
+        }
         use grim_tensor::{CoreTensorOps, MemoryOps};
         let rocm = grim_backend_rocm::RocmDevice::shared(self.ordinal);
         let drop_rows = self.len - keep_rows;
@@ -5650,15 +5654,13 @@ impl Inkling2Loop {
                 *a += b;
             }
         }
-        for (e, toks) in cpu_jobs {
-            for (s, w) in toks {
-                let mo = self.moe(layer, &x_all[s * hidden..(s + 1) * hidden]);
-                let _ = (e, w);
-                let dst = &mut out[s * hidden..(s + 1) * hidden];
-                for (a, &b) in dst.iter_mut().zip(&mo) {
-                    *a += b;
-                }
-            }
+        if !cpu_jobs.is_empty() {
+            // Unbanked experts are already routed to per-token `self.moe` by the
+            // earlier `any_unbanked` guard; reaching here indicates a logic bug.
+            panic!(
+                "inkling2 moe_batch: unexpected cpu_jobs (len={}) after bank coverage check",
+                cpu_jobs.len()
+            );
         }
         out
     }
@@ -6175,9 +6177,8 @@ impl Inkling2Loop {
                     Ok("f16" | "f32" | "F16" | "F32")
                 );
             let arena_ord = if layer.is_full {
-                // Distribute the 8 full-attention slots 4/4 across GPU 0 and GPU 1 when GPU 1 is available.
                 let has_gpu1 = grim_backend_rocm::vram_info_detailed(1).2 > 0;
-                if has_gpu1 && ((layer_idx / 6) % 2 == 1) {
+                if has_gpu1 && layer_is_on_secondary(&self.cfg, layer_idx) {
                     1
                 } else {
                     base_ord as usize
