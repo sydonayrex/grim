@@ -7685,6 +7685,38 @@ impl Inkling2Loop {
                     )
                     .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
                 }
+                let use_dn_fused = !matches!(
+                    std::env::var("GRIM_TB_MOE_DN_FUSED").ok().as_deref(),
+                    Some("0" | "false" | "off" | "no")
+                ) && !matches!(
+                    std::env::var("GRIM_TB_MOE_SPLITTILE").ok().as_deref(),
+                    Some("0" | "false" | "off" | "no")
+                ) && !matches!(
+                    std::env::var("GRIM_TB_MOE_WG256").ok().as_deref(),
+                    Some("0" | "false" | "off" | "no")
+                ) && total_k <= 64
+                    && hidden <= 2304
+                    && inter <= 4 * 576;
+                if use_dn_fused {
+                    crate::neutrino2_loader::dispatch_neutrino_tb_moe_i8_dn_fused(
+                        &rocm0,
+                        ntb,
+                        cb.as_ref(),
+                        sc.dn_i8.as_ref(),
+                        sc.dn_sc.as_ref(),
+                        sc.group_expert.as_ref(),
+                        sc.group_count.as_ref(),
+                        sc.group_slots.as_ref(),
+                        sc.group_n_active.as_ref(),
+                        wts_dev.as_ref(),
+                        out0_dev.as_ref(),
+                        seq as i32,
+                        k_top as i32,
+                        total_k as i32,
+                    )
+                    .map_err(|e| grim_tensor::error::Error::Backend(e.to_string()))?;
+                    return Ok(out0_dev);
+                }
                 crate::neutrino2_loader::dispatch_neutrino_tb_moe_i8(
                     &rocm0,
                     ntb,

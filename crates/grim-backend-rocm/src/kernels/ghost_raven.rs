@@ -2736,6 +2736,38 @@ extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_tb_moe_splitt
     C[off] = acc * partial[(size_t)tiles_per_row * stride + off];
 }
 
+// S3 (GRIM_TB_MOE_DN_FUSED=1): fused deterministic split-tile dn reduce +
+// weighted k_top expert accumulation directly into [seq, rows].
+extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_tb_moe_splittile_dn_reduce(
+    const float* __restrict__ partial,
+    const float* __restrict__ A_sc,
+    const float* __restrict__ router_w,
+    float* __restrict__ out,
+    int seq,
+    int k_top,
+    int rows,
+    int tiles_per_row)
+{
+    const int r = blockIdx.x * 256 + threadIdx.x;
+    const int tok = blockIdx.y;
+    if (r >= rows || tok >= seq) return;
+    const int total_k = seq * k_top;
+    const size_t stride = (size_t)total_k * (size_t)rows;
+    float out_acc = 0.0f;
+    for (int k = 0; k < k_top; ++k) {
+        const int s = tok * k_top + k;
+        const size_t off = (size_t)s * (size_t)rows + (size_t)r;
+        float acc = 0.0f;
+        for (int t = 0; t < tiles_per_row; ++t) {
+            const float s_asc = A_sc[(size_t)s * tiles_per_row + t];
+            acc = fmaf(partial[(size_t)t * stride + off], s_asc, acc);
+        }
+        const float val = acc * partial[(size_t)tiles_per_row * stride + off];
+        out_acc += val * router_w[s];
+    }
+    out[(size_t)tok * (size_t)rows + (size_t)r] = out_acc;
+}
+
 // 256-thread WG all-rate (r=4..8) SWAR-negated expert-grouped trellis MoE GEMV.
 // Same 8.6 KB LDS as `allrates`, half the `lut_lds`/`s_a4` cooperative reloads per row.
 extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256(
@@ -6235,6 +6267,99 @@ fn get_or_alloc_tb_splittile_partial(device: &RocmDevice) -> Result<u64> {
     std::mem::forget(buf);
     cache.lock().unwrap().insert(ord, ptr);
     Ok(ptr)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_splittile_dn_fused_on_stream(
+    device: &RocmDevice,
+    a_i8_ptr: u64,
+    a_sc_ptr: u64,
+    tb_data_ptr: u64,
+    tb_index_ptr: u64,
+    tb_scale_ptr: u64,
+    codebook_ptr: u64,
+    group_expert_ptr: u64,
+    group_count_ptr: u64,
+    group_slots_ptr: u64,
+    group_n_active_ptr: u64,
+    router_w_ptr: u64,
+    out_ptr: u64,
+    seq: i32,
+    k_top: i32,
+    total_k: i32,
+    rows: i32,
+    cols: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let tiles_per_row = (cols / 576).max(1);
+    let partial_ptr = get_or_alloc_tb_splittile_partial(device)?;
+    let grid_x = ((rows + 255) / 256).max(1) as u32;
+    let grid_y = total_k.max(1) as u32;
+    let mut ai = a_i8_ptr;
+    let mut asc = a_sc_ptr;
+    let mut dp = tb_data_ptr;
+    let mut ip = tb_index_ptr;
+    let mut sp = tb_scale_ptr;
+    let mut cp = codebook_ptr;
+    let mut ge = group_expert_ptr;
+    let mut gc = group_count_ptr;
+    let mut gs = group_slots_ptr;
+    let mut gn = group_n_active_ptr;
+    let mut pp = partial_ptr;
+    let mut kt = k_top;
+    let mut tk = total_k;
+    let mut rr = rows;
+    let mut cc = cols;
+    let mut apt = 0i32;
+    let mut params = [
+        arg(&mut ai), arg(&mut asc), arg(&mut dp), arg(&mut ip), arg(&mut sp),
+        arg(&mut cp), arg(&mut ge), arg(&mut gc), arg(&mut gs), arg(&mut gn),
+        arg(&mut pp), arg(&mut kt), arg(&mut tk), arg(&mut rr), arg(&mut cc), arg(&mut apt),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256_splittile",
+        HipDim3::new(grid_x, grid_y, tiles_per_row as u32),
+        HipDim3::new(256, 1, 1),
+        &mut params,
+        stream.cast(),
+        0,
+    ) {
+        Ok(_) => {}
+        Err(_) => {
+            device.launch_compute_kernel(
+                "grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256_splittile",
+                HipDim3::new(grid_x, grid_y, tiles_per_row as u32),
+                HipDim3::new(256, 1, 1),
+                &mut params,
+            )?;
+        }
+    }
+    let mut rw = router_w_ptr;
+    let mut op = out_ptr;
+    let mut sq = seq;
+    let mut tpr = tiles_per_row;
+    let mut rparams = [
+        arg(&mut pp), arg(&mut asc), arg(&mut rw), arg(&mut op),
+        arg(&mut sq), arg(&mut kt), arg(&mut rr), arg(&mut tpr),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_tb_moe_splittile_dn_reduce",
+        HipDim3::new(grid_x, seq.max(1) as u32, 1),
+        HipDim3::new(256, 1, 1),
+        &mut rparams,
+        stream.cast(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(_) => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_tb_moe_splittile_dn_reduce",
+                HipDim3::new(grid_x, seq.max(1) as u32, 1),
+                HipDim3::new(256, 1, 1),
+                &mut rparams,
+            )
+            .map(|_| ()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

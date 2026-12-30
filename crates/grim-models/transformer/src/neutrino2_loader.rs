@@ -1057,6 +1057,49 @@ pub fn dispatch_neutrino_swiglu_rot_t_tb_i8(
 }
 
 /// Dispatch expert-grouped `int8` `grim_sdot4` trellis MoE GEMV on the active stream.
+/// S3 (`GRIM_TB_MOE_DN_FUSED=1`): fused deterministic split-tile `dn` projection
+/// + weighted `k_top` expert accumulation directly into `out [seq, hidden]`.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_neutrino_tb_moe_i8_dn_fused(
+    rocm: &grim_backend_rocm::RocmDevice,
+    bank: &NeutrinoTbExpertBank,
+    codebook: &dyn grim_tensor::BackendStorage,
+    a_i8: &dyn grim_tensor::BackendStorage,
+    a_sc: &dyn grim_tensor::BackendStorage,
+    group_expert: &dyn grim_tensor::BackendStorage,
+    group_count: &dyn grim_tensor::BackendStorage,
+    group_slots: &dyn grim_tensor::BackendStorage,
+    group_n_active: &dyn grim_tensor::BackendStorage,
+    router_w: &dyn grim_tensor::BackendStorage,
+    out: &dyn grim_tensor::BackendStorage,
+    seq: i32,
+    k_top: i32,
+    total_k: i32,
+) -> Result<()> {
+    grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_splittile_dn_fused_on_stream(
+        rocm,
+        a_i8.device_ptr().unwrap_or(0),
+        a_sc.device_ptr().unwrap_or(0),
+        bank.dn_tb_data.device_ptr().unwrap_or(0),
+        bank.dn_tb_index.device_ptr().unwrap_or(0),
+        bank.dn_tb_scale.device_ptr().unwrap_or(0),
+        codebook.device_ptr().unwrap_or(0),
+        group_expert.device_ptr().unwrap_or(0),
+        group_count.device_ptr().unwrap_or(0),
+        group_slots.device_ptr().unwrap_or(0),
+        group_n_active.device_ptr().unwrap_or(0),
+        router_w.device_ptr().unwrap_or(0),
+        out.device_ptr().unwrap_or(0),
+        seq,
+        k_top,
+        total_k,
+        bank.dn_rows as i32,
+        bank.dn_cols as i32,
+        rocm.active_stream().cast(),
+    )
+    .map_err(|e| grim_core::error::Error::Config(format!("neutrino2: tb_moe_dn_fused launch failed: {e}")))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_neutrino_tb_moe_i8(
     rocm: &grim_backend_rocm::RocmDevice,
