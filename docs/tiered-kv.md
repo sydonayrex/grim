@@ -463,3 +463,15 @@ Findings:
 - For the ladder owner: F1 as briefed is a no-op rung; the wire needs
   `GRIM_QSA_DEVICE_SELECT=0` (or a gate wired into the device-select path) to
   be exercised at all.
+
+### Lane F findings -> fixes (commit f866f84d2)
+
+- Reachability: gate now forces the host-selection path when `GRIM_TIERED_KV=1`
+  (`qsa_direct_dense` and `qsa_device_select_path` skip when tiered on), so
+  `qsa_device_gather_attention_arena`'s tiered arm is reached on default
+  flags at any ctx.
+- Token set: miss blocks now attend only the SELECTED tokens inside the
+  retrieved block (`tiered_gather_attention` slices rows by `sorted_sel`);
+  previously the whole block was attended -> token-set mismatch vs off-path.
+- No-demote divergence: same token set; chunk kernel vs `qkv_attention`
+  numeric difference only (expected fp drift). Re-run F1 to confirm.
