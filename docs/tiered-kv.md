@@ -475,3 +475,15 @@ Findings:
   previously the whole block was attended -> token-set mismatch vs off-path.
 - No-demote divergence: same token set; chunk kernel vs `qkv_attention`
   numeric difference only (expected fp drift). Re-run F1 to confirm.
+
+### F1 re-run after wire fixes (commits f866f84d2, 7a2331b1f)
+
+- F0 (tiered off, default flags, ctx 1915): 29.61 ms/step, 33.8 tok/s.
+- F1 (tiered on, default flags, HOT=24 PEER=0, ctx 1915): 39.56 ms/step,
+  25.3 tok/s (+34% vs F0 hold). Output BYTE-IDENTICAL to F0.
+- Graph: forcing the host-selection path made HIP graph capture illegal
+  (`qsa host selection readback is not permitted inside HIP graph capture`,
+  output corrupted); `qwen4_decode_graph_enabled()` now false while tiered on
+  -> eager only. With that, output correct and no capture failures.
+- Demote trigger: fires at HOT=24 (scratch dir created); await-then-attend
+  cost is the +10 ms/step. F2-F4 (peer arena / overlap / codec) unwired.
