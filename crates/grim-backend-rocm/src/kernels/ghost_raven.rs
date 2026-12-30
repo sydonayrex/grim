@@ -2333,6 +2333,123 @@ static __device__ __forceinline__ void gr_tb_decode_tile_allrates(
     }
 }
 
+// 256-thread WG all-rate (r=4..8) SWAR-negated expert-grouped trellis MoE GEMV.
+// Same 8.6 KB LDS as `allrates`, half the `lut_lds`/`s_a4` cooperative reloads per row.
+extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256(
+    const signed char* __restrict__ A_i8,
+    const float* __restrict__ A_sc,
+    const unsigned int* __restrict__ tb_data,
+    const int* __restrict__ tb_index,
+    const float* __restrict__ tb_scale,
+    const unsigned int* __restrict__ trellis_codebook,
+    const unsigned int* __restrict__ group_expert,
+    const unsigned int* __restrict__ group_count,
+    const unsigned int* __restrict__ group_slots,
+    const unsigned int* __restrict__ group_n_active,
+    float* __restrict__ C,
+    int k_top,
+    int rows,
+    int cols,
+    int a_per_token)
+{
+    const int g = blockIdx.y;
+    if (g >= (int)group_n_active[0]) return;
+
+    const int tid = threadIdx.x;
+    const int r = blockIdx.x * 256 + tid;
+    const bool valid_r = (r < rows);
+
+    __shared__ unsigned int lut_lds[1024];
+    #pragma unroll
+    for (int i = tid; i < 1024; i += 256) {
+        lut_lds[i] = trellis_codebook[i];
+    }
+
+    const unsigned int e = group_expert[g];
+    const int count = (int)group_count[g];
+    const int word_off = tb_index[e * 2 + 0];
+    const int rate     = tb_index[e * 2 + 1];
+    const int wpt = gr_tb_words_per_tile(rate);
+    if (wpt == 0 || count <= 0) return;
+
+    __shared__ unsigned int s_slots[8];
+    __shared__ int s_a_rows[8];
+    if (tid < count) {
+        const unsigned int slot = group_slots[(size_t)g * 8u + tid];
+        s_slots[tid] = slot;
+        s_a_rows[tid] = a_per_token ? ((int)slot / k_top) : (int)slot;
+    }
+    __syncthreads();
+
+    const int tiles_per_row = cols / 576;
+    const int row_group = r >> 5;
+    const int row_in_group = r & 31;
+    const int group_stride = 32 * tiles_per_row * wpt;
+    const int tile_group_base = word_off + row_group * group_stride;
+    const float sc = valid_r ? tb_scale[(size_t)e * rows + r] : 0.0f;
+
+    __shared__ int s_a4[8][144];
+    __shared__ float s_asc[8];
+
+    float acc[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+
+    for (int t = 0; t < tiles_per_row; ++t) {
+        const int total_words = count * 144;
+        for (int idx = tid; idx < total_words; idx += 256) {
+            const int j = idx / 144;
+            const int w = idx - j * 144;
+            const int* a4_row = (const int*)(A_i8 + (size_t)s_a_rows[j] * cols + t * 576);
+            s_a4[j][w] = a4_row[w];
+        }
+        if (tid < count) {
+            s_asc[tid] = A_sc[(size_t)s_a_rows[tid] * tiles_per_row + t];
+        }
+        __syncthreads();
+
+        if (valid_r) {
+            const unsigned int* t_base = tb_data + tile_group_base + t * wpt * 32 + row_in_group;
+            if (count == 1) {
+                int sumi[1] = {0};
+                gr_tb_decode_tile_allrates<1>(t_base, rate, wpt, lut_lds, s_a4, 1, sumi);
+                acc[0] = fmaf((float)sumi[0], s_asc[0], acc[0]);
+            } else if (count == 2) {
+                int sumi[2] = {0, 0};
+                gr_tb_decode_tile_allrates<2>(t_base, rate, wpt, lut_lds, s_a4, 2, sumi);
+                acc[0] = fmaf((float)sumi[0], s_asc[0], acc[0]);
+                acc[1] = fmaf((float)sumi[1], s_asc[1], acc[1]);
+            } else if (count == 3) {
+                int sumi[3] = {0, 0, 0};
+                gr_tb_decode_tile_allrates<3>(t_base, rate, wpt, lut_lds, s_a4, 3, sumi);
+                acc[0] = fmaf((float)sumi[0], s_asc[0], acc[0]);
+                acc[1] = fmaf((float)sumi[1], s_asc[1], acc[1]);
+                acc[2] = fmaf((float)sumi[2], s_asc[2], acc[2]);
+            } else if (count == 4) {
+                int sumi[4] = {0, 0, 0, 0};
+                gr_tb_decode_tile_allrates<4>(t_base, rate, wpt, lut_lds, s_a4, 4, sumi);
+                acc[0] = fmaf((float)sumi[0], s_asc[0], acc[0]);
+                acc[1] = fmaf((float)sumi[1], s_asc[1], acc[1]);
+                acc[2] = fmaf((float)sumi[2], s_asc[2], acc[2]);
+                acc[3] = fmaf((float)sumi[3], s_asc[3], acc[3]);
+            } else {
+                int sumi[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                gr_tb_decode_tile_allrates<8>(t_base, rate, wpt, lut_lds, s_a4, count, sumi);
+                for (int j = 0; j < count; ++j) {
+                    acc[j] = fmaf((float)sumi[j], s_asc[j], acc[j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (valid_r) {
+        for (int j = 0; j < count; ++j) {
+            C[(size_t)s_slots[j] * rows + r] = acc[j] * sc;
+        }
+    }
+}
+
 // All-rate (r=4..8) SWAR-negated expert-grouped trellis MoE GEMV with count=1..4 specialization.
 // Same 8.6 KB LDS and 128-thread launch grid as `r4fast`.
 extern "C" __global__ void __launch_bounds__(128) grim_ghost_raven_tb_moe_grouped_i8_dot4_allrates(
@@ -4878,6 +4995,7 @@ pub const GHOST_RAVEN_KERNELS: &[&str] = &[
     "grim_ghost_raven_tb_moe_grouped_i8_dot4",
     "grim_ghost_raven_tb_moe_grouped_i8_dot4_r4fast",
     "grim_ghost_raven_tb_moe_grouped_i8_dot4_allrates",
+    "grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256",
     "grim_ghost_raven_attn_kv4_devlen",
     "grim_ghost_raven_attn_kv4_devlen_wave",
     "grim_ghost_raven_kv4_append_devlen",
@@ -5587,6 +5705,71 @@ pub fn launch_ghost_raven_neutrino_swiglu_rot_t_tb_i8_on_stream(
             .launch_compute_kernel(
                 "grim_ghost_raven_neutrino_swiglu_rot_t_tb_i8",
                 HipDim3::new(n_rows.max(1) as u32, 1, 1),
+                HipDim3::new(256, 1, 1),
+                &mut params,
+            )
+            .map(|_| ()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch `grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256` (256-thread WG, SWAR r=4..8).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_on_stream(
+    device: &RocmDevice,
+    a_i8_ptr: u64,
+    a_sc_ptr: u64,
+    tb_data_ptr: u64,
+    tb_index_ptr: u64,
+    tb_scale_ptr: u64,
+    codebook_ptr: u64,
+    group_expert_ptr: u64,
+    group_count_ptr: u64,
+    group_slots_ptr: u64,
+    group_n_active_ptr: u64,
+    out_ptr: u64,
+    k_top: i32,
+    total_k: i32,
+    rows: i32,
+    cols: i32,
+    a_per_token: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let grid_x = ((rows + 255) / 256).max(1) as u32;
+    let grid_y = total_k.max(1) as u32;
+    let mut ai = a_i8_ptr;
+    let mut asc = a_sc_ptr;
+    let mut dp = tb_data_ptr;
+    let mut ip = tb_index_ptr;
+    let mut sp = tb_scale_ptr;
+    let mut cp = codebook_ptr;
+    let mut ge = group_expert_ptr;
+    let mut gc = group_count_ptr;
+    let mut gs = group_slots_ptr;
+    let mut gn = group_n_active_ptr;
+    let mut op = out_ptr;
+    let mut kt = k_top;
+    let mut rr = rows;
+    let mut cc = cols;
+    let mut apt = a_per_token;
+    let mut params = [
+        arg(&mut ai), arg(&mut asc), arg(&mut dp), arg(&mut ip), arg(&mut sp),
+        arg(&mut cp), arg(&mut ge), arg(&mut gc), arg(&mut gs), arg(&mut gn),
+        arg(&mut op), arg(&mut kt), arg(&mut rr), arg(&mut cc), arg(&mut apt),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256",
+        HipDim3::new(grid_x, grid_y, 1),
+        HipDim3::new(256, 1, 1),
+        &mut params,
+        stream.cast::<c_void>(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if format!("{e}").contains("not pre-resolved") => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256",
+                HipDim3::new(grid_x, grid_y, 1),
                 HipDim3::new(256, 1, 1),
                 &mut params,
             )
