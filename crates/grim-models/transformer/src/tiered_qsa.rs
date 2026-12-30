@@ -111,6 +111,17 @@ pub fn tiered_gate_pressure(sel: &[usize]) -> bool {
 /// decision needs it before a selection exists). Same rule as
 /// `tiered_gate_pressure`: hot budget exceeded or a block already off the hot
 /// card.
+/// Set true once the gate has routed at least one decode step through the
+/// tiered wire (pressure seen). Used to disable HIP graph capture only when
+/// the tiered path — which does a host selection readback — actually runs.
+static TIERED_WIRE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the tiered wire has actually been engaged (pressure seen).
+pub fn tiered_wire_active() -> bool {
+    TIERED_WIRE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn tiered_pressure_for_len(kv_len: usize) -> bool {
     if !tiered_kv_enabled() {
         return false;
@@ -119,11 +130,43 @@ pub fn tiered_pressure_for_len(kv_len: usize) -> bool {
     let hot_budget = env_usize("GRIM_TIERED_KV_HOT_BLOCKS")
         .unwrap_or(KvVramBudget::fallback().hot_capacity_blocks);
     if blocks > hot_budget {
+        TIERED_WIRE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         return true;
     }
     if let Some(m) = TIERED_KV_STATE.get() {
         if let Ok(st) = m.lock() {
-            return (0..blocks).any(|b| !tier_is_hot(st.spill.get_tier(b)));
+            if (0..blocks).any(|b| !tier_is_hot(st.spill.get_tier(b))) {
+                TIERED_WIRE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Env-based pressure prediction for the graph-capture decision (called
+/// before any context length exists): the KV arena capacity in blocks from
+/// `GRIM_KV_CACHE_LEN` / `GRIM_CONTEXT` vs the configured hot budget.
+pub fn tiered_expect_pressure() -> bool {
+    if !tiered_kv_enabled() {
+        return false;
+    }
+    let cap_tokens = env_usize("GRIM_KV_CACHE_LEN")
+        .or_else(|| env_usize("GRIM_CONTEXT"))
+        .unwrap_or(0);
+    let blocks = cap_tokens.div_ceil(TIER_BLOCK_TOKENS);
+    let hot_budget = env_usize("GRIM_TIERED_KV_HOT_BLOCKS")
+        .unwrap_or(KvVramBudget::fallback().hot_capacity_blocks);
+    if blocks > hot_budget {
+        TIERED_WIRE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    if let Some(m) = TIERED_KV_STATE.get() {
+        if let Ok(st) = m.lock() {
+            if (0..blocks).any(|b| !tier_is_hot(st.spill.get_tier(b))) {
+                TIERED_WIRE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                return true;
+            }
         }
     }
     false
