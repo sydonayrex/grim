@@ -58,7 +58,6 @@ use grim_backend_rocm::RocmDevice;
 use grim_core::error::{Error, Result};
 use grim_memory::{
     CacheTier, KvBudgetLedger, KvDemoteTarget, KvTierAction, KvVramBudget, SharedSpillManager,
-    kv_plan_tiered_attention_step,
 };
 use grim_tensor::{CoreTensorOps, DType, Shape, Tensor};
 
@@ -478,39 +477,51 @@ pub fn tiered_gather_attention<E: TieredEngine>(
         }
     }
 
-    // 2. Tier plan over the selected blocks (ascending, per scheduler) —
-    //    built AFTER demotions so it reflects actual tiers.
-    let plan = kv_plan_tiered_attention_step(&sel_blocks, &state.spill);
-
-    // 3. Resident group: gathered + attended ON DEVICE (same gather kernel
-    //    as the off path, same chunk kernel as the peer path).
-    let resident_sel: Vec<usize> = sorted_sel
+    // 2. Tier partition over the selected blocks — built AFTER demotions so
+    //    it reflects actual tiers. Lever 7: one get_tier lookup per selected
+    //    block (was per token + the scheduler plan's FNV hash), no plan hash.
+    let hot_status: Vec<bool> = sel_blocks
         .iter()
-        .copied()
-        .filter(|&t| tier_is_hot(state.spill.get_tier(block_of_token(t))))
+        .map(|&b| tier_is_hot(state.spill.get_tier(b)))
         .collect();
-
-    // 4. Miss groups: retrieve in fixed ascending (tier, index) order —
-    //    peer, cool, cold — each uploaded to a page-in staging buffer and
-    //    attended ON CARD by the same chunk kernel.
     let miss_blocks: Vec<(usize, usize)> = {
         let mut v = Vec::new();
-        for id in plan
-            .peer
-            .iter()
-            .chain(plan.cool.iter())
-            .chain(plan.cold.iter())
-        {
-            v.push((
-                *id,
-                kv_len
-                    .saturating_sub(id * TIER_BLOCK_TOKENS)
-                    .min(TIER_BLOCK_TOKENS)
-                    .max(1),
-            ));
+        for pass in 0..3u8 {
+            for &id in sel_blocks.iter() {
+                let tier = state.spill.get_tier(id).unwrap_or(CacheTier::Gpu);
+                let rank = match tier {
+                    CacheTier::PeerGpu => 0,
+                    CacheTier::HostRam => 1,
+                    CacheTier::NvMe => 2,
+                    _ => 3,
+                };
+                if rank == pass {
+                    v.push((
+                        id,
+                        kv_len
+                            .saturating_sub(id * TIER_BLOCK_TOKENS)
+                            .min(TIER_BLOCK_TOKENS)
+                            .max(1),
+                    ));
+                }
+            }
         }
         v
     };
+
+    // 3. Resident group: gathered + attended ON DEVICE (same gather kernel
+    //    as the off path, same chunk kernel as the peer path). Reuses the
+    //    per-block tier status (binary search, no extra get_tier calls).
+    let resident_sel: Vec<usize> = sorted_sel
+        .iter()
+        .copied()
+        .filter(|&t| {
+            sel_blocks
+                .binary_search(&block_of_token(t))
+                .map(|i| hot_status[i])
+                .unwrap_or(false)
+        })
+        .collect();
 
     // 5. Fixed-order fold: ONE resident chunk kernel + ONE combined miss group
     //    + ONE merge per step (lever 3 — collapse launches). Miss blocks are
@@ -1143,7 +1154,12 @@ impl TieredEngine for RocmChunkEngine<'_> {
         let (k_dev, v_dev) = match src {
             GroupSource::Resident(sel) => self.gather_rows_device(sel)?,
             GroupSource::Retrieved(k, v, _) => {
-                if tiered_overlap_enabled() {
+                // Lever 6: overlap only when the miss volume is large enough
+                // for the copy to matter (Lane M / Lane G threshold; env
+                // GRIM_TIERED_KV_OVERLAP_MIN_MISS_BLOCKS, default 4 blocks).
+                let miss_blocks = n_tokens.div_ceil(TIER_BLOCK_TOKENS);
+                let worthwhile = grim_backend_rocm::device::attention::extend_attention::overlap_worthwhile(miss_blocks);
+                if tiered_overlap_enabled() && worthwhile {
                     self.stage_rows_overlap(&k, &v, n_tokens)?
                 } else {
                     self.stage_rows(k, v, n_tokens)?
