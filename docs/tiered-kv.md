@@ -164,3 +164,16 @@ commit). No GPU. Provenance: Lane H fix commits on top of
   stream); peer-partial per-call temporaries pooled per device ordinal; mutation gate simplified
   to the out-bits comparison. The scythe lane's test-name note (test is `#[ignore]`, not failing)
   is acknowledged — no code change.
+- Wire-convention alignment (grim-kvquant 58e27cf27 follow-up): the certified
+  residual epilogue now consumes the virtual partial in the mass-aware
+  encoding — wire `(m = 0, l = Z_p RAW MASS)`, total mass `Z = l·exp(m)`,
+  `log_z() = m + ln(l)` unconditionally. Host mirror
+  `merge_residual_epilogue_f64` computes the virtual weight as
+  `w = Z_p * exp(-m_max)` (one exp of the negative exponent, then a multiply —
+  the bitwise E2 gate requires the multiplication form). GPU kernel
+  `grim_merge_attn_states_residual` mirrors it (`w2 = l * expf(-max)`); the
+  empty-virtual sentinel is `l == 0`, with the legacy log-scale sentinels
+  (`-inf` / `-1e20` / `<= -1e19`) still accepted as "no residual" for
+  backward host compatibility (documented in the kernel source). Mutation
+  probe adapted: the probe now corrupts the raw mass slot `l` directly
+  (sign flip) and the bitwise gate still detects it.

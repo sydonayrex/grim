@@ -146,12 +146,13 @@ impl RocmDevice {
     }
 
     /// E2: merge a resident partial with a VIRTUAL partial from a cold
-    /// certified block — B is given as `(residual_v, residual_log_z)` instead
-    /// of `(out, lse)` (plan §4: "the moment-box residual contributes a
-    /// virtual partial"). Same exact-LSE combine, fixed operand order, no
-    /// dequantize-and-gather, no new GEMV, no atomics. Kernel:
-    /// `grim_merge_attn_states_residual` (`kernels/extend_attention.rs`);
-    /// the host f64 gate is `extend_attention::merge_residual_epilogue_f64`.
+    /// certified block — B is given as `(residual_v, l = Z_p RAW MASS, m = 0)`
+    /// instead of `(out, lse)` (plan §4: "the moment-box residual contributes
+    /// a virtual partial"; grim-kvquant 58e27cf27 mass-aware wire). Same
+    /// exact-LSE combine, fixed operand order, no dequantize-and-gather, no
+    /// new GEMV, no atomics. Kernel: `grim_merge_attn_states_residual`
+    /// (`kernels/extend_attention.rs`); the host f64 gate is
+    /// `extend_attention::merge_residual_epilogue_f64`.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_merge_attn_states_with_residual(
         &self,

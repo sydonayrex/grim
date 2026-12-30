@@ -59,14 +59,16 @@ pub struct TieredPartial {
     pub lse: f64,
 }
 
-/// A certified cold group's virtual partial `(residual_v, residual_log_z)`
-/// (plan E2): merged through the epilogue, not dequantize-and-gather.
+/// A certified cold group's virtual partial `(residual_v, l = residual_mass_z)`
+/// (plan E2): merged through the epilogue, not dequantize-and-gather. Wire
+/// convention (grim-kvquant 58e27cf27): RAW pruned-only mass `Z_p` in the
+/// `l` slot with `m = 0` — total mass `Z = l * exp(m) = Z_p`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CertifiedColdGroup {
     /// Index within the cold tier (ascending block order position).
     pub index: u32,
     pub residual_v: Vec<f64>,
-    pub residual_log_z: f64,
+    pub residual_mass_z: f64,
 }
 
 /// Host driver for one tiered decode step.
@@ -144,7 +146,7 @@ pub fn run_tiered_attention_step(
                 )));
             }
             let (o, m2, l2) =
-                merge_residual_epilogue_f64(&out, m, l, &g.residual_v, g.residual_log_z)?;
+                merge_residual_epilogue_f64(&out, m, l, &g.residual_v, g.residual_mass_z)?;
             out = o;
             m = m2;
             l = l2;
@@ -325,7 +327,7 @@ mod tiered_step_tests {
         let certified = CertifiedColdGroup {
             index: 0,
             residual_v: vh.iter().map(|&x| x).collect(),
-            residual_log_z: zt.ln(),
+            residual_mass_z: zt,
         };
 
         let base_miss = vec![

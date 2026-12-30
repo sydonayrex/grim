@@ -97,7 +97,7 @@ __global__ void grim_merge_attn_states_residual(
     const float* __restrict__ out_a,        // [num_tokens, num_heads, head_dim]
     const float* __restrict__ lse_a,        // [num_tokens, num_heads]
     const float* __restrict__ residual_v,   // [num_tokens, num_heads, head_dim]
-    const float* __restrict__ residual_log_z, // [num_tokens, num_heads]
+    const float* __restrict__ residual_log_z, // [num_tokens, num_heads] RAW virtual mass Z_p (m=0, l=Z_p)
     float* __restrict__ out_merged,         // [num_tokens, num_heads, head_dim]
     float* __restrict__ lse_merged,         // [num_tokens, num_heads]
     int num_tokens,
@@ -112,10 +112,19 @@ __global__ void grim_merge_attn_states_residual(
 
     const int th_idx = t * num_heads + h;
     const float lse_1 = lse_a[th_idx];
-    const float log_z = residual_log_z[th_idx];
+    // WIRE CONVENTION (grim-kvquant 58e27cf27, mass-aware log_z): the
+    // residual slot now carries the virtual partial in RAW-MASS form —
+    // (m = 0, l = Z_p), total mass Z = l * exp(m) = Z_p, log_z() = ln Z_p.
+    // The parameter keeps the name residual_log_z for launcher stability;
+    // it is the virtual partial's `l` (mass), NOT a log-scale quantity.
+    const float zmass = residual_log_z[th_idx];
+    // Empty virtual: raw mass 0. Legacy hosts that still send the OLD
+    // log-scale sentinels (-inf / -1e20 / anything <= -1e19) are accepted as
+    // "no residual" for backward compatibility (documented behavior).
+    const bool res_empty = (zmass == 0.0f) || (zmass <= -1e19f);
+    const bool a_empty = (lse_1 <= -1e19f);
 
-    const float max_lse = max(lse_1, log_z);
-    if (max_lse <= -1e19f) {
+    if (a_empty && res_empty) {
         if (d < head_dim) {
             out_merged[th_idx * head_dim + d] = 0.0f;
         }
@@ -125,10 +134,18 @@ __global__ void grim_merge_attn_states_residual(
         return;
     }
 
+    // Reference mass exponent m_max over the NON-empty partials only:
+    // the resident partial contributes m = lse_1, the virtual partial
+    // contributes m = 0 (raw-mass wire convention).
+    const float max_m = a_empty ? 0.0f : (res_empty ? lse_1 : fmaxf(lse_1, 0.0f));
+
     // w1: resident partial weight (standard (out, lse) form).
-    const float w1 = expf(lse_1 - max_lse);
-    // w2: virtual partial weight = l * exp(m - max) with l = exp(m).
-    const float w2 = expf(log_z) * expf(log_z - max_lse);
+    const float w1 = a_empty ? 0.0f : expf(lse_1 - max_m);
+    // w2: virtual partial weight = l * exp(m - max) with the RAW-MASS form
+    // (m = 0, l = Z_p): one expf of the negative exponent, then a multiply.
+    // Never expf(log(Z_p) - max) — the bitwise E2 gate requires the
+    // multiplication form.
+    const float w2 = res_empty ? 0.0f : zmass * expf(0.0f - max_m);
     const float sum_w = w1 + w2;
 
     if (d < head_dim) {
@@ -139,7 +156,7 @@ __global__ void grim_merge_attn_states_residual(
     }
 
     if (d == 0) {
-        lse_merged[th_idx] = max_lse + logf(sum_w);
+        lse_merged[th_idx] = max_m + logf(sum_w);
     }
 }
 

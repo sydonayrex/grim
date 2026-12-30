@@ -1187,26 +1187,35 @@ mod overlap_tests {
 
 // ── E2: certified residual epilogue ──────────────────────────────────────────
 //
-// A cold certified block contributes a VIRTUAL partial `(residual_v,
-// residual_log_z)` instead of being dequantized-and-gathered. The epilogue
-// merges it exactly like any other partial: log-space LSE combine, no new
-// GEMV, no atomics, fixed operand order (exact partial A, residual B).
+// A cold certified block contributes a VIRTUAL partial `(residual_v, l)`
+// instead of being dequantized-and-gathered. The epilogue merges it exactly
+// like any other partial: log-space LSE combine, no new GEMV, no atomics,
+// fixed operand order (exact partial A, residual B).
+//
+// WIRE CONVENTION (grim-kvquant 58e27cf27, mass-aware log_z): a partial
+// carries total softmax mass `Z = l * exp(m)`, and `log_z() = m + ln(l)`
+// unconditionally. The pruned-only virtual partial is therefore wired as
+// `(m = 0, l = Z_p RAW MASS)` — the mass lives in `l` ALONE. The old encoding
+// `(m = ln Z_p, l = Z_p)` encoded mass `Z_p * Z_p = Z_p^2` and made H and G
+// consistently wrong together; it is gone.
 //
 // The f64 epilogue below is BITWISE-exact against Lane H's oracle
 // (`grim_kvquant::moment_box::merge_attention_partials` /
 // `CertifiedAttention::certified_attention`) because it reproduces that
-// oracle's operation order exactly. The GPU kernel mirror is
-// `grim_merge_attn_states_residual` (`kernels/extend_attention.rs`) launched
-// via `RocmDevice::launch_merge_attn_states_with_residual`.
+// oracle's operation order exactly — including the RAW-MASS weight form
+// `w = Z_p * exp(-m_max)` (one exp of the negative exponent, then a
+// multiply; never `exp(ln Z_p - m_max)` as a single exp call). The GPU
+// kernel mirror is `grim_merge_attn_states_residual`
+// (`kernels/extend_attention.rs`) launched via
+// `RocmDevice::launch_merge_attn_states_with_residual`.
 
 /// E2 host epilogue: merge the exact-set partial `(exact_out, exact_m,
-/// exact_l)` with one virtual partial `(residual_v, residual_log_z)`.
+/// exact_l)` with one virtual partial `(residual_v, m = 0, l = residual_mass_z)`.
 ///
-/// Contract (Lane H, plan §4): `residual_log_z = ln(Z_virtual)` is the
-/// moment-box partial's `m`, and its `l` is `exp(residual_log_z)` — the
-/// virtual mass is carried in BOTH fields, exactly as
-/// `certified_attention` builds it (`m: zt_p.ln(), l: zt_p`). The merged
-/// result is `(out, m, l)` with `out` normalized and
+/// Contract (Lane H, grim-kvquant 58e27cf27): `residual_mass_z` is the
+/// pruned-only virtual mass `Z_p` RAW (the wire's `l` slot with `m = 0`;
+/// total mass `Z = l * exp(m) = Z_p`, and `log_z()` reports `ln Z_p`). The
+/// merged result is `(out, m, l)` with `out` normalized and
 /// `log_z_merged = m + ln(l)`.
 ///
 /// Returns `Err` on dim mismatch or non-finite merge output.
@@ -1215,7 +1224,7 @@ pub fn merge_residual_epilogue_f64(
     exact_m: f64,
     exact_l: f64,
     residual_v: &[f64],
-    residual_log_z: f64,
+    residual_mass_z: f64,
 ) -> Result<(Vec<f64>, f64, f64)> {
     if exact_out.len() != residual_v.len() {
         return Err(Error::Backend(format!(
@@ -1225,17 +1234,21 @@ pub fn merge_residual_epilogue_f64(
         )));
     }
     // Mirror grim_kvquant::moment_box::merge_attention_partials exactly:
-    // partial list = [exact, virtual]; virtual m = residual_log_z, and its
-    // l = exp(residual_log_z) (see doc comment).
+    // partial list = [exact, virtual]; virtual partial = (m = 0, l = Z_p raw
+    // mass) — see the wire convention above.
     let exact_empty = exact_m == f64::NEG_INFINITY && exact_l == 0.0;
-    let virtual_empty = residual_log_z == f64::NEG_INFINITY;
-    // First loop: max over NON-EMPTY partials only, in fixed order.
+    // Empty virtual: raw mass 0. Legacy hosts that still send the old
+    // log-scale sentinels (-inf / -1e20 in the wire slot) are accepted as
+    // "no residual" for backward compatibility.
+    let virtual_empty = residual_mass_z == 0.0 || residual_mass_z <= -1e19;
+    // First loop: max over NON-EMPTY partials only, in fixed order. The
+    // virtual partial's m is 0.
     let mut m_max = f64::NEG_INFINITY;
     if !exact_empty {
         m_max = m_max.max(exact_m);
     }
     if !virtual_empty {
-        m_max = m_max.max(residual_log_z);
+        m_max = m_max.max(0.0);
     }
     if m_max == f64::NEG_INFINITY {
         return Ok((vec![0.0; exact_out.len()], f64::NEG_INFINITY, 0.0));
@@ -1252,8 +1265,11 @@ pub fn merge_residual_epilogue_f64(
         }
     }
     if !virtual_empty {
-        let e = (residual_log_z - m_max).exp();
-        let w = residual_log_z.exp() * e;
+        // RAW-MASS form (bitwise E2 gate requirement): the virtual weight is
+        // `w = Z_p * exp(0 - m_max)` — one exp of the negative exponent, then
+        // a MULTIPLY. Never `exp(ln Z_p - m_max)` as a single exp call.
+        let e = (0.0f64 - m_max).exp();
+        let w = residual_mass_z * e;
         l_tot += w;
         for (o, &x) in out.iter_mut().zip(residual_v.iter()) {
             *o += x * w;
@@ -1312,11 +1328,12 @@ mod residual_epilogue_tests {
         certified: grim_kvquant::moment_box::CertifiedOutput,
         /// Exact-set partial from Lane H's oracle.
         p_exact: grim_kvquant::moment_box::AttentionPartial,
-        /// The virtual partial `(residual_v, residual_log_z)` contributed by
-        /// the cold blocks, computed with the SAME f64 op order as
-        /// `certified_attention` uses internally.
+        /// The virtual partial `(residual_v, m = 0, l = residual_mass_z)`
+        /// contributed by the cold blocks, computed with the SAME f64 op
+        /// order as `certified_attention` uses internally. Wire convention
+        /// (grim-kvquant 58e27cf27): the mass `Z_p` is carried RAW in `l`.
         residual_v: Vec<f64>,
-        residual_log_z: f64,
+        residual_mass_z: f64,
     }
 
     fn fixture(seed: u64) -> Fixture {
@@ -1367,7 +1384,8 @@ mod residual_epilogue_tests {
             }
         }
         let residual_v: Vec<f64> = zt_v.iter().map(|x| x / zt_p).collect();
-        let residual_log_z = zt_p.ln();
+        // Raw pruned-only mass Z_p: the wire's `l` slot (m = 0), NOT its log.
+        let residual_mass_z = zt_p;
         Fixture {
             q,
             k_exact,
@@ -1376,7 +1394,7 @@ mod residual_epilogue_tests {
             certified,
             p_exact,
             residual_v,
-            residual_log_z,
+            residual_mass_z,
         }
     }
 
@@ -1395,7 +1413,7 @@ mod residual_epilogue_tests {
             fx.p_exact.m,
             fx.p_exact.l,
             &fx.residual_v,
-            fx.residual_log_z,
+            fx.residual_mass_z,
         )
         .unwrap_or_else(|e| panic!("epilogue: {e}"));
         assert_eq!(out.len(), fx.certified.out.len());
@@ -1419,12 +1437,11 @@ mod residual_epilogue_tests {
         );
 
         // Oracle 2: plain LSE merge over the same two partials — bitwise.
-        // The virtual partial's l is exp(residual_log_z), the epilogue's
-        // reconstruction of the mass Lane H carries as zt_p.
+        // Virtual partial in the NEW wire convention: (m = 0, l = Z_p raw).
         let p_virtual = AttentionPartial {
             out: fx.residual_v.clone(),
-            m: fx.residual_log_z,
-            l: fx.residual_log_z.exp(),
+            m: 0.0,
+            l: fx.residual_mass_z,
         };
         let merged = merge_attention_partials(&[fx.p_exact.clone(), p_virtual])
             .unwrap_or_else(|e| panic!("oracle merge: {e}"));
@@ -1438,50 +1455,52 @@ mod residual_epilogue_tests {
         assert_eq!(log_z_merged.to_bits(), merged.log_z().to_bits());
     }
 
-    /// E2 MUTATION PROOF (mandatory): flip the sign of one residual_log_z in
-    /// a test arm -> the merge gate MUST fail. The flipped run is asserted to
-    /// be DETECTED (bitwise gate rejects), recording the failing comparison
-    /// as the gate would; then the fixture is restored and the gate re-passes
-    /// bitwise. Without the flip this test is green only because the gate
-    /// re-pass is re-asserted in the same run.
+    /// E2 MUTATION PROOF (mandatory): corrupt the virtual partial's mass in a
+    /// test arm -> the merge gate MUST fail. Under the raw-mass wire
+    /// convention (grim-kvquant 58e27cf27) the probe corrupts `l` (the mass
+    /// slot) DIRECTLY: sign-flipped `Z_p`. A flipped run is asserted to be
+    /// DETECTED (either the epilogue rejects it outright or the bitwise gate
+    /// rejects the output); then the fixture is restored and the gate
+    /// re-passes bitwise.
     #[test]
-    fn residual_log_z_sign_mutation_is_detected_then_restored() {
+    fn residual_mass_sign_mutation_is_detected_then_restored() {
         let fx = fixture(0xE2FE);
 
-        // Mutation arm: one residual_log_z flipped (single cold block's
-        // virtual partial sign-flipped — here the aggregated virtual partial
-        // is the one partial, so flipping its sign is the mutation).
-        let flipped = -fx.residual_log_z;
-        let (bad_out, _, bad_l) = merge_residual_epilogue_f64(
+        // Mutation arm: the virtual mass Z_p sign-flipped (the wire's l slot
+        // corrupted; under the old log_z encoding the same probe flipped
+        // ln Z_p — the mass corruption is the direct analogue now).
+        let flipped = -fx.residual_mass_z;
+        let mutated = merge_residual_epilogue_f64(
             &fx.p_exact.out,
             fx.p_exact.m,
             fx.p_exact.l,
             &fx.residual_v,
             flipped,
-        )
-        .unwrap_or_else(|e| panic!("mutated epilogue: {e}"));
-
-        // THE GATE, under mutation: must FAIL. Simplified (cross-review fix
-        // 8) to the plain out-bits comparison — f64 output downcast to f32
-        // and compared bit-for-bit against the oracle output. This assert IS
-        // the recorded failure line unless the mutation went unnoticed.
-        let _ = bad_l; // lse divergence follows from the out bits; out only.
-        let gate_failed = bad_out
-            .iter()
-            .zip(fx.certified.out.iter())
-            .any(|(&a, &b)| (a as f32).to_bits() != b.to_bits());
-        assert!(
-            gate_failed,
-            "MUTATION NOT DETECTED: sign-flipped residual_log_z still passed the bitwise gate"
         );
 
-        // Restore: the un-flipped epilogue re-passes the same gate bitwise.
+        // THE GATE, under mutation: must FAIL — either as a loud Err
+        // (negative total mass) or as out-bits divergence from the oracle.
+        // This assert IS the recorded failure line unless the mutation went
+        // unnoticed.
+        let gate_failed = match mutated {
+            Err(_) => true,
+            Ok((bad_out, _, _)) => bad_out
+                .iter()
+                .zip(fx.certified.out.iter())
+                .any(|(&a, &b)| (a as f32).to_bits() != b.to_bits()),
+        };
+        assert!(
+            gate_failed,
+            "MUTATION NOT DETECTED: sign-flipped residual mass still passed the bitwise gate"
+        );
+
+        // Restore: the un-mutated epilogue re-passes the same gate bitwise.
         let (out, m, l) = merge_residual_epilogue_f64(
             &fx.p_exact.out,
             fx.p_exact.m,
             fx.p_exact.l,
             &fx.residual_v,
-            fx.residual_log_z,
+            fx.residual_mass_z,
         )
         .unwrap_or_else(|e| panic!("restored epilogue: {e}"));
         for (i, &x) in out.iter().enumerate() {
@@ -1499,16 +1518,17 @@ mod residual_epilogue_tests {
     }
 
     /// E2 empty-exact-set identity: with no resident tokens, the epilogue
-    /// returns the virtual partial alone (normalized residual_v, log_z
-    /// merged = 2 * residual_log_z — the oracle's m + ln(l) convention).
+    /// returns the virtual partial alone (normalized residual_v, merged
+    /// log_z = m + ln(l) = 0 + ln(Z_p) = ln Z_p — the mass-aware log_z
+    /// invariant, exactly the oracle's `pruned_only_log_z_equals_ln_of_pruned_mass`).
     #[test]
     fn residual_epilogue_empty_exact_set_identity() {
         let fx = fixture(0xE2FF);
         let p_empty = AttentionPartial::empty(DIM);
         let p_virtual = AttentionPartial {
             out: fx.residual_v.clone(),
-            m: fx.residual_log_z,
-            l: fx.residual_log_z.exp(),
+            m: 0.0,
+            l: fx.residual_mass_z,
         };
         let oracle = merge_attention_partials(&[p_empty.clone(), p_virtual])
             .unwrap_or_else(|e| panic!("oracle: {e}"));
@@ -1517,7 +1537,7 @@ mod residual_epilogue_tests {
             p_empty.m,
             p_empty.l,
             &fx.residual_v,
-            fx.residual_log_z,
+            fx.residual_mass_z,
         )
         .unwrap_or_else(|e| panic!("epilogue: {e}"));
         for (a, b) in out.iter().zip(oracle.out.iter()) {
@@ -1538,7 +1558,7 @@ mod residual_epilogue_tests {
                 fx.p_exact.m,
                 fx.p_exact.l,
                 &fx.residual_v,
-                fx.residual_log_z
+                fx.residual_mass_z
             )
             .is_err()
         );
