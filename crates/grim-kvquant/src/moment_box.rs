@@ -679,8 +679,17 @@ pub fn score_bounds(
 // ── exact partials and LSE merge ──────────────────────────────────────────────
 
 /// One split-attention partial state `(out, m, l)` in f64. `out` is the
-/// normalized weighted mean over this partial's tokens; `m` the running max
-/// logit; `l` the running sum of `exp(logit - m)`.
+/// normalized weighted mean over this partial's tokens; `m` the log-space
+/// anchor (the running max logit for exact partials); `l` the running sum of
+/// `exp(logit - m)`.
+///
+/// Single invariant (the ONLY mass representation): the partial's total
+/// softmax mass is `Z = l * exp(m)`, so [`AttentionPartial::log_z`] is always
+/// `m + ln(l)`. Every constructor must satisfy it — in particular the virtual
+/// pruned-set partial built by [`CertifiedAttention::certified_attention`]
+/// carries its raw mass directly as `(m = 0, l = Z_p)` (relative to the 0
+/// anchor), never `(m = ln Z_p, l = Z_p)`, which would encode `Z_p²` and make
+/// `log_z()` report `2·ln Z_p`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttentionPartial {
     pub out: Vec<f64>,
@@ -977,15 +986,25 @@ impl CertifiedAttention {
         }
 
         // Virtual partial for the pruned set, merged exactly like any other.
-        let p_out = if zt_p > 0.0 {
+        // Invariant (see `AttentionPartial`): `Z = l * exp(m)` — the pruned
+        // mass `Z_p` is carried RAW as `(m = 0, l = Z_p)`, anchored at 0, so
+        // `log_z()` reports `ln Z_p` and the merge weight is
+        // `Z_p * exp(-m_ref)` as required. The previous `(m = ln Z_p, l =
+        // Z_p)` encoding doubled the mass (`Z = Z_p²`, `log_z = 2·ln Z_p`).
+        let p_out: Vec<f64> = if zt_p > 0.0 {
             zt_v.iter().map(|x| x / zt_p).collect()
         } else {
             vec![0.0; self.dim]
         };
-        let p_partial = AttentionPartial {
-            out: p_out.clone(),
-            m: zt_p.ln(),
-            l: zt_p,
+        let p_partial = if zt_p > 0.0 {
+            AttentionPartial {
+                out: p_out.clone(),
+                m: 0.0,
+                l: zt_p,
+            }
+        } else {
+            // No pruned mass: the merge identity.
+            AttentionPartial::empty(self.dim)
         };
         let merged = merge_attention_partials(&[p_e.clone(), p_partial])?;
 
@@ -1518,5 +1537,128 @@ mod tests {
             merge_attention_partials(&[bad]),
             Err(MomentError::NonFinite { .. })
         ));
+    }
+
+    /// Exact-mass fixture: per-block constant keys on exact int8 grid points
+    /// (`k_scale = 1`, codes small integers), so the manually built moment
+    /// box has ZERO quantization error — its mass estimate `zt_b` is
+    /// bit-identical to the block's true token mass
+    /// `n_b * exp(scale * q·mu)` and `Z_p` is analytically known.
+    /// Returns `(k, v, q, boxes)` with the f32 rows exactly equal to the
+    /// dequantized box means.
+    fn exact_mass_fixture(seed: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<MomentBox>) {
+        let mut r = Lcg(seed);
+        let q = r.vec(CDIM);
+        let cfg = MomentConfig { dim: CDIM };
+        let _ = cfg;
+        let mut k = Vec::with_capacity(BLOCKS * BTOK * CDIM);
+        let mut v = Vec::with_capacity(BLOCKS * BTOK * CDIM);
+        let mut boxes = Vec::with_capacity(BLOCKS);
+        for b in 0..BLOCKS {
+            // Deterministic small-integer codes: dequantization is exact.
+            let codes: Vec<i8> = (0..CDIM).map(|j| ((b as i8 + j as i8) % 5) - 2).collect();
+            let v_codes: Vec<i8> = (0..CDIM)
+                .map(|j| ((b as i8 * 2 + j as i8) % 7) - 3)
+                .collect();
+            let row: Vec<f32> = codes.iter().map(|&c| c as f32).collect();
+            let v_row: Vec<f32> = v_codes.iter().map(|&c| c as f32).collect();
+            let _ = &mut r;
+            for _ in 0..BTOK {
+                k.extend_from_slice(&row);
+                v.extend_from_slice(&v_row);
+            }
+            boxes.push(MomentBox {
+                dim: CDIM,
+                n_tok: BTOK as u16,
+                k_min: codes.clone(),
+                k_max: codes.clone(),
+                k_mu: codes.clone(),
+                v_bar: v_codes,
+                k_scale: 1.0,
+                v_scale: 1.0,
+                r_k: 0.0,
+                rho_v: 0.0,
+            });
+        }
+        (k, v, q, boxes)
+    }
+
+    /// The pruned-only virtual partial must report `log_z == ln(Z_p)`: with
+    /// exact-mass boxes, `Z_p` is the analytic pruned mass
+    /// `Σ_b n_b * exp(scale * q·mu_b)` — not twice its log.
+    #[test]
+    fn pruned_only_log_z_equals_ln_of_pruned_mass() {
+        let (k, v, q, boxes) = exact_mass_fixture(4242);
+        let scale = 1.0 / (CDIM as f64).sqrt();
+        let ca = CertifiedAttention::new(CDIM, scale).unwrap_in_test();
+        let refs: Vec<&MomentBox> = boxes.iter().collect();
+
+        let cold = ca.certified_attention(&q, &[], &[], &refs).unwrap_in_test();
+
+        // Analytic pruned mass from the boxes' exact dequantized means.
+        let qf: Vec<f64> = q.iter().map(|&x| x as f64).collect();
+        let mut z_p = 0.0f64;
+        for b in &boxes {
+            let mu = b.k_mu_f64();
+            let mut d = 0.0f64;
+            for j in 0..CDIM {
+                d += qf[j] * mu[j];
+            }
+            z_p += (b.n_tok as f64) * (scale * d).exp();
+        }
+        let _ = (&k, &v);
+        let want = z_p.ln();
+        assert!(
+            (cold.log_z - want).abs() <= 1e-9 * want.abs().max(1.0),
+            "pruned-only log_z {} != ln(Z_p) {want}",
+            cold.log_z
+        );
+    }
+
+    /// On exact-mass boxes, merging the exact partial with the virtual pruned
+    /// partial must reproduce the exact_attention LSE over the SAME tokens.
+    #[test]
+    fn merged_lse_matches_exact_attention_on_exact_mass_boxes() {
+        let (k, v, q, all_boxes) = exact_mass_fixture(1717);
+        let scale = 1.0 / (CDIM as f64).sqrt();
+        let ca = CertifiedAttention::new(CDIM, scale).unwrap_in_test();
+        // Block 0 resident (exact), blocks 1.. pruned (exact-mass virtual).
+        let resident = [0usize];
+        let pruned = [1usize, 2, 3];
+        let boxes: Vec<MomentBox> = pruned.iter().map(|&b| all_boxes[b].clone()).collect();
+        let refs: Vec<&MomentBox> = boxes.iter().collect();
+
+        let certified = ca
+            .certified_attention(
+                &q,
+                &blocks_to_flat(&k, &resident),
+                &blocks_to_flat(&v, &resident),
+                &refs,
+            )
+            .unwrap_in_test();
+
+        let mut full_k = blocks_to_flat(&k, &resident);
+        let mut full_v = blocks_to_flat(&v, &resident);
+        full_k.extend_from_slice(&blocks_to_flat(&k, &pruned));
+        full_v.extend_from_slice(&blocks_to_flat(&v, &pruned));
+        let full = ca.exact_attention(&q, &full_k, &full_v).unwrap_in_test();
+
+        assert!(
+            (certified.log_z - full.log_z()).abs() <= 1e-9 * full.log_z().abs().max(1.0),
+            "merged log_z {} != exact_attention log_z {}",
+            certified.log_z,
+            full.log_z()
+        );
+        for (i, (&a, &b)) in certified.out.iter().zip(full.out.iter()).enumerate() {
+            let (a, b) = (a as f64, b as f64);
+            // `out` is an f32 view of two different f64 accumulation orders
+            // (token-ordered vs two-partial merge); agreement to f32
+            // half-ulp scale is the exactness bar here, `log_z` above is the
+            // tight one.
+            assert!(
+                (a - b).abs() <= 1e-5 * b.abs().max(1.0),
+                "merged out[{i}] {a} != exact out {b}"
+            );
+        }
     }
 }
