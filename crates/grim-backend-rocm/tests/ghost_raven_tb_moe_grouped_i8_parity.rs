@@ -332,6 +332,47 @@ fn test_ghost_raven_tb_moe_grouped_i8_parity() {
                 "allrates must be bitwise equal to i8_dot4: max_diff={max_ar_diff:.3e}"
             );
 
+            // S2 parity check: splittile vs allrates/i8_dot4
+            let out_st_dev = RocmStorage::copy_from_host(&vec![0.0f32; total_k * rows], &Shape::new(vec![total_k, rows]), DType::F32, &dev.allocator_handle(), dev.ordinal()).unwrap();
+            grim_backend_rocm::kernels::ghost_raven::launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_splittile_on_stream(
+                &dev,
+                a_i8_dev.device_ptr_u64().unwrap(),
+                a_sc_dev.device_ptr_u64().unwrap(),
+                tb_data_dev.device_ptr_u64().unwrap(),
+                tb_idx_dev.device_ptr_u64().unwrap(),
+                tb_sc_dev.device_ptr_u64().unwrap(),
+                cb_dev.device_ptr_u64().unwrap(),
+                ge_dev.device_ptr_u64().unwrap(),
+                gc_dev.device_ptr_u64().unwrap(),
+                gs_dev.device_ptr_u64().unwrap(),
+                gn_dev.device_ptr_u64().unwrap(),
+                out_st_dev.device_ptr_u64().unwrap(),
+                k_top as i32,
+                total_k as i32,
+                rows as i32,
+                cols as i32,
+                a_per_token,
+                std::ptr::null_mut(),
+            )
+            .expect("tb_moe_grouped_i8_dot4_wg256_splittile");
+            dev.synchronize();
+            let got_st_chk = out_st_dev
+                .copy_to_host()
+                .unwrap()
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<_>>();
+            let max_st_diff = got_i8_chk
+                .iter()
+                .zip(&got_st_chk)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("[tb_moe_splittile] a_per_token={a_per_token} seq={seq} (rows={rows} cols={cols} total_k={total_k}): max_abs_vs_i8={max_st_diff:.3e}");
+            assert!(
+                max_st_diff < 1e-5,
+                "splittile mismatch vs i8_dot4: max_diff={max_st_diff:.3e}"
+            );
+
             let y_ref = bytes_to_f32_vec(&out_ref_dev.copy_to_host().unwrap());
             let y_i8 = bytes_to_f32_vec(&out_i8_dev.copy_to_host().unwrap());
 

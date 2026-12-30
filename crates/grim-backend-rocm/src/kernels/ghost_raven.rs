@@ -2587,6 +2587,155 @@ extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_tb_moe_groupe
     }
 }
 
+// S2 (GRIM_TB_MOE_SPLITTILE=1): deterministic split-tile 256-thread WG all-rate trellis MoE GEMV.
+// grid.z = tiles_per_row (4 for gu, 2 for dn); writes to partial[t, slot, r] (no atomicAdd).
+extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256_splittile(
+    const signed char* __restrict__ A_i8,
+    const float* __restrict__ A_sc,
+    const unsigned int* __restrict__ tb_data,
+    const int* __restrict__ tb_index,
+    const float* __restrict__ tb_scale,
+    const unsigned int* __restrict__ trellis_codebook,
+    const unsigned int* __restrict__ group_expert,
+    const unsigned int* __restrict__ group_count,
+    const unsigned int* __restrict__ group_slots,
+    const unsigned int* __restrict__ group_n_active,
+    float* __restrict__ partial,
+    int k_top,
+    int total_k,
+    int rows,
+    int cols,
+    int a_per_token)
+{
+    const int g = blockIdx.y;
+    if (g >= (int)group_n_active[0]) return;
+
+    const int tid = threadIdx.x;
+    const int r = blockIdx.x * 256 + tid;
+    const bool valid_r = (r < rows);
+    const int t = blockIdx.z;
+
+    __shared__ unsigned int lut_lds[1024];
+    #pragma unroll
+    for (int i = tid; i < 1024; i += 256) {
+        lut_lds[i] = trellis_codebook[i];
+    }
+
+    const unsigned int e = group_expert[g];
+    const int count = (int)group_count[g];
+    const int word_off = tb_index[e * 2 + 0];
+    const int rate     = tb_index[e * 2 + 1];
+    const int wpt = gr_tb_words_per_tile(rate);
+    if (wpt == 0 || count <= 0) return;
+
+    __shared__ unsigned int s_slots[8];
+    __shared__ int s_a_rows[8];
+    if (tid < count) {
+        const unsigned int slot = group_slots[(size_t)g * 8u + tid];
+        s_slots[tid] = slot;
+        s_a_rows[tid] = a_per_token ? ((int)slot / k_top) : (int)slot;
+    }
+    __syncthreads();
+
+    const int tiles_per_row = cols / 576;
+    const int row_group = r >> 5;
+    const int row_in_group = r & 31;
+    const int group_stride = 32 * tiles_per_row * wpt;
+    const int tile_group_base = word_off + row_group * group_stride;
+    const float sc = valid_r ? tb_scale[(size_t)e * rows + r] : 0.0f;
+
+    __shared__ int s_a4[8][144];
+    __shared__ float s_asc[8];
+
+    const int total_words = count * 144;
+    for (int idx = tid; idx < total_words; idx += 256) {
+        const int j = idx / 144;
+        const int w = idx - j * 144;
+        const int* a4_row = (const int*)(A_i8 + (size_t)s_a_rows[j] * cols + t * 576);
+        s_a4[j][w] = a4_row[w];
+    }
+    if (tid < count) {
+        s_asc[tid] = A_sc[(size_t)s_a_rows[tid] * tiles_per_row + t];
+    }
+    __syncthreads();
+
+    if (valid_r) {
+        const size_t t_base_off = (size_t)t * (size_t)total_k;
+        const size_t sc_base_off = (size_t)tiles_per_row * (size_t)total_k;
+        const unsigned int* t_base = tb_data + tile_group_base + t * wpt * 32 + row_in_group;
+        if (count == 1) {
+            int sumi[1] = {0};
+            gr_tb_decode_tile_allrates<1>(t_base, rate, wpt, lut_lds, s_a4, 1, sumi);
+            partial[(t_base_off + s_slots[0]) * rows + r] = (float)sumi[0];
+            if (t == 0) partial[(sc_base_off + s_slots[0]) * rows + r] = sc;
+        } else if (count == 2) {
+            int sumi[2] = {0, 0};
+            gr_tb_decode_tile_allrates<2>(t_base, rate, wpt, lut_lds, s_a4, 2, sumi);
+            partial[(t_base_off + s_slots[0]) * rows + r] = (float)sumi[0];
+            partial[(t_base_off + s_slots[1]) * rows + r] = (float)sumi[1];
+            if (t == 0) {
+                partial[(sc_base_off + s_slots[0]) * rows + r] = sc;
+                partial[(sc_base_off + s_slots[1]) * rows + r] = sc;
+            }
+        } else if (count == 3) {
+            int sumi[3] = {0, 0, 0};
+            gr_tb_decode_tile_allrates<3>(t_base, rate, wpt, lut_lds, s_a4, 3, sumi);
+            partial[(t_base_off + s_slots[0]) * rows + r] = (float)sumi[0];
+            partial[(t_base_off + s_slots[1]) * rows + r] = (float)sumi[1];
+            partial[(t_base_off + s_slots[2]) * rows + r] = (float)sumi[2];
+            if (t == 0) {
+                partial[(sc_base_off + s_slots[0]) * rows + r] = sc;
+                partial[(sc_base_off + s_slots[1]) * rows + r] = sc;
+                partial[(sc_base_off + s_slots[2]) * rows + r] = sc;
+            }
+        } else if (count == 4) {
+            int sumi[4] = {0, 0, 0, 0};
+            gr_tb_decode_tile_allrates<4>(t_base, rate, wpt, lut_lds, s_a4, 4, sumi);
+            partial[(t_base_off + s_slots[0]) * rows + r] = (float)sumi[0];
+            partial[(t_base_off + s_slots[1]) * rows + r] = (float)sumi[1];
+            partial[(t_base_off + s_slots[2]) * rows + r] = (float)sumi[2];
+            partial[(t_base_off + s_slots[3]) * rows + r] = (float)sumi[3];
+            if (t == 0) {
+                partial[(sc_base_off + s_slots[0]) * rows + r] = sc;
+                partial[(sc_base_off + s_slots[1]) * rows + r] = sc;
+                partial[(sc_base_off + s_slots[2]) * rows + r] = sc;
+                partial[(sc_base_off + s_slots[3]) * rows + r] = sc;
+            }
+        } else {
+            int sumi[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            gr_tb_decode_tile_allrates<8>(t_base, rate, wpt, lut_lds, s_a4, count, sumi);
+            for (int j = 0; j < count; ++j) {
+                partial[(t_base_off + s_slots[j]) * rows + r] = (float)sumi[j];
+                if (t == 0) partial[(sc_base_off + s_slots[j]) * rows + r] = sc;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_tb_moe_splittile_reduce(
+    const float* __restrict__ partial,
+    const float* __restrict__ A_sc,
+    float* __restrict__ C,
+    int k_top,
+    int total_k,
+    int rows,
+    int tiles_per_row,
+    int a_per_token)
+{
+    const int r = blockIdx.x * 256 + threadIdx.x;
+    const int s = blockIdx.y;
+    if (r >= rows || s >= total_k) return;
+    const size_t stride = (size_t)total_k * (size_t)rows;
+    const size_t off = (size_t)s * (size_t)rows + (size_t)r;
+    const int a_row = a_per_token ? (s / k_top) : s;
+    float acc = 0.0f;
+    for (int t = 0; t < tiles_per_row; ++t) {
+        const float s_asc = A_sc[(size_t)a_row * tiles_per_row + t];
+        acc = fmaf(partial[(size_t)t * stride + off], s_asc, acc);
+    }
+    C[off] = acc * partial[(size_t)tiles_per_row * stride + off];
+}
+
 // 256-thread WG all-rate (r=4..8) SWAR-negated expert-grouped trellis MoE GEMV.
 // Same 8.6 KB LDS as `allrates`, half the `lut_lds`/`s_a4` cooperative reloads per row.
 extern "C" __global__ void __launch_bounds__(256) grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256(
@@ -6062,6 +6211,127 @@ pub fn launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_lut64k_on_stream(
         0,
     )?;
     Ok(())
+}
+
+fn get_or_alloc_tb_splittile_partial(device: &RocmDevice) -> Result<u64> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    // (4 tiles + 1 sc) x 64 total_k x 2304 rows x 4 B = 2.95 MB per device.
+    static CACHE: OnceLock<Mutex<HashMap<usize, u64>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let ord = device.ordinal();
+    if let Some(&ptr) = cache.lock().unwrap().get(&ord) {
+        return Ok(ptr);
+    }
+    let buf = crate::RocmStorage::alloc_gpu(
+        &grim_tensor::Shape::new(vec![5 * 64 * 2304]),
+        grim_tensor::DType::F32,
+        &device.allocator_handle(),
+        ord,
+    )?;
+    let ptr = buf
+        .device_ptr
+        .ok_or_else(|| grim_tensor::error::Error::Backend("tb splittile partial: missing device ptr".into()))?;
+    std::mem::forget(buf);
+    cache.lock().unwrap().insert(ord, ptr);
+    Ok(ptr)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_splittile_on_stream(
+    device: &RocmDevice,
+    a_i8_ptr: u64,
+    a_sc_ptr: u64,
+    tb_data_ptr: u64,
+    tb_index_ptr: u64,
+    tb_scale_ptr: u64,
+    codebook_ptr: u64,
+    group_expert_ptr: u64,
+    group_count_ptr: u64,
+    group_slots_ptr: u64,
+    group_n_active_ptr: u64,
+    out_ptr: u64,
+    k_top: i32,
+    total_k: i32,
+    rows: i32,
+    cols: i32,
+    a_per_token: i32,
+    stream: HipStream,
+) -> Result<()> {
+    let tiles_per_row = (cols / 576).max(1);
+    if total_k > 64 || rows > 2304 || tiles_per_row > 4 {
+        return launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_on_stream(
+            device, a_i8_ptr, a_sc_ptr, tb_data_ptr, tb_index_ptr, tb_scale_ptr,
+            codebook_ptr, group_expert_ptr, group_count_ptr, group_slots_ptr,
+            group_n_active_ptr, out_ptr, k_top, total_k, rows, cols, a_per_token, stream,
+        );
+    }
+    let partial_ptr = get_or_alloc_tb_splittile_partial(device)?;
+    let grid_x = ((rows + 255) / 256).max(1) as u32;
+    let grid_y = total_k.max(1) as u32;
+    let mut ai = a_i8_ptr;
+    let mut asc = a_sc_ptr;
+    let mut dp = tb_data_ptr;
+    let mut ip = tb_index_ptr;
+    let mut sp = tb_scale_ptr;
+    let mut cp = codebook_ptr;
+    let mut ge = group_expert_ptr;
+    let mut gc = group_count_ptr;
+    let mut gs = group_slots_ptr;
+    let mut gn = group_n_active_ptr;
+    let mut pp = partial_ptr;
+    let mut kt = k_top;
+    let mut tk = total_k;
+    let mut rr = rows;
+    let mut cc = cols;
+    let mut apt = a_per_token;
+    let mut params = [
+        arg(&mut ai), arg(&mut asc), arg(&mut dp), arg(&mut ip), arg(&mut sp),
+        arg(&mut cp), arg(&mut ge), arg(&mut gc), arg(&mut gs), arg(&mut gn),
+        arg(&mut pp), arg(&mut kt), arg(&mut tk), arg(&mut rr), arg(&mut cc), arg(&mut apt),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256_splittile",
+        HipDim3::new(grid_x, grid_y, tiles_per_row as u32),
+        HipDim3::new(256, 1, 1),
+        &mut params,
+        stream.cast(),
+        0,
+    ) {
+        Ok(_) => {}
+        Err(_) => {
+            device.launch_compute_kernel(
+                "grim_ghost_raven_tb_moe_grouped_i8_dot4_wg256_splittile",
+                HipDim3::new(grid_x, grid_y, tiles_per_row as u32),
+                HipDim3::new(256, 1, 1),
+                &mut params,
+            )?;
+        }
+    }
+    let mut op = out_ptr;
+    let mut tpr = tiles_per_row;
+    let mut rparams = [
+        arg(&mut pp), arg(&mut asc), arg(&mut op),
+        arg(&mut kt), arg(&mut tk), arg(&mut rr), arg(&mut tpr), arg(&mut apt),
+    ];
+    match device.launch_compute_kernel_on_stream(
+        "grim_ghost_raven_tb_moe_splittile_reduce",
+        HipDim3::new(grid_x, grid_y, 1),
+        HipDim3::new(256, 1, 1),
+        &mut rparams,
+        stream.cast(),
+        0,
+    ) {
+        Ok(_) => Ok(()),
+        Err(_) => device
+            .launch_compute_kernel(
+                "grim_ghost_raven_tb_moe_splittile_reduce",
+                HipDim3::new(grid_x, grid_y, 1),
+                HipDim3::new(256, 1, 1),
+                &mut rparams,
+            )
+            .map(|_| ()),
+    }
 }
 
 pub fn launch_ghost_raven_tb_moe_grouped_i8_dot4_wg256_on_stream(
