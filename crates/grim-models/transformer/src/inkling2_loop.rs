@@ -11904,6 +11904,25 @@ impl Inkling2Loop {
     pub fn inkling2_publish_mn_taps(&self, pos: usize, seq: usize) {
         let mut gs_guard = self.graph_state.lock().unwrap();
         let Some(gs) = gs_guard.as_mut() else { return };
+        if Inkling2MtpHead::dflash_gpu_taps_enabled()
+            && Inkling2MtpHead::dflash_gpu_ctx_enabled()
+            && std::env::var_os("GRIM_MTP_DEBUG").is_none()
+            && gs.mtp_taps_dev.len() >= 4
+            && gs.mtp_taps_dev.iter().take(4).all(|slot| {
+                slot.as_ref().is_some_and(|(_, b)| {
+                    b.shape().elem_count() >= seq * self.cfg.hidden_size
+                        && b.device_ptr().is_some()
+                })
+            })
+        {
+            drop(gs_guard);
+            if let Ok(mut g) = self.last_mtp_hiddens.lock() {
+                g.0 = pos;
+                g.1 = seq;
+                g.2.clear();
+            }
+            return;
+        }
         let mut taps: Vec<Vec<f32>> = Vec::with_capacity(gs.mtp_taps_dev.len());
         for ti in 0..gs.mtp_taps_dev.len() {
             let Some((ord, b)) = gs.mtp_taps_dev[ti].as_ref() else {
@@ -13653,10 +13672,22 @@ fn dflash_gpu_ctx_enabled() -> bool {
     )
 }
 
+/// Returns `true` when `GRIM_DFLASH_GPU_TAPS` (Lever Q: skip D2H copy of
+/// graph-captured MTP taps and feed `gs.mtp_taps_dev` directly into
+/// `forward_dflash_sequential`) is enabled (default ON).
+#[inline]
+fn dflash_gpu_taps_enabled() -> bool {
+    !matches!(
+        std::env::var("GRIM_DFLASH_GPU_TAPS").ok().as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
     pub fn forward_dflash_sequential(
         &self,
         target_embed: &Embedding,
         target_hiddens: &[&[f32]],
+        tap_dev: Option<&[&dyn grim_tensor::BackendStorage]>,
         base_pos: usize,
         committed_rows: usize,
         mut cur_tok: u32,
@@ -13676,13 +13707,19 @@ fn dflash_gpu_ctx_enabled() -> bool {
         let inter = self.cfg.intermediate_size;
         let scale = (hd as f32).sqrt().recip();
         let theta = self.cfg.rope_theta;
-        let nt = self.cfg.target_layer_ids.len().min(target_hiddens.len());
+        let nt = self.cfg.target_layer_ids.len().min(
+            tap_dev.map(|d| d.len()).unwrap_or(target_hiddens.len()),
+        );
         let ctx_seq = committed_rows.max(1).min(
-            target_hiddens
-                .first()
-                .map(|t| t.len() / h)
-                .unwrap_or(0)
-                .max(1),
+            if let Some(d) = tap_dev {
+                d.first().map(|t| t.shape().elem_count() / h).unwrap_or(0).max(1)
+            } else {
+                target_hiddens
+                    .first()
+                    .map(|t| t.len() / h)
+                    .unwrap_or(0)
+                    .max(1)
+            },
         );
         let kv_row = nkv * hd;
         let mut kv = self.kv_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -13754,15 +13791,24 @@ fn dflash_gpu_ctx_enabled() -> bool {
                 kv.dev_cap = new_cap;
                 kv.self_cap = new_self;
             }
-            // Upload + RMSNorm the 4 target tap states on GPU.
+            // Upload (or read directly on-device via Lever Q) + RMSNorm the 4 target tap states on GPU.
             let mut tap_ptrs = [0u64; 4];
             let mut _tap_keep: Vec<Tensor> = Vec::with_capacity(nt);
-            for (ti, th) in target_hiddens.iter().take(nt).enumerate() {
-                let raw = self.draft_upload(&th[..ctx_seq * h], ctx_seq, h)?;
-                let tn = rocm.inkling2_rmsnorm(raw.storage().as_ref(), None, ctx_seq, h, eps)?;
-                let tnt = self.wrap_box(tn.0, ctx_seq, h);
-                tap_ptrs[ti] = tnt.storage().device_ptr().unwrap_or(0);
-                _tap_keep.push(tnt);
+            if let Some(d_taps) = tap_dev {
+                for (ti, st) in d_taps.iter().take(nt).enumerate() {
+                    let tn = rocm.inkling2_rmsnorm(*st, None, ctx_seq, h, eps)?;
+                    let tnt = self.wrap_box(tn.0, ctx_seq, h);
+                    tap_ptrs[ti] = tnt.storage().device_ptr().unwrap_or(0);
+                    _tap_keep.push(tnt);
+                }
+            } else {
+                for (ti, th) in target_hiddens.iter().take(nt).enumerate() {
+                    let raw = self.draft_upload(&th[..ctx_seq * h], ctx_seq, h)?;
+                    let tn = rocm.inkling2_rmsnorm(raw.storage().as_ref(), None, ctx_seq, h, eps)?;
+                    let tnt = self.wrap_box(tn.0, ctx_seq, h);
+                    tap_ptrs[ti] = tnt.storage().device_ptr().unwrap_or(0);
+                    _tap_keep.push(tnt);
+                }
             }
             let pos_list: Vec<f32> = (0..ctx_seq).map(|s| f32::from_bits((base_pos + s) as u32)).collect();
             let pos_ctx_dev = rocm.from_cpu(&pos_list, &Shape::new(vec![ctx_seq]), grim_tensor::DType::F32)?;
@@ -15329,7 +15375,14 @@ impl crate::MtpDepthProvider for Inkling2Loop {
                 );
             }
         }
-        if ctx_seq == 0 || taps.is_empty() || taps.iter().any(|t| t.len() != ctx_seq * h) {
+        let use_gpu_taps = Inkling2MtpHead::dflash_gpu_taps_enabled()
+            && Inkling2MtpHead::dflash_gpu_ctx_enabled()
+            && taps.is_empty()
+            && ctx_seq > 0
+            && mtp.ctx_mix_ch.is_some()
+            && mtp.draft_output.is_some()
+            && mtp.d2t.is_some();
+        if !use_gpu_taps && (ctx_seq == 0 || taps.is_empty() || taps.iter().any(|t| t.len() != ctx_seq * h)) {
             return Ok(Vec::new());
         }
         let base_v = base_logits.to_vec_f32()?;
@@ -15365,13 +15418,48 @@ impl crate::MtpDepthProvider for Inkling2Loop {
 
         // Neutrino-2 `eagle3_v2` sequential draft path (bypass DSpark block-mask).
         if mtp.ctx_mix_ch.is_some() && mtp.draft_output.is_some() && mtp.d2t.is_some() {
-            let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
             mtp.ensure_ctx_seeded(ctx_seq, base_pos);
             let committed = committed_context_rows(session.current_pos(), base_pos, ctx_seq);
             INKLING2_DFLARE_COMMITTED_ROWS.store(committed, std::sync::atomic::Ordering::Relaxed);
+            if use_gpu_taps {
+                if let (Device::Rocm(target_ord), Ok(gs_guard)) = (&mtp.device, self.graph_state.lock()) {
+                    if let Some(gs) = gs_guard.as_ref() {
+                        if gs.mtp_taps_dev.len() >= 4 {
+                            let mut tap_refs: Vec<&dyn grim_tensor::BackendStorage> = Vec::with_capacity(4);
+                            let mut ok = true;
+                            for i in 0..4 {
+                                if let Some((tap_ord, b)) = gs.mtp_taps_dev[i].as_ref() {
+                                    if *tap_ord == (*target_ord as usize)
+                                        && b.shape().elem_count() >= ctx_seq * h
+                                    {
+                                        tap_refs.push(b.as_ref());
+                                        continue;
+                                    }
+                                }
+                                ok = false;
+                                break;
+                            }
+                            if ok {
+                                return mtp.forward_dflash_sequential(
+                                    &self.embed,
+                                    &[],
+                                    Some(&tap_refs),
+                                    base_pos,
+                                    committed,
+                                    cur_tok,
+                                    depth,
+                                );
+                            }
+                        }
+                    }
+                }
+                return Ok(Vec::new());
+            }
+            let refs: Vec<&[f32]> = taps.iter().map(|v| v.as_slice()).collect();
             return mtp.forward_dflash_sequential(
                 &self.embed,
                 &refs,
+                None,
                 base_pos,
                 committed,
                 cur_tok,
