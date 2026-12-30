@@ -132,3 +132,35 @@ commit). No GPU. Provenance: Lane H fix commits on top of
   logical position certify the correct 48 boxed tokens (physical-id indexing
   reads the wrong slot and fails the `boxed_tokens == 48` gate), and the
   certified output still beats naive drop inside the certificate.
+
+## Lane G (fix round: B2 capture gate, D2D-primary peer hops, arena bridge, D2 driver)
+
+- B2 capture gate (`capture_gate_zero_output_replay_is_nonempty_and_deterministic` in
+  `device/attention/extend_attention.rs`): the plan clause is "verify captured work is non-empty
+  (zero output, replay once) via the host-mocked peer". Real `hipGraph` capture/replay CANNOT be
+  exercised host-mocked (graph capture requires a live device context), so this gate covers:
+  (a) the captured merge WORK-ITEM LIST is non-empty and deterministic across captures
+  (`capture_peer_merge_work_items`: kernel names, grids, blocks, arg words), empty work is refused;
+  (b) replay into a ZEROED output through the host f64 merge mirror is non-empty, correct vs Lane
+  H's f64 oracle (out <= 1e-6 rel, lse <= 1e-5), and bitwise-identical across replays.
+  NOT covered here (deferred to the Phase F ladder, rung F2): real hipGraph capture, stream-level
+  replay determinism on device, and live D2D partial bytes.
+- D2D-primary default: all three boundary hops in `merge_peer_partial_decode` now go through
+  `peer_hop_boundary` (device/attention/peer_arena_bridge.rs): direct `hipMemcpyPeerAsync` D2D by
+  default; host bounce only under `GRIM_TIERED_KV_PEER_HOST_BOUNCE=1`. NOTE for follow-up:
+  `peer_access::copy_boundary_ordered`'s own default remains `force_host_bounce = true` for its
+  other callers, and its `BOUNDARY_PINNED` staging buffer is process-global rather than keyed by
+  (ordinal, stream) — keying it is a peer_access.rs follow-up; Lane G's peer hot path no longer
+  touches it except in the explicit bounce fallback.
+- Arena bridge: `peer_kv_storage_view` builds a non-owning RocmStorage view from a COMMITTED peer
+  slot's (device_ptr, ordinal, byte_size); uncommitted receipts are a hard error
+  (CommitSlotState must precede use). The `dyn PeerKvArena` adapter is cfg(test) until
+  grim-kvtransport becomes a real backend dependency.
+- D2 driver: `tiered_step.rs` `run_tiered_attention_step` — resident partial, fixed (tier, index)
+  page-in work emission, fixed-order LSE merge, certified residual epilogue for cold groups.
+  `TieredStepPlan` locally mirrors grim-scheduler's `TieredAttentionPlan` (scheduler is NOT a
+  backend dependency by lane rule; field mapping documented in the module).
+- P2 cleanups: `pack_peer_partial` returns Result; side stream cached per (ordinal, consumer
+  stream); peer-partial per-call temporaries pooled per device ordinal; mutation gate simplified
+  to the out-bits comparison. The scythe lane's test-name note (test is `#[ignore]`, not failing)
+  is acknowledged — no code change.

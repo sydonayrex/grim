@@ -8,7 +8,11 @@ pub mod extend_attention;
 pub mod fa_config;
 mod flash_decode;
 mod paged_attention;
+/// Lane G: peer arena → storage bridge + D2D-primary peer hops (B2 fixes).
+pub mod peer_arena_bridge;
 mod rope;
+/// Lane G D2: tiered attention step driver.
+pub mod tiered_step;
 
 #[allow(unused_imports)] // flat public API surface: `device::attention::<method>`
 pub use attention_ops::*;
