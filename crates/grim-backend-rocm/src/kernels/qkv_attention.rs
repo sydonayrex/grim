@@ -13092,6 +13092,116 @@ extern "C" __global__ void grim_inkling2_block_attn(
     }
 }
 
+// Lever R (GRIM_BLOCK_ATTN_RMSNORM=1): fused block_attn (nq=1) + RMSNorm.
+// Writes both optional raw_out [seq, dim] and norm_out [seq, dim].
+extern "C" __global__ void grim_inkling2_block_attn_rmsnorm(
+    const float* __restrict__ states,
+    const float* __restrict__ cur,
+    const float* __restrict__ queries,
+    const float* __restrict__ norm_w,
+    float* __restrict__ norm_out,
+    float* __restrict__ raw_out,
+    int n_blocks, int seq, int dim, float eps
+) {
+    const int s = blockIdx.x;
+    if (s >= seq) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int nw = blockDim.x >> 5;
+    const int total_states = n_blocks + 1;
+    const float* qv = queries;
+    const float inv_sqrt_d = rsqrtf((float)dim);
+
+    __shared__ float s_wave[8];
+    __shared__ float s_scores[32];
+    __shared__ float s_inv_rms[32];
+
+    for (int st = 0; st < total_states && st < 32; ++st) {
+        const float* sv = (st < n_blocks)
+            ? (states + ((long long)st * seq + s) * dim)
+            : (cur + (long long)s * dim);
+        float ss = 0.0f;
+        float dot = 0.0f;
+        for (int i = tid; i < dim; i += blockDim.x) {
+            const float v = sv[i];
+            ss += v * v;
+            dot += v * qv[i];
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            ss += __shfl_xor(ss, off);
+            dot += __shfl_xor(dot, off);
+        }
+        if (lane == 0) s_wave[wave] = ss;
+        __syncthreads();
+        if (tid == 0) {
+            float tot_ss = 0.0f;
+            for (int w = 0; w < nw; ++w) tot_ss += s_wave[w];
+            s_inv_rms[st] = rsqrtf(tot_ss / (float)dim + eps);
+        }
+        __syncthreads();
+        if (lane == 0) s_wave[wave] = dot;
+        __syncthreads();
+        if (tid == 0) {
+            float tot_dot = 0.0f;
+            for (int w = 0; w < nw; ++w) tot_dot += s_wave[w];
+            s_scores[st] = (tot_dot * s_inv_rms[st]) * inv_sqrt_d;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float mx = -1e30f;
+        for (int st = 0; st < total_states && st < 32; ++st) {
+            if (s_scores[st] > mx) mx = s_scores[st];
+        }
+        float sum = 0.0f;
+        for (int st = 0; st < total_states && st < 32; ++st) {
+            s_scores[st] = expf(s_scores[st] - mx);
+            sum += s_scores[st];
+        }
+        const float inv_sum = 1.0f / sum;
+        for (int st = 0; st < total_states && st < 32; ++st) {
+            s_scores[st] *= inv_sum;
+        }
+    }
+    __syncthreads();
+
+    float* ndst = norm_out + (long long)s * dim;
+    float* rdst = raw_out ? (raw_out + (long long)s * dim) : nullptr;
+    float out_ss = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int st = 0; st < total_states && st < 32; ++st) {
+            const float* sv = (st < n_blocks)
+                ? (states + ((long long)st * seq + s) * dim)
+                : (cur + (long long)s * dim);
+            acc += s_scores[st] * sv[i] * s_inv_rms[st];
+        }
+        if (rdst) rdst[i] = acc;
+        ndst[i] = acc;
+        out_ss += acc * acc;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        out_ss += __shfl_xor(out_ss, off);
+    }
+    if (lane == 0) s_wave[wave] = out_ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot_ss = 0.0f;
+        for (int w = 0; w < nw; ++w) tot_ss += s_wave[w];
+        s_inv_rms[0] = rsqrtf(tot_ss / (float)dim + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_inv_rms[0];
+    for (int i = tid; i < dim; i += blockDim.x) {
+        const float w = norm_w ? norm_w[i] : 1.0f;
+        ndst[i] = ndst[i] * inv_rms * w;
+    }
+}
+
 // ─── Inkling-2-Mini f32 SIMT attention (full precision KV) ─────────────
 // One block per (query position, head); blockDim = head_dim threads, one
 // channel each. Scores in dynamic shared memory. f32 K/V + f32 math — the

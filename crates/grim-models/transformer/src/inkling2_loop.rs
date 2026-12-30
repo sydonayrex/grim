@@ -8692,58 +8692,76 @@ impl Inkling2Loop {
             self.mlp_queries_dev[layer_idx].as_deref()
         }
         .ok_or_else(|| grim_tensor::error::Error::Backend("mlp_queries_dev".into()))?;
-        let (mut mlp_in, _) = rocm0.inkling2_block_attn(
-            if new_n_blocks > 0 { Some(block_states_dev) } else { None },
-            h_conv.as_ref(), mq, new_n_blocks, 1, seq, hdim, eps,
-        )?;
-        // Pre-gate tap (bank slot 10 + eager file `mlppool`): separates the
-        // pooling result from the message gate.
-        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
-            if let Some(bank) = dbg_bank.as_ref() {
-                let sub_off = self.total_slots() * row_bytes + 10 * row_bytes;
-                let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, mlp_in.as_ref(), 0, row_bytes);
-            }
-        }
-        #[cfg_attr(not(test), allow(unused))]
-        if let Some(dir) = sub_dump_dir(&rocm0) {
-            dump_seq(mlp_in.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_mlppool", dump_pass()), positions);
-        }
-        if let Some(msgs) = messages_dev {
-            let gates = layer.gates.as_ref().unwrap();
-            mlp_in = gates[3].apply_gpu(&rocm0, mlp_in.as_ref(), msgs[3].as_ref(), eps, seq, hdim)?;
-            if let Some(dir) = sub_dump_dir(&rocm0) {
-                dump_seq(mlp_in.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_gate3", dump_pass()), positions);
-            }
-        }
-        // Sub-tap 3: layer-0 pooled MLP input (compare with l0_mlpin).
-        if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
-            if let Some(bank) = dbg_bank.as_ref() {
-                let sub_off = self.total_slots() * row_bytes + 3 * row_bytes;
-                let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, mlp_in.as_ref(), 0, row_bytes);
-            }
-        }
-        #[cfg_attr(not(test), allow(unused))]
-        if let Some(dir) = sub_dump_dir(&rocm0) {
-            dump_seq(mlp_in.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_mlpin", dump_pass()), positions);
-        }
-
-        // Fused RMSNorm + Q8_1 activation quantization: emits both the F32
-        // normed rows (for the MoE router) and the Q8_1 rows (for the dot4
-        // expert banks) in one pass, removing the intermediate F32 HBM
-        // round-trip and one kernel launch per layer. GRIM_INKLING2_FUSED_RMSNORM_Q81=0
-        // restores the legacy two-pass path for A/B.
         let fused_q81 = std::env::var("GRIM_INKLING2_FUSED_RMSNORM_Q81").as_deref() != Ok("0")
             && !(graph_zero_copy_v2_enabled() && layer.neutrino_tb.is_some());
-        let (mlp_normed, mlp_q81) = if fused_q81 {
-            let (f32_out, q81_out) = rocm0.inkling2_rmsnorm_quant_q8_1(
-                mlp_in.as_ref(), layer.mlp_norm_dev.as_deref(), seq, hdim, eps,
-            )?;
-            (f32_out, Some(q81_out))
-        } else {
-            let (f32_out, _) = rocm0.inkling2_rmsnorm(
-                mlp_in.as_ref(), layer.mlp_norm_dev.as_deref(), seq, hdim, eps,
+        let block_attn_rmsnorm = !matches!(
+            std::env::var("GRIM_BLOCK_ATTN_RMSNORM").ok().as_deref(),
+            Some("0" | "false" | "off" | "no")
+        );
+        let has_dbg_taps = dbg_bank.is_some() || sub_dump_dir(&rocm0).is_some();
+        let (mlp_normed, mlp_q81) = if block_attn_rmsnorm
+            && !fused_q81
+            && messages_dev.is_none()
+            && !has_dbg_taps
+        {
+            let (f32_out, _) = rocm0.inkling2_block_attn_rmsnorm(
+                if new_n_blocks > 0 { Some(block_states_dev) } else { None },
+                h_conv.as_ref(),
+                mq,
+                layer.mlp_norm_dev.as_deref(),
+                new_n_blocks,
+                seq,
+                hdim,
+                eps,
             )?;
             (f32_out, None)
+        } else {
+            let (mut mlp_in, _) = rocm0.inkling2_block_attn(
+                if new_n_blocks > 0 { Some(block_states_dev) } else { None },
+                h_conv.as_ref(), mq, new_n_blocks, 1, seq, hdim, eps,
+            )?;
+            // Pre-gate tap (bank slot 10 + eager file `mlppool`): separates the
+            // pooling result from the message gate.
+            if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
+                if let Some(bank) = dbg_bank.as_ref() {
+                    let sub_off = self.total_slots() * row_bytes + 10 * row_bytes;
+                    let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, mlp_in.as_ref(), 0, row_bytes);
+                }
+            }
+            #[cfg_attr(not(test), allow(unused))]
+            if let Some(dir) = sub_dump_dir(&rocm0) {
+                dump_seq(mlp_in.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_mlppool", dump_pass()), positions);
+            }
+            if let Some(msgs) = messages_dev {
+                let gates = layer.gates.as_ref().unwrap();
+                mlp_in = gates[3].apply_gpu(&rocm0, mlp_in.as_ref(), msgs[3].as_ref(), eps, seq, hdim)?;
+                if let Some(dir) = sub_dump_dir(&rocm0) {
+                    dump_seq(mlp_in.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_gate3", dump_pass()), positions);
+                }
+            }
+            // Sub-tap 3: layer-0 pooled MLP input (compare with l0_mlpin).
+            if layer_idx == dbg_layer && dbg_pass.map(|q| q == dump_pass()).unwrap_or(true) {
+                if let Some(bank) = dbg_bank.as_ref() {
+                    let sub_off = self.total_slots() * row_bytes + 3 * row_bytes;
+                    let _ = rocm0.copy_bytes_into(bank.as_ref(), sub_off, mlp_in.as_ref(), 0, row_bytes);
+                }
+            }
+            #[cfg_attr(not(test), allow(unused))]
+            if let Some(dir) = sub_dump_dir(&rocm0) {
+                dump_seq(mlp_in.as_ref(), &dir, seq, &format!("p{}_l{layer_idx}_mlpin", dump_pass()), positions);
+            }
+
+            if fused_q81 {
+                let (f32_out, q81_out) = rocm0.inkling2_rmsnorm_quant_q8_1(
+                    mlp_in.as_ref(), layer.mlp_norm_dev.as_deref(), seq, hdim, eps,
+                )?;
+                (f32_out, Some(q81_out))
+            } else {
+                let (f32_out, _) = rocm0.inkling2_rmsnorm(
+                    mlp_in.as_ref(), layer.mlp_norm_dev.as_deref(), seq, hdim, eps,
+                )?;
+                (f32_out, None)
+            }
         };
 
         // 6. MoE + mlp_sconv + residual add on GPU 0

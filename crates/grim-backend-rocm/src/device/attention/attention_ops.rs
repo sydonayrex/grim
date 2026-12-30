@@ -5658,7 +5658,74 @@ impl RocmDevice {
         Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
     }
 
-    /// Broadcast-add `e [rows, h]` across `hc` streams into `hn [rows, hc * h]`:
+    /// Lever R (`GRIM_BLOCK_ATTN_RMSNORM=1`): fused `block_attn` (nq=1) + `rmsnorm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_block_attn_rmsnorm(
+        &self,
+        states: Option<&dyn BackendStorage>,
+        cur: &dyn BackendStorage,
+        queries: &dyn BackendStorage,
+        norm_w: Option<&dyn BackendStorage>,
+        n_blocks: usize,
+        seq: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(Box<dyn BackendStorage>, Box<dyn ComputeHandle>)> {
+        let cur_s = asr!(self, cur)?;
+        let q_s = asr!(self, queries)?;
+        let mut stptr: u64 = match states {
+            Some(s) => asr!(self, s)?
+                .device_ptr
+                .ok_or_else(|| Error::Backend("block_attn_rmsnorm: states ptr".into()))?,
+            None => 0,
+        };
+        let mut nwptr: u64 = match norm_w {
+            Some(w) => asr!(self, w)?
+                .device_ptr
+                .ok_or_else(|| Error::Backend("block_attn_rmsnorm: norm_w ptr".into()))?,
+            None => 0,
+        };
+        let mut cptr = cur_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("block_attn_rmsnorm: cur ptr".into()))?;
+        let mut qptr = q_s
+            .device_ptr
+            .ok_or_else(|| Error::Backend("block_attn_rmsnorm: queries ptr".into()))?;
+        let out_shape = Shape::new(vec![seq, dim]);
+        let storage = RocmStorage::alloc_gpu(
+            &out_shape,
+            grim_tensor::DType::F32,
+            &self.allocator,
+            self.ordinal,
+        )?;
+        let mut optr = storage
+            .device_ptr
+            .ok_or_else(|| Error::Backend("block_attn_rmsnorm: out ptr".into()))?;
+        let mut rptr: u64 = 0;
+        let mut nb = n_blocks as i32;
+        let mut sl = seq as i32;
+        let mut dm = dim as i32;
+        let mut eps_f = eps;
+        let _dg = crate::device::util::DeviceGuard::set(self.ordinal as i32);
+        let stream = self.launch_compute_kernel(
+            "grim_inkling2_block_attn_rmsnorm",
+            crate::HipDim3::new(seq as u32, 1, 1),
+            crate::HipDim3::new(256, 1, 1),
+            &mut [
+                arg(&mut stptr),
+                arg(&mut cptr),
+                arg(&mut qptr),
+                arg(&mut nwptr),
+                arg(&mut optr),
+                arg(&mut rptr),
+                arg(&mut nb),
+                arg(&mut sl),
+                arg(&mut dm),
+                arg(&mut eps_f),
+            ],
+        )?;
+        Ok((Box::new(storage), Box::new(RocmHandle::new(Some(stream)))))
+    }
     /// `out[(t * hc + c) * h + i] = e[t * h + i] + hn[(t * hc + c) * h + i]`.
     pub fn qwen4_mtp_broadcast_add(
         &self,
