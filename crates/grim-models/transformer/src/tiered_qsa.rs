@@ -23,39 +23,44 @@
 //!    retrieve instead.
 //!
 //! 2. TIER PLAN — grim-scheduler's `plan_tiered_attention_step` over the
-//!    selected blocks (fixed ascending block order), converted
-//!    field-for-field to the backend's `TieredStepPlan` (mapping documented
-//!    in tiered_step.rs).
+//!    selected blocks (fixed ascending block order); the merge order below
+//!    follows the same fixed `(tier, index)` order.
 //!
-//! 3. ATTEND — resident (hot) tokens gather through the REAL device kernel
-//!    (`launch_kv_gather_k8v4` / `launch_kv_gather_f32`, the same gather the
-//!    off path uses); non-resident blocks are retrieved per step
-//!    (await-then-attend). Every group's partial is the grim-kvquant f64
-//!    oracle (`exact_attention`) per query head, and the fixed-order LSE
-//!    fold runs through Lane G's `run_tiered_attention_step`.
+//! 3. ATTEND — ALL attention math stays ON CARD. Resident tokens gather
+//!    through the REAL device kernel the off path uses
+//!    (`launch_kv_gather_k8v4` / `launch_kv_gather_f32`) and the resident
+//!    partial is computed ON GPU by the same chunk kernel the peer path
+//!    uses (`grim_extend_attention_chunk` via
+//!    `RocmDevice::launch_extend_attention_chunk`, which emits the
+//!    `(out, lse)` partial). Host-RAM/NVMe miss blocks are retrieved
+//!    (await-then-attend), uploaded into a small page-in staging buffer,
+//!    and attended by the SAME chunk kernel on-card. Partials fold through
+//!    Lane G's GPU merge seam (`RocmDevice::launch_merge_attn_states`) in
+//!    fixed `(tier, index)` order. NO host f64 attention exists in the
+//!    production path — the host f64 oracle is TESTS ONLY.
 //!
 //! DEMOTE COPY PATH NOTE (Lane M numbers): peer demotion goes through
 //! kvtransport's `demote_to_peer`, whose byte path serializes on the host
 //! and hands the payload to the peer arena — i.e. the HOST-STAGED path
 //! (5.6 GB/s measured) rather than raw D2D (2.0 GB/s). Deliberate: Lane M's
 //! thresholds (60 MB peer-direct vs 167 MB peer-staged) favor staged until
-//! B2 re-measures with MoE traffic live.
+//! B2 re-measures with MoE traffic live. Demotion reads the victim block's
+//! rows to host once (D2H) at demotion time; that traffic is pressure-only,
+//! never part of the per-step attention math.
 //!
 //! Scope: ONE decode call site (the QSA decode gather). Prefill, the dense
 //! non-QSA decode fallback, and every other model stay untouched. Host
-//! tests below mock the device gather ([`DecodeKvSource`]); no GPU work.
+//! tests below mock the device engine ([`TieredEngine`]); no GPU work.
 
 use std::sync::{Mutex, OnceLock};
 
-use grim_backend_rocm::device::attention::extend_attention::{PageTier, lse_from_m_l};
-use grim_backend_rocm::device::attention::tiered_step::{
-    TieredPartial, TieredStepPlan, run_tiered_attention_step,
-};
+use grim_backend_rocm::RocmDevice;
 use grim_core::error::{Error, Result};
 use grim_memory::{
-    CacheTier, KvBudgetLedger, KvTierAction, KvVramBudget, SharedSpillManager, kv_exact_attention,
+    CacheTier, KvBudgetLedger, KvTierAction, KvVramBudget, SharedSpillManager,
     kv_plan_tiered_attention_step,
 };
+use grim_tensor::{CoreTensorOps, DType, Shape, Tensor};
 
 /// Tokens per tier block on the Qwen4 decode wire. QSA's indexer already
 /// scores complete blocks of 16 tokens (`r = 16`), so tier granularity
@@ -140,30 +145,37 @@ pub fn tiered_state(num_kv_heads: usize, head_dim: usize) -> Result<&'static Mut
         .ok_or_else(|| Error::KvCache("tiered state init failed".into()))
 }
 
-/// The seam the real decode call site drives: host-side query and resident
-/// gather. The production impl backs it with the device arena + the existing
-/// gather kernels; tests back it with in-memory buffers (no GPU).
-pub trait DecodeKvSource {
-    /// Host copy of the query, `num_heads * head_dim` f32.
-    fn q_host(&self) -> Result<Vec<f32>>;
-    /// Gather K/V rows (`tokens * num_kv_heads * head_dim` each) for the
-    /// given token indices through the RESIDENT path. Callers only pass
-    /// tokens whose block is hot at call time.
-    fn gather_kv(&self, sel: &[usize]) -> Result<(Vec<f32>, Vec<f32>)>;
+/// One attention group fed to the engine:
+/// - [`GroupSource::Resident`] carries the token indices; the engine gathers
+///   their rows ON DEVICE (same gather kernel as the off path) and attends.
+/// - [`GroupSource::Retrieved`] carries already-retrieved host rows for a
+///   miss block; the engine uploads them into a page-in staging buffer and
+///   attends ON CARD with the same chunk kernel.
+pub enum GroupSource<'a> {
+    Resident(&'a [usize]),
+    /// (`k rows`, `v rows`, token count) — host bytes of one retrieved block.
+    Retrieved(Vec<f32>, Vec<f32>, usize),
 }
 
-/// One tiered decode step's output.
-pub struct TieredStepOutput {
-    /// F32 merged output, `num_heads * head_dim`.
-    pub out_f32: Vec<f32>,
-    /// Per-head `log Z` of the merged partial.
-    pub lse_per_head: Vec<f64>,
-    /// Tokens attended from the hot card.
-    pub resident_tokens: usize,
-    /// Blocks retrieved from non-hot tiers.
-    pub miss_blocks: usize,
-    /// Residency plan fingerprint (scheduler plan hash).
-    pub plan_hash: u64,
+/// The device seam the tiered step drives. Production impl: ROCm chunk
+/// kernel + GPU state merge (`RocmChunkEngine`). Test impl: host-mocked
+/// twin that COUNTS every device launch and reproduces the math in f64
+/// (tests only). Every `attend` is one on-card kernel launch in production;
+/// every `merge_into` is one `grim_merge_attn_states` launch.
+pub trait TieredEngine {
+    /// Read resident rows to host — DEMOTION BYTES ONLY (spill contract
+    /// needs host copies). Never used for attention math.
+    fn gather_rows_host(&mut self, sel: &[usize]) -> Result<(Vec<f32>, Vec<f32>)>;
+    /// Launch the on-card attention chunk kernel over one group; returns
+    /// the device partial slot id.
+    fn attend(&mut self, src: GroupSource<'_>, n_tokens: usize) -> Result<u32>;
+    /// `grim_merge_attn_states(a, b)` — LSE-fold slot b into slot a
+    /// (fixed operand order a-then-b).
+    fn merge_into(&mut self, a: u32, b: u32) -> Result<()>;
+    /// Finalize the merged device partial `anchor` into the output tensor
+    /// (`[1, num_heads * head_dim]` f32, same layout as the off path).
+    /// `Box<Self>` receiver so the driver can consume the engine.
+    fn finish_boxed(self: Box<Self>, anchor: u32) -> Result<Tensor>;
 }
 
 fn block_of_token(tok: usize) -> usize {
@@ -177,225 +189,23 @@ fn tier_is_hot(tier: Option<CacheTier>) -> bool {
     }
 }
 
-/// Per-head f64 oracle partials over one token group (`k`/`v` rows are
-/// token-major, KV heads contiguous within a row; GQA query head `h` reads
-/// KV head `h / heads_per_kv`).
-fn group_partials(
-    q: &[f32],
-    k_flat: &[f32],
-    v_flat: &[f32],
-    tokens: usize,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    scale: f64,
-) -> Result<Vec<grim_memory::KvAttentionPartial>> {
-    let stride = num_kv_heads * head_dim;
-    if k_flat.len() != tokens * stride || v_flat.len() != tokens * stride {
-        return Err(Error::KvCache(format!(
-            "tiered group geometry: k {} / v {} vs tokens {tokens} * stride {stride}",
-            k_flat.len(),
-            v_flat.len()
-        )));
-    }
-    let heads_per_kv = (num_heads / num_kv_heads.max(1)).max(1);
-    let mut out = Vec::with_capacity(num_heads);
-    for h in 0..num_heads {
-        let kv_h = h / heads_per_kv;
-        let mut k_h = Vec::with_capacity(tokens * head_dim);
-        let mut v_h = Vec::with_capacity(tokens * head_dim);
-        for t in 0..tokens {
-            let base = t * stride + kv_h * head_dim;
-            k_h.extend_from_slice(&k_flat[base..base + head_dim]);
-            v_h.extend_from_slice(&v_flat[base..base + head_dim]);
-        }
-        let q_h = &q[h * head_dim..(h + 1) * head_dim];
-        let p = kv_exact_attention(q_h, &k_h, &v_h, head_dim, scale)
-            .map_err(|e| Error::KvCache(format!("tiered exact partial head {h}: {e}")))?;
-        out.push(p);
-    }
-    Ok(out)
-}
-
-fn retrieve_block(
-    spill: &mut SharedSpillManager,
-    tier: PageTier,
-    block: usize,
-) -> Result<(Vec<f32>, Vec<f32>)> {
-    match tier {
-        PageTier::Peer => spill.retrieve_from_peer(block).and_then(|o| {
-            o.ok_or_else(|| {
-                Error::KvCache(
-                    "tiered retrieve: peer block has no committed slot (attach the peer \
-                 arena — F2 — or the slot was released)"
-                        .into(),
-                )
-            })
-        }),
-        _ => spill.retrieve(block).and_then(|o| {
-            o.ok_or_else(|| {
-                Error::KvCache(
-                    "tiered retrieve: cool/cold block missing from the spill manager".into(),
-                )
-            })
-        }),
-    }
-}
-
-/// The tiered decode step (host logic; device access only through `src`).
-///
-/// `sel` are the QSA-selected token positions. Demotions execute BEFORE the
-/// plan is built, so the plan reflects actual tiers.
-pub fn tiered_gather_attention<S: DecodeKvSource>(
-    state: &mut TieredKvState,
-    src: &S,
-    sel: &[usize],
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-) -> Result<TieredStepOutput> {
-    if sel.is_empty() {
-        return Err(Error::KvCache("tiered gather: empty selection".into()));
-    }
-    let kv_len = sel.iter().copied().max().unwrap_or(0) + 1;
-    let stride = num_kv_heads * head_dim;
-    let scale = 1.0 / (head_dim as f64).sqrt();
-    let q = src.q_host()?;
-    if q.len() != num_heads * head_dim {
-        return Err(Error::KvCache(format!(
-            "tiered gather: q len {} != heads {num_heads} * dim {head_dim}",
-            q.len()
-        )));
-    }
-
-    let mut sorted_sel: Vec<usize> = sel.to_vec();
-    sorted_sel.sort_unstable();
-    sorted_sel.dedup();
-    let mut sel_blocks: Vec<usize> = sorted_sel.iter().map(|&t| block_of_token(t)).collect();
-    sel_blocks.sort_unstable();
-    sel_blocks.dedup();
-
-    // 1. Demote trigger: feed the ledger only the STILL-HOT selected blocks
-    //    (peer/cool blocks are attended via retrieve, never readmitted — see
-    //    module doc), then execute Demote actions against the spill manager.
-    let hot_accessed: Vec<usize> = sel_blocks
-        .iter()
-        .copied()
-        .filter(|&b| tier_is_hot(state.spill.get_tier(b)))
-        .collect();
-    let actions = state.ledger.step(&hot_accessed, &[]);
-    for action in &actions {
-        if let KvTierAction::Demote(victim, _target) = action {
-            let lo = victim * TIER_BLOCK_TOKENS;
-            let hi = ((victim + 1) * TIER_BLOCK_TOKENS).min(kv_len);
-            if lo >= hi {
-                continue; // block beyond the written tokens: nothing to spill
-            }
-            let victim_tokens: Vec<usize> = (lo..hi).collect();
-            let (k, v) = src.gather_kv(&victim_tokens)?;
-            spill_block(state, *victim, &k, &v)?;
-        }
-    }
-
-    // 2. Tier plan over the selected blocks (ascending, per scheduler) —
-    //    built AFTER demotions so it reflects actual tiers.
-    let plan = kv_plan_tiered_attention_step(&sel_blocks, &state.spill);
-
-    // 3. Resident partials through the REAL gather path.
-    let resident_sel: Vec<usize> = sorted_sel
-        .iter()
-        .copied()
-        .filter(|&t| tier_is_hot(state.spill.get_tier(block_of_token(t))))
-        .collect();
-    let resident_partials = if resident_sel.is_empty() {
-        vec![grim_memory::KvAttentionPartial::empty(head_dim); num_heads]
-    } else {
-        let (k, v) = src.gather_kv(&resident_sel)?;
-        group_partials(
-            &q,
-            &k,
-            &v,
-            resident_sel.len(),
-            num_heads,
-            num_kv_heads,
-            head_dim,
-            scale,
-        )?
-    };
-
-    // 4. Miss groups: retrieve in fixed ascending (tier, index) order and
-    //    compute per-head f64 partials.
-    let mut miss_per_head: Vec<Vec<TieredPartial>> = vec![Vec::new(); num_heads];
-    let mut miss_blocks = 0usize;
-    let groups: [(&Vec<usize>, PageTier); 3] = [
-        (&plan.peer, PageTier::Peer),
-        (&plan.cool, PageTier::Cool),
-        (&plan.cold, PageTier::Cold),
-    ];
-    for (ids, tier) in groups {
-        for (idx, &block) in ids.iter().enumerate() {
-            let (k, v) = retrieve_block(&mut state.spill, tier, block)?;
-            let tokens = k.len() / stride.max(1);
-            let partials =
-                group_partials(&q, &k, &v, tokens, num_heads, num_kv_heads, head_dim, scale)?;
-            for (h, p) in partials.into_iter().enumerate() {
-                miss_per_head[h].push(TieredPartial {
-                    tier,
-                    index: idx as u32,
-                    out: p.out,
-                    lse: lse_from_m_l(p.m, p.l),
-                });
-            }
-            miss_blocks += 1;
-        }
-    }
-
-    // 5. Fixed-order LSE fold per query head through Lane G's driver.
-    let step_plan = TieredStepPlan {
-        hot: plan.hot.clone(),
-        peer: plan.peer.clone(),
-        cool: plan.cool.clone(),
-        cold: plan.cold.clone(),
-        plan_hash: plan.plan_hash,
-    };
-    let mut out_f32 = Vec::with_capacity(num_heads * head_dim);
-    let mut lse_per_head = Vec::with_capacity(num_heads);
-    for h in 0..num_heads {
-        let r = &resident_partials[h];
-        let (out, lse) = run_tiered_attention_step(
-            &step_plan,
-            (&r.out, r.m, r.l),
-            &miss_per_head[h],
-            // Certified cold groups are the F4 arm; this wire ships the F1
-            // semantics (retrieve + LSE fold only).
-            &[],
-            &mut |_tier, _index, _block| {
-                // Device page-in slots: F3 wires the side-stream enqueue;
-                // the await-then-attend retrieve already happened above.
-            },
-        )?;
-        out_f32.extend(out.iter().map(|&x| x as f32));
-        lse_per_head.push(lse);
-    }
-
-    Ok(TieredStepOutput {
-        out_f32,
-        lse_per_head,
-        resident_tokens: resident_sel.len(),
-        miss_blocks,
-        plan_hash: plan.plan_hash,
+fn retrieve_block(spill: &mut SharedSpillManager, block: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+    spill.retrieve(block).and_then(|o| {
+        o.ok_or_else(|| {
+            Error::KvCache("tiered retrieve: cool/cold block missing from the spill manager".into())
+        })
     })
 }
 
 /// Spill one block's K/V per its ledger target. Peer first; without an
 /// attached peer arena (`demote_to_peer` errors) fall back to pinned host
-/// RAM; the NVMe escalation tier requires a host copy first.
+/// RAM.
 fn spill_block(state: &mut TieredKvState, victim: usize, k: &[f32], v: &[f32]) -> Result<()> {
     if k.len() != state.block_elems || v.len() != state.block_elems {
         // Partial tail block: pad to the fixed spill geometry so the spill
         // manager's element contract holds. Padding is never attended: the
-        // retrieve side recomputes `tokens = k.len() / stride` and the merge
-        // only consumes blocks the plan selected within `kv_len`.
+        // retrieve side trims to the written token count (see the step
+        // driver's `n` computation).
         let mut kp = k.to_vec();
         let mut vp = v.to_vec();
         kp.resize(state.block_elems, 0.0);
@@ -421,10 +231,120 @@ fn spill_block_padded(
         .map_err(|e| Error::KvCache(format!("tiered demote block {victim}: {e}")))
 }
 
+/// The tiered decode step driver. ALL attention math happens through
+/// `engine` (on-card in production); this function only partitions,
+/// demotes, retrieves, and issues engine calls in fixed plan order.
+///
+/// `sel` are the QSA-selected token positions. Demotions execute BEFORE the
+/// plan is built, so the plan reflects actual tiers.
+pub fn tiered_gather_attention<E: TieredEngine>(
+    state: &mut TieredKvState,
+    mut engine: E,
+    sel: &[usize],
+    num_kv_heads: usize,
+    head_dim: usize,
+) -> Result<Tensor> {
+    if sel.is_empty() {
+        return Err(Error::KvCache("tiered gather: empty selection".into()));
+    }
+    let kv_len = sel.iter().copied().max().unwrap_or(0) + 1;
+    let stride = num_kv_heads * head_dim;
+
+    let mut sorted_sel: Vec<usize> = sel.to_vec();
+    sorted_sel.sort_unstable();
+    sorted_sel.dedup();
+    let mut sel_blocks: Vec<usize> = sorted_sel.iter().map(|&t| block_of_token(t)).collect();
+    sel_blocks.sort_unstable();
+    sel_blocks.dedup();
+
+    // 1. Demote trigger: feed the ledger only the STILL-HOT selected blocks
+    //    (peer/cool blocks are attended via retrieve, never readmitted — see
+    //    module doc), then execute Demote actions against the spill manager.
+    //    Victim bytes go to host ONCE for the spill copy (D2H under pressure
+    //    only, never per-step attention math).
+    let hot_accessed: Vec<usize> = sel_blocks
+        .iter()
+        .copied()
+        .filter(|&b| tier_is_hot(state.spill.get_tier(b)))
+        .collect();
+    let actions = state.ledger.step(&hot_accessed, &[]);
+    for action in &actions {
+        if let KvTierAction::Demote(victim, _target) = action {
+            let lo = victim * TIER_BLOCK_TOKENS;
+            let hi = ((victim + 1) * TIER_BLOCK_TOKENS).min(kv_len);
+            if lo >= hi {
+                continue; // block beyond the written tokens: nothing to spill
+            }
+            let victim_tokens: Vec<usize> = (lo..hi).collect();
+            let (k, v) = engine.gather_rows_host(&victim_tokens)?;
+            spill_block(state, *victim, &k, &v)?;
+        }
+    }
+
+    // 2. Tier plan over the selected blocks (ascending, per scheduler) —
+    //    built AFTER demotions so it reflects actual tiers.
+    let plan = kv_plan_tiered_attention_step(&sel_blocks, &state.spill);
+
+    // 3. Resident group: gathered + attended ON DEVICE (same gather kernel
+    //    as the off path, same chunk kernel as the peer path).
+    let resident_sel: Vec<usize> = sorted_sel
+        .iter()
+        .copied()
+        .filter(|&t| tier_is_hot(state.spill.get_tier(block_of_token(t))))
+        .collect();
+
+    // 4. Miss groups: retrieve in fixed ascending (tier, index) order —
+    //    peer, cool, cold — each uploaded to a page-in staging buffer and
+    //    attended ON CARD by the same chunk kernel.
+    let miss_blocks: Vec<(usize, usize)> = {
+        let mut v = Vec::new();
+        for id in plan
+            .peer
+            .iter()
+            .chain(plan.cool.iter())
+            .chain(plan.cold.iter())
+        {
+            v.push((
+                *id,
+                kv_len
+                    .saturating_sub(id * TIER_BLOCK_TOKENS)
+                    .min(TIER_BLOCK_TOKENS)
+                    .max(1),
+            ));
+        }
+        v
+    };
+
+    // 5. Fixed-order fold: the resident group is the anchor (tier rank 0);
+    //    an all-miss step anchors on the first miss group. Each subsequent
+    //    group is `grim_merge_attn_states`-folded in (tier, index) order.
+    let mut anchor: Option<u32> = None;
+    if !resident_sel.is_empty() {
+        anchor = Some(engine.attend(GroupSource::Resident(&resident_sel), resident_sel.len())?);
+    }
+    for &(block, n) in &miss_blocks {
+        let (mut k, mut v) = retrieve_block(&mut state.spill, block)?;
+        // Trim tail-block padding: attend only the written tokens.
+        k.truncate(n * stride);
+        v.truncate(n * stride);
+        let b = engine.attend(GroupSource::Retrieved(k, v, n), n)?;
+        anchor = Some(match anchor {
+            Some(a) => {
+                engine.merge_into(a, b)?;
+                a
+            }
+            None => b,
+        });
+    }
+    let anchor = anchor.ok_or_else(|| {
+        Error::KvCache("tiered gather: no resident tokens and no retrievable miss blocks".into())
+    })?;
+    Box::new(engine).finish_boxed(anchor)
+}
+
 // ── device wrapper (the REAL call-site seam) ─────────────────────────────────
 
-use grim_backend_rocm::RocmDevice;
-use grim_tensor::{CoreTensorOps, DType, Shape, Tensor};
+use grim_backend_rocm::RocmStorage;
 
 fn bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
     bytes
@@ -433,10 +353,10 @@ fn bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn rocm_storage_of<'a>(t: &'a Tensor, what: &str) -> Result<&'a grim_backend_rocm::RocmStorage> {
+fn rocm_storage_of<'a>(t: &'a Tensor, what: &str) -> Result<&'a RocmStorage> {
     t.storage()
         .as_any()
-        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .downcast_ref::<RocmStorage>()
         .ok_or_else(|| Error::Backend(format!("tiered gather: {what} is not RocmStorage")))
 }
 
@@ -445,39 +365,106 @@ fn rocm_storage_of<'a>(t: &'a Tensor, what: &str) -> Result<&'a grim_backend_roc
 fn box_storage_ref<'a>(
     s: &'a Box<dyn grim_tensor::BackendStorage>,
     what: &str,
-) -> Result<&'a grim_backend_rocm::RocmStorage> {
+) -> Result<&'a RocmStorage> {
     s.as_any()
-        .downcast_ref::<grim_backend_rocm::RocmStorage>()
+        .downcast_ref::<RocmStorage>()
         .ok_or_else(|| Error::Backend(format!("tiered gather: {what} is not RocmStorage")))
 }
 
-/// Production [`DecodeKvSource`] over the Qwen38DevKvArena tensors: resident
-/// gather goes through the SAME kernels the off path uses
-/// (`launch_kv_gather_k8v4` quantized / `launch_kv_gather_f32` plain), then
-/// reads the gathered buffers to host for the f64 partials.
-struct DeviceArenaSource<'a> {
-    ordinal: usize,
+/// One device partial slot: `(out [1, heads*head_dim], lse [1, heads])`.
+struct PartialSlot {
+    out: Tensor,
+    lse: Tensor,
+}
+
+fn storage_tensor(
+    s: Box<dyn grim_tensor::BackendStorage>,
+    shape: Shape,
+    device: &grim_tensor::Device,
+) -> Tensor {
+    Tensor::new(
+        std::sync::Arc::from(s),
+        shape,
+        DType::F32,
+        grim_tensor::dtype::QuantProvenance::default(),
+        device.clone(),
+    )
+}
+
+/// Production engine: every `attend` is one `grim_extend_attention_chunk`
+/// launch on the local card (resident groups gather through the SAME
+/// `launch_kv_gather_k8v4`/`_f32` kernel the off path uses; retrieved groups
+/// upload into a page-in staging buffer first), and every `merge_into` is
+/// one `grim_merge_attn_states` launch (Lane G's GPU merge seam).
+struct RocmChunkEngine<'a> {
+    rocm: std::sync::Arc<RocmDevice>,
     q_rope: &'a Tensor,
     k_k8: Option<&'a Tensor>,
     v_v4: Option<&'a Tensor>,
     k: &'a Tensor,
     v: &'a Tensor,
+    num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    slots: Vec<Option<PartialSlot>>,
 }
 
-impl DecodeKvSource for DeviceArenaSource<'_> {
-    fn q_host(&self) -> Result<Vec<f32>> {
-        let s = rocm_storage_of(self.q_rope, "q_rope")?;
-        let bytes = s
-            .copy_to_host()
-            .map_err(|e| Error::Backend(format!("tiered gather: q copy_to_host: {e}")))?;
-        Ok(bytes_to_f32(&bytes))
+impl<'a> RocmChunkEngine<'a> {
+    fn new_slot(&mut self) -> Result<u32> {
+        let dim = self.num_heads * self.head_dim;
+        let out = self
+            .rocm
+            .zeros(&Shape::new(vec![1, dim]), DType::F32)
+            .map_err(|e| Error::Backend(format!("tiered slot out alloc: {e}")))?;
+        let lse = self
+            .rocm
+            .zeros(&Shape::new(vec![1, self.num_heads]), DType::F32)
+            .map_err(|e| Error::Backend(format!("tiered slot lse alloc: {e}")))?;
+        self.slots.push(Some(PartialSlot {
+            out: storage_tensor(out, Shape::new(vec![1, dim]), self.q_rope.device()),
+            lse: storage_tensor(
+                lse,
+                Shape::new(vec![1, self.num_heads]),
+                self.q_rope.device(),
+            ),
+        }));
+        Ok((self.slots.len() - 1) as u32)
     }
 
-    fn gather_kv(&self, sel: &[usize]) -> Result<(Vec<f32>, Vec<f32>)> {
-        let rocm = RocmDevice::shared_if_alive(self.ordinal)
-            .ok_or_else(|| Error::Backend("tiered gather: no live ROCm device".into()))?;
+    /// On-card attention of one query token over `n` rows of `k`/`v`
+    /// device storages (chunk kernel, GQA mapping inside the kernel).
+    fn attend_rows(
+        &self,
+        k_dev: &Tensor,
+        v_dev: &Tensor,
+        n_tokens: usize,
+        slot: u32,
+    ) -> Result<()> {
+        let s = self.slots[slot as usize].as_ref().expect("live slot");
+        let q = rocm_storage_of(self.q_rope, "q_rope")?;
+        let out = rocm_storage_of(&s.out, "slot out")?;
+        let lse = rocm_storage_of(&s.lse, "slot lse")?;
+        self.rocm
+            .launch_extend_attention_chunk(
+                q,
+                rocm_storage_of(k_dev, "chunk k")?,
+                rocm_storage_of(v_dev, "chunk v")?,
+                out,
+                lse,
+                1,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                0,
+                n_tokens,
+            )
+            .map_err(|e| Error::Backend(format!("tiered extend chunk: {e}")))?;
+        Ok(())
+    }
+
+    /// Device gather of resident rows — the SAME kernels the off path uses
+    /// (`launch_kv_gather_k8v4` quantized / `launch_kv_gather_f32` plain).
+    fn gather_rows_device(&self, sel: &[usize]) -> Result<(Tensor, Tensor)> {
         let n_ids = sel.len();
         let ids_f32: Vec<f32> = sel.iter().map(|&i| f32::from_bits(i as u32)).collect();
         let ids_dev = grim_nn::modules::move_to_device(
@@ -486,15 +473,21 @@ impl DecodeKvSource for DeviceArenaSource<'_> {
         )?;
         let stride = (self.num_kv_heads * self.head_dim).max(1);
         let gather_shape = Shape::new(vec![n_ids, stride]);
-        let k_g = rocm.zeros(&gather_shape, DType::F32)?;
-        let v_g = rocm.zeros(&gather_shape, DType::F32)?;
+        let k_g = self
+            .rocm
+            .zeros(&gather_shape, DType::F32)
+            .map_err(|e| Error::Backend(format!("tiered gather alloc: {e}")))?;
+        let v_g = self
+            .rocm
+            .zeros(&gather_shape, DType::F32)
+            .map_err(|e| Error::Backend(format!("tiered gather alloc: {e}")))?;
         let k_g_r = box_storage_ref(&k_g, "k_g")?;
         let v_g_r = box_storage_ref(&v_g, "v_g")?;
         let ids_r = rocm_storage_of(&ids_dev, "ids")?;
         match (self.k_k8, self.v_v4) {
             (Some(k_k8), Some(v_v4)) => {
                 grim_backend_rocm::launch_kv_gather_k8v4(
-                    &rocm,
+                    &self.rocm,
                     rocm_storage_of(k_k8, "k_k8")?,
                     rocm_storage_of(v_v4, "v_v4")?,
                     ids_r,
@@ -508,7 +501,7 @@ impl DecodeKvSource for DeviceArenaSource<'_> {
             }
             _ => {
                 grim_backend_rocm::launch_kv_gather_f32(
-                    &rocm,
+                    &self.rocm,
                     rocm_storage_of(self.k, "arena k")?,
                     rocm_storage_of(self.v, "arena v")?,
                     ids_r,
@@ -520,13 +513,113 @@ impl DecodeKvSource for DeviceArenaSource<'_> {
                 .map_err(|e| Error::Backend(format!("tiered gather f32: {e}")))?;
             }
         }
-        let kb = k_g_r
+        Ok((
+            storage_tensor(k_g, gather_shape.clone(), self.q_rope.device()),
+            storage_tensor(v_g, gather_shape, self.q_rope.device()),
+        ))
+    }
+
+    /// Page-in staging: upload retrieved host rows into fresh device
+    /// buffers (H2D await-then-attend; F3 replaces the blocking wait with
+    /// the side-stream overlap).
+    fn stage_rows(&self, k: Vec<f32>, v: Vec<f32>, n_tokens: usize) -> Result<(Tensor, Tensor)> {
+        let stride = self.num_kv_heads * self.head_dim;
+        let shape = Shape::new(vec![n_tokens, stride]);
+        let k_dev = self
+            .rocm
+            .zeros(&shape, DType::F32)
+            .map_err(|e| Error::Backend(format!("tiered stage alloc: {e}")))?;
+        let v_dev = self
+            .rocm
+            .zeros(&shape, DType::F32)
+            .map_err(|e| Error::Backend(format!("tiered stage alloc: {e}")))?;
+        box_storage_ref(&k_dev, "staged k")?
+            .write_host_f32(&k)
+            .map_err(|e| Error::Backend(format!("tiered stage k upload: {e}")))?;
+        box_storage_ref(&v_dev, "staged v")?
+            .write_host_f32(&v)
+            .map_err(|e| Error::Backend(format!("tiered stage v upload: {e}")))?;
+        Ok((
+            storage_tensor(k_dev, shape.clone(), self.q_rope.device()),
+            storage_tensor(v_dev, shape, self.q_rope.device()),
+        ))
+    }
+}
+
+impl TieredEngine for RocmChunkEngine<'_> {
+    fn gather_rows_host(&mut self, sel: &[usize]) -> Result<(Vec<f32>, Vec<f32>)> {
+        // Demotion bytes only: gather on device, read back once.
+        let (k_dev, v_dev) = self.gather_rows_device(sel)?;
+        let kb = rocm_storage_of(&k_dev, "demote k")?
             .copy_to_host()
-            .map_err(|e| Error::Backend(format!("tiered gather: k copy_to_host: {e}")))?;
-        let vb = v_g_r
+            .map_err(|e| Error::Backend(format!("tiered demote k copy_to_host: {e}")))?;
+        let vb = rocm_storage_of(&v_dev, "demote v")?
             .copy_to_host()
-            .map_err(|e| Error::Backend(format!("tiered gather: v copy_to_host: {e}")))?;
+            .map_err(|e| Error::Backend(format!("tiered demote v copy_to_host: {e}")))?;
         Ok((bytes_to_f32(&kb), bytes_to_f32(&vb)))
+    }
+
+    fn attend(&mut self, src: GroupSource<'_>, n_tokens: usize) -> Result<u32> {
+        let slot = self.new_slot()?;
+        let (k_dev, v_dev) = match src {
+            GroupSource::Resident(sel) => self.gather_rows_device(sel)?,
+            GroupSource::Retrieved(k, v, _) => self.stage_rows(k, v, n_tokens)?,
+        };
+        self.attend_rows(&k_dev, &v_dev, n_tokens, slot)?;
+        Ok(slot)
+    }
+
+    fn merge_into(&mut self, a: u32, b: u32) -> Result<()> {
+        if a == b {
+            return Err(Error::Backend("tiered merge: identical slots".into()));
+        }
+        let dim = self.num_heads * self.head_dim;
+        let out = self
+            .rocm
+            .zeros(&Shape::new(vec![1, dim]), DType::F32)
+            .map_err(|e| Error::Backend(format!("tiered merge alloc: {e}")))?;
+        let lse = self
+            .rocm
+            .zeros(&Shape::new(vec![1, self.num_heads]), DType::F32)
+            .map_err(|e| Error::Backend(format!("tiered merge alloc: {e}")))?;
+        {
+            let a_s = self.slots[a as usize].as_ref().expect("live slot a");
+            let b_s = self.slots[b as usize].as_ref().expect("live slot b");
+            self.rocm
+                .launch_merge_attn_states(
+                    rocm_storage_of(&a_s.out, "merge a out")?,
+                    rocm_storage_of(&a_s.lse, "merge a lse")?,
+                    rocm_storage_of(&b_s.out, "merge b out")?,
+                    rocm_storage_of(&b_s.lse, "merge b lse")?,
+                    box_storage_ref(&out, "merge out")?,
+                    box_storage_ref(&lse, "merge lse")?,
+                    1,
+                    self.num_heads,
+                    self.head_dim,
+                )
+                .map_err(|e| Error::Backend(format!("tiered merge states: {e}")))?;
+        }
+        // a := merged; the superseded b slot is dropped (frees its device
+        // buffers back to the caching allocator).
+        self.slots[a as usize] = Some(PartialSlot {
+            out: storage_tensor(out, Shape::new(vec![1, dim]), self.q_rope.device()),
+            lse: storage_tensor(
+                lse,
+                Shape::new(vec![1, self.num_heads]),
+                self.q_rope.device(),
+            ),
+        });
+        self.slots[b as usize] = None;
+        Ok(())
+    }
+
+    fn finish_boxed(self: Box<Self>, anchor: u32) -> Result<Tensor> {
+        // The anchor slot holds the fully merged device partial.
+        let mut this = self;
+        this.slots[anchor as usize]
+            .take()
+            .map(|s| s.out)
+            .ok_or_else(|| Error::Backend("tiered finish: anchor slot already consumed".into()))
     }
 }
 
@@ -550,44 +643,33 @@ pub fn tiered_device_gather_attention(
         .device()
         .ordinal()
         .ok_or_else(|| Error::Backend("tiered gather: non-GPU device".into()))?;
-    let src = DeviceArenaSource {
-        ordinal,
-        q_rope,
-        k_k8,
-        v_v4,
-        k,
-        v,
-        num_kv_heads,
-        head_dim,
-    };
     let mutex = tiered_state(num_kv_heads, head_dim)?;
     let step = {
         let mut guard = mutex
             .lock()
             .map_err(|_| Error::KvCache("tiered state mutex poisoned".into()))?;
-        tiered_gather_attention(&mut guard, &src, sel, num_heads, num_kv_heads, head_dim)?
+        let engine = RocmChunkEngine {
+            rocm: RocmDevice::shared_if_alive(ordinal)
+                .ok_or_else(|| Error::Backend("tiered gather: no live ROCm device".into()))?,
+            q_rope,
+            k_k8,
+            v_v4,
+            k,
+            v,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            slots: Vec::new(),
+        };
+        tiered_gather_attention(&mut guard, engine, sel, num_kv_heads, head_dim)?
     };
-    let rocm = RocmDevice::shared_if_alive(ordinal)
-        .ok_or_else(|| Error::Backend("tiered gather: no live ROCm device".into()))?;
-    let out_shape = Shape::new(vec![1, num_heads * head_dim]);
-    let out = rocm.zeros(&out_shape, DType::F32)?;
-    let out_r = box_storage_ref(&out, "out")?;
-    out_r
-        .write_host_f32(&step.out_f32)
-        .map_err(|e| Error::Backend(format!("tiered gather: out upload: {e}")))?;
-    Ok(Tensor::new(
-        std::sync::Arc::from(out),
-        out_shape,
-        DType::F32,
-        grim_tensor::dtype::QuantProvenance::default(),
-        q_rope.device().clone(),
-    ))
+    Ok(step)
 }
 
 #[cfg(test)]
 mod tiered_wire_tests {
     use super::*;
-    use grim_memory::kv_merge_attention_partials;
+    use grim_memory::{kv_exact_attention, kv_merge_attention_partials};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -608,9 +690,8 @@ mod tiered_wire_tests {
     const STRIDE: usize = KV_HEADS * DIM;
     const BLOCK_ELEMS: usize = TIER_BLOCK_TOKENS * STRIDE;
 
-    /// In-memory arena: 8 blocks of contiguous tokens, gather records which
-    /// blocks it touched (the REAL path gathers through the device kernel —
-    /// this is its host-mocked twin).
+    /// In-memory twin of the device arena: `gather_rows_host` records which
+    /// blocks it touched.
     struct MockArena {
         k: Vec<f32>,
         v: Vec<f32>,
@@ -631,13 +712,8 @@ mod tiered_wire_tests {
                 gathered: Rc::new(RefCell::new(Vec::new())),
             }
         }
-    }
 
-    impl DecodeKvSource for MockArena {
-        fn q_host(&self) -> Result<Vec<f32>> {
-            Ok(self.q.clone())
-        }
-        fn gather_kv(&self, sel: &[usize]) -> Result<(Vec<f32>, Vec<f32>)> {
+        fn gather(&self, sel: &[usize]) -> (Vec<f32>, Vec<f32>) {
             for &t in sel {
                 self.gathered.borrow_mut().push(block_of_token(t));
             }
@@ -647,63 +723,159 @@ mod tiered_wire_tests {
                 k.extend_from_slice(&self.k[t * STRIDE..(t + 1) * STRIDE]);
                 v.extend_from_slice(&self.v[t * STRIDE..(t + 1) * STRIDE]);
             }
-            Ok((k, v))
+            (k, v)
+        }
+
+        /// Per-head f64 oracle over per-block groups of exactly `sel_tokens`
+        /// (the TEST-ONLY host oracle; never in the production path).
+        fn oracle(&self, sel_tokens: &[usize], scale: f64) -> (Vec<f64>, Vec<f64>) {
+            let mut tokens: Vec<usize> = sel_tokens.to_vec();
+            tokens.sort_unstable();
+            tokens.dedup();
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            for &t in &tokens {
+                let b = block_of_token(t);
+                match groups.last_mut() {
+                    Some(g) if block_of_token(g[0]) == b => g.push(t),
+                    _ => groups.push(vec![t]),
+                }
+            }
+            let mut outs = Vec::new();
+            let mut lses = Vec::new();
+            for h in 0..HEADS {
+                let kv_h = h / (HEADS / KV_HEADS);
+                let q_h = self.q[h * DIM..(h + 1) * DIM].to_vec();
+                let mut partials = Vec::new();
+                for g in &groups {
+                    let mut k_h = Vec::with_capacity(g.len() * DIM);
+                    let mut v_h = Vec::with_capacity(g.len() * DIM);
+                    for &t in g {
+                        let base = t * STRIDE + kv_h * DIM;
+                        k_h.extend_from_slice(&self.k[base..base + DIM]);
+                        v_h.extend_from_slice(&self.v[base..base + DIM]);
+                    }
+                    let p =
+                        kv_exact_attention(&q_h, &k_h, &v_h, DIM, scale).expect("oracle partial");
+                    partials.push(p);
+                }
+                let merged = kv_merge_attention_partials(&partials).expect("oracle merge");
+                outs.extend(merged.out.iter().copied());
+                lses.push(merged.log_z());
+            }
+            (outs, lses)
         }
     }
 
-    /// Oracle twin of the wire: per head, per BLOCK-group f64 exact partials
-    /// over exactly the selected tokens, merged in fixed ascending block
-    /// order via merge_attention_partials (the same exact-LSE combine family
-    /// the wire drives through run_tiered_attention_step).
-    fn oracle(arena: &MockArena, sel_tokens: &[usize], scale: f64) -> (Vec<f64>, Vec<f64>) {
-        let mut tokens: Vec<usize> = sel_tokens.to_vec();
-        tokens.sort_unstable();
-        tokens.dedup();
-        // Group the tokens by block, ascending block then ascending token.
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        for &t in &tokens {
-            let b = block_of_token(t);
-            match groups.last_mut() {
-                Some(g) if block_of_token(g[0]) == b => g.push(t),
-                _ => groups.push(vec![t]),
-            }
+    /// Host-mocked twin of [`RocmChunkEngine`]: counts every DEVICE launch
+    /// (attend = one chunk-kernel launch, merge_into = one
+    /// `grim_merge_attn_states` launch, gather_rows_host = demotion D2H) and
+    /// reproduces the math in f64 — the oracle stays in the mock, i.e. in
+    /// tests ONLY.
+    struct MockEngine {
+        arena: Rc<MockArena>,
+        counters: Rc<RefCell<EngineCounters>>,
+        /// Per-slot per-head f64 partials (the device (out, lse) twin).
+        slots: Vec<Vec<grim_memory::KvAttentionPartial>>,
+        scale: f64,
+    }
+
+    #[derive(Default)]
+    struct EngineCounters {
+        chunk_kernel_launches: usize,
+        merge_kernel_launches: usize,
+        demote_gathers: usize,
+    }
+
+    impl TieredEngine for MockEngine {
+        fn gather_rows_host(&mut self, sel: &[usize]) -> Result<(Vec<f32>, Vec<f32>)> {
+            self.counters.borrow_mut().demote_gathers += 1;
+            Ok(self.arena.gather(sel))
         }
-        let mut outs = Vec::new();
-        let mut lses = Vec::new();
-        for h in 0..HEADS {
-            let kv_h = h / (HEADS / KV_HEADS);
-            let q_h = arena.q[h * DIM..(h + 1) * DIM].to_vec();
-            let mut partials = Vec::new();
-            for g in &groups {
-                let mut k_h = Vec::with_capacity(g.len() * DIM);
-                let mut v_h = Vec::with_capacity(g.len() * DIM);
-                for &t in g {
+
+        fn attend(&mut self, src: GroupSource<'_>, n_tokens: usize) -> Result<u32> {
+            // Each attend is ONE on-card chunk-kernel launch in production.
+            self.counters.borrow_mut().chunk_kernel_launches += 1;
+            let (k, v) = match src {
+                GroupSource::Resident(sel) => self.arena.gather(sel),
+                GroupSource::Retrieved(k, v, _) => (k, v),
+            };
+            assert_eq!(k.len(), n_tokens * STRIDE);
+            let mut partials = Vec::with_capacity(HEADS);
+            for h in 0..HEADS {
+                let kv_h = h / (HEADS / KV_HEADS);
+                let mut k_h = Vec::with_capacity(n_tokens * DIM);
+                let mut v_h = Vec::with_capacity(n_tokens * DIM);
+                for t in 0..n_tokens {
                     let base = t * STRIDE + kv_h * DIM;
-                    k_h.extend_from_slice(&arena.k[base..base + DIM]);
-                    v_h.extend_from_slice(&arena.v[base..base + DIM]);
+                    k_h.extend_from_slice(&k[base..base + DIM]);
+                    v_h.extend_from_slice(&v[base..base + DIM]);
                 }
-                let p = kv_exact_attention(&q_h, &k_h, &v_h, DIM, scale).expect("oracle partial");
-                partials.push(p);
+                let q_h = self.arena.q[h * DIM..(h + 1) * DIM].to_vec();
+                partials.push(
+                    kv_exact_attention(&q_h, &k_h, &v_h, DIM, self.scale).expect("mock partial"),
+                );
             }
-            let merged = kv_merge_attention_partials(&partials).expect("oracle merge");
-            outs.extend(merged.out.iter().copied());
-            lses.push(merged.log_z());
+            self.slots.push(partials);
+            Ok((self.slots.len() - 1) as u32)
         }
-        (outs, lses)
+
+        fn merge_into(&mut self, a: u32, b: u32) -> Result<()> {
+            // Each merge_into is ONE grim_merge_attn_states launch in
+            // production; the mock reproduces the exact-LSE combine per head
+            // in f64.
+            self.counters.borrow_mut().merge_kernel_launches += 1;
+            let a_p = std::mem::take(&mut self.slots[a as usize]);
+            let b_p = std::mem::take(&mut self.slots[b as usize]);
+            let mut merged = Vec::with_capacity(HEADS);
+            for (ah, bh) in a_p.into_iter().zip(b_p.into_iter()) {
+                merged.push(kv_merge_attention_partials(&[ah, bh]).expect("mock merge"));
+            }
+            self.slots[a as usize] = merged;
+            Ok(())
+        }
+
+        fn finish_boxed(self: Box<Self>, _anchor: u32) -> Result<Tensor> {
+            // Record the merged f64 state for the oracle assertions, then
+            // return the f32 output tensor (same layout as the off path).
+            // Only the anchor slot still holds per-head partials (all b
+            // slots were consumed by merge_into).
+            let merged: Vec<grim_memory::KvAttentionPartial> = self
+                .slots
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .next()
+                .ok_or_else(|| Error::Backend("mock finish: no anchor slot".into()))?
+                .into_iter()
+                .collect();
+            ORACLE_LSE.with(|c| *c.borrow_mut() = merged.iter().map(|p| p.log_z()).collect());
+            ORACLE_OUT.with(|c| {
+                *c.borrow_mut() = merged
+                    .iter()
+                    .flat_map(|p| p.out.iter().map(|&x| x as f32))
+                    .collect()
+            });
+            Ok(grim_backend_cpu::cpu_tensor(
+                merged
+                    .iter()
+                    .flat_map(|p| p.out.iter().map(|&x| x as f32))
+                    .collect::<Vec<f32>>(),
+                Shape::new(vec![1, HEADS * DIM]),
+            ))
+        }
     }
 
     fn scale() -> f64 {
         1.0 / (DIM as f64).sqrt()
     }
 
-    /// LANE W ON-PATH GATE: mixed residency (some blocks demoted to host,
-    /// one further to NVMe) through the wire equals the f64 oracle: the f64
-    /// fold is exact (1e-9 lse); the uploaded f32 output matches the oracle
-    /// to f32 precision (1e-6 relative).
+    /// LANE W ON-PATH GATE (device-path edition): mixed residency (some
+    /// blocks demoted to host, one further to NVMe) through the wire proves
+    /// THE DEVICE PATH RAN (4 chunk-kernel launches = 1 resident + 3 miss,
+    /// 3 merge launches = fixed-order fold) AND equals the f64 oracle.
     #[test]
-    fn on_path_mixed_residency_equals_f64_oracle() {
+    fn on_path_mixed_residency_hits_device_path_and_equals_oracle() {
         let tokens = 8 * TIER_BLOCK_TOKENS;
-        let arena = MockArena::new(0xABCD, tokens);
+        let arena = Rc::new(MockArena::new(0xABCD, tokens));
         let mut state = TieredKvState::new(BLOCK_ELEMS, 2, 2).expect("state");
 
         // Demote blocks 0 and 1 to host, block 2 to NVMe, directly through
@@ -730,34 +902,59 @@ mod tiered_wire_tests {
             .chain(5 * TIER_BLOCK_TOKENS..8 * TIER_BLOCK_TOKENS)
             .collect();
 
-        let out = tiered_gather_attention(&mut state, &arena, &sel, HEADS, KV_HEADS, DIM)
-            .expect("tiered step");
+        let counters = Rc::new(RefCell::new(EngineCounters::default()));
+        let engine = MockEngine {
+            arena: Rc::clone(&arena),
+            counters: Rc::clone(&counters),
+            slots: Vec::new(),
+            scale: scale(),
+        };
+        let out =
+            tiered_gather_attention(&mut state, engine, &sel, KV_HEADS, DIM).expect("tiered step");
 
-        let (want_out, want_lse) = oracle(&arena, &sel, scale());
-        assert_eq!(out.out_f32.len(), HEADS * DIM);
-        for (h, &lse) in out.lse_per_head.iter().enumerate() {
-            assert!(
-                (lse - want_lse[h]).abs() < 1e-9,
-                "head {h}: lse {} vs oracle {}",
-                lse,
-                want_lse[h]
+        // DEVICE-PATH PROOF: the wire must have launched the chunk kernel
+        // once per group (1 resident + 3 retrieved) and the GPU state merge
+        // once per fold — never fall back to host f64 attention.
+        {
+            let c = counters.borrow();
+            assert_eq!(
+                c.chunk_kernel_launches, 4,
+                "1 resident + 3 miss chunk launches"
             );
+            assert_eq!(
+                c.merge_kernel_launches, 3,
+                "fixed-order fold over 3 miss groups"
+            );
+            assert_eq!(c.demote_gathers, 0, "no budget pressure: no demotion D2H");
         }
-        for (i, (&got, &want)) in out.out_f32.iter().zip(want_out.iter()).enumerate() {
+
+        // Oracle equality (f64 in the mock, TESTS ONLY).
+        let (want_out, want_lse) = arena.oracle(&sel, scale());
+        let got_f32 = ORACLE_OUT.with(|c| c.borrow().clone());
+        let got_lse = ORACLE_LSE.with(|c| c.borrow().clone());
+        for (h, (&wl, &gl)) in want_lse.iter().zip(got_lse.iter()).enumerate() {
+            assert!((gl - wl).abs() < 1e-9, "head {h}: lse {gl} vs {wl}");
+        }
+        for (i, (&got, &want)) in got_f32.iter().zip(want_out.iter()).enumerate() {
             let s = want.abs().max(1.0);
             assert!(
                 (got as f64 - want).abs() / s < 1e-6,
                 "out[{i}] {got} vs oracle {want}"
             );
         }
-        assert_eq!(out.miss_blocks, 3);
-        assert_eq!(out.resident_tokens, 3 * TIER_BLOCK_TOKENS);
+        let _ = out;
+    }
+
+    thread_local! {
+        static ORACLE_OUT: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+        static ORACLE_LSE: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
     }
 
     /// DEMOTE TRIGGER: the ledger demotes coldest non-accessed hot blocks
     /// once the budget is exceeded (peer budget 0 -> pinned-host fallback),
-    /// and demoted blocks are NEVER regathered through the resident path
-    /// afterwards (they are attended via the spill retrieve).
+    /// demoted blocks are NEVER regathered through the resident path
+    /// afterwards, and every retrieved miss block still goes through a
+    /// chunk-kernel launch (device path, not host math).
     #[test]
     fn demote_trigger_fires_and_demoted_blocks_are_not_regathered() {
         let tokens = 6 * TIER_BLOCK_TOKENS;
@@ -768,14 +965,34 @@ mod tiered_wire_tests {
         // Step 1: warm the ledger with 4 hot blocks (all accessed -> no
         // victim eligible yet).
         let warm_sel: Vec<usize> = (2 * TIER_BLOCK_TOKENS..6 * TIER_BLOCK_TOKENS).collect();
-        tiered_gather_attention(&mut state, &*arena, &warm_sel, HEADS, KV_HEADS, DIM)
-            .expect("warm step");
+        {
+            let counters = Rc::new(RefCell::new(EngineCounters::default()));
+            let engine = MockEngine {
+                arena: Rc::clone(&arena),
+                counters,
+                slots: Vec::new(),
+                scale: scale(),
+            };
+            tiered_gather_attention(&mut state, engine, &warm_sel, KV_HEADS, DIM)
+                .expect("warm step");
+        }
 
-        // Step 2: only blocks 5,6 accessed -> blocks 2,3 (least heat, lowest
-        // id among non-accessed) must demote to host.
+        // Step 2: only block 5 accessed -> blocks 2,3 (least heat, lowest id
+        // among non-accessed) must demote to host. The two victims' bytes go
+        // through the demotion gather (pressure-only D2H).
         let small_sel: Vec<usize> = (5 * TIER_BLOCK_TOKENS..6 * TIER_BLOCK_TOKENS).collect();
-        tiered_gather_attention(&mut state, &*arena, &small_sel, HEADS, KV_HEADS, DIM)
-            .expect("trigger step");
+        {
+            let counters = Rc::new(RefCell::new(EngineCounters::default()));
+            let engine = MockEngine {
+                arena: Rc::clone(&arena),
+                counters: Rc::clone(&counters),
+                slots: Vec::new(),
+                scale: scale(),
+            };
+            tiered_gather_attention(&mut state, engine, &small_sel, KV_HEADS, DIM)
+                .expect("trigger step");
+            assert_eq!(counters.borrow().demote_gathers, 2, "two victim spills");
+        }
         assert_eq!(
             state.spill.get_tier(2),
             Some(CacheTier::HostRam),
@@ -790,28 +1007,50 @@ mod tiered_wire_tests {
         assert_eq!(state.spill.get_tier(5), None, "accessed block stays hot");
 
         // Step 3: same full selection as the warm step. Demoted blocks must
-        // not be gathered through the resident path; correctness via oracle.
+        // not be gathered through the resident path; every miss group is
+        // chunk-kernel attended; correctness via the f64 oracle.
         let gathered_before = arena.gathered.borrow().len();
-        let out = tiered_gather_attention(&mut state, &*arena, &warm_sel, HEADS, KV_HEADS, DIM)
+        let counters = Rc::new(RefCell::new(EngineCounters::default()));
+        let engine = MockEngine {
+            arena: Rc::clone(&arena),
+            counters: Rc::clone(&counters),
+            slots: Vec::new(),
+            scale: scale(),
+        };
+        let out = tiered_gather_attention(&mut state, engine, &warm_sel, KV_HEADS, DIM)
             .expect("post-demote step");
+        {
+            let c = counters.borrow();
+            assert_eq!(
+                c.chunk_kernel_launches, 3,
+                "1 resident + 2 miss chunk launches"
+            );
+            assert_eq!(c.merge_kernel_launches, 2);
+            assert_eq!(c.demote_gathers, 0, "demotions already happened in step 2");
+        }
         let new_gathers = &arena.gathered.borrow()[gathered_before..];
         for &b in new_gathers {
             assert_ne!(b, 2, "demoted block 2 was regathered");
             assert_ne!(b, 3, "demoted block 3 was regathered");
         }
-        assert_eq!(out.miss_blocks, 2);
 
-        let (want_out, want_lse) = oracle(&arena, &warm_sel, scale());
-        for (h, &lse) in out.lse_per_head.iter().enumerate() {
-            assert!((lse - want_lse[h]).abs() < 1e-9, "head {h} lse");
+        let (want_out, want_lse) = arena.oracle(&warm_sel, scale());
+        let out_f32 = ORACLE_OUT.with(|c| c.borrow().clone());
+        for (h, (&wl, gl)) in want_lse
+            .iter()
+            .zip(ORACLE_LSE.with(|c| c.borrow().clone()).iter())
+            .enumerate()
+        {
+            assert!((gl - wl).abs() < 1e-9, "head {h} lse");
         }
-        for (i, (&got, &want)) in out.out_f32.iter().zip(want_out.iter()).enumerate() {
+        for (i, (&got, &want)) in out_f32.iter().zip(want_out.iter()).enumerate() {
             let s = want.abs().max(1.0);
             assert!(
                 (got as f64 - want).abs() / s < 1e-6,
                 "out[{i}] {got} vs oracle {want}"
             );
         }
+        let _ = out;
     }
 
     /// GATE READ PER CALL: `GRIM_TIERED_KV` is consulted on every call, not

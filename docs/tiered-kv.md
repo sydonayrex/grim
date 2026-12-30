@@ -347,3 +347,42 @@ workspace dependencies.
   `enqueue_side_stream_page_in` — currently a no-op). F4 = F3 + certified
   codec (needs `CertifiedColdGroup`s produced from cold blocks — currently
   empty). F5 = F1-F4 all on at target context.
+
+### Lane W revision 2 (owner rule: F1 must isolate ONE mechanism)
+
+The original on-path computed the RESIDENT partial in host f64 (rows D2H,
+per-head `exact_attention`) — F1 would have measured "tiered plumbing + CPU
+attention". Redesigned (commit `fix(models): resident partial on device path
+in tiered wire`): ALL attention math is back on card.
+
+- RESIDENT: gathered through the SAME device kernels as the off path
+  (`launch_kv_gather_k8v4` / `launch_kv_gather_f32`), partial computed ON GPU
+  by `grim_extend_attention_chunk` (`RocmDevice::launch_extend_attention_chunk`,
+  1 query token over the gathered rows [0, n); the same kernel family the
+  Lane G peer path launches) — emits the `(out, lse)` partial.
+- MISS BLOCKS (HostRam/NvMe retrieve): uploaded into a page-in STAGING
+  buffer (`write_host_f32` into fresh device allocs) and attended by the
+  SAME chunk kernel on card; tail-block padding is trimmed before upload
+  (attend only written tokens).
+- FOLD: `RocmDevice::launch_merge_attn_states` (Lane G GPU merge seam),
+  fixed `(tier, index)` order, resident = anchor; superseded slots freed.
+- The host f64 oracle exists in TESTS ONLY (the `MockEngine` twin of the
+  ROCm engine). The mixed-residency test now proves the DEVICE path ran via
+  launch counters on the engine seam: exactly 4 chunk-kernel launches
+  (1 resident + 3 miss) and 3 merge launches for the fixture, plus the f64
+  oracle equality. Production code contains zero host attention math.
+- Demotion D2H (victim rows read once for the spill copy) remains
+  pressure-only traffic; it is not per-step attention math.
+- Driver/engine split: `tiered_gather_attention` (pure orchestration) +
+  `TieredEngine` trait; `RocmChunkEngine` is the production impl,
+  `MockEngine` the counted test twin. `finish_boxed(anchor)` returns the
+  merged anchor slot's device tensor directly (`[1, heads*head_dim]` f32).
+- Await-then-attend unchanged (F3 adds overlap); peer arena still unattached
+  (F2); certified groups still empty (F4). Off-path gates unchanged
+  (early-return, bitwise F0).
+- F1 expectation now meaningful: a resident-only step = 1 gather kernel + 1
+  chunk kernel vs F0's 1 gather + 1 `qkv_attention` — same-card kernel
+  swaps, no D2H, ≈F0 until pressure.
+- Tests: 4 tiered tests green (device-path launch-counter proof added);
+  transformer lib suite: 465 passed + the same 2 pre-existing
+  `inkling2_loop` GPU-bank env failures; grim-backend-rocm compiles clean.
